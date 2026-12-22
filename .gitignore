@@ -1,0 +1,28 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+docs/.vitepress/cache/
+docs/.vitepress/dist/
+
+# Rust & Tauri build artifacts
+crates/tvbox-core/target/
+src-tauri/target/
+src-tauri/gen/
+
+# Local auth database & runtime secrets
+.tvbox-auth.sqlite
+.tvbox-auth.sqlite-shm
+.tvbox-auth.sqlite-wal
+.env
+.env.*
+!.env.example
+.wrangler/
+
+# Verification screenshots, test outputs & OS junk
+artifacts/
+test-results/
+playwright-report/
+.DS_Store
+
+# Unrelated sub-directory in local workspace
+miniprogram/

@@ -1,0 +1,295 @@
+import type {
+  CloudDriveCredentials,
+  CloudProviderKey,
+  FavoriteItem,
+  PlayerSettings,
+  SavedSubRecord,
+  TvBoxSubscription,
+  VodDetail,
+  WatchHistoryItem,
+} from '../types/tvbox';
+
+const KEYS = {
+  ACTIVE_SUB_URL: 'tvbox.active_sub_url.v1',
+  SAVED_SUBS: 'tvbox.saved_subs.v1',
+  CACHED_SUB_PREFIX: 'tvbox.sub_cache.v1::',
+  ACTIVE_SITE_KEY: 'tvbox.active_site.v1',
+  HISTORY: 'tvbox.watch_history.v1',
+  FAVORITES: 'tvbox.favorites.v1',
+  CLOUD_CREDS: 'tvbox.cloud_creds.v1',
+  PLAYER_SETTINGS: 'tvbox.player_settings.v1',
+  SEARCH_HISTORY: 'tvbox.search_history.v1',
+  DETAIL_SNAPSHOT_PREFIX: 'tvbox.detail_snap.v1::',
+};
+
+const DEFAULT_SETTINGS: PlayerSettings = {
+  preferredCore: 'auto',
+  dvToneMap: true,
+  skipIntroSec: 0,
+  skipOutroSec: 0,
+  adFilter: true,
+  customStreamProxy: '',
+};
+
+const DEFAULT_CREDS: CloudDriveCredentials = {
+  quarkCookie: '',
+  quarkNickname: '',
+  ucCookie: '',
+  ucNickname: '',
+  aliRefreshToken: '',
+  aliNickname: '',
+  baiduCookie: '',
+  baiduNickname: '',
+  pan123Token: '',
+  pan123Nickname: '',
+  biliCookie: '',
+  biliNickname: '',
+  alistBaseUrl: '',
+  alistToken: '',
+};
+
+function readJson<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback;
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeJson(key: string, val: unknown): void {
+  try {
+    localStorage.setItem(key, JSON.stringify(val));
+  } catch {
+    // Ignore quota errors cleanly
+  }
+}
+
+export function getActiveSubUrl(): string {
+  return localStorage.getItem(KEYS.ACTIVE_SUB_URL) || '';
+}
+
+export function setActiveSubUrl(url: string): void {
+  const clean = url.trim();
+  if (!clean) {
+    localStorage.removeItem(KEYS.ACTIVE_SUB_URL);
+    return;
+  }
+  localStorage.setItem(KEYS.ACTIVE_SUB_URL, clean);
+}
+
+export function getSavedSubscriptions(): SavedSubRecord[] {
+  return readJson<SavedSubRecord[]>(KEYS.SAVED_SUBS, []);
+}
+
+export function upsertSavedSubscription(url: string, name?: string): SavedSubRecord[] {
+  const clean = url.trim();
+  if (!clean) return getSavedSubscriptions();
+  const list = getSavedSubscriptions().filter((s) => s.url !== clean);
+  let label = name?.trim() || '';
+  if (!label) {
+    try {
+      const withScheme = clean.includes('://') ? clean : `https://${clean}`;
+      const u = new URL(withScheme);
+      label = u.hostname.replace(/^www\./, '');
+    } catch {
+      label = clean.slice(0, 24);
+    }
+  }
+  const next: SavedSubRecord[] = [{ name: label, url: clean, updatedAt: Date.now() }, ...list].slice(
+    0,
+    20
+  );
+  writeJson(KEYS.SAVED_SUBS, next);
+  return next;
+}
+
+export function removeSavedSubscription(url: string): SavedSubRecord[] {
+  const next = getSavedSubscriptions().filter((s) => s.url !== url);
+  writeJson(KEYS.SAVED_SUBS, next);
+  localStorage.removeItem(KEYS.CACHED_SUB_PREFIX + url);
+  if (getActiveSubUrl() === url) {
+    setActiveSubUrl(next[0]?.url || '');
+  }
+  return next;
+}
+
+export function cacheSubscriptionPayload(rawUrl: string, sub: TvBoxSubscription): void {
+  writeJson(KEYS.CACHED_SUB_PREFIX + rawUrl.trim(), sub);
+}
+
+export function getCachedSubscriptionPayload(rawUrl: string): TvBoxSubscription | null {
+  return readJson<TvBoxSubscription | null>(KEYS.CACHED_SUB_PREFIX + rawUrl.trim(), null);
+}
+
+export function getActiveSiteKey(): string {
+  return localStorage.getItem(KEYS.ACTIVE_SITE_KEY) || '';
+}
+
+export function setActiveSiteKey(key: string): void {
+  localStorage.setItem(KEYS.ACTIVE_SITE_KEY, key);
+}
+
+export function cacheVodDetailSnapshot(siteKey: string, vodId: string, detail: VodDetail): void {
+  try {
+    sessionStorage.setItem(
+      `${KEYS.DETAIL_SNAPSHOT_PREFIX}${siteKey}::${vodId}`,
+      JSON.stringify(detail)
+    );
+  } catch {
+    // Ignore sessionStorage quota
+  }
+}
+
+export function getCachedVodDetailSnapshot(siteKey: string, vodId: string): VodDetail | null {
+  try {
+    const raw = sessionStorage.getItem(`${KEYS.DETAIL_SNAPSHOT_PREFIX}${siteKey}::${vodId}`);
+    return raw ? (JSON.parse(raw) as VodDetail) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function getWatchHistory(): WatchHistoryItem[] {
+  return readJson<WatchHistoryItem[]>(KEYS.HISTORY, []);
+}
+
+export function saveWatchProgress(
+  item: Omit<WatchHistoryItem, 'id' | 'updatedAt'>
+): WatchHistoryItem[] {
+  const id = `${item.siteKey}::${item.vod_id}`;
+  const list = getWatchHistory().filter((x) => x.id !== id && x.vod_name !== item.vod_name);
+  const next: WatchHistoryItem[] = [
+    {
+      ...item,
+      id,
+      updatedAt: Date.now(),
+    },
+    ...list,
+  ].slice(0, 80);
+  writeJson(KEYS.HISTORY, next);
+  return next;
+}
+
+export function findWatchHistory(
+  siteKey: string,
+  vodId: string,
+  vodName: string
+): WatchHistoryItem | undefined {
+  const id = `${siteKey}::${vodId}`;
+  const list = getWatchHistory();
+  return list.find((x) => x.id === id) || list.find((x) => x.vod_name === vodName);
+}
+
+export function removeWatchHistoryItem(id: string): WatchHistoryItem[] {
+  const next = getWatchHistory().filter((x) => x.id !== id);
+  writeJson(KEYS.HISTORY, next);
+  return next;
+}
+
+export function clearWatchHistory(): void {
+  localStorage.removeItem(KEYS.HISTORY);
+}
+
+export function getFavorites(): FavoriteItem[] {
+  return readJson<FavoriteItem[]>(KEYS.FAVORITES, []);
+}
+
+export function isFavorited(siteKey: string, vodId: string): boolean {
+  const id = `${siteKey}::${vodId}`;
+  return getFavorites().some((f) => f.id === id);
+}
+
+export function toggleFavorite(item: Omit<FavoriteItem, 'id' | 'addedAt'>): {
+  favorited: boolean;
+  list: FavoriteItem[];
+} {
+  const id = `${item.siteKey}::${item.vod_id}`;
+  const cur = getFavorites();
+  const exists = cur.some((f) => f.id === id);
+  const next = exists
+    ? cur.filter((f) => f.id !== id)
+    : [{ ...item, id, addedAt: Date.now() }, ...cur].slice(0, 200);
+  writeJson(KEYS.FAVORITES, next);
+  return { favorited: !exists, list: next };
+}
+
+export function getCloudCredentials(): CloudDriveCredentials {
+  return {
+    ...DEFAULT_CREDS,
+    ...readJson<Partial<CloudDriveCredentials>>(KEYS.CLOUD_CREDS, {}),
+  };
+}
+
+export function saveCloudCredentials(creds: Partial<CloudDriveCredentials>): void {
+  const merged: CloudDriveCredentials = {
+    ...getCloudCredentials(),
+    ...creds,
+  };
+  writeJson(KEYS.CLOUD_CREDS, merged);
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('tvbox-cloud-creds-updated'));
+  }
+}
+
+export function isValidUcCookie(raw: string): boolean {
+  const s = (raw || '').trim();
+  if (!s) return false;
+  // Require real UC user session keys — reject guest-only cookies such as `ctoken; UDRIVE_TRANSFER_SESS`
+  return /(?:^|;\s*)(?:__pus|__puus|_UP_A4A_11_|_UP_D_|__kp|__uid)=/i.test(s);
+}
+
+export function hasCloudCredential(provider: CloudProviderKey): boolean {
+  const c = getCloudCredentials();
+  switch (provider) {
+    case 'quark':
+      return Boolean(c.quarkCookie.trim());
+    case 'uc':
+      return isValidUcCookie(c.ucCookie);
+    case 'baidu':
+      return Boolean(c.baiduCookie.trim());
+    case 'ali':
+      return Boolean(c.aliRefreshToken.trim());
+    case 'pan123':
+      return Boolean(c.pan123Token.trim());
+    case 'bili':
+      return Boolean(c.biliCookie.trim());
+  }
+}
+
+export function hasAnyCloudCredential(): Record<CloudProviderKey, boolean> {
+  const c = getCloudCredentials();
+  return {
+    quark: Boolean(c.quarkCookie.trim()),
+    uc: isValidUcCookie(c.ucCookie),
+    baidu: Boolean(c.baiduCookie.trim()),
+    ali: Boolean(c.aliRefreshToken.trim()),
+    pan123: Boolean(c.pan123Token.trim()),
+    bili: Boolean(c.biliCookie.trim()),
+  };
+}
+
+export function getPlayerSettings(): PlayerSettings {
+  return { ...DEFAULT_SETTINGS, ...readJson<Partial<PlayerSettings>>(KEYS.PLAYER_SETTINGS, {}) };
+}
+
+export function savePlayerSettings(settings: PlayerSettings): void {
+  writeJson(KEYS.PLAYER_SETTINGS, settings);
+}
+
+export function getSearchHistory(): string[] {
+  return readJson<string[]>(KEYS.SEARCH_HISTORY, []);
+}
+
+export function addSearchKeyword(kw: string): string[] {
+  const clean = kw.trim();
+  if (!clean) return getSearchHistory();
+  const next = [clean, ...getSearchHistory().filter((x) => x !== clean)].slice(0, 12);
+  writeJson(KEYS.SEARCH_HISTORY, next);
+  return next;
+}
+
+export function clearSearchHistory(): void {
+  localStorage.removeItem(KEYS.SEARCH_HISTORY);
+}

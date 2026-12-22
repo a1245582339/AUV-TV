@@ -1,0 +1,18 @@
+name = "tvbox-web"
+compatibility_date = "2026-12-01"
+compatibility_flags = ["nodejs_compat"]
+pages_build_output_dir = "dist"
+
+# Bind a Cloudflare D1 database for Better Auth + designated netdisk user management:
+# 1. npx wrangler d1 create tvbox-auth
+# 2. Replace `database_id` below (or bind `DB` in Cloudflare Pages Dashboard -> Settings -> Bindings)
+# 3. npx wrangler d1 execute tvbox-auth --remote --file=migrations/0001_better_auth.sql
+# 4. Set secret `BETTER_AUTH_SECRET` (32+ chars) in Cloudflare Pages Environment Variables
+[[d1_databases]]
+binding = "DB"
+database_name = "tvbox-auth"
+database_id = "b6ebe170-ce6b-476e-9bf9-2596ab2d0f80"
+migrations_dir = "migrations"
+
+[vars]
+APP_DOWNLOAD_URL = "https://github.com/a1245582339/tvbox-web/releases/latest"

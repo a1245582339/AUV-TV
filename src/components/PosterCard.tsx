@@ -1,0 +1,69 @@
+import React, { useState } from 'react';
+import { formatPosterUrl } from '../transport/proxyClient';
+import type { SiteStyle, VodItem } from '../types/tvbox';
+import { cleanSiteDisplayName } from '../utils/displayClean';
+
+interface PosterCardProps {
+  item: VodItem;
+  siteStyle?: SiteStyle;
+  showSiteBadge?: boolean;
+  progressText?: string;
+  onSelect: (item: VodItem) => void;
+}
+
+export const PosterCard: React.FC<PosterCardProps> = ({
+  item,
+  siteStyle,
+  showSiteBadge = false,
+  progressText,
+  onSelect,
+}) => {
+  const [imgFailed, setImgFailed] = useState(false);
+  const style = item.style || siteStyle;
+  const isRect = style?.type === 'rect';
+  const posterSrc = !imgFailed && item.vod_pic ? formatPosterUrl(item.vod_pic) : '';
+
+  return (
+    <button
+      type="button"
+      data-focusable="true"
+      data-testid="vod-poster-card"
+      className={`tv-poster-card ${isRect ? 'is-landscape' : ''}`}
+      onClick={() => onSelect(item)}
+    >
+      <div className="tv-poster-frame">
+        {posterSrc ? (
+          <img
+            src={posterSrc}
+            alt={item.vod_name}
+            loading="lazy"
+            referrerPolicy="no-referrer"
+            onError={() => setImgFailed(true)}
+          />
+        ) : (
+          <div className="tv-poster-placeholder">
+            <span>{item.vod_name.slice(0, 2)}</span>
+          </div>
+        )}
+
+        {(showSiteBadge || item.vod_score) && (
+          <span className="tv-poster-top-badge">
+            {showSiteBadge
+              ? cleanSiteDisplayName(item.siteName, { compact: true })
+              : `★ ${item.vod_score}`}
+          </span>
+        )}
+
+        {(progressText || item.vod_remarks) && (
+          <div className="tv-poster-remark">
+            <span>{progressText || item.vod_remarks}</span>
+          </div>
+        )}
+      </div>
+
+      <div className="tv-poster-title" title={item.vod_name}>
+        {item.vod_name}
+      </div>
+    </button>
+  );
+};

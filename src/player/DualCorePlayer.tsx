@@ -1,0 +1,1178 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import Hls from 'hls.js';
+import mpegts from 'mpegts.js';
+import {
+  isWebNetdiskClientOnlyError,
+  stripWebNetdiskClientOnlyTag,
+} from '../auth/webAccess';
+import { formatCleanLineLabel } from '../components/DetailModalView';
+import {
+  isCloudAuthRequiredError,
+  stripCloudAuthTag,
+} from '../engine/adapters/netdiskAdapter';
+import { CLOUD_PROVIDER_META } from '../engine/cloudQrAuth';
+import { markStreamHostFailed, resolveEpisodePlayback } from '../engine/spiderRouter';
+import {
+  getPlayerSettings,
+  hasCloudCredential,
+  savePlayerSettings,
+  saveWatchProgress,
+} from '../storage/localStore';
+import {
+  buildProxiedUrl,
+  fetchProxyThroughputStats,
+  toAbsoluteProxyUrl,
+} from '../transport/proxyClient';
+import type {
+  CloudProviderKey,
+  TvBoxSubscription,
+  VodDetail,
+  VodEpisode,
+  VodPlayLine,
+} from '../types/tvbox';
+import { MkvWebCodecsSession } from './mkvWebCodecsCore';
+
+interface DualCorePlayerProps {
+  detail: VodDetail;
+  initialLineIndex: number;
+  initialEpisodeIndex: number;
+  initialPositionSec?: number;
+  authRetryNonce?: number;
+  subscription: TvBoxSubscription | null;
+  onRouteSelectionChange?: (lineIndex: number, episodeIndex: number) => void;
+  onOpenQrLogin?: (provider: CloudProviderKey) => void;
+  onOpenAppDownloadGate?: (contextLabel?: string) => void;
+  onClose: () => void;
+  onProgressSaved?: () => void;
+}
+
+const SPEED_OPTIONS = [0.75, 1.0, 1.25, 1.5, 2.0, 3.0];
+const RATIO_OPTIONS: Array<{ key: 'contain' | 'cover' | 'fill'; label: string }> = [
+  { key: 'contain', label: '适应' },
+  { key: 'cover', label: '铺满' },
+  { key: 'fill', label: '拉伸' },
+];
+
+export function formatTransferSpeed(bps: number): string {
+  if (!Number.isFinite(bps) || bps < 32 * 1024) return '';
+  const mb = bps / (1024 * 1024);
+  if (mb >= 1) return `${mb >= 10 ? mb.toFixed(1) : mb.toFixed(2)} MB/s`;
+  return `${Math.round(bps / 1024)} KB/s`;
+}
+
+export function formatDurationClock(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) return '00:00';
+  const total = Math.floor(sec);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) {
+    return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+export function buildCloudHlsRescueEpisodeUrl(rawEpUrl: string): string | null {
+  const url = (rawEpUrl || '').trim();
+  if (!url) return null;
+  if (url.startsWith('nd:quark:raw:')) {
+    return `nd:quark:hls:${url.slice('nd:quark:raw:'.length)}`;
+  }
+  if (url.startsWith('nd:quark:file:')) {
+    return `nd:quark:hls:${url.slice('nd:quark:file:'.length)}`;
+  }
+  if (url.startsWith('nd:quark:direct:')) {
+    return `nd:quark:directhls:${url.slice('nd:quark:direct:'.length)}`;
+  }
+  if (url.startsWith('nd:uc:raw:')) {
+    return `nd:uc:hls:${url.slice('nd:uc:raw:'.length)}`;
+  }
+  if (url.startsWith('nd:uc:file:')) {
+    return `nd:uc:hls:${url.slice('nd:uc:file:'.length)}`;
+  }
+  if (url.startsWith('nd:baidu:file:')) {
+    return `nd:baidu:hls:${url.slice('nd:baidu:file:'.length)}`;
+  }
+  if (url.startsWith('nd:baidu:raw:')) {
+    return `nd:baidu:hls:${url.slice('nd:baidu:raw:'.length)}`;
+  }
+  if (url.startsWith('nd:baidu:direct:')) {
+    return `nd:baidu:directhls:${url.slice('nd:baidu:direct:'.length)}`;
+  }
+  if (url.startsWith('nd:ali:raw:')) {
+    return `nd:ali:hls:${url.slice('nd:ali:raw:'.length)}`;
+  }
+  if (url.startsWith('nd:ali:file:')) {
+    return `nd:ali:hls:${url.slice('nd:ali:file:'.length)}`;
+  }
+  if (url.startsWith('nd:ali:direct:')) {
+    return `nd:ali:directhls:${url.slice('nd:ali:direct:'.length)}`;
+  }
+  return null;
+}
+
+export function shouldIgnoreStageDoubleClick(target: EventTarget | null): boolean {
+  const el = target instanceof Element ? target : null;
+  if (!el) return false;
+  return Boolean(
+    el.closest(
+      'button, a, input, select, textarea, label, summary, details, [role="button"], .tv-osd-top, .tv-osd-bottom, .tv-osd-drawer, .tv-player-error-card'
+    )
+  );
+}
+
+function findBestMatchingEpisodeIndex(
+  currentEpName: string | undefined,
+  targetEpisodes: VodEpisode[],
+  fallbackIdx: number
+): number {
+  if (targetEpisodes.length === 0) return 0;
+  if (currentEpName) {
+    const exact = targetEpisodes.findIndex((e) => e.name === currentEpName);
+    if (exact >= 0) return exact;
+    const numMatch = currentEpName.match(/(\d+)/);
+    if (numMatch) {
+      const targetNum = Number(numMatch[1]);
+      const byNum = targetEpisodes.findIndex((e) => {
+        const m = e.name.match(/(\d+)/);
+        return m && Number(m[1]) === targetNum;
+      });
+      if (byNum >= 0) return byNum;
+    }
+  }
+  return Math.min(fallbackIdx, targetEpisodes.length - 1);
+}
+
+export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
+  detail,
+  initialLineIndex,
+  initialEpisodeIndex,
+  initialPositionSec = 0,
+  authRetryNonce = 0,
+  subscription,
+  onRouteSelectionChange,
+  onOpenQrLogin,
+  onOpenAppDownloadGate,
+  onClose,
+  onProgressSaved,
+}) => {
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const hlsRef = useRef<Hls | null>(null);
+  const mpegtsRef = useRef<mpegts.Player | null>(null);
+  const mkvSessionRef = useRef<MkvWebCodecsSession | null>(null);
+  const activeBlobUrlRef = useRef<string | null>(null);
+  const osdTimerRef = useRef<number | null>(null);
+  const noVideoTrackTimerRef = useRef<number | null>(null);
+  const initialStallTimerRef = useRef<number | null>(null);
+  const pendingSeekSecRef = useRef<number>(initialPositionSec);
+  const mp4ProxyRetriedRef = useRef<boolean>(false);
+  const mkvFallbackTriedRef = useRef<boolean>(false);
+  const cloudHlsRescueTriedRef = useRef<boolean>(false);
+  const triedOnlineLinesRef = useRef<Set<number>>(new Set());
+  const resolvedStreamUrlRef = useRef<string>('');
+  const resolvedFormatRef = useRef<'hls' | 'mp4' | 'mkv' | 'flv' | 'magnet'>('hls');
+
+  const [lineIdx, setLineIdx] = useState(initialLineIndex);
+  const [epIdx, setEpIdx] = useState(initialEpisodeIndex);
+  const [rescueOverrideUrl, setRescueOverrideUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    cloudHlsRescueTriedRef.current = false;
+    triedOnlineLinesRef.current.clear();
+    setRescueOverrideUrl(null);
+    setLineIdx(initialLineIndex);
+  }, [initialLineIndex]);
+
+  useEffect(() => {
+    cloudHlsRescueTriedRef.current = false;
+    triedOnlineLinesRef.current.clear();
+    setRescueOverrideUrl(null);
+    setEpIdx(initialEpisodeIndex);
+  }, [initialEpisodeIndex]);
+
+  const [settings, setSettings] = useState(getPlayerSettings);
+  const [activeCore, setActiveCore] = useState<'hls-native' | 'wasm-webcodecs'>('hls-native');
+
+  const [loading, setLoading] = useState(true);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [rawPlayUrl, setRawPlayUrl] = useState('');
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const [resolutionBadge, setResolutionBadge] = useState('');
+  const [speedIdx, setSpeedIdx] = useState(1);
+  const [ratioIdx, setRatioIdx] = useState(0);
+  const [osdVisible, setOsdVisible] = useState(true);
+  const [activeSubPanel, setActiveSubPanel] = useState<
+    'none' | 'episodes' | 'lines' | 'more'
+  >('none');
+  const [subtitleCue, setSubtitleCue] = useState('');
+  const [nowClock, setNowClock] = useState('');
+  const [speedLabel, setSpeedLabel] = useState('');
+  const clientBytesWindowRef = useRef<{ bytes: number; ts: number }>({
+    bytes: 0,
+    ts: Date.now(),
+  });
+
+  const recordClientStreamBytes = useCallback((deltaBytes: number) => {
+    if (deltaBytes > 0) {
+      clientBytesWindowRef.current.bytes += deltaBytes;
+    }
+  }, []);
+
+  const safeLineIdx = lineIdx < detail.playLines.length ? lineIdx : 0;
+  const currentLine: VodPlayLine | undefined = detail.playLines[safeLineIdx];
+  const safeEpIdx =
+    currentLine && epIdx < currentLine.episodes.length
+      ? epIdx
+      : Math.max(0, (currentLine?.episodes.length || 1) - 1);
+  const currentEpisode = currentLine?.episodes[safeEpIdx];
+  const effectiveEpisodeUrl = rescueOverrideUrl || currentEpisode?.url || '';
+
+  const tryAutoCloudHlsRescue = useCallback(
+    (reasonMsg?: string): boolean => {
+      if (cloudHlsRescueTriedRef.current) return false;
+      if (isCloudAuthRequiredError(reasonMsg)) return false;
+      if (reasonMsg && /分享(?:链接)?已失效|剩余空间不足/.test(reasonMsg)) return false;
+
+      if (currentLine?.cloudProvider) {
+        const siblingIdx = detail.playLines.findIndex(
+          (ln, idx) =>
+            idx !== safeLineIdx &&
+            ln.cloudProvider === currentLine.cloudProvider &&
+            ln.name.includes('普画') &&
+            (!currentLine.shareUrl || !ln.shareUrl || ln.shareUrl === currentLine.shareUrl)
+        );
+        if (siblingIdx >= 0) {
+          const siblingLine = detail.playLines[siblingIdx];
+          const matchedEp = findBestMatchingEpisodeIndex(
+            currentEpisode?.name,
+            siblingLine.episodes,
+            safeEpIdx
+          );
+          cloudHlsRescueTriedRef.current = true;
+          const livePos = videoRef.current?.currentTime || currentTime || 0;
+          if (livePos > 3) pendingSeekSecRef.current = Math.floor(livePos);
+          setRescueOverrideUrl(null);
+          setLineIdx(siblingIdx);
+          setEpIdx(matchedEp);
+          onRouteSelectionChange?.(siblingIdx, matchedEp);
+          return true;
+        }
+      }
+
+      const rescueUrl = buildCloudHlsRescueEpisodeUrl(effectiveEpisodeUrl);
+      if (rescueUrl && rescueUrl !== effectiveEpisodeUrl) {
+        cloudHlsRescueTriedRef.current = true;
+        setRescueOverrideUrl(rescueUrl);
+        return true;
+      }
+      return false;
+    },
+    [
+      currentEpisode?.name,
+      currentLine,
+      currentTime,
+      detail.playLines,
+      effectiveEpisodeUrl,
+      onRouteSelectionChange,
+      safeEpIdx,
+      safeLineIdx,
+    ]
+  );
+
+  const tryAutoOnlineLineFailover = useCallback((): boolean => {
+    if (currentLine?.cloudProvider || detail.playLines.length <= 1) {
+      return false;
+    }
+    if (currentLine?.upstreamHost || currentEpisode?.url) {
+      markStreamHostFailed(currentLine?.upstreamHost || currentEpisode?.url || '');
+    }
+    triedOnlineLinesRef.current.add(safeLineIdx);
+    const nextIdx = detail.playLines.findIndex(
+      (ln, idx) =>
+        idx !== safeLineIdx &&
+        !ln.cloudProvider &&
+        ln.episodes.length > 0 &&
+        !triedOnlineLinesRef.current.has(idx)
+    );
+    if (nextIdx < 0) return false;
+
+    const nextLine = detail.playLines[nextIdx];
+    const matchedEp = findBestMatchingEpisodeIndex(
+      currentEpisode?.name,
+      nextLine.episodes,
+      safeEpIdx
+    );
+    const livePos = videoRef.current?.currentTime || currentTime || 0;
+    if (livePos > 3) pendingSeekSecRef.current = Math.floor(livePos);
+    setRescueOverrideUrl(null);
+    setLineIdx(nextIdx);
+    setEpIdx(matchedEp);
+    onRouteSelectionChange?.(nextIdx, matchedEp);
+    return true;
+  }, [
+    currentEpisode?.name,
+    currentLine?.cloudProvider,
+    currentTime,
+    detail.playLines,
+    onRouteSelectionChange,
+    safeEpIdx,
+    safeLineIdx,
+  ]);
+
+  useEffect(() => {
+    const updateClock = () => {
+      const d = new Date();
+      setNowClock(`${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`);
+    };
+    updateClock();
+    const id = window.setInterval(updateClock, 15000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    const pollSpeed = async () => {
+      const now = Date.now();
+      const elapsedSec = Math.max(0.25, (now - clientBytesWindowRef.current.ts) / 1000);
+      const clientBps = clientBytesWindowRef.current.bytes / elapsedSec;
+      clientBytesWindowRef.current = { bytes: 0, ts: now };
+
+      const proxyStats = await fetchProxyThroughputStats();
+      if (!active) return;
+      const effectiveBps = Math.max(proxyStats?.bps || 0, clientBps);
+      setSpeedLabel(formatTransferSpeed(effectiveBps));
+    };
+    const timer = window.setInterval(() => {
+      void pollSpeed();
+    }, 800);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  const revealOsd = useCallback(() => {
+    setOsdVisible(true);
+    if (osdTimerRef.current) window.clearTimeout(osdTimerRef.current);
+    osdTimerRef.current = window.setTimeout(() => {
+      setActiveSubPanel((panel) => {
+        if (panel === 'none') setOsdVisible(false);
+        return panel;
+      });
+    }, 4500);
+  }, []);
+
+  const cleanupEnginesAndFlushBuffer = useCallback(() => {
+    if (noVideoTrackTimerRef.current) {
+      window.clearTimeout(noVideoTrackTimerRef.current);
+      noVideoTrackTimerRef.current = null;
+    }
+    if (initialStallTimerRef.current) {
+      window.clearTimeout(initialStallTimerRef.current);
+      initialStallTimerRef.current = null;
+    }
+    if (hlsRef.current) {
+      hlsRef.current.destroy();
+      hlsRef.current = null;
+    }
+    if (mpegtsRef.current) {
+      mpegtsRef.current.destroy();
+      mpegtsRef.current = null;
+    }
+    if (mkvSessionRef.current) {
+      mkvSessionRef.current.destroy();
+      mkvSessionRef.current = null;
+    }
+    if (activeBlobUrlRef.current) {
+      URL.revokeObjectURL(activeBlobUrlRef.current);
+      activeBlobUrlRef.current = null;
+    }
+    const v = videoRef.current;
+    if (v) {
+      try {
+        v.pause();
+        v.removeAttribute('src');
+        v.load();
+      } catch {
+        // Ignore media reset errors in headless/test environments
+      }
+    }
+  }, []);
+
+  const persistProgress = useCallback(
+    (pos: number, dur: number) => {
+      if (!currentLine || !currentEpisode || pos <= 1) return;
+      saveWatchProgress({
+        vod_id: detail.vod_id,
+        vod_name: detail.vod_name,
+        vod_pic: detail.vod_pic,
+        siteKey: detail.siteKey,
+        siteName: detail.siteName,
+        lineIndex: safeLineIdx,
+        lineName: currentLine.name,
+        episodeIndex: safeEpIdx,
+        episodeName: currentEpisode.name,
+        episodeUrl: currentEpisode.url,
+        positionSec: Math.floor(pos),
+        durationSec: Math.floor(dur || 0),
+      });
+      onProgressSaved?.();
+    },
+    [currentEpisode, currentLine, detail, onProgressSaved, safeEpIdx, safeLineIdx]
+  );
+
+  const launchMkvWebCodecsFallback = useCallback(
+    (targetStreamUrl: string) => {
+      if (!canvasRef.current) return false;
+      mkvFallbackTriedRef.current = true;
+      setActiveCore('wasm-webcodecs');
+      const proxiedMkv =
+        targetStreamUrl.startsWith('/api/proxy') || targetStreamUrl.includes('/api/proxy?')
+          ? targetStreamUrl
+          : buildProxiedUrl(targetStreamUrl, { isMediaStream: true });
+      const session = new MkvWebCodecsSession(
+        canvasRef.current,
+        proxiedMkv,
+        {
+          onTracks: () => {},
+          onResolution: (w, h) => {
+            setResolutionBadge(w >= 3600 ? '4K' : w >= 1900 ? '1080P' : `${w}×${h}`);
+            setLoading(false);
+            setIsPlaying(true);
+          },
+          onTimeUpdate: (sec) => setCurrentTime(sec),
+          onSubtitleText: (txt) => setSubtitleCue(txt),
+          onThroughputBytes: recordClientStreamBytes,
+          onError: (msg) => {
+            if (tryAutoCloudHlsRescue(msg)) {
+              return;
+            }
+            setLoading(false);
+            setErrorMsg(msg);
+          },
+        },
+        settings.dvToneMap
+      );
+      mkvSessionRef.current = session;
+      void session.start();
+      return true;
+    },
+    [recordClientStreamBytes, settings.dvToneMap, tryAutoCloudHlsRescue]
+  );
+
+  useEffect(() => {
+    if (!currentEpisode || !effectiveEpisodeUrl) return;
+    let cancelled = false;
+    cleanupEnginesAndFlushBuffer();
+    mp4ProxyRetriedRef.current = false;
+    mkvFallbackTriedRef.current = false;
+    resolvedStreamUrlRef.current = '';
+    resolvedFormatRef.current = 'hls';
+    setLoading(true);
+    setErrorMsg(null);
+    setRawPlayUrl('');
+    setSubtitleCue('');
+    setResolutionBadge('');
+
+    const run = async () => {
+      try {
+        const episodeToResolve: VodEpisode =
+          effectiveEpisodeUrl === currentEpisode.url
+            ? currentEpisode
+            : { ...currentEpisode, url: effectiveEpisodeUrl };
+        const resolved = await resolveEpisodePlayback(episodeToResolve, subscription);
+        if (cancelled) return;
+        if (resolved.streamUrl.startsWith('blob:')) {
+          activeBlobUrlRef.current = resolved.streamUrl;
+        }
+        resolvedStreamUrlRef.current = resolved.streamUrl;
+        resolvedFormatRef.current = resolved.format;
+        setRawPlayUrl(resolved.rawUrl);
+        if (resolved.resolutionLabel) {
+          setResolutionBadge(resolved.resolutionLabel);
+        }
+
+        if (resolved.format === 'magnet') {
+          setLoading(false);
+          setErrorMsg('该片源为磁力链接，可使用外部播放器打开或切换其他线路');
+          return;
+        }
+
+        if (settings.preferredCore === 'wasm4k' && resolved.format === 'mkv' && canvasRef.current) {
+          launchMkvWebCodecsFallback(resolved.streamUrl);
+          return;
+        }
+
+        setActiveCore('hls-native');
+        const video = videoRef.current;
+        if (!video) return;
+
+        if (resolved.format === 'flv' && mpegts.isSupported()) {
+          const proxiedFlv = toAbsoluteProxyUrl(
+            buildProxiedUrl(resolved.streamUrl, { isMediaStream: true })
+          );
+          const player = mpegts.createPlayer({
+            type: 'flv',
+            isLive: false,
+            url: proxiedFlv,
+          });
+          mpegtsRef.current = player;
+          player.attachMediaElement(video);
+          player.load();
+          await video.play().catch(() => {});
+          return;
+        }
+
+        if (resolved.format === 'hls' && Hls.isSupported()) {
+          let retriedWithProxy = false;
+          let triedMediaRecovery = false;
+          const isPreRewrittenBlob = resolved.streamUrl.startsWith('blob:');
+          const mountHls = (useSegmentProxy: boolean) => {
+            if (cancelled || !videoRef.current) return;
+            if (hlsRef.current) hlsRef.current.destroy();
+            const hls = new Hls({
+              enableWorker: true,
+              lowLatencyMode: false,
+              // CRITICAL: progressive:true breaks AES-128 encrypted HLS streams (`fragParsingError` /
+              // `transmuxer-interface push error` on half-received ciphertext chunks). Keep false!
+              progressive: false,
+              startFragPrefetch: true,
+              maxBufferLength: 120,
+              maxMaxBufferLength: 240,
+              maxBufferSize: 240 * 1000 * 1000,
+              backBufferLength: 30,
+              abrEwmaDefaultEstimate: 80_000_000,
+              fragLoadingTimeOut: 25000,
+              fragLoadingMaxRetry: 4,
+              manifestLoadingTimeOut: 15000,
+              manifestLoadingMaxRetry: 3,
+              levelLoadingMaxRetry: 3,
+              xhrSetup: (xhr, url) => {
+                if (
+                  useSegmentProxy &&
+                  !url.startsWith('blob:') &&
+                  !url.includes('/api/proxy?')
+                ) {
+                  const absProxy = toAbsoluteProxyUrl(
+                    buildProxiedUrl(url, { isMediaStream: true, stripTs: true })
+                  );
+                  xhr.open('GET', absProxy, true);
+                }
+              },
+            });
+            hlsRef.current = hls;
+            const sourceUrl =
+              !isPreRewrittenBlob && useSegmentProxy && !resolved.streamUrl.includes('/api/proxy?')
+                ? toAbsoluteProxyUrl(
+                    buildProxiedUrl(resolved.streamUrl, { isMediaStream: true })
+                  )
+                : resolved.streamUrl;
+            hls.loadSource(sourceUrl);
+            hls.attachMedia(videoRef.current);
+            hls.on(Hls.Events.MANIFEST_PARSED, () => {
+              if (cancelled) return;
+              void videoRef.current?.play().catch(() => {});
+            });
+            hls.on(Hls.Events.FRAG_LOADED, (_ev, data) => {
+              const loaded = data.frag?.stats?.total || 0;
+              if (loaded > 0) recordClientStreamBytes(loaded);
+            });
+            hls.on(Hls.Events.ERROR, (_ev, data) => {
+              if (!data.fatal || cancelled) return;
+              if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !triedMediaRecovery) {
+                triedMediaRecovery = true;
+                hls.recoverMediaError();
+                return;
+              }
+              if (
+                !isPreRewrittenBlob &&
+                !retriedWithProxy &&
+                data.type === Hls.ErrorTypes.NETWORK_ERROR
+              ) {
+                retriedWithProxy = true;
+                mountHls(true);
+                return;
+              }
+              if (tryAutoCloudHlsRescue() || tryAutoOnlineLineFailover()) {
+                return;
+              }
+              setLoading(false);
+              setErrorMsg('视频加载失败，请切换其他线路重试');
+            });
+          };
+
+          mountHls(false);
+          if (!currentLine?.cloudProvider && detail.playLines.length > 1) {
+            if (initialStallTimerRef.current) window.clearTimeout(initialStallTimerRef.current);
+            initialStallTimerRef.current = window.setTimeout(() => {
+              if (cancelled) return;
+              const v = videoRef.current;
+              if (v && v.readyState < 2 && v.currentTime < 0.1) {
+                tryAutoOnlineLineFailover();
+              }
+            }, 10_000);
+          }
+          return;
+        }
+
+        video.src = resolved.streamUrl;
+        await video.play().catch(() => {});
+      } catch (err) {
+        if (!cancelled) {
+          const msg = err instanceof Error ? err.message : '播放失败';
+          if (tryAutoCloudHlsRescue(msg) || tryAutoOnlineLineFailover()) {
+            return;
+          }
+          setLoading(false);
+          setErrorMsg(msg);
+        }
+      }
+    };
+
+    void run();
+    revealOsd();
+
+    return () => {
+      cancelled = true;
+      cleanupEnginesAndFlushBuffer();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    authRetryNonce,
+    cleanupEnginesAndFlushBuffer,
+    effectiveEpisodeUrl,
+    safeLineIdx,
+    safeEpIdx,
+    settings.dvToneMap,
+    settings.preferredCore,
+  ]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const v = videoRef.current;
+      if (v && !v.paused && v.currentTime > 2) {
+        persistProgress(v.currentTime, v.duration);
+      }
+    }, 10000);
+    return () => window.clearInterval(timer);
+  }, [persistProgress]);
+
+  const toggleFullscreen = () => {
+    const el = stageRef.current;
+    if (!el) return;
+    if (document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => {});
+    } else {
+      void el.requestFullscreen?.().catch(() => {});
+    }
+  };
+
+  const handleStageDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (shouldIgnoreStageDoubleClick(e.target)) {
+      return;
+    }
+    toggleFullscreen();
+  };
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const tag = document.activeElement?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+      const v = videoRef.current;
+      if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && v) {
+        e.preventDefault();
+        revealOsd();
+        const delta = e.key === 'ArrowRight' ? 10 : -10;
+        v.currentTime = Math.max(0, Math.min(v.duration || 0, v.currentTime + delta));
+      } else if (e.key === ' ' && tag !== 'BUTTON') {
+        e.preventDefault();
+        revealOsd();
+        togglePlay();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
+
+  const togglePlay = () => {
+    if (activeCore === 'wasm-webcodecs' && mkvSessionRef.current) {
+      mkvSessionRef.current.paused = !mkvSessionRef.current.paused;
+      setIsPlaying(!mkvSessionRef.current.paused);
+      return;
+    }
+    const v = videoRef.current;
+    if (!v) return;
+    if (v.paused) {
+      void v.play();
+    } else {
+      v.pause();
+    }
+  };
+
+  const handleSelectEpisode = (targetEpIdx: number) => {
+    pendingSeekSecRef.current = 0;
+    cloudHlsRescueTriedRef.current = false;
+    triedOnlineLinesRef.current.clear();
+    setRescueOverrideUrl(null);
+    setEpIdx(targetEpIdx);
+    onRouteSelectionChange?.(safeLineIdx, targetEpIdx);
+    setActiveSubPanel('none');
+  };
+
+  const handleSwitchLine = (targetLineIdx: number) => {
+    if (targetLineIdx === safeLineIdx && !rescueOverrideUrl) {
+      setActiveSubPanel('none');
+      return;
+    }
+    const targetLine = detail.playLines[targetLineIdx];
+    if (!targetLine) return;
+
+    if (targetLine.cloudProvider && !hasCloudCredential(targetLine.cloudProvider) && onOpenQrLogin) {
+      setActiveSubPanel('none');
+      onOpenQrLogin(targetLine.cloudProvider);
+    }
+
+    const livePos = videoRef.current?.currentTime || currentTime || 0;
+    pendingSeekSecRef.current = livePos > 3 ? Math.floor(livePos) : 0;
+
+    const matchedEpIdx = findBestMatchingEpisodeIndex(
+      currentEpisode?.name,
+      targetLine.episodes,
+      safeEpIdx
+    );
+    cloudHlsRescueTriedRef.current = false;
+    triedOnlineLinesRef.current.clear();
+    setRescueOverrideUrl(null);
+    setLineIdx(targetLineIdx);
+    setEpIdx(matchedEpIdx);
+    onRouteSelectionChange?.(targetLineIdx, matchedEpIdx);
+    setActiveSubPanel('none');
+  };
+
+  const handleNextEpisode = () => {
+    if (!currentLine) return;
+    if (safeEpIdx + 1 < currentLine.episodes.length) {
+      handleSelectEpisode(safeEpIdx + 1);
+    }
+  };
+
+  const cycleSpeed = () => {
+    const nextIdx = (speedIdx + 1) % SPEED_OPTIONS.length;
+    setSpeedIdx(nextIdx);
+    if (videoRef.current) {
+      videoRef.current.playbackRate = SPEED_OPTIONS[nextIdx];
+    }
+  };
+
+  const cycleRatio = () => {
+    setRatioIdx((ratioIdx + 1) % RATIO_OPTIONS.length);
+  };
+
+  const markIntroAtCurrent = () => {
+    const sec = Math.floor(currentTime);
+    const updated = { ...settings, skipIntroSec: sec > 0 && sec < 300 ? sec : 0 };
+    setSettings(updated);
+    savePlayerSettings(updated);
+  };
+
+  const handleExit = () => {
+    if (videoRef.current && videoRef.current.currentTime > 2) {
+      persistProgress(videoRef.current.currentTime, videoRef.current.duration);
+    }
+    cleanupEnginesAndFlushBuffer();
+    onClose();
+  };
+
+  const targetQrProvider: CloudProviderKey =
+    currentLine?.cloudProvider || currentEpisode?.netdiskType || 'quark';
+  const needsDesktopApp = isWebNetdiskClientOnlyError(errorMsg);
+  const needsCloudQr = !needsDesktopApp && isCloudAuthRequiredError(errorMsg);
+  const displayErrorMsg = errorMsg
+    ? stripWebNetdiskClientOnlyTag(stripCloudAuthTag(errorMsg))
+    : null;
+  const activeLineCleanName = currentLine
+    ? formatCleanLineLabel(currentLine, detail.playLines)
+    : '';
+
+  return (
+    <div
+      ref={stageRef}
+      className="tv-player-stage"
+      data-testid="tv-player-stage"
+      data-active-line={currentLine?.name || ''}
+      data-active-stream-url={rawPlayUrl}
+      onMouseMove={revealOsd}
+      onDoubleClick={handleStageDoubleClick}
+      onClick={() => {
+        if (!osdVisible) revealOsd();
+      }}
+    >
+      <video
+        ref={videoRef}
+        data-testid="tv-video-element"
+        className={`tv-video-surface ${activeCore === 'wasm-webcodecs' ? 'is-hidden' : ''}`}
+        style={{ objectFit: RATIO_OPTIONS[ratioIdx].key }}
+        preload="auto"
+        playsInline
+        onClick={(e) => {
+          e.stopPropagation();
+          revealOsd();
+          togglePlay();
+        }}
+        onLoadedMetadata={(e) => {
+          const v = e.currentTarget;
+          setDuration(v.duration || 0);
+          if (v.videoWidth > 0) {
+            if (noVideoTrackTimerRef.current) {
+              window.clearTimeout(noVideoTrackTimerRef.current);
+              noVideoTrackTimerRef.current = null;
+            }
+            const label =
+              v.videoWidth >= 3600
+                ? '4K'
+                : v.videoWidth >= 1900
+                  ? '1080P'
+                  : v.videoWidth >= 1200
+                    ? '720P'
+                    : '';
+            if (label) setResolutionBadge(label);
+          } else if (resolvedFormatRef.current !== 'hls') {
+            // Detect audio-only black screen (e.g. Dolby Vision Profile 5/7 or unsupported HEVC in MP4/MKV)
+            if (noVideoTrackTimerRef.current) window.clearTimeout(noVideoTrackTimerRef.current);
+            noVideoTrackTimerRef.current = window.setTimeout(() => {
+              const curV = videoRef.current;
+              if (!curV || curV.videoWidth > 0) return;
+              if (
+                resolvedFormatRef.current === 'mkv' &&
+                !mkvFallbackTriedRef.current &&
+                typeof VideoDecoder !== 'undefined' &&
+                resolvedStreamUrlRef.current
+              ) {
+                launchMkvWebCodecsFallback(resolvedStreamUrlRef.current);
+                return;
+              }
+              tryAutoCloudHlsRescue();
+            }, 450);
+          }
+          const seekTarget =
+            pendingSeekSecRef.current > 3
+              ? pendingSeekSecRef.current
+              : settings.skipIntroSec > 0
+                ? settings.skipIntroSec
+                : 0;
+          pendingSeekSecRef.current = 0;
+          if (seekTarget > 0 && (!v.duration || seekTarget < v.duration - 5)) {
+            v.currentTime = seekTarget;
+          }
+          if (SPEED_OPTIONS[speedIdx] !== 1.0) {
+            v.playbackRate = SPEED_OPTIONS[speedIdx];
+          }
+        }}
+        onCanPlay={() => {
+          if (initialStallTimerRef.current) {
+            window.clearTimeout(initialStallTimerRef.current);
+            initialStallTimerRef.current = null;
+          }
+          setLoading(false);
+        }}
+        onPlay={() => {
+          if (initialStallTimerRef.current) {
+            window.clearTimeout(initialStallTimerRef.current);
+            initialStallTimerRef.current = null;
+          }
+          setIsPlaying(true);
+          setLoading(false);
+        }}
+        onPause={() => setIsPlaying(false)}
+        onWaiting={() => setLoading(true)}
+        onPlaying={() => setLoading(false)}
+        onTimeUpdate={(e) => {
+          const v = e.currentTarget;
+          setCurrentTime(v.currentTime);
+          if (
+            settings.skipOutroSec > 0 &&
+            v.duration > 60 &&
+            v.duration - v.currentTime <= settings.skipOutroSec
+          ) {
+            handleNextEpisode();
+          }
+        }}
+        onEnded={handleNextEpisode}
+        onError={() => {
+          const v = videoRef.current;
+          if (
+            v &&
+            !mp4ProxyRetriedRef.current &&
+            rawPlayUrl &&
+            !v.src.includes('/api/proxy') &&
+            !v.src.startsWith('blob:')
+          ) {
+            mp4ProxyRetriedRef.current = true;
+            v.src = buildProxiedUrl(rawPlayUrl, { isMediaStream: true });
+            void v.play().catch(() => {});
+            return;
+          }
+          if (
+            resolvedFormatRef.current === 'mkv' &&
+            !mkvFallbackTriedRef.current &&
+            typeof VideoDecoder !== 'undefined' &&
+            canvasRef.current &&
+            resolvedStreamUrlRef.current
+          ) {
+            launchMkvWebCodecsFallback(resolvedStreamUrlRef.current);
+            return;
+          }
+          if (tryAutoCloudHlsRescue() || tryAutoOnlineLineFailover()) {
+            return;
+          }
+          if (!hlsRef.current && !mpegtsRef.current && activeCore === 'hls-native') {
+            setLoading(false);
+            setErrorMsg('无法播放该视频流，请尝试切换其他线路');
+          }
+        }}
+      />
+
+      <canvas
+        ref={canvasRef}
+        data-testid="tv-wasm-canvas"
+        className={`tv-video-surface ${activeCore === 'wasm-webcodecs' ? '' : 'is-hidden'}`}
+      />
+
+      {subtitleCue && <div className="tv-subtitle-overlay">{subtitleCue}</div>}
+
+      {loading && !displayErrorMsg && (
+        <div className="tv-player-center-status" data-testid="player-loading-indicator">
+          <div className="tv-spinner" />
+          {speedLabel && <span className="tv-speed-readout">{speedLabel}</span>}
+        </div>
+      )}
+
+      {displayErrorMsg && (
+        <div className="tv-player-error-card" data-testid="player-error-card">
+          <p>{displayErrorMsg}</p>
+          <div className="tv-error-actions">
+            {needsDesktopApp && onOpenAppDownloadGate && (
+              <button
+                type="button"
+                className="tv-pill-btn is-primary"
+                data-testid="player-download-app-btn"
+                onClick={() => onOpenAppDownloadGate(detail.vod_name)}
+              >
+                下载桌面客户端 App
+              </button>
+            )}
+            {needsCloudQr && onOpenQrLogin && (
+              <button
+                type="button"
+                className="tv-pill-btn is-primary"
+                data-testid="player-qr-login-btn"
+                onClick={() => onOpenQrLogin(targetQrProvider)}
+              >
+                登录{CLOUD_PROVIDER_META[targetQrProvider].brandName}
+              </button>
+            )}
+            {detail.playLines.length > 1 && (
+              <button
+                type="button"
+                className="tv-pill-btn"
+                onClick={() => setActiveSubPanel('lines')}
+              >
+                切换线路
+              </button>
+            )}
+            {rawPlayUrl && (
+              <button
+                type="button"
+                className="tv-pill-btn"
+                onClick={() => setActiveSubPanel('more')}
+              >
+                外部播放
+              </button>
+            )}
+            <button type="button" className="tv-pill-btn" onClick={handleExit}>
+              返回
+            </button>
+          </div>
+        </div>
+      )}
+
+      {osdVisible && (
+        <div className="tv-osd-chrome">
+          <div className="tv-osd-top">
+            <div className="tv-osd-title-group">
+              <button
+                type="button"
+                className="tv-pill-btn is-ghost"
+                data-testid="player-back-btn"
+                onClick={handleExit}
+              >
+                ← 返回
+              </button>
+              <h2 className="tv-osd-title">
+                {detail.vod_name}
+                {currentEpisode?.name ? ` · ${currentEpisode.name}` : ''}
+              </h2>
+              {activeLineCleanName && (
+                <span className="tv-spec-badge is-accent" data-testid="player-active-line-badge">
+                  {activeLineCleanName}
+                </span>
+              )}
+              {resolutionBadge && <span className="tv-spec-badge">{resolutionBadge}</span>}
+              {speedLabel && (
+                <span className="tv-spec-badge" data-testid="player-speed-badge">
+                  {speedLabel}
+                </span>
+              )}
+            </div>
+            <div className="tv-osd-clock">{nowClock}</div>
+          </div>
+
+          <div className="tv-osd-bottom">
+            <div className="tv-progress-row">
+              <span className="tv-time-text">{formatDurationClock(currentTime)}</span>
+              <input
+                type="range"
+                className="tv-seek-slider"
+                min={0}
+                max={Math.max(1, Math.floor(duration))}
+                value={Math.floor(currentTime)}
+                onChange={(e) => {
+                  const target = Number(e.target.value);
+                  setCurrentTime(target);
+                  if (videoRef.current) videoRef.current.currentTime = target;
+                }}
+              />
+              <span className="tv-time-text">{formatDurationClock(duration)}</span>
+            </div>
+
+            <div className="tv-osd-controls-split">
+              <div className="tv-osd-controls-left">
+                <button type="button" className="tv-pill-btn" onClick={togglePlay}>
+                  {isPlaying ? '暂停' : '播放'}
+                </button>
+                {currentLine && currentLine.episodes.length > 1 && (
+                  <button
+                    type="button"
+                    className="tv-pill-btn"
+                    onClick={handleNextEpisode}
+                    disabled={safeEpIdx + 1 >= currentLine.episodes.length}
+                  >
+                    下一集
+                  </button>
+                )}
+              </div>
+
+              <div className="tv-osd-controls-right">
+                {currentLine && currentLine.episodes.length > 1 && (
+                  <button
+                    type="button"
+                    className={`tv-pill-btn ${activeSubPanel === 'episodes' ? 'is-active' : ''}`}
+                    onClick={() =>
+                      setActiveSubPanel(activeSubPanel === 'episodes' ? 'none' : 'episodes')
+                    }
+                  >
+                    选集
+                  </button>
+                )}
+                <button
+                  type="button"
+                  data-testid="player-lines-drawer-btn"
+                  className={`tv-pill-btn ${activeSubPanel === 'lines' ? 'is-active' : ''}`}
+                  onClick={() => setActiveSubPanel(activeSubPanel === 'lines' ? 'none' : 'lines')}
+                >
+                  线路{activeLineCleanName ? ` · ${activeLineCleanName}` : ''}
+                </button>
+                <button type="button" className="tv-pill-btn" onClick={cycleSpeed}>
+                  {SPEED_OPTIONS[speedIdx]}x
+                </button>
+                <button type="button" className="tv-pill-btn" onClick={cycleRatio}>
+                  {RATIO_OPTIONS[ratioIdx].label}
+                </button>
+                <button
+                  type="button"
+                  className={`tv-pill-btn ${activeSubPanel === 'more' ? 'is-active' : ''}`}
+                  onClick={() => setActiveSubPanel(activeSubPanel === 'more' ? 'none' : 'more')}
+                >
+                  更多
+                </button>
+                <button type="button" className="tv-pill-btn" onClick={toggleFullscreen}>
+                  全屏
+                </button>
+              </div>
+            </div>
+
+            {activeSubPanel === 'episodes' && currentLine && (
+              <div className="tv-osd-drawer" data-testid="player-episodes-drawer">
+                {currentLine.episodes.map((ep, idx) => (
+                  <button
+                    key={`${ep.name}-${idx}`}
+                    type="button"
+                    className={`tv-ep-chip ${idx === safeEpIdx ? 'is-active' : ''}`}
+                    onClick={() => handleSelectEpisode(idx)}
+                  >
+                    <span className="tv-ep-main-text">{ep.name}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {activeSubPanel === 'lines' && (
+              <div className="tv-osd-drawer" data-testid="player-lines-drawer">
+                {detail.playLines.map((ln, idx) => (
+                  <button
+                    key={`${ln.streamFingerprint || ln.name}-${idx}`}
+                    type="button"
+                    data-testid={`player-line-option-${idx}`}
+                    className={`tv-pill-btn ${idx === safeLineIdx ? 'is-active' : ''}`}
+                    onClick={() => handleSwitchLine(idx)}
+                  >
+                    {formatCleanLineLabel(ln, detail.playLines)}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {activeSubPanel === 'more' && (
+              <div className="tv-osd-drawer">
+                <button type="button" className="tv-pill-btn" onClick={markIntroAtCurrent}>
+                  {settings.skipIntroSec > 0
+                    ? `片头已设 ${settings.skipIntroSec}秒（点击重设）`
+                    : '将当前位置设为片头'}
+                </button>
+                {rawPlayUrl && (
+                  <>
+                    <a
+                      className="tv-pill-btn"
+                      href={`iina://weblink?url=${encodeURIComponent(rawPlayUrl)}`}
+                    >
+                      IINA 播放
+                    </a>
+                    <a className="tv-pill-btn" href={`vlc://${rawPlayUrl}`}>
+                      VLC 播放
+                    </a>
+                    <a className="tv-pill-btn" href={`potplayer://${rawPlayUrl}`}>
+                      PotPlayer 播放
+                    </a>
+                    <button
+                      type="button"
+                      className="tv-pill-btn"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(rawPlayUrl);
+                      }}
+                    >
+                      复制流地址
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

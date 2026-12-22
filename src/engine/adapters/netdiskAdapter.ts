@@ -1,0 +1,5696 @@
+import {
+  getCloudCredentials,
+  hasCloudCredential,
+  isValidUcCookie,
+  saveCloudCredentials,
+} from '../../storage/localStore';
+import {
+  buildProxiedUrl,
+  proxyFetch as transportProxyFetch,
+  type ProxyFetchOptions,
+  registerHlsSegmentPrefetchPlan,
+  toAbsoluteProxyUrl,
+} from '../../transport/proxyClient';
+
+function proxyFetch(targetUrl: string, opts: ProxyFetchOptions = {}): Promise<Response> {
+  return transportProxyFetch(targetUrl, { ...opts, netdisk: true });
+}
+import type {
+  CloudProviderKey,
+  NetdiskCloudType,
+  TvBoxSite,
+  VodCategory,
+  VodDetail,
+  VodEpisode,
+  VodItem,
+  VodPlayLine,
+} from '../../types/tvbox';
+import { CLOUD_PROVIDER_META, UC_PC_UA } from '../cloudQrAuth';
+import {
+  filterAndRankVodItems,
+  normalizeForSearchMatch,
+  scoreVodRelevance,
+} from '../searchRelevance';
+import {
+  createTimeoutSignal,
+  cspVodCategory,
+  cspVodDetail,
+  cspVodHome,
+  cspVodSearch,
+} from './cspVodAdapter';
+import type { CategoryPagePayload, HomeCategoryPayload } from './maccmsAdapter';
+
+const QUARK_DRIVE_BASE = 'https://drive-pc.quark.cn/1/clouddrive/';
+const QUARK_ORIGIN = 'https://pan.quark.cn';
+const QUARK_REFERER = 'https://pan.quark.cn/';
+
+const UC_PC_API_BASE = 'https://pc-api.uc.cn';
+const UC_DRIVE_ORIGIN = 'https://drive.uc.cn';
+const UC_DRIVE_REFERER = 'https://drive.uc.cn/';
+
+const BAIDU_PAN_REF_URL = 'https://pan.baidu.com/share/pset';
+
+const ALI_API_HOSTS = ['https://api.aliyundrive.com', 'https://api.alipan.com'];
+const ALI_ORIGIN = 'https://www.alipan.com';
+
+const PAN123_API_HOSTS = [
+  'https://www.123pan.com',
+  'https://www.123684.com',
+  'https://www.123865.com',
+  'https://www.123912.com',
+  'https://www.123592.com',
+  'https://yun.123pan.cn',
+];
+const PAN123_ORIGIN = 'https://www.123pan.com';
+
+const DEFAULT_PANSOU_BASES = ['https://so.252035.xyz'];
+
+const QUARK_CLIENT_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.56 Chrome/100.0.4896.160 Electron/18.3.5.12-a038f7b798 Safari/537.36 Channel/pckk_other_ch';
+const QUARK_CLIENT_UA_V3 =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/3.20.0 Chrome/112.0.5615.165 Electron/24.1.3.8 Safari/537.36 Channel/pckk_other_ch';
+
+const BROWSER_HTML_UA =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+const VIDEO_EXT_RE = /\.(mkv|mp4|ts|m3u8|flv|avi|mov|webm|m4v|mpg|mpeg|rmvb|wmv|iso)$/i;
+const EXTRAS_DIR_RE = /^(?:花絮|预告|预告片|片花|海报|封面|壁纸|字幕|外挂字幕|字体|sample|extras|featurettes|ost|原声)$/i;
+const TRAILER_FILE_RE = /(?:预告|花絮|片花|彩蛋|sample|trailer)/i;
+const NON_VIDEO_SHARE_NOTE_RE =
+  /\.(?:epub|mobi|azw3|pdf|txt|doc|docx|xls|xlsx|ppt|pptx|zip|rar|7z|apk|exe|dmg)(?:\b|$)|(?:电子书|实体书|原著小说|小说全集|有声(?:书|小说)|广播剧|漫画全集)/i;
+
+export function isNonVideoShareTitle(title: string): boolean {
+  return NON_VIDEO_SHARE_NOTE_RE.test(title || '');
+}
+
+export const NETDISK_PRIORITY_ORDER: NetdiskCloudType[] = [
+  'quark',
+  'uc',
+  'baidu',
+  'ali',
+  'pan123',
+];
+
+const NETDISK_UPSTREAM_HOST: Record<NetdiskCloudType, string> = {
+  quark: '夸父云盘',
+  uc: '优汐云盘',
+  baidu: '嘟嘟云盘',
+  ali: '阿狸云盘',
+  pan123: '123云盘',
+};
+
+const CLOUD_TEMP_DIR_NAME = 'TVBox缓存';
+const cachedTempDirFidByProvider = new Map<string, string>();
+
+export interface CloudResolvedStream {
+  streamUrl: string;
+  rawUrl: string;
+  format: 'hls' | 'mp4' | 'mkv';
+  resolutionLabel?: string;
+}
+
+export function makeCloudAuthError(provider: CloudProviderKey, message: string): Error {
+  return new Error(`[AUTH_REQUIRED:${provider}] ${message}`);
+}
+
+export function isCloudAuthRequiredError(msg: string | null | undefined): boolean {
+  if (!msg) return false;
+  return /\[AUTH_REQUIRED:[a-z0-9]+\]|请先(?:扫码)?登录|登录(?:态)?已(?:过期|失效)|RefreshToken\s*已过期/i.test(
+    msg
+  );
+}
+
+export function stripCloudAuthTag(msg: string): string {
+  return (msg || '').replace(/^\[AUTH_REQUIRED:[a-z0-9]+\]\s*/i, '').trim();
+}
+
+function isUpstreamAuthFailure(
+  httpStatus: number,
+  code?: number,
+  statusField?: number,
+  message?: string
+): boolean {
+  if (httpStatus === 401 || statusField === 401 || code === 401 || code === 41001 || code === 31001) {
+    return true;
+  }
+  if (message && /not\s*login|require\s*login|未登录|登录已过期|登录态失效/i.test(message)) {
+    return true;
+  }
+  return false;
+}
+
+const NETDISK_MIRROR_CLUSTERS: Record<string, string[]> = {
+  // Dead/CF-blocked legacy clusters fall back straight to verified live mirrors first
+  wogg: [
+    'http://103.40.14.172:12512',
+    'https://woog.nxog.eu.org',
+    'http://xsayang.fun',
+    'https://www.wogg.net',
+    'https://wogg.xxooo.cf',
+  ],
+  muou: [
+    'http://xhban.xyz',
+    'https://ogkk.nxog.eu.org',
+    'http://38.76.197.172:12521',
+    'https://www.muou.site',
+  ],
+  labi: [
+    'http://38.76.197.172:16969',
+    'https://www.huanjuanwp.shop',
+    'http://sd.sduc.live',
+    'https://www.fmcf.fun',
+  ],
+  duoduo: ['http://sd.sduc.live', 'http://go.sduc.store', 'https://tv.yydsys.top'],
+  shandian: ['http://sd.sduc.live', 'http://go.sduc.store', 'http://shandian.blog'],
+  huban: ['http://103.40.14.172:12512', 'http://xhban.xyz', 'http://38.76.197.172:16969'],
+  kuaiying: ['http://xsayang.fun', 'http://38.76.197.172:12521'],
+  huajuan: ['https://www.huanjuanwp.shop', 'https://www.hjzhencai.top'],
+  zhizhen: ['https://woog.nxog.eu.org', 'http://103.40.14.172:12512', 'https://www.mihdr.top'],
+  erxiao: ['http://xsayang.fun', 'https://ogkk.nxog.eu.org', 'https://www.2xiaozhan.top'],
+  ouge: ['https://woog.nxog.eu.org', 'https://ogkk.nxog.eu.org', 'https://woog.430520.xyz'],
+  pan123fx: ['https://123panfx.com', 'https://pan1.me'],
+  sub_extra: [],
+};
+
+let dynamicPanSouBases: string[] = [...DEFAULT_PANSOU_BASES];
+
+function getAllFallbackMirrors(): string[] {
+  return Array.from(
+    new Set([
+      ...NETDISK_MIRROR_CLUSTERS.huban,
+      ...NETDISK_MIRROR_CLUSTERS.kuaiying,
+      ...NETDISK_MIRROR_CLUSTERS.ouge,
+      ...NETDISK_MIRROR_CLUSTERS.huajuan,
+      ...NETDISK_MIRROR_CLUSTERS.shandian,
+      ...NETDISK_MIRROR_CLUSTERS.sub_extra,
+      ...NETDISK_MIRROR_CLUSTERS.wogg,
+      ...NETDISK_MIRROR_CLUSTERS.muou,
+      ...NETDISK_MIRROR_CLUSTERS.labi,
+      ...NETDISK_MIRROR_CLUSTERS.duoduo,
+      ...NETDISK_MIRROR_CLUSTERS.zhizhen,
+      ...NETDISK_MIRROR_CLUSTERS.erxiao,
+      ...NETDISK_MIRROR_CLUSTERS.pan123fx,
+    ])
+  );
+}
+
+const healthyMirrorCache = new Map<string, string>();
+const mirrorSearchPathCache = new Map<string, string>();
+
+const ORIGIN_COOLDOWN_TTL_MS = 10 * 60 * 1000;
+const SEARCH_RESULT_CACHE_TTL_MS = 3 * 60 * 1000;
+const failedOriginCooldown = new Map<string, number>();
+const panSouShareCache = new Map<string, { expiresAt: number; hits: RawPanSouShareHit[] }>();
+const panSouInFlight = new Map<string, Promise<RawPanSouShareHit[]>>();
+const siblingPortalShareCache = new Map<
+  string,
+  { expiresAt: number; links: ExtractedShareLink[] }
+>();
+
+function normalizeOriginKey(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).origin.toLowerCase();
+  } catch {
+    return rawUrl.trim().toLowerCase().replace(/\/+$/, '');
+  }
+}
+
+export function isOriginInCooldown(rawUrl: string, now = Date.now()): boolean {
+  const key = normalizeOriginKey(rawUrl);
+  const until = failedOriginCooldown.get(key);
+  if (!until) return false;
+  if (now >= until) {
+    failedOriginCooldown.delete(key);
+    return false;
+  }
+  return true;
+}
+
+export function markOriginFailed(rawUrl: string, ttlMs = ORIGIN_COOLDOWN_TTL_MS): void {
+  const key = normalizeOriginKey(rawUrl);
+  if (!key) return;
+  failedOriginCooldown.set(key, Date.now() + ttlMs);
+}
+
+const PUUS_FLUSH_TTL_MS = 12 * 60 * 1000;
+const lastPuusFlushedAt: Record<'quark' | 'uc', number> = {
+  quark: 0,
+  uc: 0,
+};
+const baiduVipTierCache = new Map<string, { isSvip: boolean; expiresAt: number }>();
+const aliSessionCache = new Map<
+  string,
+  {
+    accessToken: string;
+    defaultDriveId: string;
+    resourceDriveId: string;
+    expiresAt: number;
+  }
+>();
+
+export function clearNetdiskPerfCaches(): void {
+  failedOriginCooldown.clear();
+  panSouShareCache.clear();
+  panSouInFlight.clear();
+  siblingPortalShareCache.clear();
+  healthyMirrorCache.clear();
+  mirrorSearchPathCache.clear();
+  cachedTempDirFidByProvider.clear();
+  baiduVipTierCache.clear();
+  aliSessionCache.clear();
+  lastPuusFlushedAt.quark = 0;
+  lastPuusFlushedAt.uc = 0;
+}
+
+const SEARCH_PATH_TEMPLATES = [
+  '/index.php/vod/search.html?wd={kw}',
+  '/vodsearch/-------------.html?wd={kw}',
+  '/index.php/vod/search/page/{pg}/wd/{kw}.html',
+];
+
+function formatCompactSize(sizeBytes?: number): string {
+  const n = Number(sizeBytes || 0);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  const gb = n / (1024 * 1024 * 1024);
+  if (gb >= 1) return `${gb.toFixed(1)}G`;
+  const mb = n / (1024 * 1024);
+  if (mb >= 1) return `${mb.toFixed(0)}M`;
+  return '';
+}
+
+function formatEpisodeLabelAndSub(
+  fileName: string,
+  folderLabel: string | undefined,
+  sizeBytes: number | undefined,
+  totalCount: number,
+  indexZeroBased: number
+): { name: string; subLabel?: string } {
+  const sizeStr = formatCompactSize(sizeBytes);
+  const stem = fileName.replace(/\.[^.]+$/, '').trim();
+  const combined = `${folderLabel || ''} ${stem}`;
+
+  let qTag = '';
+  if (/120帧|120fps/i.test(combined)) qTag = '4K 120FPS';
+  else if (/杜比|dv|dolby/i.test(combined) && /4k|2160p/i.test(combined)) qTag = '4K杜比';
+  else if (/hdr/i.test(combined) && /4k|2160p/i.test(combined)) qTag = '4K HDR';
+  else if (/4k|2160p|uhd|臻彩/i.test(combined) || Number(sizeBytes || 0) > 2.4e9) qTag = '4K';
+  else if (/1080p|fhd/i.test(combined)) qTag = '1080P';
+
+  const subParts = [qTag, sizeStr].filter(Boolean);
+  const subLabel = subParts.length > 0 ? subParts.join(' · ') : undefined;
+
+  if (totalCount >= 2) {
+    const sxe = stem.match(/(?:^|[^0-9A-Za-z])S(\d{1,2})E(\d{1,3})(?:[^0-9]|$)/i);
+    const cnEp = stem.match(/第\s*(\d{1,3})\s*[集话期]/);
+    const epTag = stem.match(/(?:^|[._\-\s\[【])E[Pp]?(\d{1,3})(?:[._\-\s\]】]|$)/);
+    const bareLead = stem.match(/^(\d{1,3})(?:[._\-\s]|$)/);
+
+    if (sxe) {
+      const sNum = Number(sxe[1]);
+      const ePad = sxe[2].padStart(2, '0');
+      return {
+        name: sNum > 1 ? `S${String(sNum).padStart(2, '0')}第${ePad}集` : `第${ePad}集`,
+        subLabel,
+      };
+    }
+    if (cnEp) {
+      return { name: `第${cnEp[1].padStart(2, '0')}集`, subLabel };
+    }
+    if (epTag) {
+      return { name: `第${epTag[1].padStart(2, '0')}集`, subLabel };
+    }
+    if (bareLead && Number(bareLead[1]) <= 400) {
+      return { name: `第${bareLead[1].padStart(2, '0')}集`, subLabel };
+    }
+    return {
+      name: stem.length <= 18 ? stem : `第${String(indexZeroBased + 1).padStart(2, '0')}集`,
+      subLabel,
+    };
+  }
+
+  // Single movie file: keep clean edition title without release-group noise
+  const cleanMovieName = stem
+    .replace(/\b(2160p|1080p|WEB-DL|BluRay|REMUX|x264|x265|H264|H265|HEVC|AAC|DDP5\.1|Atmos)[\w.-]*/gi, '')
+    .replace(/[._]+/g, ' ')
+    .trim();
+
+  return {
+    name: cleanMovieName.slice(0, 24) || '正片',
+    subLabel,
+  };
+}
+
+function mergeCookies(baseCookie: string, extraCookie: string): string {
+  const map = new Map<string, string>();
+  for (const raw of [baseCookie, extraCookie]) {
+    for (const part of (raw || '').split(';')) {
+      const eq = part.indexOf('=');
+      if (eq > 0) {
+        const k = part.slice(0, eq).trim();
+        const v = part.slice(eq + 1).trim();
+        if (k && v) map.set(k, v);
+      }
+    }
+  }
+  return Array.from(map.entries())
+    .map(([k, v]) => `${k}=${v}`)
+    .join('; ');
+}
+
+function stripCookieKey(rawCookie: string, keyToRemove: string): string {
+  return (rawCookie || '')
+    .split(';')
+    .map((p) => p.trim())
+    .filter((p) => p && !p.toLowerCase().startsWith(`${keyToRemove.toLowerCase()}=`))
+    .join('; ');
+}
+
+export function compactCloudCookieForUrl(rawCookie: string | undefined): string | undefined {
+  if (!rawCookie) return undefined;
+  const trimmed = rawCookie.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.length <= 1600) return trimmed;
+
+  const BLOAT_COOKIE_RE =
+    /^(?:_ga|_gid|_gat|Hm_lvt_|Hm_lpvt_|isg|tfstk|l|cna|xlly_s|__itrace|BIDUPSID|PSTM|H_PS_PSSID|bdorz_)/i;
+  const PRIORITY_AUTH_RE =
+    /^(?:__pus|__puus|__pugs|_UP_A4A_11_|_UP_D_|_UP_F7E_8D_|__kp|__kps|__ktd|__uid|Video-Auth|Ctoken|BDUSS|BDUSS_BFESS|STOKEN|BDCLND|PANPSC|BAIDUID|BAIDUID_BFESS)$/i;
+
+  const priorityPairs: string[] = [];
+  const otherPairs: string[] = [];
+  for (const part of trimmed.split(';')) {
+    const clean = part.trim();
+    const eq = clean.indexOf('=');
+    if (eq <= 0) continue;
+    const key = clean.slice(0, eq).trim();
+    if (BLOAT_COOKIE_RE.test(key)) continue;
+    if (PRIORITY_AUTH_RE.test(key)) {
+      priorityPairs.push(clean);
+    } else {
+      otherPairs.push(clean);
+    }
+  }
+
+  const out = [...priorityPairs];
+  let totalLen = out.join('; ').length;
+  for (const extra of otherPairs) {
+    if (totalLen + extra.length + 2 > 2600) break;
+    out.push(extra);
+    totalLen += extra.length + 2;
+  }
+  return out.join('; ') || trimmed;
+}
+
+function syncRotatedDriveCookie(
+  provider: 'quark' | 'uc',
+  currentCookie: string,
+  res: Response | null | undefined
+): string {
+  if (!res) return currentCookie;
+  const setCk = res.headers.get('X-TVBox-Set-Cookie') || '';
+  if (!setCk) return currentCookie;
+  if (!/(?:__puus|__pus|__pugs|_UP_A4A_11_|_UP_D_|Video-Auth|Ctoken)=/i.test(setCk)) return currentCookie;
+  const next = mergeCookies(currentCookie, setCk);
+  if (next && next !== currentCookie) {
+    if (provider === 'quark') saveCloudCredentials({ quarkCookie: next });
+    else saveCloudCredentials({ ucCookie: next });
+  }
+  return next || currentCookie;
+}
+
+export function rewriteHlsManifestWithProxy(
+  manifestText: string,
+  manifestUrl: string,
+  proxyOpts: {
+    ua?: string;
+    referer?: string;
+    origin?: string;
+    cookie?: string;
+    stripTs?: boolean;
+    skipLocalhost?: boolean;
+    enablePrefetchPlan?: boolean;
+  }
+): string {
+  const safeCookie = compactCloudCookieForUrl(proxyOpts.cookie);
+  const resolveAbs = (rawUri: string): string => {
+    const clean = rawUri.trim();
+    if (!clean || clean.startsWith('data:') || clean.startsWith('blob:')) return clean;
+    try {
+      return new URL(clean, manifestUrl).toString();
+    } catch {
+      return clean;
+    }
+  };
+
+  const lines = manifestText.split(/\r?\n/);
+  const effectiveStripTs = Boolean(proxyOpts.stripTs);
+  const mediaSegments: string[] = [];
+  if (proxyOpts.enablePrefetchPlan) {
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const absUrl = resolveAbs(trimmed);
+      if (absUrl && !absUrl.startsWith('data:') && !absUrl.startsWith('blob:')) {
+        mediaSegments.push(absUrl);
+      }
+    }
+  }
+
+  const planId =
+    proxyOpts.enablePrefetchPlan && mediaSegments.length >= 2
+      ? registerHlsSegmentPrefetchPlan(mediaSegments, {
+          ua: proxyOpts.ua,
+          referer: proxyOpts.referer,
+          origin: proxyOpts.origin,
+          cookie: safeCookie,
+          stripTs: effectiveStripTs,
+        })
+      : null;
+
+  const toProxied = (rawUri: string, seqIdx?: number, isTagUri = false): string => {
+    const clean = rawUri.trim();
+    if (!clean || clean.startsWith('data:') || clean.startsWith('blob:')) return clean;
+    const absUrl = resolveAbs(clean);
+    if (
+      proxyOpts.skipLocalhost &&
+      (absUrl.includes('://127.0.0.1:') || absUrl.includes('://localhost:'))
+    ) {
+      return absUrl;
+    }
+    const proxied = buildProxiedUrl(absUrl, {
+      ua: proxyOpts.ua,
+      referer: proxyOpts.referer,
+      origin: proxyOpts.origin,
+      cookie: safeCookie,
+      isMediaStream: !isTagUri,
+      stripTs: isTagUri ? false : effectiveStripTs,
+      hlsPlanId: !isTagUri && planId && typeof seqIdx === 'number' ? planId : undefined,
+      hlsSeq: !isTagUri && planId && typeof seqIdx === 'number' ? seqIdx : undefined,
+    });
+    return toAbsoluteProxyUrl(proxied);
+  };
+
+  let mediaSeqCursor = 0;
+  return lines
+    .map((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return line;
+      if (trimmed.startsWith('#')) {
+        if (!trimmed.includes('URI="')) return line;
+        return line.replace(/URI="([^"]+)"/g, (_full, uriVal: string) => {
+          return `URI="${toProxied(uriVal, undefined, true)}"`;
+        });
+      }
+      const idx = mediaSeqCursor++;
+      return toProxied(trimmed, idx, false);
+    })
+    .join('\n');
+}
+
+export function extractQuarkPwdId(shareUrl: string): { pwdId: string; passcode: string } | null {
+  const clean = (shareUrl || '').split('#')[0];
+  const m = clean.match(/pan\.q(?:ua|oa)rk\.cn\/s\/([a-zA-Z0-9]+)/i);
+  if (!m) return null;
+  const pwdMatch = shareUrl.match(/[?&](?:pwd|passcode|password)=([a-zA-Z0-9]+)/i);
+  return {
+    pwdId: m[1],
+    passcode: pwdMatch?.[1] || '',
+  };
+}
+
+export function extractUcPwdId(shareUrl: string): { pwdId: string; passcode: string } | null {
+  const clean = (shareUrl || '').split('#')[0];
+  const m = clean.match(/(?:drive|fast)\.uc\.cn\/s\/([a-zA-Z0-9]+)/i);
+  if (!m) return null;
+  const pwdMatch = shareUrl.match(/[?&](?:pwd|passcode|password)=([a-zA-Z0-9]+)/i);
+  return {
+    pwdId: m[1],
+    passcode: pwdMatch?.[1] || '',
+  };
+}
+
+export function extractBaiduSurl(
+  shareUrl: string
+): { fullKey: string; surlNo1: string; passcode: string } | null {
+  const clean = (shareUrl || '').split('#')[0];
+  let rawKey = '';
+  const pathMatch = clean.match(/(?:pan|yun)\.baidu\.com\/s\/([A-Za-z0-9_-]+)/i);
+  if (pathMatch) {
+    rawKey = pathMatch[1];
+  } else {
+    const initMatch = clean.match(
+      /(?:pan|yun)\.baidu\.com\/share\/init\?[^#\s]*surl=([A-Za-z0-9_-]+)/i
+    );
+    if (initMatch) {
+      rawKey = initMatch[1];
+    }
+  }
+  if (!rawKey) return null;
+
+  const fullKey = rawKey.startsWith('1') ? rawKey : `1${rawKey}`;
+  const surlNo1 = rawKey.startsWith('1') ? rawKey.slice(1) : rawKey;
+  const pwdMatch = shareUrl.match(/[?&](?:pwd|passcode|password)=([A-Za-z0-9]{4})/i);
+  return {
+    fullKey,
+    surlNo1,
+    passcode: pwdMatch?.[1] || '',
+  };
+}
+
+export function extractAliShareId(shareUrl: string): { shareId: string; sharePwd: string } | null {
+  const clean = (shareUrl || '').split('#')[0];
+  const m = clean.match(/(?:alipan\.com|aliyundrive\.com)\/s\/([A-Za-z0-9]+)/i);
+  if (!m) return null;
+  const pwdMatch = shareUrl.match(/[?&](?:pwd|passcode|password)=([A-Za-z0-9]+)/i);
+  return {
+    shareId: m[1],
+    sharePwd: pwdMatch?.[1] || '',
+  };
+}
+
+export function extractPan123ShareKey(
+  shareUrl: string
+): { shareKey: string; sharePwd: string } | null {
+  const clean = (shareUrl || '').split('#')[0];
+  const m = clean.match(
+    /(?:123pan\.(?:com|cn)|123\d{3}\.com)\/s\/([A-Za-z0-9_-]+)/i
+  );
+  if (!m) return null;
+  let shareKey = m[1];
+  let sharePwd = '';
+  const pwdMatch = shareUrl.match(/[?&](?:pwd|passcode|password)=([A-Za-z0-9]{4,12})/i);
+  if (pwdMatch?.[1]) {
+    sharePwd = pwdMatch[1];
+  } else {
+    // Some Wogg links format 123pan keys with a trailing `-pwd` (e.g. `xxxx-yyyy-zzzz`)
+    const parts = shareKey.split('-');
+    if (parts.length >= 3 && parts[parts.length - 1].length === 4) {
+      sharePwd = parts.pop() || '';
+      shareKey = parts.join('-');
+    }
+  }
+  return { shareKey, sharePwd };
+}
+
+interface GenericVideoFile {
+  id: string;
+  fileName: string;
+  folderLabel?: string;
+  sizeBytes: number;
+}
+
+function computeQualityFolderRank(folderLabel: string, fileName: string): number {
+  const combined = `${folderLabel} ${fileName}`;
+  if (/4k|2160p|uhd|杜比|臻彩|高码/i.test(combined)) return 0;
+  if (/1080p|fhd|蓝光/i.test(combined)) return 1;
+  return 2;
+}
+
+function sortGenericVideoFiles<T extends GenericVideoFile>(entries: T[]): T[] {
+  const distinctFolders = new Set(entries.map((e) => e.folderLabel || ''));
+  const hasMultipleFolders = distinctFolders.size > 1;
+
+  return [...entries].sort((a, b) => {
+    if (hasMultipleFolders) {
+      const rankA = computeQualityFolderRank(a.folderLabel || '', a.fileName);
+      const rankB = computeQualityFolderRank(b.folderLabel || '', b.fileName);
+      if (rankA !== rankB) return rankA - rankB;
+      const folderCmp = (a.folderLabel || '').localeCompare(b.folderLabel || '', 'zh-CN', {
+        numeric: true,
+      });
+      if (folderCmp !== 0) return folderCmp;
+    }
+    return a.fileName.localeCompare(b.fileName, 'zh-CN', { numeric: true });
+  });
+}
+
+function pruneTrailerNoise<T extends { fileName: string; sizeBytes: number }>(items: T[]): T[] {
+  if (items.length <= 1) return items;
+  const mainItems = items.filter(
+    (x) => !(x.sizeBytes > 0 && x.sizeBytes < 20 * 1024 * 1024 && TRAILER_FILE_RE.test(x.fileName))
+  );
+  return mainItems.length > 0 ? mainItems : items;
+}
+
+interface ClouddriveShareEntry {
+  fid: string;
+  file_name: string;
+  dir?: boolean;
+  file?: boolean;
+  file_type?: number;
+  size?: number;
+  share_fid_token?: string;
+  pdir_fid?: string;
+  parentFid?: string;
+  folderLabel?: string;
+}
+
+function isClouddriveFolder(entry: ClouddriveShareEntry): boolean {
+  if (typeof entry.dir === 'boolean') return entry.dir;
+  if (typeof entry.file === 'boolean') return !entry.file;
+  return false;
+}
+
+async function requestQuarkStoken(
+  pwdId: string,
+  passcode: string,
+  cookie?: string
+): Promise<string> {
+  const tokenUrl = new URL('share/sharepage/token', QUARK_DRIVE_BASE);
+  tokenUrl.searchParams.set('pr', 'ucpro');
+  tokenUrl.searchParams.set('fr', 'pc');
+
+  const tryFetch = async (ck?: string): Promise<string> => {
+    const tokenRes = await proxyFetch(tokenUrl.toString(), {
+      method: 'POST',
+      ua: QUARK_CLIENT_UA,
+      origin: QUARK_ORIGIN,
+      referer: QUARK_REFERER,
+      cookie: ck,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        pwd_id: pwdId,
+        passcode,
+        support_visit_limit_private_share: true,
+      }),
+    });
+    const tokenJson = (await tokenRes.json().catch(() => ({}))) as {
+      data?: { stoken?: string };
+    };
+    return tokenJson.data?.stoken || '';
+  };
+
+  const primary = await tryFetch(cookie);
+  if (primary || !cookie) return primary;
+  return tryFetch(undefined);
+}
+
+async function fetchQuarkShareDir(
+  pwdId: string,
+  stoken: string,
+  pdirFid: string,
+  folderLabel: string,
+  cookie?: string
+): Promise<{ isOwner: boolean; list: ClouddriveShareEntry[] }> {
+  const combined: ClouddriveShareEntry[] = [];
+  let isOwner = false;
+
+  for (let page = 1; page <= 3; page++) {
+    const detailUrl = new URL('share/sharepage/detail', QUARK_DRIVE_BASE);
+    detailUrl.searchParams.set('pr', 'ucpro');
+    detailUrl.searchParams.set('fr', 'pc');
+    detailUrl.searchParams.set('pwd_id', pwdId);
+    detailUrl.searchParams.set('stoken', stoken);
+    detailUrl.searchParams.set('pdir_fid', pdirFid);
+    detailUrl.searchParams.set('force', '0');
+    detailUrl.searchParams.set('_page', String(page));
+    detailUrl.searchParams.set('_size', '100');
+    detailUrl.searchParams.set('_sort', 'file_type:asc,file_name:asc');
+
+    const detailRes = await proxyFetch(detailUrl.toString(), {
+      ua: QUARK_CLIENT_UA,
+      origin: QUARK_ORIGIN,
+      referer: QUARK_REFERER,
+      cookie: cookie || undefined,
+    });
+    const detailJson = (await detailRes.json().catch(() => ({}))) as {
+      data?: {
+        is_owner?: number;
+        list?: ClouddriveShareEntry[];
+      };
+    };
+
+    if (detailJson.data?.is_owner === 1) isOwner = true;
+    const pageList = (detailJson.data?.list || []).map((item) => ({
+      ...item,
+      parentFid: item.pdir_fid || pdirFid,
+      folderLabel,
+    }));
+    combined.push(...pageList);
+    if (pageList.length < 100) break;
+  }
+
+  return { isOwner, list: combined };
+}
+
+export async function listQuarkShareEpisodes(shareUrl: string): Promise<VodEpisode[]> {
+  const parsed = extractQuarkPwdId(shareUrl);
+  if (!parsed) return [];
+  const creds = getCloudCredentials();
+  const cookie = creds.quarkCookie.trim() || undefined;
+  const authed = Boolean(cookie);
+
+  const stoken = await requestQuarkStoken(parsed.pwdId, parsed.passcode, cookie);
+  if (!stoken) return [];
+
+  let isOwner = false;
+  const collectedMap = new Map<string, ClouddriveShareEntry>();
+  let currentLevel: Array<{ fid: string; label: string }> = [{ fid: '0', label: '' }];
+  let visitedDirs = 0;
+  const MAX_DIRS = 18;
+  const MAX_DEPTH = 4;
+
+  for (let depth = 0; depth < MAX_DEPTH && currentLevel.length > 0; depth++) {
+    const batch = currentLevel.slice(0, Math.max(0, MAX_DIRS - visitedDirs));
+    if (batch.length === 0) break;
+    visitedDirs += batch.length;
+
+    const dirResults = await Promise.all(
+      batch.map((dir) =>
+        fetchQuarkShareDir(parsed.pwdId, stoken, dir.fid, dir.label, cookie).catch(() => ({
+          isOwner: false,
+          list: [] as ClouddriveShareEntry[],
+        }))
+      )
+    );
+
+    const nextLevel: Array<{ fid: string; label: string }> = [];
+    for (const res of dirResults) {
+      if (res.isOwner) isOwner = true;
+      for (const entry of res.list) {
+        if (isClouddriveFolder(entry)) {
+          if (!EXTRAS_DIR_RE.test(entry.file_name.trim())) {
+            nextLevel.push({ fid: entry.fid, label: entry.file_name.trim() });
+          }
+        } else if (VIDEO_EXT_RE.test(entry.file_name)) {
+          collectedMap.set(entry.fid, entry);
+        }
+      }
+    }
+    currentLevel = nextLevel;
+  }
+
+  const normalized = pruneTrailerNoise(
+    Array.from(collectedMap.values()).map((entry) => ({
+      entry,
+      id: entry.fid,
+      fileName: entry.file_name,
+      folderLabel: entry.folderLabel,
+      sizeBytes: Number(entry.size || 0),
+    }))
+  );
+
+  const sorted = sortGenericVideoFiles(normalized);
+
+  return sorted.map((item, idx) => {
+    const f = item.entry;
+    const { name, subLabel } = formatEpisodeLabelAndSub(
+      f.file_name,
+      f.folderLabel,
+      f.size,
+      sorted.length,
+      idx
+    );
+    return {
+      name,
+      subLabel,
+      url: isOwner
+        ? `nd:quark:direct:${f.fid}:${encodeURIComponent(f.file_name)}`
+        : `nd:quark:file:${parsed.pwdId}:${encodeURIComponent(stoken)}:${f.fid}:${encodeURIComponent(f.share_fid_token || '')}:${encodeURIComponent(f.parentFid || '0')}:${encodeURIComponent(f.file_name)}`,
+      is4K:
+        /4k|2160p|uhd|hdr|dv|臻彩|杜比/i.test(`${f.folderLabel || ''} ${f.file_name}`) ||
+        Number(f.size || 0) > 2.2e9,
+      isMkv: /\.mkv$/i.test(f.file_name),
+      netdiskType: 'quark',
+      requiresAuth: !authed,
+    };
+  });
+}
+
+async function fetchUcShareDir(
+  pwdId: string,
+  stoken: string,
+  pdirFid: string,
+  folderLabel: string,
+  cookie?: string
+): Promise<ClouddriveShareEntry[]> {
+  const combined: ClouddriveShareEntry[] = [];
+  for (let page = 1; page <= 3; page++) {
+    const detailUrl = new URL('/1/clouddrive/share/sharepage/detail', UC_PC_API_BASE);
+    detailUrl.searchParams.set('pr', 'UCBrowser');
+    detailUrl.searchParams.set('fr', 'pc');
+    detailUrl.searchParams.set('pwd_id', pwdId);
+    detailUrl.searchParams.set('stoken', stoken);
+    detailUrl.searchParams.set('pdir_fid', pdirFid);
+    detailUrl.searchParams.set('_page', String(page));
+    detailUrl.searchParams.set('_size', '100');
+    detailUrl.searchParams.set('_sort', 'file_type:asc,file_name:asc');
+
+    const res = await proxyFetch(detailUrl.toString(), {
+      ua: UC_PC_UA,
+      origin: UC_DRIVE_ORIGIN,
+      referer: UC_DRIVE_REFERER,
+      cookie,
+    });
+    const json = (await res.json().catch(() => ({}))) as {
+      data?: { list?: ClouddriveShareEntry[] };
+    };
+    const pageList = (json.data?.list || []).map((item) => ({
+      ...item,
+      parentFid: item.pdir_fid || pdirFid,
+      folderLabel,
+    }));
+    combined.push(...pageList);
+    if (pageList.length < 100) break;
+  }
+  return combined;
+}
+
+export async function listUcShareEpisodes(shareUrl: string): Promise<VodEpisode[]> {
+  const parsed = extractUcPwdId(shareUrl);
+  if (!parsed) return [];
+  const cookie = getCloudCredentials().ucCookie.trim() || undefined;
+  const authed = Boolean(cookie);
+
+  const tokenUrl = new URL('/1/clouddrive/share/sharepage/token', UC_PC_API_BASE);
+  tokenUrl.searchParams.set('pr', 'UCBrowser');
+  tokenUrl.searchParams.set('fr', 'pc');
+
+  const fetchToken = async (ck?: string) => {
+    const tokenRes = await proxyFetch(tokenUrl.toString(), {
+      method: 'POST',
+      ua: UC_PC_UA,
+      origin: UC_DRIVE_ORIGIN,
+      referer: UC_DRIVE_REFERER,
+      cookie: ck,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        pwd_id: parsed.pwdId,
+        passcode: parsed.passcode,
+      }),
+    });
+    const tokenJson = (await tokenRes.json().catch(() => ({}))) as {
+      data?: { stoken?: string };
+    };
+    return tokenJson.data?.stoken || '';
+  };
+
+  let stoken = await fetchToken(cookie);
+  if (!stoken && cookie) stoken = await fetchToken(undefined);
+  if (!stoken) return [];
+
+  const collectedMap = new Map<string, ClouddriveShareEntry>();
+  let currentLevel: Array<{ fid: string; label: string }> = [{ fid: '0', label: '' }];
+  let visitedDirs = 0;
+  const MAX_DIRS = 16;
+  const MAX_DEPTH = 4;
+
+  for (let depth = 0; depth < MAX_DEPTH && currentLevel.length > 0; depth++) {
+    const batch = currentLevel.slice(0, Math.max(0, MAX_DIRS - visitedDirs));
+    if (batch.length === 0) break;
+    visitedDirs += batch.length;
+
+    const lists = await Promise.all(
+      batch.map((dir) =>
+        fetchUcShareDir(parsed.pwdId, stoken, dir.fid, dir.label, cookie).catch(
+          () => [] as ClouddriveShareEntry[]
+        )
+      )
+    );
+
+    const nextLevel: Array<{ fid: string; label: string }> = [];
+    for (const list of lists) {
+      for (const entry of list) {
+        if (isClouddriveFolder(entry)) {
+          if (!EXTRAS_DIR_RE.test(entry.file_name.trim())) {
+            nextLevel.push({ fid: entry.fid, label: entry.file_name.trim() });
+          }
+        } else if (VIDEO_EXT_RE.test(entry.file_name)) {
+          collectedMap.set(entry.fid, entry);
+        }
+      }
+    }
+    currentLevel = nextLevel;
+  }
+
+  const normalized = pruneTrailerNoise(
+    Array.from(collectedMap.values()).map((entry) => ({
+      entry,
+      id: entry.fid,
+      fileName: entry.file_name,
+      folderLabel: entry.folderLabel,
+      sizeBytes: Number(entry.size || 0),
+    }))
+  );
+
+  const sorted = sortGenericVideoFiles(normalized);
+
+  return sorted.map((item, idx) => {
+    const f = item.entry;
+    const { name, subLabel } = formatEpisodeLabelAndSub(
+      f.file_name,
+      f.folderLabel,
+      f.size,
+      sorted.length,
+      idx
+    );
+    return {
+      name,
+      subLabel,
+      url: `nd:uc:file:${parsed.pwdId}:${encodeURIComponent(stoken)}:${f.fid}:${encodeURIComponent(f.share_fid_token || '')}:${encodeURIComponent(f.parentFid || '0')}:${encodeURIComponent(f.file_name)}`,
+      is4K:
+        /4k|2160p|uhd|hdr|dv|臻彩|杜比/i.test(`${f.folderLabel || ''} ${f.file_name}`) ||
+        Number(f.size || 0) > 2.2e9,
+      isMkv: /\.mkv$/i.test(f.file_name),
+      netdiskType: 'uc',
+      requiresAuth: !authed,
+    };
+  });
+}
+
+interface BaiduShareEntry {
+  fs_id: string | number;
+  server_filename: string;
+  size?: number | string;
+  isdir?: number | string;
+  path?: string;
+  folderLabel?: string;
+}
+
+function parseEmbeddedBaiduEntriesFromHtml(html: string): BaiduShareEntry[] {
+  if (!html) return [];
+  const entries: BaiduShareEntry[] = [];
+  const listMatch = html.match(/"file_list"\s*:\s*(\[\s*\{[\s\S]*?\}\s*\])/);
+  if (listMatch?.[1]) {
+    try {
+      const parsed = JSON.parse(listMatch[1]) as BaiduShareEntry[];
+      if (Array.isArray(parsed)) entries.push(...parsed);
+    } catch {
+      // ignore malformed JSON snippet
+    }
+  }
+  return entries;
+}
+
+async function ensureBaiduShareCookie(
+  surlNo1: string,
+  fullKey: string,
+  passcode: string,
+  baseCookie: string
+): Promise<{
+  cookie: string;
+  referer: string;
+  randsk: string;
+  shareId: string;
+  uk: string;
+  verifyErrno: number;
+  shareDead: boolean;
+  embeddedList: BaiduShareEntry[];
+}> {
+  const referer = new URL(`/s/${fullKey}`, BAIDU_PAN_REF_URL).toString();
+  let workingCookie = stripCookieKey(baseCookie, 'BDCLND');
+  let verifyErrno = 0;
+  let randsk = '';
+  let shareId = '';
+  let uk = '';
+  let embeddedList: BaiduShareEntry[] = [];
+
+  // Step 1: Bootstrap share page to capture BAIDUID + PANPSC and inspect share liveness / HTML metadata
+  try {
+    const bootRes = await proxyFetch(referer, {
+      ua: BROWSER_HTML_UA,
+      cookie: workingCookie || undefined,
+      captureCookies: true,
+    });
+    const bootCookies = bootRes.headers.get('X-TVBox-Set-Cookie') || '';
+    if (bootCookies) {
+      workingCookie = mergeCookies(workingCookie, bootCookies);
+    }
+    const bootHtml = await bootRes.text().catch(() => '');
+    if (
+      /啊哦，你来晚了|分享的文件已经被取消|此链接分享内容可能因为涉及侵权|分享已过期|链接不存在/i.test(
+        bootHtml
+      )
+    ) {
+      return {
+        cookie: workingCookie,
+        referer,
+        randsk: '',
+        shareId: '',
+        uk: '',
+        verifyErrno: -1,
+        shareDead: true,
+        embeddedList: [],
+      };
+    }
+    const sidMatch =
+      bootHtml.match(/"shareid"\s*:\s*"?(\d+)"?/i) ||
+      bootHtml.match(/SHARE_ID\s*=\s*["']?(\d+)/i);
+    const ukMatch =
+      bootHtml.match(/"(?:share_)?uk"\s*:\s*"?(\d+)"?/i) ||
+      bootHtml.match(/SHARE_UK\s*=\s*["']?(\d+)/i);
+    if (sidMatch?.[1]) shareId = sidMatch[1];
+    if (ukMatch?.[1]) uk = ukMatch[1];
+    embeddedList = parseEmbeddedBaiduEntriesFromHtml(bootHtml);
+  } catch {
+    // ignore bootstrap network hiccup
+  }
+
+  // Step 2: Verify passcode (surl MUST omit leading '1') and inject encoded BDCLND cookie
+  if (passcode) {
+    const verifyUrl = new URL('/share/verify', BAIDU_PAN_REF_URL);
+    verifyUrl.searchParams.set('surl', surlNo1);
+    verifyUrl.searchParams.set('t', String(Date.now()));
+    verifyUrl.searchParams.set('channel', 'chunlei');
+    verifyUrl.searchParams.set('web', '1');
+    verifyUrl.searchParams.set('app_id', '250528');
+    verifyUrl.searchParams.set('clienttype', '0');
+
+    const body = new URLSearchParams();
+    body.set('pwd', passcode);
+    body.set('vcode', '');
+    body.set('vcode_str', '');
+
+    const vRes = await proxyFetch(verifyUrl.toString(), {
+      method: 'POST',
+      ua: BROWSER_HTML_UA,
+      referer,
+      cookie: workingCookie || undefined,
+      contentType: 'application/x-www-form-urlencoded',
+      body: body.toString(),
+      captureCookies: true,
+    });
+    const setCookies = vRes.headers.get('X-TVBox-Set-Cookie') || '';
+    const vJson = (await vRes.json().catch(() => ({}))) as {
+      errno?: number;
+      randsk?: string;
+    };
+    if (typeof vJson.errno === 'number') verifyErrno = vJson.errno;
+    if (vJson.randsk) {
+      randsk = vJson.randsk;
+      const encodedBdclnd = vJson.randsk.includes('%')
+        ? vJson.randsk
+        : encodeURIComponent(vJson.randsk);
+      workingCookie = mergeCookies(workingCookie, `BDCLND=${encodedBdclnd}`);
+    }
+    if (setCookies) {
+      workingCookie = mergeCookies(workingCookie, setCookies);
+    }
+  }
+
+  const isWrongPwdOrDead =
+    verifyErrno === -9 || verifyErrno === -12 || verifyErrno === 105 || verifyErrno === 145;
+  if (isWrongPwdOrDead) {
+    return {
+      cookie: workingCookie,
+      referer,
+      randsk,
+      shareId,
+      uk,
+      verifyErrno,
+      shareDead: true,
+      embeddedList: [],
+    };
+  }
+
+  // Step 3: Fetch `/api/shorturlinfo` (shorturl WITH leading '1') to obtain `shareid`, `uk`, and root `file_list`
+  // Subfolder `/share/list` REQUIRES `shareid` and `uk`!
+  try {
+    const infoUrl = new URL('/api/shorturlinfo', BAIDU_PAN_REF_URL);
+    infoUrl.searchParams.set('shorturl', fullKey);
+    infoUrl.searchParams.set('web', '1');
+    infoUrl.searchParams.set('app_id', '250528');
+    infoUrl.searchParams.set('channel', 'chunlei');
+    infoUrl.searchParams.set('clienttype', '0');
+
+    const infoRes = await proxyFetch(infoUrl.toString(), {
+      ua: BROWSER_HTML_UA,
+      referer,
+      cookie: workingCookie || undefined,
+      captureCookies: true,
+    });
+    const infoCookies = infoRes.headers.get('X-TVBox-Set-Cookie') || '';
+    if (infoCookies) {
+      workingCookie = mergeCookies(workingCookie, infoCookies);
+    }
+    const infoJson = (await infoRes.json().catch(() => ({}))) as {
+      errno?: number;
+      shareid?: string | number;
+      uk?: string | number;
+      file_list?: BaiduShareEntry[] | { list?: BaiduShareEntry[] };
+      list?: BaiduShareEntry[];
+    };
+    if (infoJson.errno === -21 || infoJson.errno === 140) {
+      return {
+        cookie: workingCookie,
+        referer,
+        randsk,
+        shareId: '',
+        uk: '',
+        verifyErrno: infoJson.errno,
+        shareDead: true,
+        embeddedList: [],
+      };
+    }
+    if (infoJson.shareid) shareId = String(infoJson.shareid);
+    if (infoJson.uk) uk = String(infoJson.uk);
+    const infoFiles = Array.isArray(infoJson.file_list)
+      ? infoJson.file_list
+      : Array.isArray(infoJson.file_list?.list)
+        ? infoJson.file_list.list
+        : Array.isArray(infoJson.list)
+          ? infoJson.list
+          : [];
+    if (infoFiles.length > 0) {
+      embeddedList = infoFiles;
+    }
+  } catch {
+    // keep HTML fallback metadata if shorturlinfo unavailable
+  }
+
+  return {
+    cookie: workingCookie,
+    referer,
+    randsk,
+    shareId,
+    uk,
+    verifyErrno,
+    shareDead: false,
+    embeddedList,
+  };
+}
+
+async function fetchBaiduShareDir(
+  surlNo1: string,
+  referer: string,
+  cookie: string,
+  randsk: string,
+  shareId: string,
+  uk: string,
+  dirPath?: string
+): Promise<{ errno: number; list: BaiduShareEntry[]; shareId?: string; uk?: string }> {
+  const tryFetchPage = async (
+    webParam: string,
+    pageNum: number
+  ): Promise<{ errno: number; list: BaiduShareEntry[]; shareId?: string; uk?: string }> => {
+    const listUrl = new URL('/share/list', BAIDU_PAN_REF_URL);
+    listUrl.searchParams.set('shorturl', surlNo1);
+    listUrl.searchParams.set('web', webParam);
+    listUrl.searchParams.set('num', '100');
+    listUrl.searchParams.set('page', String(pageNum));
+    listUrl.searchParams.set('order', 'name');
+    listUrl.searchParams.set('desc', '0');
+    listUrl.searchParams.set('showempty', '0');
+    listUrl.searchParams.set('channel', 'chunlei');
+    listUrl.searchParams.set('app_id', '250528');
+    listUrl.searchParams.set('clienttype', '0');
+    if (shareId) listUrl.searchParams.set('shareid', shareId);
+    if (uk) listUrl.searchParams.set('uk', uk);
+    if (randsk) {
+      try {
+        listUrl.searchParams.set('sekey', decodeURIComponent(randsk));
+      } catch {
+        listUrl.searchParams.set('sekey', randsk);
+      }
+    }
+    if (dirPath) {
+      listUrl.searchParams.set('dir', dirPath);
+    } else {
+      listUrl.searchParams.set('root', '1');
+    }
+
+    const res = await proxyFetch(listUrl.toString(), {
+      ua: BROWSER_HTML_UA,
+      referer,
+      cookie: cookie || undefined,
+    });
+    const json = (await res.json().catch(() => ({}))) as {
+      errno?: number;
+      share_id?: string | number;
+      shareid?: string | number;
+      uk?: string | number;
+      list?: BaiduShareEntry[];
+    };
+    return {
+      errno: typeof json.errno === 'number' ? json.errno : 0,
+      list: json.list || [],
+      shareId: json.shareid
+        ? String(json.shareid)
+        : json.share_id
+          ? String(json.share_id)
+          : undefined,
+      uk: json.uk ? String(json.uk) : undefined,
+    };
+  };
+
+  let activeWeb = dirPath ? '1' : '5';
+  let first = await tryFetchPage(activeWeb, 1);
+  if (first.list.length === 0) {
+    activeWeb = activeWeb === '5' ? '1' : '5';
+    first = await tryFetchPage(activeWeb, 1);
+  }
+  if (first.list.length < 100) {
+    return first;
+  }
+
+  const all = [...first.list];
+  for (let pg = 2; pg <= 3; pg++) {
+    const more = await tryFetchPage(activeWeb, pg);
+    if (more.list.length === 0) break;
+    all.push(...more.list);
+    if (more.list.length < 100) break;
+  }
+  return { ...first, list: all };
+}
+
+async function probeBaiduShareWithAuthStatus(
+  shareUrl: string
+): Promise<{ episodes: VodEpisode[]; gatedByLogin: boolean }> {
+  const parsed = extractBaiduSurl(shareUrl);
+  if (!parsed) return { episodes: [], gatedByLogin: false };
+  const baseCookie = getCloudCredentials().baiduCookie.trim();
+  const authed = Boolean(baseCookie);
+
+  const boot = await ensureBaiduShareCookie(
+    parsed.surlNo1,
+    parsed.fullKey,
+    parsed.passcode,
+    ''
+  );
+
+  if (boot.shareDead) {
+    return { episodes: [], gatedByLogin: false };
+  }
+
+  let activeCookie = boot.cookie;
+  let shareId = boot.shareId;
+  let uk = boot.uk;
+  let rootRes = await fetchBaiduShareDir(
+    parsed.surlNo1,
+    boot.referer,
+    activeCookie,
+    boot.randsk,
+    shareId,
+    uk
+  );
+  if (!shareId && rootRes.shareId) shareId = rootRes.shareId;
+  if (!uk && rootRes.uk) uk = rootRes.uk;
+
+  if (rootRes.list.length === 0 && boot.embeddedList.length > 0) {
+    rootRes = { errno: 0, list: boot.embeddedList };
+  }
+
+  if (rootRes.list.length === 0 && authed) {
+    activeCookie = mergeCookies(activeCookie, baseCookie);
+    rootRes = await fetchBaiduShareDir(
+      parsed.surlNo1,
+      boot.referer,
+      activeCookie,
+      boot.randsk,
+      shareId,
+      uk
+    );
+    if (!shareId && rootRes.shareId) shareId = rootRes.shareId;
+    if (!uk && rootRes.uk) uk = rootRes.uk;
+  }
+
+  if (rootRes.list.length === 0) {
+    return { episodes: [], gatedByLogin: false };
+  }
+
+  const isDir = (e: BaiduShareEntry) => Number(e.isdir) === 1;
+  const collectedMap = new Map<string, BaiduShareEntry>();
+  for (const f of rootRes.list) {
+    if (!isDir(f) && VIDEO_EXT_RE.test(f.server_filename)) {
+      collectedMap.set(String(f.fs_id), f);
+    }
+  }
+
+  let subDirs = rootRes.list
+    .filter((f) => isDir(f) && f.path && !EXTRAS_DIR_RE.test(f.server_filename.trim()))
+    .slice(0, 10);
+
+  for (let depth = 0; depth < 4 && subDirs.length > 0; depth++) {
+    const subResults = await Promise.all(
+      subDirs.map((sub) =>
+        sub.path
+          ? fetchBaiduShareDir(
+              parsed.surlNo1,
+              boot.referer,
+              activeCookie,
+              boot.randsk,
+              shareId,
+              uk,
+              sub.path
+            )
+              .then((r) => ({
+                folderLabel: sub.server_filename.trim(),
+                list: r.list,
+              }))
+              .catch(() => ({ folderLabel: '', list: [] as BaiduShareEntry[] }))
+          : Promise.resolve({ folderLabel: '', list: [] as BaiduShareEntry[] })
+      )
+    );
+    const nextDirs: BaiduShareEntry[] = [];
+    for (const r of subResults) {
+      for (const item of r.list) {
+        if (isDir(item) && item.path && !EXTRAS_DIR_RE.test(item.server_filename.trim())) {
+          nextDirs.push(item);
+        } else if (!isDir(item) && VIDEO_EXT_RE.test(item.server_filename)) {
+          collectedMap.set(String(item.fs_id), { ...item, folderLabel: r.folderLabel });
+        }
+      }
+    }
+    subDirs = nextDirs.slice(0, 8);
+  }
+
+  const normalized = pruneTrailerNoise(
+    Array.from(collectedMap.values()).map((entry) => ({
+      entry,
+      id: String(entry.fs_id),
+      fileName: entry.server_filename,
+      folderLabel: entry.folderLabel,
+      sizeBytes: Number(entry.size || 0),
+    }))
+  );
+
+  const sorted = sortGenericVideoFiles(normalized);
+
+  const episodes: VodEpisode[] = sorted.map((item, idx) => {
+    const f = item.entry;
+    const { name, subLabel } = formatEpisodeLabelAndSub(
+      f.server_filename,
+      f.folderLabel,
+      Number(f.size || 0),
+      sorted.length,
+      idx
+    );
+    return {
+      name,
+      subLabel,
+      url: `nd:baidu:file:${encodeURIComponent(shareUrl)}:${String(f.fs_id)}:${encodeURIComponent(f.server_filename)}`,
+      is4K:
+        /4k|2160p|uhd|hdr|dv|臻彩|杜比/i.test(`${f.folderLabel || ''} ${f.server_filename}`) ||
+        Number(f.size || 0) > 2.2e9,
+      isMkv: /\.mkv$/i.test(f.server_filename),
+      netdiskType: 'baidu',
+      requiresAuth: !authed,
+    };
+  });
+
+  return { episodes, gatedByLogin: false };
+}
+
+export async function listBaiduShareEpisodes(shareUrl: string): Promise<VodEpisode[]> {
+  const res = await probeBaiduShareWithAuthStatus(shareUrl);
+  return res.episodes;
+}
+
+export async function listAliShareEpisodes(shareUrl: string): Promise<VodEpisode[]> {
+  const parsed = extractAliShareId(shareUrl);
+  if (!parsed) return [];
+  const authed = hasCloudCredential('ali');
+
+  let shareToken = '';
+  let activeApiHost = ALI_API_HOSTS[0];
+
+  for (const host of ALI_API_HOSTS) {
+    try {
+      const tokenEndpoint = new URL('/v2/share_link/get_share_token', host).toString();
+      const tokenRes = await proxyFetch(tokenEndpoint, {
+        method: 'POST',
+        ua: BROWSER_HTML_UA,
+        origin: ALI_ORIGIN,
+        referer: `${ALI_ORIGIN}/`,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          share_id: parsed.shareId,
+          share_pwd: parsed.sharePwd || '',
+        }),
+      });
+      const tokenJson = (await tokenRes.json().catch(() => ({}))) as { share_token?: string };
+      if (tokenJson.share_token) {
+        shareToken = tokenJson.share_token;
+        activeApiHost = host;
+        break;
+      }
+    } catch {
+      // Try next Aliyun API host
+    }
+  }
+
+  if (!shareToken) return [];
+
+  // Critical protocol fix: anonymous share folder listing uses `/adrive/v3/file/list_by_share`
+  // (NOT `/adrive/v2/file/list`, which requires personal `drive_id`!)
+  const listEndpoint = new URL('/adrive/v3/file/list_by_share', activeApiHost).toString();
+  type AliEntry = {
+    file_id: string;
+    name: string;
+    type: string;
+    size?: number;
+    folderLabel?: string;
+  };
+
+  const fetchAliDir = async (parentFileId: string, folderLabel: string): Promise<AliEntry[]> => {
+    const r = await proxyFetch(listEndpoint, {
+      method: 'POST',
+      ua: BROWSER_HTML_UA,
+      origin: ALI_ORIGIN,
+      referer: `${ALI_ORIGIN}/`,
+      contentType: 'application/json',
+      extraHeaders: { 'x-share-token': shareToken },
+      body: JSON.stringify({
+        share_id: parsed.shareId,
+        parent_file_id: parentFileId,
+        limit: 100,
+        order_by: 'name',
+        order_direction: 'ASC',
+      }),
+    });
+    const j = (await r.json().catch(() => ({}))) as { items?: AliEntry[] };
+    return (j.items || []).map((item) => ({ ...item, folderLabel }));
+  };
+
+  const collectedMap = new Map<string, AliEntry>();
+  let currentParents: Array<{ id: string; label: string }> = [{ id: 'root', label: '' }];
+  for (let depth = 0; depth < 4 && currentParents.length > 0; depth++) {
+    const lists = await Promise.all(
+      currentParents
+        .slice(0, 8)
+        .map((p) => fetchAliDir(p.id, p.label).catch(() => [] as AliEntry[]))
+    );
+    const nextParents: Array<{ id: string; label: string }> = [];
+    for (const items of lists) {
+      for (const item of items) {
+        if (item.type === 'folder' && !EXTRAS_DIR_RE.test(item.name.trim())) {
+          nextParents.push({ id: item.file_id, label: item.name.trim() });
+        } else if (item.type === 'file' && VIDEO_EXT_RE.test(item.name)) {
+          collectedMap.set(item.file_id, item);
+        }
+      }
+    }
+    currentParents = nextParents;
+  }
+
+  const normalized = pruneTrailerNoise(
+    Array.from(collectedMap.values()).map((entry) => ({
+      entry,
+      id: entry.file_id,
+      fileName: entry.name,
+      folderLabel: entry.folderLabel,
+      sizeBytes: Number(entry.size || 0),
+    }))
+  );
+
+  const sorted = sortGenericVideoFiles(normalized);
+
+  return sorted.map((item, idx) => {
+    const f = item.entry;
+    const { name, subLabel } = formatEpisodeLabelAndSub(
+      f.name,
+      f.folderLabel,
+      f.size,
+      sorted.length,
+      idx
+    );
+    return {
+      name,
+      subLabel,
+      url: `nd:ali:file:${parsed.shareId}:${encodeURIComponent(shareToken)}:${f.file_id}:${encodeURIComponent(f.name)}`,
+      is4K:
+        /4k|2160p|uhd|hdr|dv|臻彩|杜比/i.test(`${f.folderLabel || ''} ${f.name}`) ||
+        Number(f.size || 0) > 2.2e9,
+      isMkv: /\.mkv$/i.test(f.name),
+      netdiskType: 'ali',
+      requiresAuth: !authed,
+    };
+  });
+}
+
+interface Pan123ShareEntry {
+  FileId: number | string;
+  FileName: string;
+  Type?: number; // 1 = folder, 0 = file
+  Size?: number;
+  Etag?: string;
+  S3KeyFlag?: string;
+  folderLabel?: string;
+}
+
+export async function listPan123ShareEpisodes(shareUrl: string): Promise<VodEpisode[]> {
+  const parsed = extractPan123ShareKey(shareUrl);
+  if (!parsed) return [];
+  const authed = hasCloudCredential('pan123');
+
+  let activeHost = PAN123_API_HOSTS[0];
+  try {
+    const shareOrigin = new URL(shareUrl).origin;
+    if (/(?:123pan\.(?:com|cn)|123\d{3}\.com)/i.test(shareOrigin)) {
+      activeHost = shareOrigin;
+    }
+  } catch {
+    // keep default activeHost
+  }
+
+  const fetchPan123Dir = async (
+    parentFileId: string,
+    folderLabel: string
+  ): Promise<Pan123ShareEntry[]> => {
+    const out: Pan123ShareEntry[] = [];
+    for (const host of [activeHost, ...PAN123_API_HOSTS.filter((h) => h !== activeHost)]) {
+      try {
+        const listUrl = new URL('/b/api/share/get', host);
+        listUrl.searchParams.set('limit', '100');
+        listUrl.searchParams.set('next', '1');
+        listUrl.searchParams.set('orderBy', 'file_name');
+        listUrl.searchParams.set('orderDirection', 'asc');
+        listUrl.searchParams.set('shareKey', parsed.shareKey);
+        if (parsed.sharePwd) {
+          listUrl.searchParams.set('SharePwd', parsed.sharePwd);
+        }
+        listUrl.searchParams.set('ParentFileId', parentFileId);
+        listUrl.searchParams.set('Page', '1');
+
+        const res = await proxyFetch(listUrl.toString(), {
+          ua: BROWSER_HTML_UA,
+          origin: host,
+          referer: `${host}/s/${parsed.shareKey}`,
+        });
+        if (!res.ok) continue;
+        const json = (await res.json().catch(() => ({}))) as {
+          code?: number;
+          data?: { InfoList?: Pan123ShareEntry[] };
+        };
+        if (json.code === 0 && Array.isArray(json.data?.InfoList)) {
+          activeHost = host;
+          out.push(
+            ...json.data.InfoList.map((item) => ({
+              ...item,
+              folderLabel,
+            }))
+          );
+          return out;
+        }
+      } catch {
+        // try next 123pan mirror host
+      }
+    }
+    return out;
+  };
+
+  const collectedMap = new Map<string, Pan123ShareEntry>();
+  let currentParents: Array<{ id: string; label: string }> = [{ id: '0', label: '' }];
+
+  for (let depth = 0; depth < 4 && currentParents.length > 0; depth++) {
+    const lists = await Promise.all(
+      currentParents
+        .slice(0, 8)
+        .map((p) => fetchPan123Dir(p.id, p.label).catch(() => [] as Pan123ShareEntry[]))
+    );
+    const nextParents: Array<{ id: string; label: string }> = [];
+    for (const items of lists) {
+      for (const item of items) {
+        const isFolder = Number(item.Type) === 1;
+        if (isFolder) {
+          if (!EXTRAS_DIR_RE.test(item.FileName.trim())) {
+            nextParents.push({ id: String(item.FileId), label: item.FileName.trim() });
+          }
+        } else if (VIDEO_EXT_RE.test(item.FileName)) {
+          collectedMap.set(String(item.FileId), item);
+        }
+      }
+    }
+    currentParents = nextParents;
+  }
+
+  const normalized = pruneTrailerNoise(
+    Array.from(collectedMap.values()).map((entry) => ({
+      entry,
+      id: String(entry.FileId),
+      fileName: entry.FileName,
+      folderLabel: entry.folderLabel,
+      sizeBytes: Number(entry.Size || 0),
+    }))
+  );
+
+  const sorted = sortGenericVideoFiles(normalized);
+
+  return sorted.map((item, idx) => {
+    const f = item.entry;
+    const { name, subLabel } = formatEpisodeLabelAndSub(
+      f.FileName,
+      f.folderLabel,
+      f.Size,
+      sorted.length,
+      idx
+    );
+    return {
+      name,
+      subLabel,
+      url: `nd:pan123:file:${encodeURIComponent(parsed.shareKey)}:${encodeURIComponent(parsed.sharePwd)}:${String(f.FileId)}:${encodeURIComponent(f.S3KeyFlag || '')}:${String(f.Size || 0)}:${encodeURIComponent(f.Etag || '')}:${encodeURIComponent(f.FileName)}`,
+      is4K:
+        /4k|2160p|uhd|hdr|dv|臻彩|杜比/i.test(`${f.folderLabel || ''} ${f.FileName}`) ||
+        Number(f.Size || 0) > 2.2e9,
+      isMkv: /\.mkv$/i.test(f.FileName),
+      netdiskType: 'pan123',
+      requiresAuth: !authed,
+    };
+  });
+}
+
+export async function listNetdiskShareEpisodes(
+  shareUrl: string
+): Promise<{ provider: NetdiskCloudType; episodes: VodEpisode[] }> {
+  const lower = shareUrl.toLowerCase();
+  if (lower.includes('uc.cn')) {
+    return { provider: 'uc', episodes: await listUcShareEpisodes(shareUrl) };
+  }
+  if (lower.includes('baidu.com')) {
+    return { provider: 'baidu', episodes: await listBaiduShareEpisodes(shareUrl) };
+  }
+  if (lower.includes('alipan.com') || lower.includes('aliyundrive.com')) {
+    return { provider: 'ali', episodes: await listAliShareEpisodes(shareUrl) };
+  }
+  if (/(?:123pan\.(?:com|cn)|123\d{3}\.com)/.test(lower)) {
+    return { provider: 'pan123', episodes: await listPan123ShareEpisodes(shareUrl) };
+  }
+  return { provider: 'quark', episodes: await listQuarkShareEpisodes(shareUrl) };
+}
+
+export async function ensureFreshQuarkSessionCookie(
+  rawCookie: string,
+  forceFlush = false
+): Promise<string> {
+  const originalCookie = rawCookie.trim();
+  if (!originalCookie) return '';
+  const isRecentlyFlushed =
+    !forceFlush &&
+    originalCookie.includes('__puus=') &&
+    lastPuusFlushedAt.quark > 0 &&
+    Date.now() - lastPuusFlushedAt.quark < PUUS_FLUSH_TTL_MS;
+  if (isRecentlyFlushed) return originalCookie;
+
+  // Strip stale __puus when __pus master token is present so expired __puus never poisons renewal (401)
+  const hasMasterKey = /(?:^|;\s*)__pus=/i.test(originalCookie);
+  let cookie = hasMasterKey ? stripCookieKey(originalCookie, '__puus') : originalCookie;
+
+  try {
+    const flushUrl = new URL('auth/pc/flush?pr=ucpro&fr=pc', QUARK_DRIVE_BASE).toString();
+    const flushRes = await proxyFetch(flushUrl, {
+      ua: QUARK_CLIENT_UA,
+      origin: QUARK_ORIGIN,
+      referer: QUARK_REFERER,
+      cookie,
+      captureCookies: true,
+    }).catch(() => null);
+    cookie = syncRotatedDriveCookie('quark', cookie, flushRes);
+
+    if (!cookie.includes('__puus=')) {
+      const cfgUrl = new URL('config?pr=ucpro&fr=pc', QUARK_DRIVE_BASE).toString();
+      const cfgRes = await proxyFetch(cfgUrl, {
+        ua: QUARK_CLIENT_UA,
+        origin: QUARK_ORIGIN,
+        referer: QUARK_REFERER,
+        cookie,
+        captureCookies: true,
+      }).catch(() => null);
+      cookie = syncRotatedDriveCookie('quark', cookie, cfgRes);
+    }
+
+    if (!cookie.includes('__puus=') && !forceFlush && originalCookie.includes('__puus=')) {
+      cookie = mergeCookies(originalCookie, cookie);
+    }
+
+    if (cookie !== originalCookie) {
+      saveCloudCredentials({ quarkCookie: cookie });
+    }
+    if (cookie.includes('__puus=')) {
+      lastPuusFlushedAt.quark = Date.now();
+    }
+  } catch {
+    return forceFlush ? cookie : originalCookie;
+  }
+  return cookie;
+}
+
+export async function ensureFreshUcSessionCookie(
+  rawCookie: string,
+  forceFlush = false
+): Promise<string> {
+  const originalCookie = rawCookie.trim();
+  if (!originalCookie) return '';
+  const isRecentlyFlushed =
+    !forceFlush &&
+    originalCookie.includes('__puus=') &&
+    lastPuusFlushedAt.uc > 0 &&
+    Date.now() - lastPuusFlushedAt.uc < PUUS_FLUSH_TTL_MS;
+  if (isRecentlyFlushed) return originalCookie;
+
+  // Strip stale __puus when __pus or _UP_A4A_11_ master token is present so expired __puus never triggers 401
+  const hasMasterKey = /(?:^|;\s*)(?:__pus|_UP_A4A_11_)=/i.test(originalCookie);
+  let cookie = hasMasterKey ? stripCookieKey(originalCookie, '__puus') : originalCookie;
+
+  const callUcRefreshEndpoint = async (pathWithQuery: string): Promise<Response | null> => {
+    const targetUrl = new URL(pathWithQuery, UC_PC_API_BASE).toString();
+    let res = await proxyFetch(targetUrl, {
+      ua: UC_PC_UA,
+      origin: UC_DRIVE_ORIGIN,
+      referer: UC_DRIVE_REFERER,
+      cookie,
+      captureCookies: true,
+    }).catch(() => null);
+    if (res && res.status === 401) {
+      res = await proxyFetch(targetUrl, {
+        ua: BROWSER_HTML_UA,
+        origin: UC_DRIVE_ORIGIN,
+        referer: UC_DRIVE_REFERER,
+        cookie,
+        captureCookies: true,
+      }).catch(() => null);
+    }
+    return res;
+  };
+
+  try {
+    const flushRes = await callUcRefreshEndpoint('/1/clouddrive/auth/pc/flush?pr=UCBrowser&fr=pc');
+    cookie = syncRotatedDriveCookie('uc', cookie, flushRes);
+
+    if (!cookie.includes('__puus=')) {
+      const cfgRes = await callUcRefreshEndpoint('/1/clouddrive/config?pr=UCBrowser&fr=pc');
+      cookie = syncRotatedDriveCookie('uc', cookie, cfgRes);
+    }
+
+    if (!cookie.includes('__puus=')) {
+      const memRes = await callUcRefreshEndpoint(
+        '/1/clouddrive/member?pr=UCBrowser&fr=pc&fetch_subscribe=true&_ch=home'
+      );
+      cookie = syncRotatedDriveCookie('uc', cookie, memRes);
+    }
+
+    if (!cookie.includes('__puus=')) {
+      const sortRes = await callUcRefreshEndpoint(
+        '/1/clouddrive/file/sort?pr=UCBrowser&fr=pc&pdir_fid=0&_page=1&_size=20&_fetch_total=1&_fetch_sub_dirs=0&_sort=file_type:asc,updated_at:desc'
+      );
+      cookie = syncRotatedDriveCookie('uc', cookie, sortRes);
+    }
+
+    if (!cookie.includes('__puus=') && !forceFlush && originalCookie.includes('__puus=')) {
+      cookie = mergeCookies(originalCookie, cookie);
+    }
+
+    if (cookie !== originalCookie) {
+      saveCloudCredentials({ ucCookie: cookie });
+    }
+    if (cookie.includes('__puus=')) {
+      lastPuusFlushedAt.uc = Date.now();
+    }
+  } catch {
+    return forceFlush ? cookie : originalCookie;
+  }
+  return cookie;
+}
+
+async function probeRawStreamPlayable(
+  directUrl: string,
+  opts: { ua: string; origin?: string; referer?: string; cookie?: string }
+): Promise<'ok' | 'auth_rejected' | 'http_rejected'> {
+  try {
+    const res = await proxyFetch(directUrl, {
+      ua: opts.ua,
+      origin: opts.origin,
+      referer: opts.referer,
+      cookie: opts.cookie,
+      range: 'bytes=0-63',
+      signal: createTimeoutSignal(undefined, 4500),
+    });
+    if (res.status === 206 || res.status === 200) {
+      return 'ok';
+    }
+    if (res.status === 401 || res.status === 403 || res.status === 412) {
+      return 'auth_rejected';
+    }
+    return 'http_rejected';
+  } catch {
+    // On soft network timeout, let the 32-worker parallel media engine handle retries
+    return 'ok';
+  }
+}
+
+interface DriveSortEntry {
+  fid: string;
+  file_name: string;
+  dir?: boolean;
+  file?: boolean;
+  updated_at?: number;
+}
+
+async function listQuarkUserDir(pdirFid: string, cookie: string): Promise<DriveSortEntry[]> {
+  const sortUrl = new URL('file/sort', QUARK_DRIVE_BASE);
+  sortUrl.searchParams.set('pr', 'ucpro');
+  sortUrl.searchParams.set('fr', 'pc');
+  sortUrl.searchParams.set('uc_param_str', '');
+  sortUrl.searchParams.set('pdir_fid', pdirFid);
+  sortUrl.searchParams.set('_page', '1');
+  sortUrl.searchParams.set('_size', '100');
+  sortUrl.searchParams.set('_sort', 'file_type:asc,updated_at:desc');
+
+  const res = await proxyFetch(sortUrl.toString(), {
+    ua: QUARK_CLIENT_UA,
+    origin: QUARK_ORIGIN,
+    referer: QUARK_REFERER,
+    cookie,
+  });
+  const json = (await res.json().catch(() => ({}))) as {
+    status?: number;
+    code?: number;
+    message?: string;
+    data?: { list?: DriveSortEntry[] };
+  };
+
+  if (isUpstreamAuthFailure(res.status, json.code, json.status, json.message)) {
+    throw makeCloudAuthError('quark', '夸克网盘登录已失效，请重新扫码登录');
+  }
+  return json.data?.list || [];
+}
+
+async function deleteQuarkFiles(fids: string[], cookie: string): Promise<void> {
+  if (fids.length === 0) return;
+  const delUrl = new URL('file/delete?pr=ucpro&fr=pc', QUARK_DRIVE_BASE).toString();
+  await proxyFetch(delUrl, {
+    method: 'POST',
+    ua: QUARK_CLIENT_UA,
+    origin: QUARK_ORIGIN,
+    referer: QUARK_REFERER,
+    cookie,
+    contentType: 'application/json',
+    body: JSON.stringify({
+      action_type: 2,
+      filelist: fids,
+      exclude_fids: [],
+    }),
+  }).catch(() => {});
+}
+
+async function ensureQuarkTempDir(cookie: string): Promise<string> {
+  const cacheKey = `quark:${cookie.slice(0, 48)}`;
+  const memFid = cachedTempDirFidByProvider.get(cacheKey);
+  if (memFid) return memFid;
+
+  try {
+    const rootItems = await listQuarkUserDir('0', cookie);
+    const existing = rootItems.find(
+      (item) => item.dir === true && item.file_name === CLOUD_TEMP_DIR_NAME
+    );
+    if (existing?.fid) {
+      cachedTempDirFidByProvider.set(cacheKey, existing.fid);
+      return existing.fid;
+    }
+
+    const createUrl = new URL('file?pr=ucpro&fr=pc', QUARK_DRIVE_BASE).toString();
+    const createRes = await proxyFetch(createUrl, {
+      method: 'POST',
+      ua: QUARK_CLIENT_UA,
+      origin: QUARK_ORIGIN,
+      referer: QUARK_REFERER,
+      cookie,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        pdir_fid: '0',
+        file_name: CLOUD_TEMP_DIR_NAME,
+        dir_path: '',
+        dir_init_lock: false,
+      }),
+    });
+    const createJson = (await createRes.json().catch(() => ({}))) as {
+      data?: { fid?: string };
+    };
+    if (createJson.data?.fid) {
+      cachedTempDirFidByProvider.set(cacheKey, createJson.data.fid);
+      return createJson.data.fid;
+    }
+  } catch (err) {
+    if (err instanceof Error && isCloudAuthRequiredError(err.message)) {
+      throw err;
+    }
+  }
+  return '0';
+}
+
+async function ensureUcTempDir(cookie: string, activeUa = UC_PC_UA): Promise<string> {
+  const cacheKey = `uc:${cookie.slice(0, 48)}`;
+  const memFid = cachedTempDirFidByProvider.get(cacheKey);
+  if (memFid) return memFid;
+
+  try {
+    const sortUrl = new URL(
+      '/1/clouddrive/file/sort?pr=UCBrowser&fr=pc&pdir_fid=0&_page=1&_size=100&_sort=file_type:asc,updated_at:desc',
+      UC_PC_API_BASE
+    ).toString();
+    let usedUa = activeUa;
+    let res = await proxyFetch(sortUrl, {
+      ua: usedUa,
+      origin: UC_DRIVE_ORIGIN,
+      referer: UC_DRIVE_REFERER,
+      cookie,
+      captureCookies: true,
+    });
+    syncRotatedDriveCookie('uc', cookie, res);
+    let json = (await res.json().catch(() => ({}))) as {
+      status?: number;
+      code?: number;
+      message?: string;
+      data?: { list?: DriveSortEntry[] };
+    };
+    if (
+      isUpstreamAuthFailure(res.status, json.code, json.status, json.message) &&
+      usedUa !== BROWSER_HTML_UA
+    ) {
+      usedUa = BROWSER_HTML_UA;
+      res = await proxyFetch(sortUrl, {
+        ua: usedUa,
+        origin: UC_DRIVE_ORIGIN,
+        referer: UC_DRIVE_REFERER,
+        cookie,
+        captureCookies: true,
+      });
+      syncRotatedDriveCookie('uc', cookie, res);
+      json = (await res.json().catch(() => ({}))) as typeof json;
+    }
+    if (isUpstreamAuthFailure(res.status, json.code, json.status, json.message)) {
+      throw makeCloudAuthError('uc', 'UC 网盘登录已失效，请重新扫码登录');
+    }
+    const existing = (json.data?.list || []).find(
+      (item) => item.dir === true && item.file_name === CLOUD_TEMP_DIR_NAME
+    );
+    if (existing?.fid) {
+      cachedTempDirFidByProvider.set(cacheKey, existing.fid);
+      return existing.fid;
+    }
+
+    const createUrl = new URL('/1/clouddrive/file?pr=UCBrowser&fr=pc', UC_PC_API_BASE).toString();
+    const createRes = await proxyFetch(createUrl, {
+      method: 'POST',
+      ua: usedUa,
+      origin: UC_DRIVE_ORIGIN,
+      referer: UC_DRIVE_REFERER,
+      cookie,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        pdir_fid: '0',
+        file_name: CLOUD_TEMP_DIR_NAME,
+        dir_path: '',
+        dir_init_lock: false,
+      }),
+    });
+    const createJson = (await createRes.json().catch(() => ({}))) as {
+      data?: { fid?: string };
+    };
+    if (createJson.data?.fid) {
+      cachedTempDirFidByProvider.set(cacheKey, createJson.data.fid);
+      return createJson.data.fid;
+    }
+  } catch (err) {
+    if (err instanceof Error && isCloudAuthRequiredError(err.message)) {
+      throw err;
+    }
+  }
+  return '0';
+}
+
+interface ClouddriveVideoPlayItem {
+  resolution?: string;
+  trans_status?: string;
+  accessable?: boolean;
+  video_info?: {
+    url?: string;
+    format?: string;
+    codec?: string;
+    width?: number;
+    height?: number;
+  };
+}
+
+const RESOLUTION_RANK = ['4k', '2k', 'super', 'high', 'normal', 'low'];
+
+function pickBestCloudHlsVariant(
+  videoList: ClouddriveVideoPlayItem[]
+): { url: string; label: string } | null {
+  const ready = (videoList || []).filter(
+    (item) => Boolean(item?.video_info?.url) && item.accessable !== false
+  );
+  if (ready.length === 0) return null;
+
+  ready.sort((a, b) => {
+    const ra = RESOLUTION_RANK.indexOf((a.resolution || '').toLowerCase());
+    const rb = RESOLUTION_RANK.indexOf((b.resolution || '').toLowerCase());
+    const idxA = ra >= 0 ? ra : 99;
+    const idxB = rb >= 0 ? rb : 99;
+    if (idxA !== idxB) return idxA - idxB;
+    const h264A = /h264|avc/i.test(a.video_info?.codec || '') ? 0 : 1;
+    const h264B = /h264|avc/i.test(b.video_info?.codec || '') ? 0 : 1;
+    return h264A - h264B;
+  });
+
+  const best = ready[0];
+  const url = best.video_info?.url || '';
+  if (!url) return null;
+  const tier = (best.resolution || 'HD').toUpperCase();
+  return { url, label: tier };
+}
+
+async function fetchAndRewriteCloudHlsManifest(
+  m3u8Url: string,
+  proxyOpts: { ua: string; origin: string; referer: string; cookie: string }
+): Promise<string | null> {
+  const res = await proxyFetch(m3u8Url, {
+    ua: proxyOpts.ua,
+    origin: proxyOpts.origin,
+    referer: proxyOpts.referer,
+    cookie: proxyOpts.cookie,
+  });
+  if (!res.ok) return null;
+
+  let finalUrl = res.headers.get('X-Final-Url') || m3u8Url;
+  let text = await res.text();
+  if (!text.includes('#EXTM3U')) return null;
+
+  if (text.includes('#EXT-X-STREAM-INF')) {
+    const lines = text.split(/\r?\n/).map((l) => l.trim());
+    let bestVariantUri = '';
+    let bestBandwidth = -1;
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i].startsWith('#EXT-X-STREAM-INF')) {
+        const bwMatch = lines[i].match(/BANDWIDTH=(\d+)/i);
+        const bw = bwMatch ? Number(bwMatch[1]) : 0;
+        const nextUri = lines.slice(i + 1).find((l) => l && !l.startsWith('#'));
+        if (nextUri && bw >= bestBandwidth) {
+          bestBandwidth = bw;
+          bestVariantUri = nextUri;
+        }
+      }
+    }
+    if (bestVariantUri) {
+      const absVariant = new URL(bestVariantUri, finalUrl).toString();
+      const subRes = await proxyFetch(absVariant, {
+        ua: proxyOpts.ua,
+        origin: proxyOpts.origin,
+        referer: proxyOpts.referer,
+        cookie: proxyOpts.cookie,
+      });
+      if (subRes.ok) {
+        const subText = await subRes.text();
+        if (subText.includes('#EXTM3U')) {
+          finalUrl = subRes.headers.get('X-Final-Url') || absVariant;
+          text = subText;
+        }
+      }
+    }
+  }
+
+  const rewritten = rewriteHlsManifestWithProxy(text, finalUrl, {
+    ...proxyOpts,
+    enablePrefetchPlan: true,
+  });
+  if (typeof URL.createObjectURL === 'function') {
+    const blob = new Blob([rewritten], { type: 'application/vnd.apple.mpegurl' });
+    return URL.createObjectURL(blob);
+  }
+  return `data:application/vnd.apple.mpegurl;charset=utf-8,${encodeURIComponent(rewritten)}`;
+}
+
+export async function resolveQuarkOwnedFilePlayback(
+  fid: string,
+  fileNameHint = 'video.mp4',
+  preferMode: 'raw' | 'hls' = 'raw'
+): Promise<CloudResolvedStream> {
+  const rawCookie = getCloudCredentials().quarkCookie.trim();
+  if (!rawCookie) {
+    throw makeCloudAuthError('quark', '请先登录夸克网盘');
+  }
+  let cookie = await ensureFreshQuarkSessionCookie(rawCookie);
+
+  let lastDlCode: number | undefined;
+  let lastDlMsg: string | undefined;
+  let lastPlayCode: number | undefined;
+  let lastPlayMsg: string | undefined;
+
+  const tryRawDownload = async (): Promise<CloudResolvedStream | null> => {
+    const uaVariants: Array<{ ua: string; ve: string }> = [
+      { ua: QUARK_CLIENT_UA, ve: '2.5.56' },
+      { ua: QUARK_CLIENT_UA_V3, ve: '3.20.0' },
+    ];
+    let didForceReFlush = false;
+
+    for (let idx = 0; idx < uaVariants.length; idx++) {
+      const { ua, ve } = uaVariants[idx];
+      const dlUrl = new URL('file/download', QUARK_DRIVE_BASE);
+      dlUrl.searchParams.set('pr', 'ucpro');
+      dlUrl.searchParams.set('fr', 'pc');
+      dlUrl.searchParams.set('sys', 'win32');
+      dlUrl.searchParams.set('ve', ve);
+
+      const dlRes = await proxyFetch(dlUrl.toString(), {
+        method: 'POST',
+        ua,
+        origin: QUARK_ORIGIN,
+        referer: QUARK_REFERER,
+        cookie,
+        captureCookies: true,
+        contentType: 'application/json',
+        body: JSON.stringify({ fids: [fid] }),
+      });
+      cookie = syncRotatedDriveCookie('quark', cookie, dlRes);
+      const dlJson = (await dlRes.json().catch(() => ({}))) as {
+        status?: number;
+        code?: number;
+        message?: string;
+        data?: Array<{ download_url?: string }>;
+      };
+
+      if (isUpstreamAuthFailure(dlRes.status, dlJson.code, dlJson.status, dlJson.message)) {
+        throw makeCloudAuthError('quark', '夸克网盘登录已失效，请重新扫码登录');
+      }
+
+      lastDlCode = dlJson.code;
+      lastDlMsg = dlJson.message;
+
+      const directUrl = dlJson.data?.[0]?.download_url;
+      if (directUrl) {
+        const compactedCk = compactCloudCookieForUrl(cookie);
+        const liveness = await probeRawStreamPlayable(directUrl, {
+          ua,
+          origin: QUARK_ORIGIN,
+          referer: QUARK_REFERER,
+          cookie: compactedCk,
+        });
+        if (liveness === 'ok') {
+          return {
+            streamUrl: buildProxiedUrl(directUrl, {
+              ua,
+              origin: QUARK_ORIGIN,
+              referer: QUARK_REFERER,
+              cookie: compactedCk,
+              isMediaStream: true,
+            }),
+            rawUrl: directUrl,
+            format: /\.mkv$/i.test(fileNameHint) ? 'mkv' : 'mp4',
+            resolutionLabel: '原画',
+          };
+        }
+        if (liveness === 'auth_rejected' && !didForceReFlush) {
+          didForceReFlush = true;
+          cookie = await ensureFreshQuarkSessionCookie(cookie, true);
+          idx -= 1;
+          continue;
+        }
+        return null;
+      }
+
+      if (dlJson.code !== 23018) {
+        break;
+      }
+    }
+    return null;
+  };
+
+  const tryCloudHls = async (): Promise<CloudResolvedStream | null> => {
+    const callVideoPlayApi = async (resolutions: string) => {
+      const playUrl = new URL('file/v2/play', QUARK_DRIVE_BASE);
+      playUrl.searchParams.set('pr', 'ucpro');
+      playUrl.searchParams.set('fr', 'pc');
+      playUrl.searchParams.set('uc_param_str', '');
+      playUrl.searchParams.set('__dt', '1000');
+      playUrl.searchParams.set('__t', String(Date.now()));
+
+      const pRes = await proxyFetch(playUrl.toString(), {
+        method: 'POST',
+        ua: QUARK_CLIENT_UA,
+        origin: QUARK_ORIGIN,
+        referer: QUARK_REFERER,
+        cookie,
+        captureCookies: true,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          fid,
+          resolutions,
+          supports: 'fmp4,m3u8',
+        }),
+      });
+      cookie = syncRotatedDriveCookie('quark', cookie, pRes);
+      const pJson = (await pRes.json().catch(() => ({}))) as {
+        status?: number;
+        code?: number;
+        message?: string;
+        data?: { video_list?: ClouddriveVideoPlayItem[] };
+      };
+      return { httpStatus: pRes.status, json: pJson };
+    };
+
+    let playAttempt = await callVideoPlayApi('normal,low,high,super,2k,4k');
+    if (
+      isUpstreamAuthFailure(
+        playAttempt.httpStatus,
+        playAttempt.json.code,
+        playAttempt.json.status,
+        playAttempt.json.message
+      )
+    ) {
+      throw makeCloudAuthError('quark', '夸克网盘登录已失效，请重新扫码登录');
+    }
+
+    if (playAttempt.json.code === 21111) {
+      playAttempt = await callVideoPlayApi('');
+    }
+
+    const transcodeDelays = [1500, 2200, 3000, 3500];
+    for (let i = 0; i < transcodeDelays.length && playAttempt.json.code === 21002; i++) {
+      await new Promise((r) => setTimeout(r, transcodeDelays[i]));
+      playAttempt = await callVideoPlayApi('');
+    }
+
+    lastPlayCode = playAttempt.json.code;
+    lastPlayMsg = playAttempt.json.message;
+
+    const pickedHls = pickBestCloudHlsVariant(playAttempt.json.data?.video_list || []);
+    if (pickedHls) {
+      const hlsBlobUrl = await fetchAndRewriteCloudHlsManifest(pickedHls.url, {
+        ua: QUARK_CLIENT_UA,
+        origin: QUARK_ORIGIN,
+        referer: QUARK_REFERER,
+        cookie,
+      });
+      if (hlsBlobUrl) {
+        return {
+          streamUrl: hlsBlobUrl,
+          rawUrl: pickedHls.url,
+          format: 'hls',
+          resolutionLabel: pickedHls.label,
+        };
+      }
+    }
+    return null;
+  };
+
+  if (preferMode === 'raw') {
+    const rawStream = await tryRawDownload();
+    if (rawStream) return rawStream;
+    const fallbackHls = await tryCloudHls();
+    if (fallbackHls) return fallbackHls;
+  } else {
+    const hlsStream = await tryCloudHls();
+    if (hlsStream) return hlsStream;
+    const fallbackRaw = await tryRawDownload();
+    if (fallbackRaw) return fallbackRaw;
+  }
+
+  if (lastPlayCode === 21002 || lastDlCode === 23018) {
+    throw new Error('云端正在准备超清播放流，请稍候几秒重试或切换其他线路');
+  }
+
+  throw new Error(lastDlMsg || lastPlayMsg || '无法获取播放流，请切换其他线路');
+}
+
+export async function resolveQuarkOwnedFileStream(fid: string): Promise<string> {
+  const res = await resolveQuarkOwnedFilePlayback(fid);
+  return res.streamUrl;
+}
+
+export async function resolveQuarkPlayPlayback(protoUrl: string): Promise<CloudResolvedStream> {
+  const rawCookie = getCloudCredentials().quarkCookie.trim();
+  if (!rawCookie) {
+    throw makeCloudAuthError('quark', '请先登录夸克网盘');
+  }
+  let cookie = await ensureFreshQuarkSessionCookie(rawCookie);
+
+  const preferMode: 'raw' | 'hls' =
+    protoUrl.startsWith('nd:quark:hls:') || protoUrl.startsWith('nd:quark:directhls:')
+      ? 'hls'
+      : 'raw';
+
+  if (protoUrl.startsWith('nd:quark:search:')) {
+    const kw = decodeURIComponent(protoUrl.slice('nd:quark:search:'.length));
+    const shares = await fetchPanSouSharesByCloud(kw);
+    for (const candidate of shares.filter((s) => s.provider === 'quark').slice(0, 8)) {
+      const eps = await listQuarkShareEpisodes(candidate.url);
+      if (eps.length > 0) {
+        return resolveQuarkPlayPlayback(eps[0].url);
+      }
+    }
+    throw new Error(`未找到《${kw}》可用夸克分享源，请切换其他线路`);
+  }
+
+  if (protoUrl.startsWith('nd:quark:share:') || protoUrl.startsWith('quark-share:')) {
+    const encoded = protoUrl.startsWith('nd:quark:share:')
+      ? protoUrl.slice('nd:quark:share:'.length)
+      : protoUrl.replace(/^quark-share:\/*/, '');
+    const shareUrl = decodeURIComponent(encoded);
+    const episodes = await listQuarkShareEpisodes(shareUrl);
+    if (episodes.length === 0) {
+      throw new Error('该分享链接已失效，请切换其他线路');
+    }
+    return resolveQuarkPlayPlayback(episodes[0].url);
+  }
+
+  if (
+    protoUrl.startsWith('nd:quark:direct:') ||
+    protoUrl.startsWith('nd:quark:directhls:') ||
+    protoUrl.startsWith('quark-direct:')
+  ) {
+    const parts = protoUrl.startsWith('nd:quark:directhls:')
+      ? protoUrl.slice('nd:quark:directhls:'.length).split(':')
+      : protoUrl.startsWith('nd:quark:direct:')
+        ? protoUrl.slice('nd:quark:direct:'.length).split(':')
+        : protoUrl.replace(/^quark-direct:\/*/, '').split('/');
+    const fid = parts[0];
+    const fileName = decodeURIComponent(parts[1] || 'video.mp4');
+    return resolveQuarkOwnedFilePlayback(fid, fileName, preferMode);
+  }
+
+  const rawBody = protoUrl.startsWith('nd:quark:raw:')
+    ? protoUrl.slice('nd:quark:raw:'.length)
+    : protoUrl.startsWith('nd:quark:hls:')
+      ? protoUrl.slice('nd:quark:hls:'.length)
+      : protoUrl.startsWith('nd:quark:file:')
+        ? protoUrl.slice('nd:quark:file:'.length)
+        : protoUrl.replace(/^quark:\/*/, '');
+  const tokens = rawBody.includes(':') ? rawBody.split(':') : rawBody.split('/');
+
+  const pwdId = tokens[0] || '';
+  let stoken = decodeURIComponent(tokens[1] || '');
+  const fid = tokens[2] || '';
+  const fidToken = decodeURIComponent(tokens[3] || '');
+  const sharePdirFid = tokens.length >= 6 ? decodeURIComponent(tokens[4] || '0') : '0';
+  const fileName = decodeURIComponent(
+    (tokens.length >= 6 ? tokens.slice(5).join(':') : tokens[4]) || 'video.mp4'
+  );
+
+  const tempDirFid = await ensureQuarkTempDir(cookie);
+
+  if (tempDirFid !== '0') {
+    const cachedItems = await listQuarkUserDir(tempDirFid, cookie);
+    const hit = cachedItems.find((item) => !item.dir && item.file_name === fileName);
+    if (hit?.fid) {
+      return resolveQuarkOwnedFilePlayback(hit.fid, fileName, preferMode);
+    }
+    const cachedFiles = cachedItems.filter((item) => !item.dir);
+    if (cachedFiles.length >= 20) {
+      const oldestFids = cachedFiles.slice(12).map((x) => x.fid);
+      void deleteQuarkFiles(oldestFids, cookie);
+    }
+  }
+
+  const executeSaveAndWait = async (
+    activeStoken: string
+  ): Promise<{ savedFid: string; code?: number; message?: string }> => {
+    const saveUrl = new URL('share/sharepage/save', QUARK_DRIVE_BASE);
+    saveUrl.searchParams.set('pr', 'ucpro');
+    saveUrl.searchParams.set('fr', 'pc');
+
+    const saveRes = await proxyFetch(saveUrl.toString(), {
+      method: 'POST',
+      ua: QUARK_CLIENT_UA,
+      origin: QUARK_ORIGIN,
+      referer: QUARK_REFERER,
+      cookie,
+      captureCookies: true,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        fid_list: [fid],
+        fid_token_list: [fidToken],
+        to_pdir_fid: tempDirFid,
+        pwd_id: pwdId,
+        stoken: activeStoken,
+        pdir_fid: sharePdirFid || '0',
+        scene: 'link',
+      }),
+    });
+    cookie = syncRotatedDriveCookie('quark', cookie, saveRes);
+    const saveJson = (await saveRes.json().catch(() => ({}))) as {
+      status?: number;
+      code?: number;
+      message?: string;
+      data?: { task_id?: string };
+    };
+
+    if (isUpstreamAuthFailure(saveRes.status, saveJson.code, saveJson.status, saveJson.message)) {
+      throw makeCloudAuthError('quark', '夸克网盘登录已失效，请重新扫码登录');
+    }
+
+    const taskId = saveJson.data?.task_id;
+    if (!taskId) {
+      return { savedFid: '', code: saveJson.code, message: saveJson.message };
+    }
+
+    const taskEndpoint = new URL('task', QUARK_DRIVE_BASE);
+    const pollDelays = [60, 120, 180, 260, 340, 420, 420, 420, 420, 420, 420, 420];
+    for (let retry = 0; retry < pollDelays.length; retry++) {
+      await new Promise((r) => setTimeout(r, pollDelays[retry]));
+      const tUrl = new URL(taskEndpoint.toString());
+      tUrl.searchParams.set('pr', 'ucpro');
+      tUrl.searchParams.set('fr', 'pc');
+      tUrl.searchParams.set('task_id', taskId);
+      tUrl.searchParams.set('retry_index', String(retry));
+
+      const tRes = await proxyFetch(tUrl.toString(), {
+        ua: QUARK_CLIENT_UA,
+        origin: QUARK_ORIGIN,
+        referer: QUARK_REFERER,
+        cookie,
+        captureCookies: true,
+      });
+      cookie = syncRotatedDriveCookie('quark', cookie, tRes);
+      const tJson = (await tRes.json().catch(() => ({}))) as {
+        status?: number;
+        code?: number;
+        message?: string;
+        data?: {
+          status?: number;
+          task_title?: string;
+          save_as?: { save_as_top_fids?: string[] };
+        };
+      };
+
+      if (isUpstreamAuthFailure(tRes.status, tJson.code, tJson.status, tJson.message)) {
+        throw makeCloudAuthError('quark', '夸克网盘登录已失效，请重新扫码登录');
+      }
+      if (tJson.code && tJson.code !== 0) {
+        return { savedFid: '', code: tJson.code, message: tJson.message };
+      }
+      if (tJson.data?.status === 2) {
+        const topFid = tJson.data.save_as?.save_as_top_fids?.[0] || '';
+        if (topFid) return { savedFid: topFid };
+        if (tempDirFid !== '0') {
+          const refreshed = await listQuarkUserDir(tempDirFid, cookie);
+          const byName = refreshed.find((x) => !x.dir && x.file_name === fileName);
+          if (byName?.fid) return { savedFid: byName.fid };
+        }
+        break;
+      }
+      if (tJson.data?.status === 3) {
+        return { savedFid: '', code: tJson.code, message: tJson.message || '转存失败' };
+      }
+    }
+    return { savedFid: '', message: '转存等待超时' };
+  };
+
+  let saveOutcome = await executeSaveAndWait(stoken);
+
+  if (!saveOutcome.savedFid && (saveOutcome.code === 41005 || saveOutcome.code === 41004)) {
+    const freshStoken = await requestQuarkStoken(pwdId, '', cookie);
+    if (freshStoken) {
+      stoken = freshStoken;
+      saveOutcome = await executeSaveAndWait(stoken);
+    }
+  }
+
+  const isQuotaError =
+    saveOutcome.code === 32003 || /空间不足|容量不足|超出容量/.test(saveOutcome.message || '');
+  if (!saveOutcome.savedFid && isQuotaError && tempDirFid !== '0') {
+    const cachedItems = await listQuarkUserDir(tempDirFid, cookie);
+    const allCachedFids = cachedItems.filter((x) => !x.dir).map((x) => x.fid);
+    if (allCachedFids.length > 0) {
+      await deleteQuarkFiles(allCachedFids, cookie);
+      saveOutcome = await executeSaveAndWait(stoken);
+    }
+  }
+
+  if (!saveOutcome.savedFid) {
+    if (saveOutcome.code === 32003 || /空间不足|容量不足|超出容量/.test(saveOutcome.message || '')) {
+      throw new Error('夸克网盘剩余空间不足，请清理空间或切换其他线路');
+    }
+    if (saveOutcome.code === 41006) {
+      throw new Error('该分享链接已失效，请切换其他线路');
+    }
+    throw new Error(
+      saveOutcome.message
+        ? `转存失败：${saveOutcome.message}`
+        : '转存未成功，请检查网盘剩余空间或切换其他线路'
+    );
+  }
+
+  return resolveQuarkOwnedFilePlayback(saveOutcome.savedFid, fileName, preferMode);
+}
+
+export async function resolveQuarkPlayStream(protoUrl: string): Promise<string> {
+  const res = await resolveQuarkPlayPlayback(protoUrl);
+  return res.streamUrl;
+}
+
+async function listUcUserDir(
+  pdirFid: string,
+  cookie: string,
+  activeUa = UC_PC_UA
+): Promise<DriveSortEntry[]> {
+  const sortUrl = new URL(
+    `/1/clouddrive/file/sort?pr=UCBrowser&fr=pc&pdir_fid=${encodeURIComponent(pdirFid)}&_page=1&_size=100&_sort=file_type:asc,updated_at:desc`,
+    UC_PC_API_BASE
+  ).toString();
+  let res = await proxyFetch(sortUrl, {
+    ua: activeUa,
+    origin: UC_DRIVE_ORIGIN,
+    referer: UC_DRIVE_REFERER,
+    cookie,
+    captureCookies: true,
+  });
+  syncRotatedDriveCookie('uc', cookie, res);
+  let json = (await res.json().catch(() => ({}))) as {
+    status?: number;
+    code?: number;
+    message?: string;
+    data?: { list?: DriveSortEntry[] };
+  };
+  if (
+    isUpstreamAuthFailure(res.status, json.code, json.status, json.message) &&
+    activeUa !== BROWSER_HTML_UA
+  ) {
+    res = await proxyFetch(sortUrl, {
+      ua: BROWSER_HTML_UA,
+      origin: UC_DRIVE_ORIGIN,
+      referer: UC_DRIVE_REFERER,
+      cookie,
+      captureCookies: true,
+    });
+    syncRotatedDriveCookie('uc', cookie, res);
+    json = (await res.json().catch(() => ({}))) as typeof json;
+  }
+  if (isUpstreamAuthFailure(res.status, json.code, json.status, json.message)) {
+    throw makeCloudAuthError('uc', 'UC 网盘登录已失效，请重新扫码登录');
+  }
+  return json.data?.list || [];
+}
+
+async function deleteUcFiles(fids: string[], cookie: string): Promise<void> {
+  if (fids.length === 0) return;
+  const delUrl = new URL('/1/clouddrive/file/delete?pr=UCBrowser&fr=pc', UC_PC_API_BASE).toString();
+  await proxyFetch(delUrl, {
+    method: 'POST',
+    ua: UC_PC_UA,
+    origin: UC_DRIVE_ORIGIN,
+    referer: UC_DRIVE_REFERER,
+    cookie,
+    contentType: 'application/json',
+    body: JSON.stringify({
+      action_type: 2,
+      filelist: fids,
+      exclude_fids: [],
+    }),
+  }).catch(() => {});
+}
+
+export async function resolveUcPlayPlayback(protoUrl: string): Promise<CloudResolvedStream> {
+  const rawCookie = getCloudCredentials().ucCookie.trim();
+  if (!isValidUcCookie(rawCookie)) {
+    throw makeCloudAuthError('uc', '请先登录 UC 网盘');
+  }
+  let cookie = await ensureFreshUcSessionCookie(rawCookie);
+
+  const preferMode: 'raw' | 'hls' = protoUrl.startsWith('nd:uc:hls:') ? 'hls' : 'raw';
+
+  if (protoUrl.startsWith('nd:uc:search:')) {
+    const kw = decodeURIComponent(protoUrl.slice('nd:uc:search:'.length));
+    const shares = await fetchPanSouSharesByCloud(kw);
+    for (const candidate of shares.filter((s) => s.provider === 'uc').slice(0, 6)) {
+      const eps = await listUcShareEpisodes(candidate.url);
+      if (eps.length > 0) {
+        return resolveUcPlayPlayback(eps[0].url);
+      }
+    }
+    throw new Error(`未找到《${kw}》可用 UC 分享源，请切换其他线路`);
+  }
+
+  if (protoUrl.startsWith('nd:uc:share:')) {
+    const shareUrl = decodeURIComponent(protoUrl.slice('nd:uc:share:'.length));
+    const episodes = await listUcShareEpisodes(shareUrl);
+    if (episodes.length === 0) {
+      throw new Error('该分享链接已失效，请切换其他线路');
+    }
+    return resolveUcPlayPlayback(episodes[0].url);
+  }
+
+  const rawBody = protoUrl.startsWith('nd:uc:raw:')
+    ? protoUrl.slice('nd:uc:raw:'.length)
+    : protoUrl.startsWith('nd:uc:hls:')
+      ? protoUrl.slice('nd:uc:hls:'.length)
+      : protoUrl.slice('nd:uc:file:'.length);
+  const tokens = rawBody.split(':');
+  const pwdId = tokens[0] || '';
+  const stoken = decodeURIComponent(tokens[1] || '');
+  const fid = tokens[2] || '';
+  const fidToken = decodeURIComponent(tokens[3] || '');
+  const sharePdirFid = tokens.length >= 6 ? decodeURIComponent(tokens[4] || '0') : '0';
+  const fileName = decodeURIComponent(
+    (tokens.length >= 6 ? tokens.slice(5).join(':') : tokens[4]) || 'video.mp4'
+  );
+
+  // Step 1: Try authenticated TVBox缓存 save first to acquire account-tier download speed.
+  // If a stale __puus triggers 401, strip __puus & force-flush once; if save auth still fails,
+  // fall back to `entry=ft` direct share download (`__pugs` + 32x parallel Range) before throwing.
+  let savedFid = '';
+  let saveHitAuthFailure = false;
+
+  const runAuthenticatedUcSave = async (): Promise<string> => {
+    const tempDirFid = await ensureUcTempDir(cookie);
+    if (tempDirFid !== '0') {
+      const cachedItems = await listUcUserDir(tempDirFid, cookie);
+      cookie = getCloudCredentials().ucCookie.trim() || cookie;
+      const hit = cachedItems.find((item) => !item.dir && item.file_name === fileName);
+      if (hit?.fid) {
+        return hit.fid;
+      }
+      const cachedFiles = cachedItems.filter((item) => !item.dir);
+      if (cachedFiles.length >= 20) {
+        void deleteUcFiles(
+          cachedFiles.slice(12).map((x) => x.fid),
+          cookie
+        );
+      }
+    }
+
+    const executeUcSave = async (
+      activeUa: string
+    ): Promise<{ fid: string; code?: number; message?: string; authFailed?: boolean }> => {
+      const saveUrl = new URL('/1/clouddrive/share/sharepage/save', UC_PC_API_BASE);
+      saveUrl.searchParams.set('pr', 'UCBrowser');
+      saveUrl.searchParams.set('fr', 'pc');
+      const saveRes = await proxyFetch(saveUrl.toString(), {
+        method: 'POST',
+        ua: activeUa,
+        origin: UC_DRIVE_ORIGIN,
+        referer: UC_DRIVE_REFERER,
+        cookie,
+        captureCookies: true,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          fid_list: [fid],
+          fid_token_list: [fidToken],
+          to_pdir_fid: tempDirFid,
+          pwd_id: pwdId,
+          stoken,
+          pdir_fid: sharePdirFid || '0',
+          scene: 'link',
+        }),
+      });
+      cookie = syncRotatedDriveCookie('uc', cookie, saveRes);
+      const saveJson = (await saveRes.json().catch(() => ({}))) as {
+        status?: number;
+        code?: number;
+        message?: string;
+        data?: { task_id?: string };
+      };
+
+      if (isUpstreamAuthFailure(saveRes.status, saveJson.code, saveJson.status, saveJson.message)) {
+        return { fid: '', code: saveJson.code, message: saveJson.message, authFailed: true };
+      }
+
+      const taskId = saveJson.data?.task_id;
+      if (!taskId) {
+        return { fid: '', code: saveJson.code, message: saveJson.message };
+      }
+
+      const ucPollDelays = [60, 120, 180, 260, 340, 420, 420, 420, 420, 420, 420, 420];
+      for (let retry = 0; retry < ucPollDelays.length; retry++) {
+        await new Promise((r) => setTimeout(r, ucPollDelays[retry]));
+        const tUrl = new URL('/1/clouddrive/task', UC_PC_API_BASE);
+        tUrl.searchParams.set('pr', 'UCBrowser');
+        tUrl.searchParams.set('fr', 'pc');
+        tUrl.searchParams.set('task_id', taskId);
+        tUrl.searchParams.set('retry_index', String(retry));
+        const tRes = await proxyFetch(tUrl.toString(), {
+          ua: activeUa,
+          origin: UC_DRIVE_ORIGIN,
+          referer: UC_DRIVE_REFERER,
+          cookie,
+          captureCookies: true,
+        });
+        cookie = syncRotatedDriveCookie('uc', cookie, tRes);
+        const tJson = (await tRes.json().catch(() => ({}))) as {
+          code?: number;
+          message?: string;
+          data?: { status?: number; save_as?: { save_as_top_fids?: string[] } };
+        };
+        if (tJson.data?.status === 2) {
+          const topFid = tJson.data.save_as?.save_as_top_fids?.[0] || '';
+          if (topFid) return { fid: topFid };
+          if (tempDirFid !== '0') {
+            const refreshed = await listUcUserDir(tempDirFid, cookie, activeUa);
+            const byName = refreshed.find((x) => !x.dir && x.file_name === fileName);
+            if (byName?.fid) return { fid: byName.fid };
+          }
+          break;
+        }
+        if (tJson.data?.status === 3) {
+          return { fid: '', code: tJson.code, message: tJson.message };
+        }
+      }
+      return { fid: '' };
+    };
+
+    let ucSave = await executeUcSave(UC_PC_UA);
+    if (ucSave.authFailed) {
+      ucSave = await executeUcSave(BROWSER_HTML_UA);
+    }
+    if (ucSave.authFailed) {
+      throw makeCloudAuthError('uc', 'UC 网盘登录已失效，请重新扫码登录');
+    }
+    if (!ucSave.fid && ucSave.code === 32003 && tempDirFid !== '0') {
+      const cachedItems = await listUcUserDir(tempDirFid, cookie);
+      const fids = cachedItems.filter((x) => !x.dir).map((x) => x.fid);
+      if (fids.length > 0) {
+        await deleteUcFiles(fids, cookie);
+        ucSave = await executeUcSave(UC_PC_UA);
+      }
+    }
+    return ucSave.fid;
+  };
+
+  for (let saveTry = 0; saveTry < 2; saveTry++) {
+    try {
+      savedFid = await runAuthenticatedUcSave();
+      saveHitAuthFailure = false;
+      break;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (isCloudAuthRequiredError(msg)) {
+        saveHitAuthFailure = true;
+        cachedTempDirFidByProvider.clear();
+        if (saveTry === 0) {
+          cookie = await ensureFreshUcSessionCookie(cookie, true);
+          continue;
+        }
+      }
+      break;
+    }
+  }
+
+  const requestUcDownloadStream = async (
+    dlBody: Record<string, unknown>,
+    activeCookie: string | undefined
+  ): Promise<{ stream: CloudResolvedStream | null; authFailed: boolean }> => {
+    const dlUrl = new URL('/1/clouddrive/file/download', UC_PC_API_BASE);
+    dlUrl.searchParams.set('entry', 'ft');
+    dlUrl.searchParams.set('pr', 'UCBrowser');
+    dlUrl.searchParams.set('fr', 'pc');
+
+    const directRes = await proxyFetch(dlUrl.toString(), {
+      method: 'POST',
+      ua: UC_PC_UA,
+      origin: UC_DRIVE_ORIGIN,
+      referer: UC_DRIVE_REFERER,
+      cookie: activeCookie,
+      captureCookies: true,
+      contentType: 'application/json',
+      body: JSON.stringify(dlBody),
+    });
+    const setCk = directRes.headers.get('X-TVBox-Set-Cookie') || '';
+    let mergedStreamCookie = activeCookie || '';
+    if (setCk) {
+      mergedStreamCookie = mergeCookies(mergedStreamCookie, setCk);
+      if (activeCookie) {
+        cookie = syncRotatedDriveCookie('uc', cookie, directRes);
+      }
+    }
+
+    const directJson = (await directRes.json().catch(() => ({}))) as {
+      status?: number;
+      code?: number;
+      data?: Array<{ download_url?: string }>;
+      message?: string;
+    };
+    if (
+      isUpstreamAuthFailure(
+        directRes.status,
+        directJson.code,
+        directJson.status,
+        directJson.message
+      )
+    ) {
+      return { stream: null, authFailed: true };
+    }
+
+    const downloadUrl = directJson.data?.[0]?.download_url || '';
+    if (!downloadUrl) {
+      return { stream: null, authFailed: false };
+    }
+
+    const compactedCk = compactCloudCookieForUrl(mergedStreamCookie);
+    const liveness = await probeRawStreamPlayable(downloadUrl, {
+      ua: UC_PC_UA,
+      origin: UC_DRIVE_ORIGIN,
+      referer: UC_DRIVE_REFERER,
+      cookie: compactedCk,
+    });
+    if (liveness === 'ok') {
+      return {
+        stream: {
+          streamUrl: buildProxiedUrl(downloadUrl, {
+            ua: UC_PC_UA,
+            origin: UC_DRIVE_ORIGIN,
+            referer: UC_DRIVE_REFERER,
+            cookie: compactedCk,
+            isMediaStream: true,
+          }),
+          rawUrl: downloadUrl,
+          format: /\.mkv$/i.test(fileName) ? 'mkv' : 'mp4',
+          resolutionLabel: '原画',
+        },
+        authFailed: false,
+      };
+    }
+    return { stream: null, authFailed: liveness === 'auth_rejected' };
+  };
+
+  const tryUcRawDownload = async (): Promise<CloudResolvedStream | null> => {
+    if (savedFid) {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const ownedOut = await requestUcDownloadStream({ fids: [savedFid] }, cookie);
+        if (ownedOut.stream) return ownedOut.stream;
+        if (ownedOut.authFailed && attempt === 0) {
+          cookie = await ensureFreshUcSessionCookie(cookie, true);
+          continue;
+        }
+        if (ownedOut.authFailed) {
+          saveHitAuthFailure = true;
+        }
+        break;
+      }
+    }
+
+    // Fallback: direct share download via `entry=ft` (`__pugs` capture + 32x parallel Range engine)
+    if (fid && pwdId && stoken) {
+      const sharePayload = {
+        fids: [fid],
+        pwd_id: pwdId,
+        stoken,
+        fids_token: [fidToken],
+      };
+      const withCookieOut = await requestUcDownloadStream(sharePayload, cookie || undefined);
+      if (withCookieOut.stream) return withCookieOut.stream;
+
+      if (cookie) {
+        const cleanAnonOut = await requestUcDownloadStream(sharePayload, undefined);
+        if (cleanAnonOut.stream) return cleanAnonOut.stream;
+        if (cleanAnonOut.authFailed) saveHitAuthFailure = true;
+      } else if (withCookieOut.authFailed) {
+        saveHitAuthFailure = true;
+      }
+    }
+
+    return null;
+  };
+
+  const tryUcCloudHls = async (): Promise<CloudResolvedStream | null> => {
+    if (!savedFid) return null;
+    const callUcVideoPlay = async (resolutions: string, activeUa = UC_PC_UA) => {
+      const playUrl = new URL('/1/clouddrive/file/v2/play', UC_PC_API_BASE);
+      playUrl.searchParams.set('pr', 'UCBrowser');
+      playUrl.searchParams.set('fr', 'pc');
+      const pRes = await proxyFetch(playUrl.toString(), {
+        method: 'POST',
+        ua: activeUa,
+        origin: UC_DRIVE_ORIGIN,
+        referer: UC_DRIVE_REFERER,
+        cookie,
+        captureCookies: true,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          fid: savedFid,
+          resolutions,
+          supports: 'fmp4,m3u8',
+        }),
+      });
+      cookie = syncRotatedDriveCookie('uc', cookie, pRes);
+      const pJson = (await pRes.json().catch(() => ({}))) as {
+        status?: number;
+        code?: number;
+        message?: string;
+        data?: { video_list?: ClouddriveVideoPlayItem[] };
+      };
+      return { httpStatus: pRes.status, json: pJson, usedUa: activeUa };
+    };
+
+    let playAttempt = await callUcVideoPlay('normal,low,high,super,2k,4k', UC_PC_UA);
+    if (
+      isUpstreamAuthFailure(
+        playAttempt.httpStatus,
+        playAttempt.json.code,
+        playAttempt.json.status,
+        playAttempt.json.message
+      )
+    ) {
+      playAttempt = await callUcVideoPlay('normal,low,high,super,2k,4k', BROWSER_HTML_UA);
+    }
+    if (
+      isUpstreamAuthFailure(
+        playAttempt.httpStatus,
+        playAttempt.json.code,
+        playAttempt.json.status,
+        playAttempt.json.message
+      )
+    ) {
+      saveHitAuthFailure = true;
+      return null;
+    }
+    const winningPlayUa = playAttempt.usedUa;
+    if (playAttempt.json.code === 21111) {
+      playAttempt = await callUcVideoPlay('', winningPlayUa);
+    }
+    const transcodeDelays = [1500, 2200, 3000];
+    for (let i = 0; i < transcodeDelays.length && playAttempt.json.code === 21002; i++) {
+      await new Promise((r) => setTimeout(r, transcodeDelays[i]));
+      playAttempt = await callUcVideoPlay('', winningPlayUa);
+    }
+
+    const picked = pickBestCloudHlsVariant(playAttempt.json.data?.video_list || []);
+    if (picked) {
+      const blobUrl = await fetchAndRewriteCloudHlsManifest(picked.url, {
+        ua: winningPlayUa,
+        origin: UC_DRIVE_ORIGIN,
+        referer: UC_DRIVE_REFERER,
+        cookie,
+      });
+      if (blobUrl) {
+        return {
+          streamUrl: blobUrl,
+          rawUrl: picked.url,
+          format: 'hls',
+          resolutionLabel: picked.label,
+        };
+      }
+    }
+    return null;
+  };
+
+  if (preferMode === 'raw') {
+    const raw = await tryUcRawDownload();
+    if (raw) return raw;
+    const hls = await tryUcCloudHls();    if (hls) return hls;
+  } else {
+    const hls = await tryUcCloudHls();
+    if (hls) return hls;
+    const raw = await tryUcRawDownload();
+    if (raw) return raw;
+  }
+
+  if (saveHitAuthFailure) {
+    throw makeCloudAuthError('uc', 'UC 网盘登录已失效，请重新扫码登录');
+  }
+
+  throw new Error('无法获取 UC 网盘播放流，请切换其他线路');
+}
+
+export async function resolveUcPlayStream(protoUrl: string): Promise<string> {
+  const res = await resolveUcPlayPlayback(protoUrl);
+  return res.streamUrl;
+}
+
+async function detectBaiduIsSvip(cookie: string, referer: string): Promise<boolean> {
+  const cacheKey = cookie.slice(0, 64);
+  const hit = baiduVipTierCache.get(cacheKey);
+  if (hit && hit.expiresAt > Date.now()) {
+    return hit.isSvip;
+  }
+  let isSvip = false;
+  try {
+    const vipUrl = new URL('/rest/2.0/membership/user', BAIDU_PAN_REF_URL);
+    vipUrl.searchParams.set('method', 'query');
+    vipUrl.searchParams.set('clienttype', '0');
+    vipUrl.searchParams.set('app_id', '250528');
+    vipUrl.searchParams.set('web', '1');
+    const res = await proxyFetch(vipUrl.toString(), {
+      ua: BROWSER_HTML_UA,
+      referer,
+      cookie,
+      signal: createTimeoutSignal(undefined, 3500),
+    });
+    if (res.ok) {
+      const json = (await res.json().catch(() => ({}))) as {
+        product_infos?: Array<{ product_name?: string; cur_svip_type?: string; end_time?: number }>;
+        reminder?: { svip?: { leftseconds?: number } };
+        vip_type?: number;
+      };
+      const nowSec = Math.floor(Date.now() / 1000);
+      const hasSvipProduct = Array.isArray(json.product_infos)
+        ? json.product_infos.some(
+            (p) =>
+              (/svip/i.test(p.product_name || '') || Boolean(p.cur_svip_type)) &&
+              (!p.end_time || p.end_time > nowSec)
+          )
+        : false;
+      isSvip =
+        Number(json.vip_type || 0) >= 2 ||
+        Number(json.reminder?.svip?.leftseconds || 0) > 0 ||
+        hasSvipProduct;
+    }
+  } catch {
+    isSvip = false;
+  }
+  baiduVipTierCache.set(cacheKey, { isSvip, expiresAt: Date.now() + 10 * 60 * 1000 });
+  return isSvip;
+}
+
+interface BaiduUserDirItem {
+  fs_id: number | string;
+  server_filename: string;
+  path: string;
+  isdir: number;
+  size?: number;
+  server_mtime?: number;
+}
+
+async function listBaiduUserDir(
+  dirPath: string,
+  cookie: string,
+  referer: string
+): Promise<BaiduUserDirItem[]> {
+  const listUrl = new URL('/api/list', BAIDU_PAN_REF_URL);
+  listUrl.searchParams.set('dir', dirPath);
+  listUrl.searchParams.set('order', 'time');
+  listUrl.searchParams.set('desc', '1');
+  listUrl.searchParams.set('num', '100');
+  listUrl.searchParams.set('page', '1');
+  listUrl.searchParams.set('web', '1');
+  listUrl.searchParams.set('channel', 'chunlei');
+  listUrl.searchParams.set('app_id', '250528');
+  listUrl.searchParams.set('clienttype', '0');
+
+  const res = await proxyFetch(listUrl.toString(), {
+    ua: BROWSER_HTML_UA,
+    referer,
+    cookie,
+  }).catch(() => null);
+  if (!res || !res.ok) return [];
+  const json = (await res.json().catch(() => ({}))) as {
+    errno?: number;
+    list?: BaiduUserDirItem[];
+  };
+  if (json.errno === -6) {
+    throw makeCloudAuthError('baidu', '百度网盘登录已失效，请重新扫码登录');
+  }
+  return Array.isArray(json.list) ? json.list : [];
+}
+
+async function ensureBaiduTempDir(
+  cookie: string,
+  referer: string,
+  bdstoken: string
+): Promise<string> {
+  const targetDir = `/${CLOUD_TEMP_DIR_NAME}`;
+  const cacheKey = `baidu:${cookie.slice(0, 48)}`;
+  if (cachedTempDirFidByProvider.get(cacheKey) === targetDir) {
+    return targetDir;
+  }
+  try {
+    const createUrl = new URL('/api/create', BAIDU_PAN_REF_URL);
+    createUrl.searchParams.set('a', 'commit');
+    createUrl.searchParams.set('channel', 'chunlei');
+    createUrl.searchParams.set('web', '1');
+    createUrl.searchParams.set('app_id', '250528');
+    createUrl.searchParams.set('clienttype', '0');
+    if (bdstoken) createUrl.searchParams.set('bdstoken', bdstoken);
+
+    const body = new URLSearchParams();
+    body.set('path', targetDir);
+    body.set('isdir', '1');
+    body.set('block_list', '[]');
+
+    const res = await proxyFetch(createUrl.toString(), {
+      method: 'POST',
+      ua: BROWSER_HTML_UA,
+      referer,
+      cookie,
+      contentType: 'application/x-www-form-urlencoded',
+      body: body.toString(),
+    });
+    const json = (await res.json().catch(() => ({}))) as { errno?: number };
+    if (json.errno === 0 || json.errno === -8) {
+      cachedTempDirFidByProvider.set(cacheKey, targetDir);
+      return targetDir;
+    }
+  } catch {
+    // Fall back to root if folder creation fails
+  }
+  return '/';
+}
+
+async function deleteBaiduFiles(
+  paths: string[],
+  cookie: string,
+  referer: string,
+  bdstoken: string
+): Promise<void> {
+  if (paths.length === 0) return;
+  const fmUrl = new URL('/api/filemanager', BAIDU_PAN_REF_URL);
+  fmUrl.searchParams.set('opera', 'delete');
+  fmUrl.searchParams.set('async', '2');
+  fmUrl.searchParams.set('onnest', 'fail');
+  fmUrl.searchParams.set('channel', 'chunlei');
+  fmUrl.searchParams.set('web', '1');
+  fmUrl.searchParams.set('app_id', '250528');
+  fmUrl.searchParams.set('clienttype', '0');
+  if (bdstoken) fmUrl.searchParams.set('bdstoken', bdstoken);
+
+  const body = new URLSearchParams();
+  body.set('filelist', JSON.stringify(paths));
+  await proxyFetch(fmUrl.toString(), {
+    method: 'POST',
+    ua: BROWSER_HTML_UA,
+    referer,
+    cookie,
+    contentType: 'application/x-www-form-urlencoded',
+    body: body.toString(),
+  }).catch(() => {});
+}
+
+async function fetchBaiduBdstoken(cookie: string, referer: string): Promise<string> {
+  const tplUrl = new URL('/api/gettemplatevariable', BAIDU_PAN_REF_URL);
+  tplUrl.searchParams.set('clienttype', '0');
+  tplUrl.searchParams.set('app_id', '250528');
+  tplUrl.searchParams.set('web', '1');
+  tplUrl.searchParams.set('fields', '["bdstoken"]');
+
+  const tplRes = await proxyFetch(tplUrl.toString(), { ua: BROWSER_HTML_UA, referer, cookie });
+  const tplJson = (await tplRes.json().catch(() => ({}))) as {
+    errno?: number;
+    result?: { bdstoken?: string };
+  };
+  if (tplJson.errno === -6) {
+    throw makeCloudAuthError('baidu', '百度网盘登录已失效，请重新扫码登录');
+  }
+  return tplJson.result?.bdstoken || '';
+}
+
+async function resolveBaiduOwnedPathPlayback(
+  savedPath: string,
+  fileName: string,
+  cookie: string,
+  referer: string,
+  bdstoken: string,
+  mode: 'auto' | 'hls' | 'raw'
+): Promise<CloudResolvedStream> {
+  const baiduOrigin = new URL('/', BAIDU_PAN_REF_URL).origin;
+
+  const tryBaiduCloudHls = async (): Promise<CloudResolvedStream | null> => {
+    const buildStreamingUrl = (tier: string, adToken?: string): string => {
+      const m3u8Url = new URL('/api/streaming', BAIDU_PAN_REF_URL);
+      m3u8Url.searchParams.set('app_id', '250528');
+      m3u8Url.searchParams.set('clienttype', '0');
+      m3u8Url.searchParams.set('channel', 'chunlei');
+      m3u8Url.searchParams.set('web', '1');
+      m3u8Url.searchParams.set('isplayer', '1');
+      m3u8Url.searchParams.set('check_blue', '1');
+      m3u8Url.searchParams.set('type', tier);
+      if (bdstoken) m3u8Url.searchParams.set('bdstoken', bdstoken);
+      m3u8Url.searchParams.set('path', savedPath);
+      if (adToken) m3u8Url.searchParams.set('adToken', adToken);
+      return m3u8Url.toString();
+    };
+
+    for (const tier of ['M3U8_AUTO_4K', 'M3U8_AUTO_1080', 'M3U8_AUTO_720', 'M3U8_AUTO_480']) {
+      const firstUrl = buildStreamingUrl(tier);
+      let sRes = await proxyFetch(firstUrl, {
+        ua: BROWSER_HTML_UA,
+        origin: baiduOrigin,
+        referer: `${baiduOrigin}/disk/main`,
+        cookie,
+      }).catch(() => null);
+      if (!sRes) continue;
+
+      let text = await sRes.text().catch(() => '');
+      let finalM3u8Url = sRes.headers.get('X-Final-Url') || firstUrl;
+
+      // Baidu returns HTTP 400 + `{ errno: 133, adToken: "..." }` on first /api/streaming hit;
+      // re-requesting immediately with `adToken` yields a clean full-speed 4K/1080p #EXTM3U (40+ MB/s)!
+      if (!text.includes('#EXTM3U') && text.trim().startsWith('{')) {
+        try {
+          const parsed = JSON.parse(text) as { errno?: number; adToken?: string };
+          if (parsed.errno === -6) {
+            throw makeCloudAuthError('baidu', '百度网盘登录已失效，请重新扫码登录');
+          }
+          if (parsed.errno === 133 && parsed.adToken) {
+            const secondUrl = buildStreamingUrl(tier, parsed.adToken);
+            const sRes2 = await proxyFetch(secondUrl, {
+              ua: BROWSER_HTML_UA,
+              origin: baiduOrigin,
+              referer: `${baiduOrigin}/disk/main`,
+              cookie,
+            }).catch(() => null);
+            if (sRes2) {
+              sRes = sRes2;
+              text = await sRes2.text().catch(() => '');
+              finalM3u8Url = sRes2.headers.get('X-Final-Url') || secondUrl;
+            }
+          }
+        } catch (err) {
+          if (err instanceof Error && isCloudAuthRequiredError(err.message)) {
+            throw err;
+          }
+        }
+      }
+
+      if (text.includes('#EXTM3U')) {
+        const rewritten = rewriteHlsManifestWithProxy(text, finalM3u8Url, {
+          ua: BROWSER_HTML_UA,
+          origin: baiduOrigin,
+          referer: `${baiduOrigin}/disk/main`,
+          cookie,
+          enablePrefetchPlan: true,
+        });
+        const blobUrl =
+          typeof URL.createObjectURL === 'function'
+            ? URL.createObjectURL(
+                new Blob([rewritten], { type: 'application/vnd.apple.mpegurl' })
+              )
+            : `data:application/vnd.apple.mpegurl;charset=utf-8,${encodeURIComponent(rewritten)}`;
+        return {
+          streamUrl: blobUrl,
+          rawUrl: finalM3u8Url,
+          format: 'hls',
+          resolutionLabel: tier.replace('M3U8_AUTO_', ''),
+        };
+      }
+    }
+    return null;
+  };
+
+  const tryBaiduRawDownload = async (): Promise<CloudResolvedStream | null> => {
+    const metaUrl = new URL('/api/filemetas', BAIDU_PAN_REF_URL);
+    metaUrl.searchParams.set('dlink', '1');
+    metaUrl.searchParams.set('web', '5');
+    metaUrl.searchParams.set('target', JSON.stringify([savedPath]));
+
+    const metaRes = await proxyFetch(metaUrl.toString(), {
+      ua: BROWSER_HTML_UA,
+      referer,
+      cookie,
+    });
+    const metaJson = (await metaRes.json().catch(() => ({}))) as {
+      errno?: number;
+      info?: Array<{ dlink?: string }>;
+    };
+    if (metaJson.errno === -6) {
+      throw makeCloudAuthError('baidu', '百度网盘登录已失效，请重新扫码登录');
+    }
+    const dlink = metaJson.info?.[0]?.dlink;
+    if (dlink) {
+      const compactedCk = compactCloudCookieForUrl(cookie);
+      const liveness = await probeRawStreamPlayable(dlink, {
+        ua: 'netdisk',
+        referer,
+        cookie: compactedCk,
+      });
+      if (liveness === 'ok') {
+        return {
+          streamUrl: buildProxiedUrl(dlink, {
+            ua: 'netdisk',
+            referer,
+            cookie: compactedCk,
+            isMediaStream: true,
+          }),
+          rawUrl: dlink,
+          format: /\.mkv$/i.test(fileName) ? 'mkv' : 'mp4',
+          resolutionLabel: '原画',
+        };
+      }
+    }
+    return null;
+  };
+
+  let preferHlsFirst = mode === 'hls';
+  if (mode === 'auto') {
+    // Non-SVIP accounts are heavily throttled on raw dlink (~130 KB/s) while /api/streaming M3U8_AUTO_4K
+    // delivers full-bandwidth 4K (~40-45 MB/s). Prefer HLS first for non-SVIP, raw first for SVIP.
+    const isSvip = await detectBaiduIsSvip(cookie, referer);
+    preferHlsFirst = !isSvip;
+  }
+
+  if (preferHlsFirst) {
+    const hls = await tryBaiduCloudHls();
+    if (hls) return hls;
+    const raw = await tryBaiduRawDownload();
+    if (raw) return raw;
+  } else {
+    const raw = await tryBaiduRawDownload();
+    if (raw) return raw;
+    const hls = await tryBaiduCloudHls();
+    if (hls) return hls;
+  }
+
+  throw new Error('无法获取百度网盘播放流，请检查网盘剩余空间或切换线路');
+}
+
+export async function resolveBaiduPlayPlayback(protoUrl: string): Promise<CloudResolvedStream> {
+  const baseCookie = getCloudCredentials().baiduCookie.trim();
+  if (!baseCookie) {
+    throw makeCloudAuthError('baidu', '请先登录百度网盘');
+  }
+
+  if (protoUrl.startsWith('nd:baidu:search:')) {
+    const kw = decodeURIComponent(protoUrl.slice('nd:baidu:search:'.length));
+    const shares = await fetchPanSouSharesByCloud(kw);
+    for (const candidate of shares.filter((s) => s.provider === 'baidu').slice(0, 5)) {
+      const eps = await listBaiduShareEpisodes(candidate.url);
+      if (eps.length > 0) {
+        return resolveBaiduPlayPlayback(eps[0].url);
+      }
+    }
+    throw new Error(`未找到《${kw}》可用百度网盘分享源，请切换其他线路`);
+  }
+
+  if (protoUrl.startsWith('nd:baidu:share:')) {
+    const shareUrl = decodeURIComponent(protoUrl.slice('nd:baidu:share:'.length));
+    const episodes = await listBaiduShareEpisodes(shareUrl);
+    if (episodes.length === 0) {
+      throw new Error('该分享链接已失效，请切换其他线路');
+    }
+    return resolveBaiduPlayPlayback(episodes[0].url);
+  }
+
+  if (protoUrl.startsWith('nd:baidu:direct:') || protoUrl.startsWith('nd:baidu:directhls:')) {
+    const forceHls = protoUrl.startsWith('nd:baidu:directhls:');
+    const encodedPath = forceHls
+      ? protoUrl.slice('nd:baidu:directhls:'.length)
+      : protoUrl.slice('nd:baidu:direct:'.length);
+    const savedPath = decodeURIComponent(encodedPath || '/');
+    const fileName = savedPath.split('/').pop() || 'video.mp4';
+    const referer = `${new URL('/', BAIDU_PAN_REF_URL).origin}/disk/main`;
+    const bdstoken = await fetchBaiduBdstoken(baseCookie, referer);
+    return resolveBaiduOwnedPathPlayback(
+      savedPath,
+      fileName,
+      baseCookie,
+      referer,
+      bdstoken,
+      forceHls ? 'hls' : 'auto'
+    );
+  }
+
+  const mode: 'auto' | 'hls' | 'raw' = protoUrl.startsWith('nd:baidu:hls:')
+    ? 'hls'
+    : protoUrl.startsWith('nd:baidu:raw:')
+      ? 'raw'
+      : 'auto';
+  const bodySlice = protoUrl.startsWith('nd:baidu:hls:')
+    ? protoUrl.slice('nd:baidu:hls:'.length)
+    : protoUrl.startsWith('nd:baidu:raw:')
+      ? protoUrl.slice('nd:baidu:raw:'.length)
+      : protoUrl.slice('nd:baidu:file:'.length);
+  const [encShareUrl, fsId, encFileName] = bodySlice.split(':');
+  const shareUrl = decodeURIComponent(encShareUrl || '');
+  const fileName = decodeURIComponent(encFileName || 'video.mp4');
+  const parsed = extractBaiduSurl(shareUrl);
+  if (!parsed) {
+    throw new Error('无效的百度网盘分享链接');
+  }
+
+  const boot = await ensureBaiduShareCookie(
+    parsed.surlNo1,
+    parsed.fullKey,
+    parsed.passcode,
+    baseCookie
+  );
+  const cookie = boot.cookie;
+  const referer = boot.referer;
+  const bdstoken = await fetchBaiduBdstoken(cookie, referer);
+
+  const shareId = boot.shareId;
+  const uk = boot.uk;
+
+  if (!shareId || !uk) {
+    throw new Error('该百度网盘分享已失效，请切换其他线路');
+  }
+
+  const tempDirPath = await ensureBaiduTempDir(cookie, referer, bdstoken);
+  if (tempDirPath !== '/') {
+    const cachedItems = await listBaiduUserDir(tempDirPath, cookie, referer);
+    const hit = cachedItems.find((item) => item.isdir === 0 && item.server_filename === fileName);
+    if (hit?.path) {
+      return resolveBaiduOwnedPathPlayback(hit.path, fileName, cookie, referer, bdstoken, mode);
+    }
+    const cachedFiles = cachedItems.filter((item) => item.isdir === 0);
+    if (cachedFiles.length >= 16) {
+      void deleteBaiduFiles(
+        cachedFiles.slice(10).map((f) => f.path),
+        cookie,
+        referer,
+        bdstoken
+      );
+    }
+  }
+
+  const transferUrl = new URL('/share/transfer', BAIDU_PAN_REF_URL);
+  transferUrl.searchParams.set('shareid', String(shareId));
+  transferUrl.searchParams.set('from', String(uk));
+  if (bdstoken) transferUrl.searchParams.set('bdstoken', bdstoken);
+  transferUrl.searchParams.set('channel', 'chunlei');
+  transferUrl.searchParams.set('web', '1');
+  transferUrl.searchParams.set('clienttype', '0');
+  transferUrl.searchParams.set('app_id', '250528');
+  transferUrl.searchParams.set('ondup', 'overwrite');
+
+  const tfBody = new URLSearchParams();
+  tfBody.set('fsidlist', `[${fsId}]`);
+  tfBody.set('path', tempDirPath);
+
+  const tfRes = await proxyFetch(transferUrl.toString(), {
+    method: 'POST',
+    ua: BROWSER_HTML_UA,
+    referer,
+    cookie,
+    contentType: 'application/x-www-form-urlencoded',
+    body: tfBody.toString(),
+  });
+  const tfJson = (await tfRes.json().catch(() => ({}))) as {
+    errno?: number;
+    show_msg?: string;
+    extra?: { list?: Array<{ to?: string }> };
+  };
+
+  if (tfJson.errno === -4 || tfJson.errno === -6) {
+    throw makeCloudAuthError('baidu', '百度网盘登录已失效，请重新扫码登录');
+  }
+
+  const fallbackDirPrefix = tempDirPath === '/' ? '' : tempDirPath;
+  const savedPath = tfJson.extra?.list?.[0]?.to || `${fallbackDirPrefix}/${fileName}`;
+  if (tfJson.errno && tfJson.errno !== 0 && tfJson.errno !== 12 && !tfJson.extra?.list?.[0]?.to) {
+    throw new Error(tfJson.show_msg || '百度网盘转存失败，请检查剩余空间或切换其他线路');
+  }
+
+  return resolveBaiduOwnedPathPlayback(savedPath, fileName, cookie, referer, bdstoken, mode);
+}
+
+export async function resolveBaiduPlayStream(protoUrl: string): Promise<string> {
+  const res = await resolveBaiduPlayPlayback(protoUrl);
+  return res.streamUrl;
+}
+
+const ALI_TRANSCODE_RANK = ['QHD', 'FHD', 'HD', 'SD', 'LD'];
+
+interface AliTranscodingTask {
+  template_id?: string;
+  status?: string;
+  url?: string;
+}
+
+function pickBestAliTranscodeTask(
+  tasks: AliTranscodingTask[] | undefined
+): { url: string; label: string } | null {
+  const ready = (tasks || []).filter(
+    (t) => Boolean(t?.url) && (!t.status || t.status === 'finished')
+  );
+  if (ready.length === 0) return null;
+  ready.sort((a, b) => {
+    const ia = ALI_TRANSCODE_RANK.indexOf((a.template_id || '').toUpperCase());
+    const ib = ALI_TRANSCODE_RANK.indexOf((b.template_id || '').toUpperCase());
+    return (ia >= 0 ? ia : 99) - (ib >= 0 ? ib : 99);
+  });
+  const best = ready[0];
+  if (!best.url) return null;
+  const id = (best.template_id || 'HD').toUpperCase();
+  const labelMap: Record<string, string> = {
+    QHD: '2K',
+    FHD: '1080P',
+    HD: '720P',
+    SD: '540P',
+    LD: '360P',
+  };
+  return { url: best.url, label: labelMap[id] || id };
+}
+
+async function getAliAuthedSession(refreshToken: string): Promise<{
+  accessToken: string;
+  defaultDriveId: string;
+  resourceDriveId: string;
+}> {
+  const cacheKey = refreshToken.slice(0, 32);
+  const cached = aliSessionCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return {
+      accessToken: cached.accessToken,
+      defaultDriveId: cached.defaultDriveId,
+      resourceDriveId: cached.resourceDriveId,
+    };
+  }
+
+  const authEndpoint = 'https://auth.aliyundrive.com/v2/account/token';
+  const authRes = await proxyFetch(authEndpoint, {
+    method: 'POST',
+    ua: BROWSER_HTML_UA,
+    contentType: 'application/json',
+    body: JSON.stringify({
+      grant_type: 'refresh_token',
+      refresh_token: refreshToken,
+    }),
+  });
+  if (!authRes.ok && authRes.status >= 500) {
+    throw new Error(`阿里云盘认证服务暂时不可用 (HTTP ${authRes.status})`);
+  }
+  const authJson = (await authRes.json().catch(() => ({}))) as {
+    access_token?: string;
+    refresh_token?: string;
+    default_drive_id?: string;
+    resource_drive_id?: string;
+    message?: string;
+  };
+  if (!authJson.access_token) {
+    throw makeCloudAuthError('ali', authJson.message || '阿里云盘登录已过期，请重新扫码登录');
+  }
+
+  if (authJson.refresh_token && authJson.refresh_token !== refreshToken) {
+    saveCloudCredentials({ aliRefreshToken: authJson.refresh_token });
+  }
+
+  let defaultDriveId = authJson.default_drive_id || '';
+  let resourceDriveId = authJson.resource_drive_id || '';
+  if (!resourceDriveId || !defaultDriveId) {
+    try {
+      const userRes = await proxyFetch('https://user.aliyundrive.com/v2/user/get', {
+        method: 'POST',
+        ua: BROWSER_HTML_UA,
+        contentType: 'application/json',
+        extraHeaders: { Authorization: `Bearer ${authJson.access_token}` },
+        body: '{}',
+        signal: createTimeoutSignal(undefined, 3500),
+      });
+      if (userRes.ok) {
+        const uJson = (await userRes.json().catch(() => ({}))) as {
+          default_drive_id?: string;
+          resource_drive_id?: string;
+        };
+        defaultDriveId = uJson.default_drive_id || defaultDriveId;
+        resourceDriveId = uJson.resource_drive_id || resourceDriveId;
+      }
+    } catch {
+      // Keep token default_drive_id
+    }
+  }
+
+  const result = {
+    accessToken: authJson.access_token,
+    defaultDriveId,
+    resourceDriveId: resourceDriveId || defaultDriveId,
+  };
+  aliSessionCache.set(cacheKey, {
+    ...result,
+    expiresAt: Date.now() + 10 * 60 * 1000,
+  });
+  return result;
+}
+
+async function ensureAliTempDir(accessToken: string, driveId: string): Promise<string> {
+  const cacheKey = `ali:${driveId}`;
+  const cached = cachedTempDirFidByProvider.get(cacheKey);
+  if (cached) return cached;
+
+  try {
+    const listRes = await proxyFetch(`${ALI_API_HOSTS[1]}/adrive/v3/file/list`, {
+      method: 'POST',
+      ua: BROWSER_HTML_UA,
+      origin: ALI_ORIGIN,
+      referer: `${ALI_ORIGIN}/`,
+      contentType: 'application/json',
+      extraHeaders: { Authorization: `Bearer ${accessToken}` },
+      body: JSON.stringify({
+        drive_id: driveId,
+        parent_file_id: 'root',
+        limit: 100,
+      }),
+    });
+    const listJson = (await listRes.json().catch(() => ({}))) as {
+      items?: Array<{ file_id: string; name: string; type: string }>;
+    };
+    const existing = (listJson.items || []).find(
+      (it) => it.type === 'folder' && it.name === CLOUD_TEMP_DIR_NAME
+    );
+    if (existing?.file_id) {
+      cachedTempDirFidByProvider.set(cacheKey, existing.file_id);
+      return existing.file_id;
+    }
+
+    const createRes = await proxyFetch(`${ALI_API_HOSTS[1]}/adrive/v2/file/createWithFolders`, {
+      method: 'POST',
+      ua: BROWSER_HTML_UA,
+      origin: ALI_ORIGIN,
+      referer: `${ALI_ORIGIN}/`,
+      contentType: 'application/json',
+      extraHeaders: { Authorization: `Bearer ${accessToken}` },
+      body: JSON.stringify({
+        drive_id: driveId,
+        parent_file_id: 'root',
+        name: CLOUD_TEMP_DIR_NAME,
+        type: 'folder',
+        check_name_mode: 'refuse',
+      }),
+    });
+    const createJson = (await createRes.json().catch(() => ({}))) as { file_id?: string };
+    if (createJson.file_id) {
+      cachedTempDirFidByProvider.set(cacheKey, createJson.file_id);
+      return createJson.file_id;
+    }
+  } catch {
+    // Fallback to root
+  }
+  return 'root';
+}
+
+export async function resolveAliPlayPlayback(protoUrl: string): Promise<CloudResolvedStream> {
+  const refreshToken = getCloudCredentials().aliRefreshToken.trim();
+  if (!refreshToken) {
+    throw makeCloudAuthError('ali', '请先登录阿里云盘');
+  }
+
+  if (protoUrl.startsWith('nd:ali:search:')) {
+    const kw = decodeURIComponent(protoUrl.slice('nd:ali:search:'.length));
+    const shares = await fetchPanSouSharesByCloud(kw);
+    for (const candidate of shares.filter((s) => s.provider === 'ali').slice(0, 5)) {
+      const eps = await listAliShareEpisodes(candidate.url);
+      if (eps.length > 0) {
+        return resolveAliPlayPlayback(eps[0].url);
+      }
+    }
+    throw new Error(`未找到《${kw}》可用阿里云盘分享源，请切换其他线路`);
+  }
+
+  if (protoUrl.startsWith('nd:ali:share:')) {
+    const shareUrl = decodeURIComponent(protoUrl.slice('nd:ali:share:'.length));
+    const episodes = await listAliShareEpisodes(shareUrl);
+    if (episodes.length === 0) {
+      throw new Error('该分享链接已失效，请切换其他线路');
+    }
+    return resolveAliPlayPlayback(episodes[0].url);
+  }
+
+  const session = await getAliAuthedSession(refreshToken);
+
+  const tryAliOwnedHls = async (
+    driveId: string,
+    ownedFileId: string
+  ): Promise<CloudResolvedStream | null> => {
+    for (const host of [ALI_API_HOSTS[1], ALI_API_HOSTS[0]]) {
+      const prevRes = await proxyFetch(`${host}/v2/file/get_video_preview_play_info`, {
+        method: 'POST',
+        ua: BROWSER_HTML_UA,
+        origin: ALI_ORIGIN,
+        referer: `${ALI_ORIGIN}/`,
+        contentType: 'application/json',
+        extraHeaders: { Authorization: `Bearer ${session.accessToken}` },
+        body: JSON.stringify({
+          drive_id: driveId,
+          file_id: ownedFileId,
+          category: 'live_transcoding',
+          template_id: '',
+          url_expire_sec: 14400,
+        }),
+      }).catch(() => null);
+      if (!prevRes || !prevRes.ok) continue;
+      const prevJson = (await prevRes.json().catch(() => ({}))) as {
+        video_preview_play_info?: {
+          live_transcoding_task_list?: AliTranscodingTask[];
+        };
+      };
+      const picked = pickBestAliTranscodeTask(
+        prevJson.video_preview_play_info?.live_transcoding_task_list
+      );
+      if (!picked) continue;
+      const hlsBlobUrl = await fetchAndRewriteCloudHlsManifest(picked.url, {
+        ua: BROWSER_HTML_UA,
+        origin: ALI_ORIGIN,
+        referer: `${ALI_ORIGIN}/`,
+        cookie: '',
+      });
+      if (hlsBlobUrl) {
+        return {
+          streamUrl: hlsBlobUrl,
+          rawUrl: picked.url,
+          format: 'hls',
+          resolutionLabel: picked.label,
+        };
+      }
+    }
+    return null;
+  };
+
+  const tryAliOwnedRaw = async (
+    driveId: string,
+    ownedFileId: string,
+    fileName: string
+  ): Promise<CloudResolvedStream | null> => {
+    const dlRes = await proxyFetch(`${ALI_API_HOSTS[1]}/v2/file/get_download_url`, {
+      method: 'POST',
+      ua: BROWSER_HTML_UA,
+      origin: ALI_ORIGIN,
+      referer: `${ALI_ORIGIN}/`,
+      contentType: 'application/json',
+      extraHeaders: { Authorization: `Bearer ${session.accessToken}` },
+      body: JSON.stringify({
+        drive_id: driveId,
+        file_id: ownedFileId,
+        expire_sec: 14400,
+      }),
+    }).catch(() => null);
+    if (!dlRes || !dlRes.ok) return null;
+    const dlJson = (await dlRes.json().catch(() => ({}))) as { url?: string };
+    const directUrl = (dlJson.url || '').trim();
+    if (!directUrl) return null;
+    const liveness = await probeRawStreamPlayable(directUrl, {
+      ua: BROWSER_HTML_UA,
+      referer: `${ALI_ORIGIN}/`,
+    });
+    if (liveness !== 'ok') return null;
+    return {
+      streamUrl: buildProxiedUrl(directUrl, {
+        ua: BROWSER_HTML_UA,
+        referer: `${ALI_ORIGIN}/`,
+        isMediaStream: true,
+      }),
+      rawUrl: directUrl,
+      format: /\.mkv$/i.test(fileName) ? 'mkv' : 'mp4',
+      resolutionLabel: '原画',
+    };
+  };
+
+  if (protoUrl.startsWith('nd:ali:direct:') || protoUrl.startsWith('nd:ali:directhls:')) {
+    const isHls = protoUrl.startsWith('nd:ali:directhls:');
+    const body = isHls
+      ? protoUrl.slice('nd:ali:directhls:'.length)
+      : protoUrl.slice('nd:ali:direct:'.length);
+    const [driveIdRaw, ownedFileId, encName] = body.split(':');
+    const driveId = driveIdRaw || session.defaultDriveId || session.resourceDriveId;
+    const fileName = decodeURIComponent(encName || 'video.mp4');
+    const hls = await tryAliOwnedHls(driveId, ownedFileId);
+    if (hls) return hls;
+    const raw = await tryAliOwnedRaw(driveId, ownedFileId, fileName);
+    if (raw) return raw;
+    throw new Error('无法获取阿里云盘播放流，请切换其他线路');
+  }
+
+  const preferRaw = protoUrl.startsWith('nd:ali:raw:');
+  const bodySlice = protoUrl.startsWith('nd:ali:hls:')
+    ? protoUrl.slice('nd:ali:hls:'.length)
+    : protoUrl.startsWith('nd:ali:raw:')
+      ? protoUrl.slice('nd:ali:raw:'.length)
+      : protoUrl.slice('nd:ali:file:'.length);
+  const [shareId, encShareToken, fileId, encName] = bodySlice.split(':');
+  const shareToken = decodeURIComponent(encShareToken || '');
+  const fileName = decodeURIComponent(encName || 'video.mp4');
+
+  const tryAliShareHls = async (): Promise<CloudResolvedStream | null> => {
+    // 1) Try direct share live_transcoding preview (zero copy overhead when allowed)
+    for (const host of [ALI_API_HOSTS[1], ALI_API_HOSTS[0]]) {
+      const prevRes = await proxyFetch(`${host}/v2/file/get_share_link_video_preview_play_info`, {
+        method: 'POST',
+        ua: BROWSER_HTML_UA,
+        origin: ALI_ORIGIN,
+        referer: `${ALI_ORIGIN}/`,
+        contentType: 'application/json',
+        extraHeaders: {
+          Authorization: `Bearer ${session.accessToken}`,
+          'x-share-token': shareToken,
+        },
+        body: JSON.stringify({
+          share_id: shareId,
+          file_id: fileId,
+          category: 'live_transcoding',
+          get_subtitle_info: true,
+          template_id: '',
+          url_expire_sec: 14400,
+        }),
+      }).catch(() => null);
+      if (prevRes && prevRes.ok) {
+        const prevJson = (await prevRes.json().catch(() => ({}))) as {
+          video_preview_play_info?: {
+            live_transcoding_task_list?: AliTranscodingTask[];
+          };
+        };
+        const picked = pickBestAliTranscodeTask(
+          prevJson.video_preview_play_info?.live_transcoding_task_list
+        );
+        if (picked) {
+          const hlsBlobUrl = await fetchAndRewriteCloudHlsManifest(picked.url, {
+            ua: BROWSER_HTML_UA,
+            origin: ALI_ORIGIN,
+            referer: `${ALI_ORIGIN}/`,
+            cookie: '',
+          });
+          if (hlsBlobUrl) {
+            return {
+              streamUrl: hlsBlobUrl,
+              rawUrl: picked.url,
+              format: 'hls',
+              resolutionLabel: picked.label,
+            };
+          }
+        }
+      }
+    }
+
+    // 2) Copy to own Ali Drive TVBox缓存 folder & request live_transcoding HLS (35+ MB/s!)
+    const targetDriveId = session.resourceDriveId || session.defaultDriveId;
+    if (!targetDriveId) return null;
+    const tempDirId = await ensureAliTempDir(session.accessToken, targetDriveId);
+
+    let savedFileId = '';
+    if (tempDirId !== 'root') {
+      const cachedListRes = await proxyFetch(`${ALI_API_HOSTS[1]}/adrive/v3/file/list`, {
+        method: 'POST',
+        ua: BROWSER_HTML_UA,
+        origin: ALI_ORIGIN,
+        referer: `${ALI_ORIGIN}/`,
+        contentType: 'application/json',
+        extraHeaders: { Authorization: `Bearer ${session.accessToken}` },
+        body: JSON.stringify({
+          drive_id: targetDriveId,
+          parent_file_id: tempDirId,
+          limit: 100,
+          order_by: 'updated_at',
+          order_direction: 'DESC',
+        }),
+      }).catch(() => null);
+      if (cachedListRes && cachedListRes.ok) {
+        const listJson = (await cachedListRes.json().catch(() => ({}))) as {
+          items?: Array<{ file_id: string; name: string; type: string }>;
+        };
+        const items = listJson.items || [];
+        const hit = items.find((it) => it.type === 'file' && it.name === fileName);
+        if (hit?.file_id) {
+          savedFileId = hit.file_id;
+        } else {
+          const files = items.filter((it) => it.type === 'file');
+          if (files.length >= 16) {
+            for (const old of files.slice(10)) {
+              void proxyFetch(`${ALI_API_HOSTS[1]}/v2/recyclebin/trash`, {
+                method: 'POST',
+                ua: BROWSER_HTML_UA,
+                contentType: 'application/json',
+                extraHeaders: { Authorization: `Bearer ${session.accessToken}` },
+                body: JSON.stringify({ drive_id: targetDriveId, file_id: old.file_id }),
+              }).catch(() => {});
+            }
+          }
+        }
+      }
+    }
+
+    if (!savedFileId) {
+      const copyRes = await proxyFetch(`${ALI_API_HOSTS[1]}/adrive/v2/file/copy`, {
+        method: 'POST',
+        ua: BROWSER_HTML_UA,
+        origin: ALI_ORIGIN,
+        referer: `${ALI_ORIGIN}/`,
+        contentType: 'application/json',
+        extraHeaders: {
+          Authorization: `Bearer ${session.accessToken}`,
+          'x-share-token': shareToken,
+        },
+        body: JSON.stringify({
+          file_id: fileId,
+          share_id: shareId,
+          auto_rename: true,
+          to_parent_file_id: tempDirId,
+          to_drive_id: targetDriveId,
+        }),
+      }).catch(() => null);
+      if (copyRes && copyRes.ok) {
+        const cpJson = (await copyRes.json().catch(() => ({}))) as { file_id?: string };
+        savedFileId = cpJson.file_id || '';
+      }
+    }
+
+    if (!savedFileId) return null;
+    return tryAliOwnedHls(targetDriveId, savedFileId);
+  };
+
+  const tryAliShareRaw = async (): Promise<CloudResolvedStream | null> => {
+    const dlEndpoint = `${ALI_API_HOSTS[0]}/v2/file/get_share_link_download_url`;
+    const dlRes = await proxyFetch(dlEndpoint, {
+      method: 'POST',
+      ua: BROWSER_HTML_UA,
+      origin: ALI_ORIGIN,
+      referer: `${ALI_ORIGIN}/`,
+      contentType: 'application/json',
+      extraHeaders: {
+        Authorization: `Bearer ${session.accessToken}`,
+        'x-share-token': shareToken,
+      },
+      body: JSON.stringify({
+        share_id: shareId,
+        file_id: fileId,
+        expire_sec: 14400,
+      }),
+    }).catch(() => null);
+    if (!dlRes || !dlRes.ok) return null;
+    const dlJson = (await dlRes.json().catch(() => ({}))) as {
+      download_url?: string;
+      url?: string;
+    };
+    const directUrl = (dlJson.download_url || dlJson.url || '').trim();
+    if (!directUrl) return null;
+    return {
+      streamUrl: buildProxiedUrl(directUrl, {
+        ua: BROWSER_HTML_UA,
+        referer: `${ALI_ORIGIN}/`,
+        isMediaStream: true,
+      }),
+      rawUrl: directUrl,
+      format: /\.mkv$/i.test(fileName) ? 'mkv' : 'mp4',
+      resolutionLabel: '原画',
+    };
+  };
+
+  if (preferRaw) {
+    const raw = await tryAliShareRaw();
+    if (raw) return raw;
+    const hls = await tryAliShareHls();
+    if (hls) return hls;
+  } else {
+    const hls = await tryAliShareHls();
+    if (hls) return hls;
+    const raw = await tryAliShareRaw();
+    if (raw) return raw;
+  }
+
+  throw new Error('无法获取阿里云盘播放流，请切换其他线路');
+}
+
+export async function resolveAliPlayStream(protoUrl: string): Promise<string> {
+  const res = await resolveAliPlayPlayback(protoUrl);
+  return res.streamUrl;
+}
+
+export async function resolvePan123PlayStream(protoUrl: string): Promise<string> {
+  const token = getCloudCredentials().pan123Token.trim();
+
+  if (protoUrl.startsWith('nd:pan123:share:')) {
+    const shareUrl = decodeURIComponent(protoUrl.slice('nd:pan123:share:'.length));
+    const episodes = await listPan123ShareEpisodes(shareUrl);
+    if (episodes.length === 0) {
+      throw new Error('该 123 云盘分享链接已失效，请切换其他线路');
+    }
+    return resolvePan123PlayStream(episodes[0].url);
+  }
+
+  const tokens = protoUrl.slice('nd:pan123:file:'.length).split(':');
+  const shareKey = decodeURIComponent(tokens[0] || '');
+  const sharePwd = decodeURIComponent(tokens[1] || '');
+  const fileId = tokens[2] || '0';
+  const s3KeyFlag = decodeURIComponent(tokens[3] || '');
+  const size = Number(tokens[4] || 0);
+  const etag = decodeURIComponent(tokens[5] || '');
+
+  const extraHeaders: Record<string, string> = {
+    platform: 'web',
+    'App-Version': '3',
+  };
+  if (token) {
+    extraHeaders.Authorization = token.startsWith('Bearer ') ? token : `Bearer ${token}`;
+  }
+
+  const dlEndpoint = `${PAN123_ORIGIN}/b/api/share/download/info`;
+  const dlRes = await proxyFetch(dlEndpoint, {
+    method: 'POST',
+    ua: BROWSER_HTML_UA,
+    origin: PAN123_ORIGIN,
+    referer: `${PAN123_ORIGIN}/s/${shareKey}`,
+    contentType: 'application/json',
+    extraHeaders,
+    body: JSON.stringify({
+      ShareKey: shareKey,
+      FileID: Number(fileId),
+      S3keyFlag: s3KeyFlag,
+      Size: size,
+      Etag: etag,
+      ...(sharePwd ? { SharePwd: sharePwd } : {}),
+    }),
+  });
+
+  const dlJson = (await dlRes.json().catch(() => ({}))) as {
+    code?: number;
+    message?: string;
+    data?: { DownloadURL?: string; DownloadUrl?: string };
+  };
+
+  if (
+    dlRes.status === 401 ||
+    dlJson.code === 401 ||
+    dlJson.code === 5113 ||
+    /登录/i.test(dlJson.message || '')
+  ) {
+    throw makeCloudAuthError('pan123', '请先登录 123 云盘账号');
+  }
+
+  let downloadUrl = dlJson.data?.DownloadURL || dlJson.data?.DownloadUrl || '';
+  if (!downloadUrl) {
+    if (!token) {
+      throw makeCloudAuthError('pan123', '请先登录 123 云盘账号');
+    }
+    throw new Error(dlJson.message || '无法获取 123 云盘播放流，请切换其他线路');
+  }
+
+  // Unwrap 123pan base64 `params` redirect URL if present
+  try {
+    const parsedUrl = new URL(downloadUrl);
+    const b64Params = parsedUrl.searchParams.get('params');
+    if (b64Params) {
+      const decoded = atob(b64Params);
+      if (decoded.startsWith('http://') || decoded.startsWith('https://')) {
+        const redirRes = await proxyFetch(downloadUrl, {
+          ua: BROWSER_HTML_UA,
+          referer: `${PAN123_ORIGIN}/`,
+        });
+        const redirJson = (await redirRes.json().catch(() => null)) as {
+          data?: { redirect_url?: string };
+        } | null;
+        if (redirJson?.data?.redirect_url) {
+          downloadUrl = redirJson.data.redirect_url;
+        } else {
+          downloadUrl = decoded;
+        }
+      }
+    }
+  } catch {
+    // Keep direct downloadUrl
+  }
+
+  return buildProxiedUrl(downloadUrl, {
+    ua: BROWSER_HTML_UA,
+    referer: `${PAN123_ORIGIN}/`,
+    isMediaStream: true,
+  });
+}
+
+function tryDecodeBase64Text(raw: string): string | null {
+  const clean = raw.trim().replace(/^\$+/, '');
+  if (clean.length < 16 || clean.includes('://') || !/^[A-Za-z0-9+/=_-]+$/.test(clean)) {
+    return null;
+  }
+  try {
+    const std = clean.replace(/-/g, '+').replace(/_/g, '/');
+    const padded = std.length % 4 === 0 ? std : std + '='.repeat(4 - (std.length % 4));
+    const decoded = atob(padded);
+    if (/https?:\/\//i.test(decoded)) return decoded;
+  } catch {
+    // not base64
+  }
+  return null;
+}
+
+function extractExtDomains(ext: unknown): string[] {
+  const origins: string[] = [];
+  const tryCollect = (raw: string) => {
+    const directAndDecoded = [raw];
+    const b64 = tryDecodeBase64Text(raw);
+    if (b64) directAndDecoded.push(b64);
+
+    for (const chunk of directAndDecoded) {
+      const urlMatches = chunk.match(/https?:\/\/[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=-]+/gi) || [];
+      for (const rawToken of [...chunk.split(/[\s,$|"'<>]+/), ...urlMatches]) {
+        const token = rawToken.trim().replace(/[,;'"\])}]+$/, '');
+        if (!token.includes('://')) continue;
+        try {
+          const parsed = new URL(token);
+          if (
+            (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+            parsed.port !== '9978' &&
+            !/\/file\/tvbox/i.test(parsed.pathname) &&
+            !/\.(?:json|txt|js|jar|py)$/i.test(parsed.pathname) &&
+            !parsed.hostname.includes('github')
+          ) {
+            origins.push(
+              `${parsed.origin}${parsed.pathname !== '/' ? parsed.pathname.replace(/\/+$/, '') : ''}`
+            );
+          }
+        } catch {
+          // ignore non-URL token
+        }
+      }
+    }
+  };
+
+  if (typeof ext === 'string') {
+    tryCollect(ext);
+  } else if (ext && typeof ext === 'object') {
+    const rec = ext as Record<string, unknown>;
+    for (const val of Object.values(rec)) {
+      if (typeof val === 'string') tryCollect(val);
+      else if (Array.isArray(val)) {
+        for (const item of val) {
+          if (typeof item === 'string') tryCollect(item);
+        }
+      }
+    }
+  }
+  return Array.from(new Set(origins));
+}
+
+function detectClusterKeyForSiteLabel(labelLower: string): string | null {
+  if (/wogg|玩偶/.test(labelLower)) return 'wogg';
+  if (/muou|木偶/.test(labelLower)) return 'muou';
+  if (/蜡笔|labi/.test(labelLower)) return 'labi';
+  if (/多多|duoduo|yyds/.test(labelLower)) return 'duoduo';
+  if (/闪电|shandian|sduc/.test(labelLower)) return 'shandian';
+  if (/虎斑|huban/.test(labelLower)) return 'huban';
+  if (/快映|xsayang/.test(labelLower)) return 'kuaiying';
+  if (/花卷|huajuan/.test(labelLower)) return 'huajuan';
+  if (/至臻|zhizhen|mihdr|小米/.test(labelLower)) return 'zhizhen';
+  if (/二小|erxiao|2xiao/.test(labelLower)) return 'erxiao';
+  if (/欧哥|讴歌|ouge/.test(labelLower)) return 'ouge';
+  return null;
+}
+
+export function registerSubscriptionNetdiskSites(sites: TvBoxSite[]): void {
+  const discoveredPanSou: string[] = [];
+  for (const site of sites || []) {
+    if (site.type === 0 || site.type === 1 || site.type === 4) continue;
+    const label = `${site.key} ${site.name} ${site.api}`.toLowerCase();
+    const isPanSou = /pansou|s_zps|yiso|xzso|盘搜|易搜|四盘|觅盘|趣盘/i.test(label);
+    const isNetdisk =
+      isPanSou ||
+      site.capability === 'netdisk' ||
+      /wogg|muou|labi|duoduo|zhizhen|mihdr|ouge|erxiao|huban|shandian|huajuan|panwebshare|123pan/i.test(
+        label
+      );
+    if (!isNetdisk) continue;
+
+    const urls = extractExtDomains(site.ext);
+    if (urls.length === 0) continue;
+
+    if (isPanSou) {
+      for (const u of urls) {
+        if (!u.includes('127.0.0.1') && !u.includes('localhost')) {
+          discoveredPanSou.push(u.replace(/\/api\/search\/?$/i, '').replace(/\/+$/, ''));
+        }
+      }
+      continue;
+    }
+
+    const clusterKey = detectClusterKeyForSiteLabel(label) || 'sub_extra';
+    const existing = NETDISK_MIRROR_CLUSTERS[clusterKey] || [];
+    const freshOrigins: string[] = [];
+    for (const u of urls) {
+      try {
+        const parsed = new URL(u);
+        if (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost') continue;
+        freshOrigins.push(parsed.origin);
+      } catch {
+        // ignore invalid origin
+      }
+    }
+    if (freshOrigins.length > 0) {
+      NETDISK_MIRROR_CLUSTERS[clusterKey] = Array.from(new Set([...freshOrigins, ...existing]));
+    }
+  }
+
+  if (discoveredPanSou.length > 0) {
+    // Prefer verified HTTPS PanSou gateways; skip bare-IP HTTP endpoints that often 502
+    const httpsDiscovered = discoveredPanSou.filter((u) => u.startsWith('https://'));
+    dynamicPanSouBases = Array.from(new Set([...DEFAULT_PANSOU_BASES, ...httpsDiscovered]));
+  }
+}
+
+function resolveCandidateMirrorsForSite(site: TvBoxSite): string[] {
+  const fromExt = extractExtDomains(site.ext).map((u) => {
+    try {
+      return new URL(u).origin;
+    } catch {
+      return u;
+    }
+  });
+  const label = `${site.key} ${site.name} ${site.api}`.toLowerCase();
+  const clusterKey = detectClusterKeyForSiteLabel(label);
+  const cluster = clusterKey ? NETDISK_MIRROR_CLUSTERS[clusterKey] || [] : [];
+
+  const cached = healthyMirrorCache.get(site.key);
+  return Array.from(
+    new Set([...(cached ? [cached] : []), ...fromExt, ...cluster, ...getAllFallbackMirrors()])
+  );
+}
+
+function isValidPortalHtml(html: string): boolean {
+  if (!html || html.length < 220) return false;
+  if (/Just a moment|cf-browser-verification|Attention Required! \| Cloudflare/i.test(html)) {
+    return false;
+  }
+  return /module-item|module-search-item|voddetail|vod\/detail|stui-vodlist/i.test(html);
+}
+
+async function fetchPortalHtmlWithRacing(
+  site: TvBoxSite,
+  relativePath: string,
+  parentSignal?: AbortSignal
+): Promise<{ html: string; origin: string } | null> {
+  const allMirrors = resolveCandidateMirrorsForSite(site);
+  const mirrors = allMirrors.filter((o) => !isOriginInCooldown(o));
+  const pool = mirrors.length > 0 ? mirrors : allMirrors.slice(0, 3);
+  const BATCH = 3;
+
+  for (let i = 0; i < Math.min(pool.length, 9); i += BATCH) {
+    if (parentSignal?.aborted) return null;
+    const slice = pool.slice(i, i + BATCH);
+    try {
+      const winner = await Promise.any(
+        slice.map(async (origin) => {
+          const sig = createTimeoutSignal(parentSignal, 3200);
+          const targetUrl = new URL(relativePath, origin).toString();
+          try {
+            const res = await proxyFetch(targetUrl, {
+              ua: BROWSER_HTML_UA,
+              referer: origin,
+              signal: sig,
+            });
+            if (!res.ok) {
+              if (res.status >= 500 || res.status === 403 || res.status === 404) {
+                markOriginFailed(origin);
+              }
+              throw new Error(`HTTP ${res.status}`);
+            }
+            const html = await res.text();
+            if (!isValidPortalHtml(html)) {
+              markOriginFailed(origin, 2 * 60 * 1000);
+              throw new Error('Invalid or CF-blocked HTML');
+            }
+            return { html, origin };
+          } catch (err) {
+            if (!parentSignal?.aborted) {
+              markOriginFailed(origin);
+            }
+            throw err;
+          }
+        })
+      );
+      healthyMirrorCache.set(site.key, winner.origin);
+      return winner;
+    } catch {
+      // Continue to next mirror batch
+    }
+  }
+  return null;
+}
+
+function resolveAssetAgainstOrigin(rawPic: string, baseOrigin: string): string {
+  if (!rawPic) return '';
+  let candidate = rawPic.trim();
+  const downIdx = candidate.indexOf('search/down?url=');
+  if (downIdx >= 0) {
+    const encoded = candidate.slice(downIdx + 'search/down?url='.length).split('&')[0];
+    try {
+      candidate = decodeURIComponent(encoded);
+    } catch {
+      // keep raw
+    }
+  }
+  try {
+    return new URL(candidate, baseOrigin).toString();
+  } catch {
+    return candidate;
+  }
+}
+
+function cleanText(s: string | null | undefined): string {
+  return String(s || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function parseWoggCardsFromHtml(
+  html: string,
+  baseOrigin: string,
+  site: TvBoxSite,
+  mode: 'list' | 'search'
+): VodItem[] {
+  if (typeof DOMParser === 'undefined') return [];
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+
+  const selectors =
+    mode === 'search'
+      ? ['.module-search-item', '.module-items .module-item', '.module-list .module-item']
+      : ['.module-items .module-item', '#main .module-item', '.module-item', '.stui-vodlist li'];
+
+  let elements: Element[] = [];
+  for (const sel of selectors) {
+    const found = Array.from(doc.querySelectorAll(sel));
+    if (found.length > 0) {
+      elements = found;
+      break;
+    }
+  }
+
+  const out: VodItem[] = [];
+  const seenHrefs = new Set<string>();
+
+  for (const el of elements) {
+    const titleAnchor =
+      el.querySelector(
+        '.video-info-header h3 a[href], .module-item-titlebox a[href], a.video-serial[href]'
+      ) ||
+      el.querySelector('a[href*="voddetail"], a[href*="vod/detail"], a[href*="vodplay"]') ||
+      el.querySelector('a[href]');
+    if (!titleAnchor) continue;
+
+    let rawHref = titleAnchor.getAttribute('href') || '';
+    if (!rawHref) continue;
+    rawHref = rawHref
+      .replace('/vodplay/', '/voddetail/')
+      .replace(/-\d+-\d+\.html$/i, '.html');
+    if (!/voddetail|vod\/detail/i.test(rawHref)) continue;
+
+    let absHref = rawHref;
+    try {
+      absHref = new URL(rawHref, baseOrigin).toString();
+    } catch {
+      continue;
+    }
+    if (seenHrefs.has(absHref)) continue;
+    seenHrefs.add(absHref);
+
+    const img = el.querySelector('img');
+    const rawTitle =
+      cleanText(el.querySelector('.video-info-header h3 a, .module-item-title')?.textContent) ||
+      cleanText(titleAnchor.getAttribute('title')) ||
+      cleanText(img?.getAttribute('alt')) ||
+      cleanText(titleAnchor.textContent);
+    if (!rawTitle) continue;
+
+    const cleanTitle = rawTitle
+      .replace(/^[【\[]?(?:立即|超清|高清|蓝光)?(?:播放|观看)[：:\s]*/i, '')
+      .trim();
+
+    const rawPic =
+      img?.getAttribute('data-src') ||
+      img?.getAttribute('data-original') ||
+      img?.getAttribute('src') ||
+      '';
+    const remark = cleanText(
+      el.querySelector('.video-serial, .module-item-note, .module-item-text')?.textContent
+    );
+
+    out.push({
+      vod_id: `ndhtml::${encodeURIComponent(absHref)}`,
+      vod_name: cleanTitle,
+      vod_pic: resolveAssetAgainstOrigin(rawPic, baseOrigin),
+      vod_remarks: remark || undefined,
+      siteKey: site.key,
+      siteName: site.name,
+      style: site.style,
+    });
+  }
+
+  return out;
+}
+
+function parseNavCategoriesFromHtml(html: string): VodCategory[] {
+  if (typeof DOMParser === 'undefined') return [];
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  const out: VodCategory[] = [];
+  const seen = new Set<string>();
+
+  const anchors = Array.from(
+    doc.querySelectorAll('.module-nav a[href], .nav-menu a[href], header nav a[href], a[href]')
+  );
+  for (const a of anchors) {
+    const href = a.getAttribute('href') || '';
+    const m =
+      href.match(/\/vodshow\/(\d+)[-_/.]/i) ||
+      href.match(/\/vod\/show\/id\/(\d+)/i) ||
+      href.match(/\/vodtype\/(\d+)/i) ||
+      href.match(/\/type\/id\/(\d+)/i);
+    if (!m) continue;
+    const id = m[1];
+    if (seen.has(id)) continue;
+    const name = cleanText(a.textContent);
+    if (!name || name.length > 6 || /首页|排行|留言|求片|公告|APP|下载|登录|今日|热榜/.test(name)) {
+      continue;
+    }
+    seen.add(id);
+    out.push({ type_id: id, type_name: name });
+  }
+  return out.slice(0, 10);
+}
+
+export interface ExtractedShareLink {
+  provider: NetdiskCloudType | 'magnet';
+  label: string;
+  url: string;
+}
+
+function canonicalOriginForProvider(provider: NetdiskCloudType): string {
+  if (provider === 'quark') return QUARK_ORIGIN;
+  if (provider === 'uc') return UC_DRIVE_ORIGIN;
+  if (provider === 'baidu') return new URL('/', BAIDU_PAN_REF_URL).origin;
+  if (provider === 'pan123') return PAN123_ORIGIN;
+  return ALI_ORIGIN;
+}
+
+export function extractShareLinksFromDetailHtml(html: string): ExtractedShareLink[] {
+  const normalizedHtml = (html || '')
+    .replace(/\\\//g, '/')
+    .replace(/&amp;/g, '&')
+    .replace(/&#x3D;/gi, '=')
+    .replace(/&#61;/g, '=');
+  const found: ExtractedShareLink[] = [];
+  const seen = new Set<string>();
+
+  const SHARE_RE =
+    /(?:pan\.q(?:ua|oa)rk\.cn\/s\/[A-Za-z0-9]+|(?:drive|fast)\.uc\.cn\/s\/[A-Za-z0-9]+|(?:pan|yun)\.baidu\.com\/(?:s\/[A-Za-z0-9_-]+|share\/init\?surl=[A-Za-z0-9_-]+)|(?:www\.)?(?:alipan|aliyundrive)\.com\/s\/[A-Za-z0-9]+|(?:www\.|yun\.)?(?:123pan\.(?:com|cn)|123\d{3}\.com)\/s\/[A-Za-z0-9_-]+)(?:#\/list\/share[A-Za-z0-9/_=-]*)?(?:[?&][A-Za-z0-9_=&%-]+)?(?:#\/list\/share[A-Za-z0-9/_=-]*)?/gi;
+
+  let m: RegExpExecArray | null;
+  while ((m = SHARE_RE.exec(normalizedHtml)) !== null) {
+    const rawMatch = m[0].trim().replace(/\.html$/i, '');
+    const lower = rawMatch.toLowerCase();
+    let provider: NetdiskCloudType = 'quark';
+    if (lower.includes('uc.cn')) provider = 'uc';
+    else if (lower.includes('baidu.com')) provider = 'baidu';
+    else if (lower.includes('alipan') || lower.includes('aliyundrive')) provider = 'ali';
+    else if (/(?:123pan\.(?:com|cn)|123\d{3}\.com)/.test(lower)) provider = 'pan123';
+
+    const inlinePwdMatch = rawMatch.match(/[?&](?:pwd|passcode|password)=([A-Za-z0-9]{4,12})/i);
+    const withoutHash = rawMatch.replace(/#\/list\/share[A-Za-z0-9/_=-]*/gi, '');
+    const slashIdx = withoutHash.indexOf('/');
+    const pathAndQuery = slashIdx >= 0 ? withoutHash.slice(slashIdx) : '/';
+    let fullUrl = new URL(pathAndQuery, canonicalOriginForProvider(provider)).toString();
+
+    if (inlinePwdMatch?.[1] && !/[?&](?:pwd|passcode|password)=/i.test(fullUrl)) {
+      fullUrl += (fullUrl.includes('?') ? '&' : '?') + `pwd=${inlinePwdMatch[1]}`;
+    }
+
+    if (!/[?&](?:pwd|passcode|password)=/i.test(fullUrl)) {
+      const trailing = normalizedHtml.slice(
+        m.index + m[0].length,
+        m.index + m[0].length + 140
+      );
+      const codeMatch = trailing.match(/(?:提取码|密码|访问码|pwd)[：:\s=]*([A-Za-z0-9]{4})\b/i);
+      if (codeMatch?.[1]) {
+        fullUrl += (fullUrl.includes('?') ? '&' : '?') + `pwd=${codeMatch[1]}`;
+      }
+    }
+
+    const dedupeKey = `${provider}|${fullUrl.split('#')[0]}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+
+    found.push({
+      provider,
+      label: CLOUD_PROVIDER_META[provider].alias,
+      url: fullUrl,
+    });
+  }
+
+  const MAGNET_RE = /magnet:\?xt=urn:btih:[a-zA-Z0-9]{32,40}[^\s"'<>]*/gi;
+  while ((m = MAGNET_RE.exec(normalizedHtml)) !== null) {
+    const url = m[0].trim();
+    if (seen.has(url)) continue;
+    seen.add(url);
+    found.push({ provider: 'magnet', label: '磁力', url });
+  }
+
+  found.sort((a, b) => {
+    const ia = a.provider === 'magnet' ? 99 : NETDISK_PRIORITY_ORDER.indexOf(a.provider);
+    const ib = b.provider === 'magnet' ? 99 : NETDISK_PRIORITY_ORDER.indexOf(b.provider);
+    return ia - ib;
+  });
+
+  return found;
+}
+
+const CN_SEASON_MAP: Record<string, number> = {
+  一: 1,
+  二: 2,
+  三: 3,
+  四: 4,
+  五: 5,
+  六: 6,
+  七: 7,
+  八: 8,
+  九: 9,
+  十: 10,
+};
+
+function parseSeasonNum(token: string | undefined): number | null {
+  if (!token) return null;
+  const t = token.trim();
+  if (/^\d+$/.test(t)) return Number(t);
+  if (CN_SEASON_MAP[t]) return CN_SEASON_MAP[t];
+  if (t.startsWith('十') && t.length === 2 && CN_SEASON_MAP[t[1]]) {
+    return 10 + CN_SEASON_MAP[t[1]];
+  }
+  return null;
+}
+
+export interface RescueQuerySpec {
+  rawTitle: string;
+  coreKw: string;
+  targetSeason: number | null;
+}
+
+/**
+ * Normalizes noisy detail titles (e.g. `"庆余年 第一季 (2019)"`, `"[4K臻彩] 庆余年 第二季 全集"`)
+ * into a clean core series keyword (`"庆余年"`) + season target so sibling MacCMS portals and
+ * PanSou never reject valid un-suffixed shares (`"庆余年 4K 全46集"`).
+ */
+export function parseRescueQuerySpec(vodTitle: string): RescueQuerySpec {
+  const rawTitle = cleanText(vodTitle);
+  if (!rawTitle) return { rawTitle: '', coreKw: '', targetSeason: null };
+
+  let s = rawTitle
+    .replace(/^[【\[](?:4K|2160[pP]|1080[pP]|蓝光|超清|杜比|臻彩|高码|国语|粤语|双语|中字)[^】\]]*[】\]]\s*/gi, '')
+    .replace(/[《》【】\[\]]/g, ' ')
+    .replace(/[(（](?:19|20)\d{2}[)）]/g, ' ')
+    .replace(/[(（][^)）]{1,18}[)）]/g, ' ');
+
+  let targetSeason: number | null = null;
+  const cnSeason = s.match(/第\s*([一二三四五六七八九十\d]{1,2})\s*[季部]/);
+  const enSeason = s.match(/\b(?:Season\s*0?|S0?)([1-9]\d?)\b/i);
+  if (cnSeason) {
+    targetSeason = parseSeasonNum(cnSeason[1]);
+  } else if (enSeason) {
+    targetSeason = Number(enSeason[1]);
+  }
+
+  s = s
+    .replace(/第\s*[一二三四五六七八九十\d]{1,2}\s*[季部]/g, ' ')
+    .replace(/\b(?:Season\s*0?\d+|S0?\d+(?:E\d+)?)\b/gi, ' ')
+    .replace(
+      /\b(?:4K|2160[pP]|1080[pP]|720[pP]|UHD|HDR\d*\+?|DoVi|Dolby|REMUX|BluRay|WEB-DL|HEVC|H\.?265|x265|60fps|120fps)\b/gi,
+      ' '
+    )
+    .replace(
+      /(?:臻彩视界|臻彩|杜比视界|杜比|高码率|高码|蓝光原盘|原盘|未删减版|完整版|国粤双语|中英双语|国语|粤语|中字|全\s*\d+\s*[集话期]|更新至\s*\d+\s*[集话期]|完结)/gi,
+      ' '
+    );
+
+  let coreKw = cleanText(s);
+  const trailingSeq = coreKw.match(/^([\u4e00-\u9fa5A-Za-z]{2,})\s*([2-9])$/);
+  if (trailingSeq) {
+    if (!targetSeason) targetSeason = Number(trailingSeq[2]);
+    coreKw = trailingSeq[1].trim();
+  }
+
+  if (!coreKw) {
+    coreKw = cleanText(rawTitle.replace(/[《》\[\]【】()（）]/g, ''));
+  }
+
+  return { rawTitle, coreKw, targetSeason };
+}
+
+function detectCandidateSeasonInfo(
+  candidateTitle: string,
+  coreKw: string
+): { explicitSeason: number | null; coversMultiSeasons: boolean } {
+  const s = cleanText(candidateTitle);
+  const coversMultiSeasons =
+    /(?:1|一)\s*[-~至到、]\s*[2-9二三四五六七八九]\s*[季部]|第\s*一\s*[二三四]\s*季|全\s*[2-9二三四五六七八九]\s*季|\bS0?1\s*[-~]\s*S0?[2-9]\b/i.test(
+      s
+    );
+  if (coversMultiSeasons) {
+    return { explicitSeason: null, coversMultiSeasons: true };
+  }
+
+  const cnSeason = s.match(/第\s*([一二三四五六七八九十\d]{1,2})\s*[季部]/);
+  if (cnSeason) {
+    return { explicitSeason: parseSeasonNum(cnSeason[1]), coversMultiSeasons: false };
+  }
+  const enSeason = s.match(/\b(?:Season\s*0?|S0?)([1-9]\d?)(?:[^0-9]|$)/i);
+  if (enSeason) {
+    return { explicitSeason: Number(enSeason[1]), coversMultiSeasons: false };
+  }
+  if (coreKw.length >= 2) {
+    const strippedQuality = s.replace(
+      /\b(?:[248][kK]|2160[pP]|1080[pP]|720[pP]|60fps|120fps|H\.?26[45]|x26[45]|HDR\d*\+?)\b/g,
+      ' '
+    );
+    const escaped = coreKw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const seqMatch = strippedQuality.match(
+      new RegExp(`${escaped}\\s*([2-9])(?![0-9A-Za-z帧集话期季部月日.])`, 'i')
+    );
+    if (seqMatch) {
+      return { explicitSeason: Number(seqMatch[1]), coversMultiSeasons: false };
+    }
+  }
+  return { explicitSeason: null, coversMultiSeasons: false };
+}
+
+export function matchesRescueSeriesTitle(candidateTitle: string, spec: RescueQuerySpec): boolean {
+  if (!spec.coreKw || !candidateTitle) return false;
+  if (scoreVodRelevance({ vod_name: candidateTitle }, spec.coreKw) < 72) {
+    return false;
+  }
+  const { explicitSeason, coversMultiSeasons } = detectCandidateSeasonInfo(
+    candidateTitle,
+    spec.coreKw
+  );
+  if (coversMultiSeasons) return true;
+
+  if (spec.targetSeason && spec.targetSeason >= 2) {
+    return explicitSeason === spec.targetSeason;
+  }
+  // Target is Season 1 or unspecified: accept unnumbered or Season 1, reject Season >= 2
+  if (explicitSeason !== null && explicitSeason >= 2) {
+    return false;
+  }
+  return true;
+}
+
+interface RawPanSouShareHit {
+  provider: NetdiskCloudType;
+  title: string;
+  url: string;
+  datetime: string;
+  pic?: string;
+}
+
+async function fetchPanSouSharesByCloud(
+  keyword: string,
+  parentSignal?: AbortSignal,
+  options?: { allowAllSeasons?: boolean }
+): Promise<RawPanSouShareHit[]> {
+  const spec = parseRescueQuerySpec(keyword);
+  if (!spec.coreKw) return [];
+  const allowAllSeasons = Boolean(options?.allowAllSeasons && !spec.targetSeason);
+
+  const cacheKey = `${spec.coreKw}::${spec.targetSeason ?? 'any'}::${allowAllSeasons ? 'all' : 'strict'}`;
+  const cached = panSouShareCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.hits;
+  }
+  const existingInFlight = panSouInFlight.get(cacheKey);
+  if (existingInFlight) {
+    return existingInFlight;
+  }
+
+  const runPanSouQuery = async (): Promise<RawPanSouShareHit[]> => {
+  const matchesHitTitle = (candidateTitle: string): boolean => {
+    if (!candidateTitle || isNonVideoShareTitle(candidateTitle)) return false;
+    if (allowAllSeasons) {
+      return scoreVodRelevance({ vod_name: candidateTitle }, spec.coreKw) >= 72;
+    }
+    return matchesRescueSeriesTitle(candidateTitle, spec);
+  };
+
+  const endpoints = dynamicPanSouBases
+    .filter((base) => !isOriginInCooldown(base))
+    .slice(0, 2);
+  if (endpoints.length === 0) return [];
+  const out: RawPanSouShareHit[] = [];
+  const seenUrls = new Set<string>();
+
+  const typeMap: Array<{ panKeys: string[]; provider: NetdiskCloudType }> = [
+    { panKeys: ['quark'], provider: 'quark' },
+    { panKeys: ['uc'], provider: 'uc' },
+    { panKeys: ['baidu'], provider: 'baidu' },
+    { panKeys: ['aliyun', 'ali'], provider: 'ali' },
+    { panKeys: ['123', '123pan', 'pan123'], provider: 'pan123' },
+  ];
+
+  await Promise.all(
+    endpoints.map(async (base) => {
+      try {
+        // Prefer GET /api/search?kw=...&res=merge&src=all first (most reliable across PanSou edge gateways)
+        const getUrl = new URL('/api/search', base);
+        getUrl.searchParams.set('kw', spec.coreKw);
+        getUrl.searchParams.set('res', 'merge');
+        getUrl.searchParams.set('src', 'all');
+        let res = await proxyFetch(getUrl.toString(), {
+          ua: BROWSER_HTML_UA,
+          signal: createTimeoutSignal(parentSignal, 5500),
+        }).catch(() => null);
+
+        if (!res || !res.ok) {
+          const postEndpoint = new URL('/api/search', base).toString();
+          res = await proxyFetch(postEndpoint, {
+            method: 'POST',
+            ua: BROWSER_HTML_UA,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              kw: spec.coreKw,
+              res: 'merge',
+              src: 'all',
+            }),
+            signal: createTimeoutSignal(parentSignal, 5500),
+          }).catch(() => null);
+        }
+        if (!res || !res.ok) {
+          if (res && (res.status >= 500 || res.status === 404 || res.status === 403)) {
+            markOriginFailed(base, 30_000);
+          }
+          return;
+        }
+        const rawText = await res.text().catch(() => '');
+        if (!rawText.trim().startsWith('{')) {
+          markOriginFailed(base, 30_000);
+          return;
+        }
+        const data = JSON.parse(rawText) as {
+          data?: {
+            merged_by_type?: Record<string, Array<Record<string, unknown>>>;
+            results?: Array<Record<string, unknown>>;
+          };
+          merged_by_type?: Record<string, Array<Record<string, unknown>>>;
+          results?: Array<Record<string, unknown>>;
+        };
+        const byType = data.data?.merged_by_type || data.merged_by_type || {};
+
+        for (const { panKeys, provider } of typeMap) {
+          const mergedEntries: Array<Record<string, unknown>> = [];
+          for (const k of panKeys) {
+            if (Array.isArray(byType[k])) {
+              mergedEntries.push(...byType[k]);
+            }
+          }
+          mergedEntries.sort((a, b) => {
+            const ta = String(a.datetime || a.updated_at || a.time || '');
+            const tb = String(b.datetime || b.updated_at || b.time || '');
+            return tb.localeCompare(ta);
+          });
+
+          for (const entry of mergedEntries) {
+            let rawShareUrl = String(entry.url || entry.share_url || '').trim();
+            if (!rawShareUrl) continue;
+            rawShareUrl = rawShareUrl
+              .replace(/pan\.qoark\.cn/gi, 'pan.quark.cn')
+              .replace(/#\/list\/share[^\s?]*/i, '');
+            const pwd = String(entry.password || entry.pwd || '').trim();
+            if (pwd && !/[?&](?:pwd|passcode|password)=/i.test(rawShareUrl)) {
+              rawShareUrl += (rawShareUrl.includes('?') ? '&' : '?') + `pwd=${pwd}`;
+            }
+            const dedupeKey = `${provider}|${rawShareUrl.split('#')[0]}`;
+            if (seenUrls.has(dedupeKey)) continue;
+
+            const title = cleanText(
+              String(entry.note || entry.title || entry.name || spec.coreKw)
+            );
+            if (!matchesHitTitle(title)) continue;
+
+            const imgs = Array.isArray(entry.images) ? entry.images : [];
+            const pic = typeof imgs[0] === 'string' ? imgs[0].trim() : undefined;
+
+            seenUrls.add(dedupeKey);
+            out.push({
+              provider,
+              title,
+              url: rawShareUrl,
+              datetime: String(entry.datetime || ''),
+              pic,
+            });
+          }
+        }
+
+        // Fallback if a PanSou instance returned `results[].links` instead of `merged_by_type`
+        const rawResults = data.data?.results || data.results || [];
+        for (const rItem of rawResults) {
+          const rTitle = cleanText(String(rItem.title || rItem.content || spec.coreKw));
+          if (!matchesHitTitle(rTitle)) continue;
+          const links = Array.isArray(rItem.links)
+            ? (rItem.links as Array<Record<string, unknown>>)
+            : [];
+          for (const lk of links) {
+            const lkType = String(lk.type || '').toLowerCase();
+            const mapped = typeMap.find((m) => m.panKeys.includes(lkType));
+            if (!mapped) continue;
+            let rawShareUrl = String(lk.url || '').trim();
+            if (!rawShareUrl) continue;
+            const pwd = String(lk.password || lk.pwd || '').trim();
+            if (pwd && !/[?&](?:pwd|passcode|password)=/i.test(rawShareUrl)) {
+              rawShareUrl += (rawShareUrl.includes('?') ? '&' : '?') + `pwd=${pwd}`;
+            }
+            const dedupeKey = `${mapped.provider}|${rawShareUrl.split('#')[0]}`;
+            if (seenUrls.has(dedupeKey)) continue;
+            seenUrls.add(dedupeKey);
+            out.push({
+              provider: mapped.provider,
+              title: rTitle,
+              url: rawShareUrl,
+              datetime: String(lk.datetime || rItem.datetime || ''),
+            });
+          }
+        }
+      } catch {
+        if (!parentSignal?.aborted) {
+          markOriginFailed(base, 30_000);
+        }
+      }
+    })
+  );
+
+  if (!parentSignal?.aborted && out.length > 0) {
+    panSouShareCache.set(cacheKey, {
+      expiresAt: Date.now() + SEARCH_RESULT_CACHE_TTL_MS,
+      hits: out,
+    });
+  }
+  return out;
+  };
+
+  const task = runPanSouQuery();
+  panSouInFlight.set(cacheKey, task);
+  void task
+    .finally(() => {
+      if (panSouInFlight.get(cacheKey) === task) {
+        panSouInFlight.delete(cacheKey);
+      }
+    })
+    .catch(() => {});
+  return task;
+}
+
+async function fetchSiblingPortalShares(
+  vodTitle: string,
+  excludeOrigin?: string,
+  parentSignal?: AbortSignal
+): Promise<ExtractedShareLink[]> {
+  if (parentSignal?.aborted) return [];
+  if (excludeOrigin && excludeOrigin.includes('127.0.0.1')) {
+    return [];
+  }
+
+  const spec = parseRescueQuerySpec(vodTitle);
+  if (!spec.coreKw) return [];
+
+  const cacheKey = `${spec.coreKw}::${spec.targetSeason ?? 'any'}`;
+  const cached = siblingPortalShareCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.links;
+  }
+
+  const allClusters: Array<{ key: string; origins: string[] }> = [
+    { key: 'sib_huban', origins: NETDISK_MIRROR_CLUSTERS.huban },
+    { key: 'sib_kuaiying', origins: NETDISK_MIRROR_CLUSTERS.kuaiying },
+    { key: 'sib_ouge', origins: NETDISK_MIRROR_CLUSTERS.ouge },
+    { key: 'sib_huajuan', origins: NETDISK_MIRROR_CLUSTERS.huajuan },
+    { key: 'sib_shandian', origins: NETDISK_MIRROR_CLUSTERS.shandian },
+    { key: 'sib_duoduo', origins: NETDISK_MIRROR_CLUSTERS.duoduo },
+    { key: 'sib_muou', origins: NETDISK_MIRROR_CLUSTERS.muou },
+    { key: 'sib_labi', origins: NETDISK_MIRROR_CLUSTERS.labi },
+    { key: 'sib_wogg', origins: NETDISK_MIRROR_CLUSTERS.wogg },
+  ];
+
+  // Prefer clusters with a known healthy mirror, and cap total clusters per rescue
+  const rankedClusters = allClusters
+    .map((cluster) => {
+      const cachedOrigin = healthyMirrorCache.get(cluster.key);
+      const aliveOrigins = Array.from(
+        new Set([...(cachedOrigin ? [cachedOrigin] : []), ...cluster.origins])
+      ).filter((o) => o && o !== excludeOrigin && !isOriginInCooldown(o));
+      return {
+        cluster,
+        hasHealthyCache: Boolean(cachedOrigin && aliveOrigins.includes(cachedOrigin)),
+        aliveOrigins,
+      };
+    })
+    .filter((entry) => entry.aliveOrigins.length > 0)
+    .sort((a, b) => Number(b.hasHealthyCache) - Number(a.hasHealthyCache))
+    .slice(0, 4);
+
+  const encKw = encodeURIComponent(spec.coreKw);
+  const collected: ExtractedShareLink[] = [];
+  const seenProviders = new Set<string>();
+
+  const queryCluster = async (
+    cluster: { key: string; origins: string[] },
+    aliveOrigins: string[]
+  ): Promise<ExtractedShareLink[]> => {
+    if (parentSignal?.aborted) return [];
+    const dummySite: TvBoxSite = {
+      key: cluster.key,
+      name: cluster.key,
+      type: 3,
+      api: 'csp_WoGGGuard',
+      searchable: 1,
+      quickSearch: 1,
+      filterable: 0,
+    };
+
+    const preferredTpl = mirrorSearchPathCache.get(cluster.key) || SEARCH_PATH_TEMPLATES[0];
+    const relPath = preferredTpl.replace(/\{kw\}/g, encKw).replace(/\{pg\}/g, '1');
+    let winner: { html: string; origin: string } | null = null;
+    try {
+      winner = await Promise.any(
+        aliveOrigins.slice(0, 2).map(async (origin) => {
+          const sig = createTimeoutSignal(parentSignal, 3000);
+          try {
+            const sRes = await proxyFetch(new URL(relPath, origin).toString(), {
+              ua: BROWSER_HTML_UA,
+              referer: origin,
+              signal: sig,
+            });
+            if (!sRes.ok) {
+              if (sRes.status >= 500 || sRes.status === 404 || sRes.status === 403) {
+                markOriginFailed(origin);
+              }
+              throw new Error(`HTTP ${sRes.status}`);
+            }
+            const sHtml = await sRes.text();
+            if (!isValidPortalHtml(sHtml)) {
+              markOriginFailed(origin, 2 * 60 * 1000);
+              throw new Error('Invalid portal HTML');
+            }
+            return { html: sHtml, origin };
+          } catch (err) {
+            if (!parentSignal?.aborted) {
+              markOriginFailed(origin);
+            }
+            throw err;
+          }
+        })
+      );
+    } catch {
+      winner = null;
+    }
+    if (!winner || parentSignal?.aborted) return [];
+
+    healthyMirrorCache.set(cluster.key, winner.origin);
+    mirrorSearchPathCache.set(cluster.key, preferredTpl);
+    const cards = parseWoggCardsFromHtml(winner.html, winner.origin, dummySite, 'search');
+    const matchedCard = cards
+      .filter((c) => matchesRescueSeriesTitle(c.vod_name, spec))
+      .sort(
+        (a, b) =>
+          scoreVodRelevance({ vod_name: b.vod_name }, spec.rawTitle || spec.coreKw) -
+          scoreVodRelevance({ vod_name: a.vod_name }, spec.rawTitle || spec.coreKw)
+      )[0];
+
+    if (!matchedCard || !matchedCard.vod_id.startsWith('ndhtml::')) return [];
+
+    try {
+      const detailUrl = decodeURIComponent(matchedCard.vod_id.slice('ndhtml::'.length));
+      const dRes = await proxyFetch(detailUrl, {
+        ua: BROWSER_HTML_UA,
+        referer: winner.origin,
+        signal: createTimeoutSignal(parentSignal, 3000),
+      });
+      if (!dRes.ok) return [];
+      const dHtml = await dRes.text();
+      return extractShareLinksFromDetailHtml(dHtml).filter((s) => s.provider !== 'magnet');
+    } catch {
+      return [];
+    }
+  };
+
+  // Bounded waves of 2 clusters max, short-circuiting as soon as playable links are found
+  const CLUSTER_WAVE_SIZE = 2;
+  for (let i = 0; i < rankedClusters.length; i += CLUSTER_WAVE_SIZE) {
+    if (parentSignal?.aborted) break;
+    const wave = rankedClusters.slice(i, i + CLUSTER_WAVE_SIZE);
+    const waveResults = await Promise.all(
+      wave.map((entry) => queryCluster(entry.cluster, entry.aliveOrigins))
+    );
+    for (const links of waveResults) {
+      for (const lk of links) {
+        collected.push(lk);
+        seenProviders.add(lk.provider);
+      }
+    }
+    if (seenProviders.size >= 2 || collected.length >= 2) {
+      break;
+    }
+  }
+
+  if (!parentSignal?.aborted && collected.length > 0) {
+    siblingPortalShareCache.set(cacheKey, {
+      expiresAt: Date.now() + SEARCH_RESULT_CACHE_TTL_MS,
+      links: collected,
+    });
+  }
+
+  return collected;
+}
+
+interface MultiShareVodPayload {
+  title: string;
+  pic?: string;
+  shares: Array<{ provider: NetdiskCloudType; url: string; label?: string }>;
+}
+
+function groupPanSouSharesIntoVodItems(
+  hits: RawPanSouShareHit[],
+  site: TvBoxSite,
+  keyword: string
+): VodItem[] {
+  if (hits.length === 0) return [];
+  const groups = new Map<
+    string,
+    {
+      displayTitle: string;
+      pic?: string;
+      shares: Array<{ provider: NetdiskCloudType; url: string }>;
+    }
+  >();
+
+  for (const hit of hits) {
+    const cleanDisplay =
+      hit.title
+        .replace(
+          /\s*(?:4K|2160[pP]|1080[pP]|HDR\d*\+?|杜比视界|臻彩|高码|蓝光|原盘|全集|完结).*$/i,
+          ''
+        )
+        .trim() || hit.title;
+    const hitSpec = parseRescueQuerySpec(hit.title);
+    const canonicalTitle = hitSpec.coreKw
+      ? hitSpec.targetSeason && hitSpec.targetSeason >= 2
+        ? `${hitSpec.coreKw} 第${hitSpec.targetSeason}季`
+        : hitSpec.coreKw
+      : cleanDisplay;
+    const normKey =
+      normalizeForSearchMatch(canonicalTitle) ||
+      normalizeForSearchMatch(cleanDisplay) ||
+      normalizeForSearchMatch(hit.title);
+    if (!normKey) continue;
+
+    let grp = groups.get(normKey);
+    if (!grp) {
+      grp = { displayTitle: canonicalTitle.slice(0, 42), pic: hit.pic, shares: [] };
+      groups.set(normKey, grp);
+    } else if (!grp.pic && hit.pic) {
+      grp.pic = hit.pic;
+    }
+    if (grp.shares.filter((s) => s.provider === hit.provider).length < 4) {
+      grp.shares.push({ provider: hit.provider, url: hit.url });
+    }
+  }
+
+  const items: VodItem[] = [];
+  for (const grp of groups.values()) {
+    grp.shares.sort(
+      (a, b) =>
+        NETDISK_PRIORITY_ORDER.indexOf(a.provider) - NETDISK_PRIORITY_ORDER.indexOf(b.provider)
+    );
+    const presentAliases = Array.from(
+      new Set(grp.shares.map((s) => CLOUD_PROVIDER_META[s.provider].alias))
+    );
+    const payload: MultiShareVodPayload = {
+      title: grp.displayTitle,
+      pic: grp.pic,
+      shares: grp.shares,
+    };
+    items.push({
+      vod_id: `ndmulti::${encodeURIComponent(JSON.stringify(payload))}`,
+      vod_name: grp.displayTitle,
+      vod_pic: grp.pic || '',
+      vod_remarks: presentAliases.join(' / '),
+      siteKey: site.key,
+      siteName: site.name,
+      style: site.style,
+    });
+  }
+
+  return filterAndRankVodItems(
+    items.map((item) => ({ item })),
+    keyword
+  ).slice(0, 20);
+}
+
+interface ProbedShareCandidate {
+  provider: NetdiskCloudType;
+  shareUrl: string;
+  episodes: VodEpisode[];
+  baiduGatedByLogin?: boolean;
+  fromPrimaryHtml: boolean;
+}
+
+async function probeSingleCloudShare(
+  provider: NetdiskCloudType,
+  shareUrl: string,
+  fromPrimaryHtml: boolean
+): Promise<ProbedShareCandidate> {
+  try {
+    if (provider === 'quark') {
+      const episodes = await listQuarkShareEpisodes(shareUrl);
+      return { provider, shareUrl, episodes, fromPrimaryHtml };
+    }
+    if (provider === 'uc') {
+      const episodes = await listUcShareEpisodes(shareUrl);
+      return { provider, shareUrl, episodes, fromPrimaryHtml };
+    }
+    if (provider === 'ali') {
+      const episodes = await listAliShareEpisodes(shareUrl);
+      return { provider, shareUrl, episodes, fromPrimaryHtml };
+    }
+    if (provider === 'pan123') {
+      const episodes = await listPan123ShareEpisodes(shareUrl);
+      return { provider, shareUrl, episodes, fromPrimaryHtml };
+    }
+    const baiduRes = await probeBaiduShareWithAuthStatus(shareUrl);
+    return {
+      provider,
+      shareUrl,
+      episodes: baiduRes.episodes,
+      baiduGatedByLogin: baiduRes.gatedByLogin,
+      fromPrimaryHtml,
+    };
+  } catch {
+    return { provider, shareUrl, episodes: [], fromPrimaryHtml };
+  }
+}
+
+export async function buildMultiCloudPlayLines(
+  shares: ExtractedShareLink[],
+  site: TvBoxSite,
+  vodTitle: string,
+  enableCrossRescue: boolean,
+  primaryOriginHint?: string,
+  signal?: AbortSignal
+): Promise<VodPlayLine[]> {
+  const magnets = shares.filter((s) => s.provider === 'magnet');
+  const htmlCloudShares = shares.filter(
+    (s): s is ExtractedShareLink & { provider: NetdiskCloudType } => s.provider !== 'magnet'
+  );
+
+  const seenUrlsByProvider = new Map<NetdiskCloudType, Set<string>>();
+  const markSeen = (provider: NetdiskCloudType, url: string): boolean => {
+    const key = url.split('#')[0].trim();
+    if (!key) return false;
+    let set = seenUrlsByProvider.get(provider);
+    if (!set) {
+      set = new Set();
+      seenUrlsByProvider.set(provider, set);
+    }
+    if (set.has(key)) return false;
+    set.add(key);
+    return true;
+  };
+
+  const byProviderBuckets = new Map<NetdiskCloudType, Array<{ provider: NetdiskCloudType; url: string }>>();
+  for (const s of htmlCloudShares) {
+    if (markSeen(s.provider, s.url)) {
+      const list = byProviderBuckets.get(s.provider) || [];
+      list.push({ provider: s.provider, url: s.url });
+      byProviderBuckets.set(s.provider, list);
+    }
+  }
+
+  // Round-robin across providers so Baidu/Ali/UC shares are never starved by 6+ Quark links
+  const cappedInitial: Array<{ provider: NetdiskCloudType; url: string }> = [];
+  for (let round = 0; round < 3 && cappedInitial.length < 10; round++) {
+    for (const provider of NETDISK_PRIORITY_ORDER) {
+      const bucket = byProviderBuckets.get(provider);
+      if (bucket && bucket[round] && cappedInitial.length < 10) {
+        cappedInitial.push(bucket[round]);
+      }
+    }
+  }
+  const probedList: ProbedShareCandidate[] = await Promise.all(
+    cappedInitial.map((item) => probeSingleCloudShare(item.provider, item.url, true))
+  );
+
+  const hasAnyPlayablePrimary = probedList.some(
+    (p) => p.episodes.length > 0 || (p.provider === 'baidu' && p.baiduGatedByLogin)
+  );
+
+  // Only run rescue fallback when the primary item yielded ZERO playable netdisk lines!
+  // Avoids blasting sibling portals/PanSou on every healthy detail page open.
+  if (enableCrossRescue && !hasAnyPlayablePrimary && vodTitle.trim() && !signal?.aborted) {
+    const panHits = await fetchPanSouSharesByCloud(vodTitle, signal);
+    const probeRescuePool = async (
+      candidates: Array<{ provider: NetdiskCloudType; url: string }>
+    ): Promise<void> => {
+      const unique: Array<{ provider: NetdiskCloudType; url: string }> = [];
+      for (const item of candidates) {
+        if (markSeen(item.provider, item.url)) {
+          unique.push(item);
+        }
+      }
+      if (unique.length === 0 || signal?.aborted) return;
+
+      const WAVE_SIZE = 3;
+      const slice = unique.slice(0, WAVE_SIZE);
+      const results = await Promise.all(
+        slice.map((item) => probeSingleCloudShare(item.provider, item.url, false))
+      );
+      probedList.push(...results);
+    };
+
+    const panCandidates = panHits
+      .map((h) => ({ provider: h.provider, url: h.url }))
+      .sort(
+        (a, b) =>
+          NETDISK_PRIORITY_ORDER.indexOf(a.provider) - NETDISK_PRIORITY_ORDER.indexOf(b.provider)
+      );
+    await probeRescuePool(panCandidates);
+
+    const hasPlayableAfterPanSou = probedList.some(
+      (p) => p.episodes.length > 0 || (p.provider === 'baidu' && p.baiduGatedByLogin)
+    );
+    if (!hasPlayableAfterPanSou && !signal?.aborted) {
+      const siblingHits = await fetchSiblingPortalShares(vodTitle, primaryOriginHint, signal);
+      const sibCandidates = siblingHits
+        .filter((s): s is ExtractedShareLink & { provider: NetdiskCloudType } => s.provider !== 'magnet')
+        .map((s) => ({ provider: s.provider, url: s.url }))
+        .sort(
+          (a, b) =>
+            NETDISK_PRIORITY_ORDER.indexOf(a.provider) - NETDISK_PRIORITY_ORDER.indexOf(b.provider)
+        );
+      await probeRescuePool(sibCandidates);
+    }
+  }
+
+  const resolvedCloudLines: VodPlayLine[] = [];
+
+  for (const provider of NETDISK_PRIORITY_ORDER) {
+    const alias = CLOUD_PROVIDER_META[provider].alias;
+    const hostLabel = NETDISK_UPSTREAM_HOST[provider];
+
+    const liveWithEpisodes = probedList
+      .filter((p) => p.provider === provider && p.episodes.length > 0)
+      .sort((a, b) => {
+        if (b.episodes.length !== a.episodes.length) {
+          return b.episodes.length - a.episodes.length;
+        }
+        if (a.fromPrimaryHtml !== b.fromPrimaryHtml) {
+          return a.fromPrimaryHtml ? -1 : 1;
+        }
+        return 0;
+      })
+      .slice(0, 2);
+
+    if (liveWithEpisodes.length > 0) {
+      const multiSuffix = (idx: number) => (liveWithEpisodes.length > 1 ? ` ${idx + 1}` : '');
+      liveWithEpisodes.forEach((cand, idx) => {
+        if (provider === 'quark' || provider === 'uc') {
+          const rawPrefix = `nd:${provider}:raw:`;
+          const hlsPrefix = `nd:${provider}:hls:`;
+          const filePrefix = `nd:${provider}:file:`;
+          const directPrefix = `nd:${provider}:direct:`;
+          const directHlsPrefix = `nd:${provider}:directhls:`;
+
+          const rawEpisodes: VodEpisode[] = cand.episodes.map((ep) => ({
+            ...ep,
+            url: ep.url.startsWith(filePrefix)
+              ? rawPrefix + ep.url.slice(filePrefix.length)
+              : ep.url,
+          }));
+          const hlsEpisodes: VodEpisode[] = cand.episodes.map((ep) => ({
+            ...ep,
+            url: ep.url.startsWith(filePrefix)
+              ? hlsPrefix + ep.url.slice(filePrefix.length)
+              : ep.url.startsWith(directPrefix)
+                ? directHlsPrefix + ep.url.slice(directPrefix.length)
+                : ep.url,
+          }));
+
+          resolvedCloudLines.push({
+            name: `${alias}原画${multiSuffix(idx)}`,
+            siteKey: site.key,
+            siteName: site.name,
+            upstreamHost: hostLabel,
+            streamFingerprint: `nd:${provider}:raw:${cand.shareUrl.toLowerCase()}`,
+            cloudProvider: provider,
+            shareUrl: cand.shareUrl,
+            episodes: rawEpisodes,
+          });
+          resolvedCloudLines.push({
+            name: `${alias}普画${multiSuffix(idx)}`,
+            siteKey: site.key,
+            siteName: site.name,
+            upstreamHost: hostLabel,
+            streamFingerprint: `nd:${provider}:hls:${cand.shareUrl.toLowerCase()}`,
+            cloudProvider: provider,
+            shareUrl: cand.shareUrl,
+            episodes: hlsEpisodes,
+          });
+        } else {
+          const lineName = `${alias}${multiSuffix(idx)}`;
+          resolvedCloudLines.push({
+            name: lineName,
+            siteKey: site.key,
+            siteName: site.name,
+            upstreamHost: hostLabel,
+            streamFingerprint: `nd:${provider}:${cand.shareUrl.toLowerCase()}`,
+            cloudProvider: provider,
+            shareUrl: cand.shareUrl,
+            episodes: cand.episodes,
+          });
+        }
+      });
+      continue;
+    }
+  }
+
+  const magnetLines: VodPlayLine[] = magnets.slice(0, 2).map((mag, idx) => ({
+    name: idx > 0 ? `磁力 ${idx + 1}` : '磁力',
+    siteKey: site.key,
+    siteName: site.name,
+    upstreamHost: 'BT磁力',
+    streamFingerprint: mag.url.toLowerCase(),
+    episodes: [{ name: '原盘', subLabel: '磁力', url: mag.url, is4K: true, isMagnet: true }],
+  }));
+
+  return [...resolvedCloudLines, ...magnetLines];
+}
+
+export async function netdiskHome(site: TvBoxSite): Promise<HomeCategoryPayload> {
+  const portal = await fetchPortalHtmlWithRacing(site, '/');
+  if (portal) {
+    const parsedCats = parseNavCategoriesFromHtml(portal.html);
+    const categories =
+      parsedCats.length >= 2
+        ? parsedCats
+        : [
+            { type_id: '1', type_name: '电影' },
+            { type_id: '2', type_name: '剧集' },
+            { type_id: '3', type_name: '动漫' },
+            { type_id: '4', type_name: '综艺' },
+            { type_id: '6', type_name: '短剧' },
+          ];
+    const cards = parseWoggCardsFromHtml(portal.html, portal.origin, site, 'list');
+    if (cards.length > 0) {
+      return {
+        categories,
+        recommend: cards,
+      };
+    }
+  }
+
+  return cspVodHome(site);
+}
+
+export async function netdiskCategory(
+  site: TvBoxSite,
+  tid: string,
+  pg = 1
+): Promise<CategoryPagePayload> {
+  if (tid.includes('@@')) {
+    return cspVodCategory(site, tid, pg);
+  }
+
+  for (const tpl of [
+    `/index.php/vod/show/id/${tid}/page/${pg}.html`,
+    `/vodshow/${tid}--------${pg}---.html`,
+  ]) {
+    const portal = await fetchPortalHtmlWithRacing(site, tpl);
+    if (portal) {
+      const list = parseWoggCardsFromHtml(portal.html, portal.origin, site, 'list');
+      if (list.length > 0) {
+        return {
+          list,
+          page: pg,
+          pageCount: list.length >= 12 ? pg + 1 : pg,
+        };
+      }
+    }
+  }
+
+  return cspVodCategory(site, tid, pg);
+}
+
+function parseDetailMetaFromWoggDoc(doc: Document | null): {
+  year?: string;
+  area?: string;
+  typeName?: string;
+  director?: string;
+  actor?: string;
+  remarks?: string;
+} {
+  if (!doc) return {};
+  const tagLinks = Array.from(doc.querySelectorAll('.module-info-tag-link'))
+    .map((el) => cleanText(el.textContent))
+    .filter(Boolean);
+
+  let year: string | undefined;
+  let area: string | undefined;
+  let typeName: string | undefined;
+  for (const t of tagLinks) {
+    if (/^\d{4}$/.test(t) && !year) year = t;
+    else if (/大陆|中国|美国|韩国|日本|香港|台湾|英国|法国|泰国/.test(t) && !area) area = t;
+    else if (!typeName) typeName = t;
+  }
+
+  let director: string | undefined;
+  let actor: string | undefined;
+  let remarks: string | undefined;
+
+  for (const row of Array.from(doc.querySelectorAll('.module-info-item, .video-info-items'))) {
+    const label = cleanText(
+      row.querySelector('.module-info-item-title, .video-info-itemtitle')?.textContent
+    );
+    const val = cleanText(
+      row.querySelector('.module-info-item-content, .video-info-item')?.textContent
+    );
+    if (!label || !val) continue;
+    if (/导演/.test(label)) director = cleanPortalPeopleList(val);
+    else if (/主演|演员/.test(label)) actor = cleanPortalPeopleList(val);
+    else if (/集数|备注|状态|更新/.test(label)) remarks = val;
+  }
+
+  return { year, area, typeName, director, actor, remarks };
+}
+
+export function cleanPortalPeopleList(raw: string): string {
+  return (raw || '')
+    .split(/[\/、,，]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .join(' / ');
+}
+
+export function cleanPortalSynopsis(raw: string): string {
+  if (!raw) return '';
+  const segments = raw
+    .split(/\[(?:展开全部|收起部分|收起)\]/)
+    .map((part) =>
+      part
+        .replace(
+          /^[\p{Extended_Pictographic}\uFE0F\u200D\s]*(?:夸克和谐|请优先观看)[^。！？\n]*?(?:[\p{Extended_Pictographic}\uFE0F\u200D]+|[。！？\n])/gu,
+          ''
+        )
+        .replace(/^[\p{Extended_Pictographic}\uFE0F\u200D\s]+/gu, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+    )
+    .filter(Boolean);
+  if (segments.length === 0) return '';
+  segments.sort((a, b) => b.length - a.length);
+  return segments[0];
+}
+
+export async function netdiskDetail(
+  site: TvBoxSite,
+  vodId: string,
+  signal?: AbortSignal
+): Promise<VodDetail | null> {
+  if (vodId.startsWith('ndmulti::')) {
+    const raw = JSON.parse(
+      decodeURIComponent(vodId.slice('ndmulti::'.length))
+    ) as MultiShareVodPayload;
+    const shares: ExtractedShareLink[] = (raw.shares || []).map((s) => ({
+      provider: s.provider,
+      label: CLOUD_PROVIDER_META[s.provider].alias,
+      url: s.url,
+    }));
+    const playLines = await buildMultiCloudPlayLines(
+      shares,
+      site,
+      raw.title,
+      true,
+      undefined,
+      signal
+    );
+    return {
+      vod_id: vodId,
+      vod_name: raw.title,
+      vod_pic: raw.pic || '',
+      siteKey: site.key,
+      siteName: site.name,
+      playLines,
+    };
+  }
+
+  if (vodId.startsWith('ndshare::')) {
+    const raw = JSON.parse(decodeURIComponent(vodId.slice('ndshare::'.length))) as {
+      title: string;
+      url: string;
+      provider: NetdiskCloudType;
+    };
+    const playLines = await buildMultiCloudPlayLines(
+      [{ provider: raw.provider, label: CLOUD_PROVIDER_META[raw.provider].alias, url: raw.url }],
+      site,
+      raw.title,
+      true,
+      undefined,
+      signal
+    );
+    return {
+      vod_id: vodId,
+      vod_name: raw.title,
+      vod_pic: '',
+      siteKey: site.key,
+      siteName: site.name,
+      playLines,
+    };
+  }
+
+  if (vodId.startsWith('ndhtml::')) {
+    const detailUrl = decodeURIComponent(vodId.slice('ndhtml::'.length));
+    let origin = '';
+    try {
+      origin = new URL(detailUrl).origin;
+    } catch {
+      origin = '';
+    }
+
+    const res = await proxyFetch(detailUrl, {
+      ua: BROWSER_HTML_UA,
+      referer: origin || undefined,
+      signal: createTimeoutSignal(signal, 6000),
+    });
+    if (res.ok) {
+      const html = await res.text();
+      const doc =
+        typeof DOMParser !== 'undefined'
+          ? new DOMParser().parseFromString(html, 'text/html')
+          : null;
+      const title =
+        cleanText(doc?.querySelector('.module-info-heading h1, .page-title, h1')?.textContent) ||
+        '影视详情';
+      const picEl = doc?.querySelector('.module-info-poster img, .module-item-pic img, .lazyload');
+      const rawPic =
+        picEl?.getAttribute('data-src') ||
+        picEl?.getAttribute('data-original') ||
+        picEl?.getAttribute('src') ||
+        '';
+      const desc = cleanPortalSynopsis(
+        cleanText(
+          (
+            doc?.querySelector('.module-info-introduction-content p') ||
+            doc?.querySelector('.module-info-introduction-content') ||
+            doc?.querySelector('.video-info-content') ||
+            doc?.querySelector('.module-info-introduction')
+          )?.textContent
+        )
+      );
+      const parsedMeta = parseDetailMetaFromWoggDoc(doc);
+
+      const shares = extractShareLinksFromDetailHtml(html);
+      const playLines = await buildMultiCloudPlayLines(shares, site, title, true, origin, signal);
+
+      return {
+        vod_id: vodId,
+        vod_name: title,
+        vod_pic: origin ? resolveAssetAgainstOrigin(rawPic, origin) : rawPic,
+        vod_year: parsedMeta.year,
+        vod_area: parsedMeta.area,
+        type_name: parsedMeta.typeName,
+        vod_director: parsedMeta.director,
+        vod_actor: parsedMeta.actor,
+        vod_remarks: parsedMeta.remarks,
+        vod_content: desc || undefined,
+        siteKey: site.key,
+        siteName: site.name,
+        playLines,
+      };
+    }
+  }
+
+  const baseDetail = await cspVodDetail(site, vodId);
+  if (!baseDetail) return null;
+
+  const cloudLines = await buildMultiCloudPlayLines(
+    [],
+    site,
+    baseDetail.vod_name,
+    true,
+    undefined,
+    signal
+  );
+  return {
+    ...baseDetail,
+    playLines: cloudLines.length > 0 ? cloudLines : baseDetail.playLines,
+  };
+}
+
+export async function netdiskSearch(
+  site: TvBoxSite,
+  keyword: string,
+  signal?: AbortSignal
+): Promise<VodItem[]> {
+  const kw = keyword.trim();
+  if (!kw) return [];
+
+  const isPanSouOnly = /pansou|s_zps|盘搜|易搜|四盘|yiso|kkss|uuss|觅盘|趣盘/i.test(
+    `${site.key} ${site.name} ${site.api}`
+  );
+
+  const panSouPromise = fetchPanSouSharesByCloud(kw, signal, { allowAllSeasons: true }).then(
+    (hits) => groupPanSouSharesIntoVodItems(hits, site, kw)
+  );
+
+  if (isPanSouOnly) {
+    const panItems = await panSouPromise;
+    if (panItems.length > 0) return panItems;
+  }
+
+  const encKw = encodeURIComponent(kw);
+  const portalSearchPromise = (async (): Promise<VodItem[]> => {
+    const cachedTpl = mirrorSearchPathCache.get(site.key);
+    const templates = cachedTpl
+      ? [cachedTpl, ...SEARCH_PATH_TEMPLATES.filter((t) => t !== cachedTpl)]
+      : SEARCH_PATH_TEMPLATES;
+
+    for (const tpl of templates) {
+      if (signal?.aborted) return [];
+      const relPath = tpl.replace(/\{kw\}/g, encKw).replace(/\{pg\}/g, '1');
+      const portal = await fetchPortalHtmlWithRacing(site, relPath, signal);
+      if (!portal) continue;
+
+      const rawCards = parseWoggCardsFromHtml(portal.html, portal.origin, site, 'search');
+      const relevantCards = filterAndRankVodItems(
+        rawCards.map((item) => ({ item })),
+        kw
+      );
+      if (relevantCards.length > 0) {
+        mirrorSearchPathCache.set(site.key, tpl);
+        return relevantCards;
+      }
+    }
+    return [];
+  })();
+
+  const posterMetaPromise = cspVodSearch(site, kw, signal).catch(() => [] as VodItem[]);
+
+  // Cap slow HTML portal racing at 3.8s so fast PanSou multi-cloud results return immediately
+  const boundedPortalPromise = Promise.race([
+    portalSearchPromise,
+    new Promise<VodItem[]>((resolve) => setTimeout(() => resolve([]), 3800)),
+  ]);
+  const boundedMetaPromise = Promise.race([
+    posterMetaPromise,
+    new Promise<VodItem[]>((resolve) => setTimeout(() => resolve([]), 3800)),
+  ]);
+
+  const [portalHits, panSouHits, metaHits] = await Promise.all([
+    boundedPortalPromise,
+    panSouPromise,
+    boundedMetaPromise,
+  ]);
+
+  const enrichWithPoster = (items: VodItem[]): VodItem[] => {
+    if (metaHits.length === 0) return items;
+    return items.map((item) => {
+      if (item.vod_pic) return item;
+      const bestMeta = metaHits.find(
+        (m) => m.vod_pic && scoreVodRelevance({ vod_name: m.vod_name }, item.vod_name) >= 75
+      );
+      if (!bestMeta) return item;
+      if (item.vod_id.startsWith('ndmulti::')) {
+        try {
+          const parsed = JSON.parse(
+            decodeURIComponent(item.vod_id.slice('ndmulti::'.length))
+          ) as MultiShareVodPayload;
+          parsed.pic = bestMeta.vod_pic;
+          return {
+            ...item,
+            vod_pic: bestMeta.vod_pic,
+            vod_id: `ndmulti::${encodeURIComponent(JSON.stringify(parsed))}`,
+          };
+        } catch {
+          return { ...item, vod_pic: bestMeta.vod_pic };
+        }
+      }
+      return { ...item, vod_pic: bestMeta.vod_pic };
+    });
+  };
+
+  const combined = enrichWithPoster([...portalHits, ...panSouHits]);
+  if (combined.length > 0) {
+    const seenNames = new Set<string>();
+    const deduped = combined.filter((item) => {
+      const norm = normalizeForSearchMatch(item.vod_name) || item.vod_id;
+      if (seenNames.has(norm)) return false;
+      seenNames.add(norm);
+      return true;
+    });
+    return filterAndRankVodItems(
+      deduped.map((item) => ({ item })),
+      kw
+    );
+  }
+
+  return metaHits;
+}

@@ -1,0 +1,835 @@
+import { isWebNetdiskAllowed, makeWebNetdiskClientOnlyError } from '../auth/webAccess';
+import { getPlayerSettings } from '../storage/localStore';
+import { buildProxiedUrl, proxyFetch } from '../transport/proxyClient';
+import type {
+  TvBoxSite,
+  TvBoxSubscription,
+  VodDetail,
+  VodEpisode,
+  VodItem,
+  VodPlayLine,
+} from '../types/tvbox';
+import { corePurifyM3u8 } from '../wasm/coreBridge';
+import {
+  biliCategory,
+  biliDetail,
+  biliHome,
+  biliSearchByKeyword,
+  resolveBiliPlayableStream,
+} from './adapters/biliAdapter';
+import {
+  createTimeoutSignal,
+  cspVodCategory,
+  cspVodDetail,
+  cspVodHome,
+  cspVodSearch,
+  isFlagshipVodSite,
+  isMediaVerticalSite,
+  searchIndependentVodUpstreams,
+} from './adapters/cspVodAdapter';
+import {
+  buildDoubanMetaPlaceholderDetail,
+  doubanCategory,
+  doubanHome,
+} from './adapters/doubanAdapter';
+import { drpyCategory, drpyDetail, drpyHome, drpySearch } from './adapters/drpySandbox';
+import {
+  type CategoryPagePayload,
+  computeStreamFingerprint,
+  extractStreamHostname,
+  type HomeCategoryPayload,
+  macCmsCategory,
+  macCmsDetail,
+  macCmsHome,
+  macCmsSearch,
+} from './adapters/maccmsAdapter';
+import {
+  buildMultiCloudPlayLines,
+  netdiskCategory,
+  netdiskDetail,
+  netdiskHome,
+  netdiskSearch,
+  resolveAliPlayPlayback,
+  resolveBaiduPlayPlayback,
+  resolvePan123PlayStream,
+  resolveQuarkPlayPlayback,
+  resolveUcPlayPlayback,
+  rewriteHlsManifestWithProxy,
+} from './adapters/netdiskAdapter';
+import { filterAndRankVodItems, scoreVodRelevance } from './searchRelevance';
+
+const BROWSER_HLS_UA =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+type AdapterKind =
+  | 'douban'
+  | 'bili'
+  | 'drpy'
+  | 'maccms'
+  | 'netdisk'
+  | 'csp_vod'
+  | 'config'
+  | 'notice';
+
+export function routeSiteAdapter(site: TvBoxSite): AdapterKind {
+  if (site.capability === 'config') return 'config';
+  if (site.capability === 'notice') return 'notice';
+  const api = (site.api || '').trim();
+  if (api.includes('DouDou')) return 'douban';
+  if (api.includes('Bili')) return 'bili';
+  if (api.endsWith('.js') || api.includes('drpy')) return 'drpy';
+  if (site.type === 0 || site.type === 1 || site.type === 4) return 'maccms';
+  if (site.capability === 'netdisk') return 'netdisk';
+  return 'csp_vod';
+}
+
+const FAILED_STREAM_HOST_TTL_MS = 10 * 60 * 1000;
+const failedStreamHosts = new Map<string, number>();
+
+export function markStreamHostFailed(rawUrlOrHost: string, ttlMs = FAILED_STREAM_HOST_TTL_MS): void {
+  const host = extractStreamHostname(rawUrlOrHost) || rawUrlOrHost.trim().toLowerCase();
+  if (!host) return;
+  failedStreamHosts.set(host.toLowerCase(), Date.now() + ttlMs);
+}
+
+export function isStreamHostFailed(rawUrlOrHost: string, now = Date.now()): boolean {
+  const host = extractStreamHostname(rawUrlOrHost) || rawUrlOrHost.trim().toLowerCase();
+  if (!host) return false;
+  const until = failedStreamHosts.get(host.toLowerCase());
+  if (!until) return false;
+  if (now >= until) {
+    failedStreamHosts.delete(host.toLowerCase());
+    return false;
+  }
+  return true;
+}
+
+export function mergeUniquePlayLines(
+  existing: VodPlayLine[],
+  incoming: VodPlayLine[]
+): VodPlayLine[] {
+  const result = [...existing];
+  const seenFingerprints = new Set<string>();
+
+  for (const line of existing) {
+    const fp =
+      line.streamFingerprint ||
+      computeStreamFingerprint(line.episodes[0]?.url || '') ||
+      line.name;
+    seenFingerprints.add(fp);
+  }
+
+  for (const line of incoming) {
+    if (!line.episodes || line.episodes.length === 0) continue;
+    const firstUrl = line.episodes[0].url;
+    const fp = line.streamFingerprint || computeStreamFingerprint(firstUrl);
+    if (!fp || seenFingerprints.has(fp)) {
+      continue;
+    }
+    seenFingerprints.add(fp);
+    result.push({
+      ...line,
+      upstreamHost: line.upstreamHost || extractStreamHostname(firstUrl),
+      streamFingerprint: fp,
+    });
+  }
+
+  // Demote lines whose stream host recently failed (403/444/502/timeout) after healthy lines
+  const now = Date.now();
+  return result.sort((a, b) => {
+    const aFailed = !a.cloudProvider && isStreamHostFailed(a.upstreamHost || a.episodes[0]?.url || '', now);
+    const bFailed = !b.cloudProvider && isStreamHostFailed(b.upstreamHost || b.episodes[0]?.url || '', now);
+    if (aFailed !== bFailed) return aFailed ? 1 : -1;
+    return 0;
+  });
+}
+
+export async function fetchSiteHome(site: TvBoxSite): Promise<HomeCategoryPayload> {
+  const kind = routeSiteAdapter(site);
+  switch (kind) {
+    case 'douban':
+      return doubanHome(site);
+    case 'bili':
+      return biliHome(site);
+    case 'drpy':
+      return drpyHome(site);
+    case 'maccms':
+      return macCmsHome(site);
+    case 'netdisk':
+      if (!isWebNetdiskAllowed()) {
+        throw makeWebNetdiskClientOnlyError();
+      }
+      return netdiskHome(site);
+    case 'csp_vod':
+      return cspVodHome(site);
+    case 'config':
+      return {
+        categories: [{ type_id: 'cloud', type_name: '网盘账号' }],
+        recommend: [],
+      };
+    case 'notice':
+      return {
+        categories: [{ type_id: 'notice', type_name: site.name }],
+        recommend: [],
+      };
+  }
+}
+
+export async function fetchSiteCategory(
+  site: TvBoxSite,
+  tid: string,
+  pg = 1
+): Promise<CategoryPagePayload> {
+  const kind = routeSiteAdapter(site);
+  switch (kind) {
+    case 'douban':
+      return doubanCategory(site, tid, pg);
+    case 'bili':
+      return biliCategory(site, tid, pg);
+    case 'drpy':
+      return drpyCategory(site, tid, pg);
+    case 'maccms':
+      return macCmsCategory(site, tid, pg);
+    case 'netdisk':
+      if (!isWebNetdiskAllowed()) {
+        throw makeWebNetdiskClientOnlyError();
+      }
+      return netdiskCategory(site, tid, pg);
+    case 'csp_vod':
+      return cspVodCategory(site, tid, pg);
+    default:
+      return { list: [], page: 1, pageCount: 1 };
+  }
+}
+
+export async function fetchSiteDetail(
+  site: TvBoxSite,
+  vodId: string,
+  signal?: AbortSignal
+): Promise<VodDetail | null> {
+  if (vodId.startsWith('msearch::')) {
+    return buildDoubanMetaPlaceholderDetail(site, vodId);
+  }
+  const kind = routeSiteAdapter(site);
+  let detail: VodDetail | null = null;
+  switch (kind) {
+    case 'bili':
+      detail = await biliDetail(site, vodId);
+      break;
+    case 'drpy':
+      detail = await drpyDetail(site, vodId);
+      break;
+    case 'maccms':
+      detail = await macCmsDetail(site, vodId);
+      break;
+    case 'netdisk':
+      if (!isWebNetdiskAllowed()) {
+        throw makeWebNetdiskClientOnlyError();
+      }
+      detail = await netdiskDetail(site, vodId, signal);
+      break;
+    case 'csp_vod':
+      detail = await cspVodDetail(site, vodId);
+      break;
+    default:
+      detail = null;
+  }
+
+  if (detail) {
+    detail.playLines = mergeUniquePlayLines([], detail.playLines);
+  }
+  return detail;
+}
+
+export async function searchSingleSite(
+  site: TvBoxSite,
+  keyword: string,
+  signal?: AbortSignal
+): Promise<VodItem[]> {
+  if (site.searchable === 0) return [];
+  const kind = routeSiteAdapter(site);
+  let rawHits: VodItem[] = [];
+  switch (kind) {
+    case 'bili':
+      rawHits = await biliSearchByKeyword(site, keyword, 1, signal, true);
+      break;
+    case 'drpy':
+      rawHits = await drpySearch(site, keyword, signal);
+      break;
+    case 'maccms':
+      rawHits = await macCmsSearch(site, keyword, signal);
+      break;
+    case 'netdisk':
+      if (!isWebNetdiskAllowed()) {
+        rawHits = [];
+        break;
+      }
+      rawHits = await netdiskSearch(site, keyword, signal);
+      break;
+    case 'csp_vod':
+      rawHits = await cspVodSearch(site, keyword, signal);
+      break;
+    default:
+      rawHits = [];
+  }
+
+  return filterAndRankVodItems(
+    rawHits.map((item) => ({ item })),
+    keyword
+  );
+}
+
+function isNonDramaNoiseSite(site: TvBoxSite): boolean {
+  if (isMediaVerticalSite(site)) return true;
+  const label = `${site.key} ${site.name} ${site.api}`;
+  return /虎牙|斗鱼|直播|MV|演唱会|音乐|听书|相声|小品|戏曲|少儿|儿童|小学|初中|高中|课堂|兔小贝|贝乐虎|蜻蜓|DJ|急救/i.test(
+    label
+  );
+}
+
+export async function aggregateSearchAcrossSites(
+  sites: TvBoxSite[],
+  keyword: string,
+  onBatchHits: (items: VodItem[], siteKey: string) => void,
+  options: {
+    maxSites?: number;
+    preferredSiteKey?: string;
+    onlySiteKey?: string;
+    signal?: AbortSignal;
+    includeNetdisk?: boolean;
+  } = {}
+): Promise<VodItem[]> {
+  const kw = keyword.trim();
+  if (!kw) return [];
+
+  const allowNetdisk = options.includeNetdisk ?? isWebNetdiskAllowed();
+
+  const searchableSites = sites.filter(
+    (s) =>
+      s.searchable !== 0 &&
+      s.capability !== 'config' &&
+      s.capability !== 'notice' &&
+      (allowNetdisk || s.capability !== 'netdisk') &&
+      !s.api.includes('DouDou')
+  );
+
+  let pool: TvBoxSite[];
+  if (options.onlySiteKey) {
+    const target = sites.find(
+      (s) =>
+        s.key === options.onlySiteKey &&
+        s.capability !== 'config' &&
+        s.capability !== 'notice' &&
+        (allowNetdisk || s.capability !== 'netdisk')
+    );
+    pool = target ? [target] : [];
+  } else {
+    const preferred = options.preferredSiteKey
+      ? searchableSites.find(
+          (s) => s.key === options.preferredSiteKey && !isNonDramaNoiseSite(s)
+        )
+      : undefined;
+
+    const rest = searchableSites.filter(
+      (s) => s.key !== preferred?.key && !isNonDramaNoiseSite(s)
+    );
+
+    const netdiskSites = rest.filter((s) => s.capability === 'netdisk');
+    const nativeCms = rest.filter((s) => s.type === 0 || s.type === 1 || s.type === 4);
+    const cspDramaSites = rest
+      .filter(
+        (s) =>
+          !netdiskSites.includes(s) &&
+          !nativeCms.includes(s) &&
+          !s.api.includes('Bili') &&
+          !s.api.endsWith('.js') &&
+          !s.api.includes('drpy')
+      )
+      .sort((a, b) => Number(isFlagshipVodSite(b)) - Number(isFlagshipVodSite(a)));
+    const drpyDramaSites = rest.filter(
+      (s) =>
+        !netdiskSites.includes(s) &&
+        !nativeCms.includes(s) &&
+        (s.api.endsWith('.js') || s.api.includes('drpy'))
+    );
+
+    // Interleave netdisk sites and online VOD sites so both categories stream into the sidebar immediately
+    const interleaved: TvBoxSite[] = [];
+    if (preferred) interleaved.push(preferred);
+    interleaved.push(...nativeCms);
+
+    const maxLen = Math.max(netdiskSites.length, cspDramaSites.length);
+    for (let i = 0; i < maxLen; i++) {
+      if (i < cspDramaSites.length) interleaved.push(cspDramaSites[i]);
+      if (i < netdiskSites.length && i < 6) interleaved.push(netdiskSites[i]);
+    }
+    interleaved.push(...drpyDramaSites.slice(0, 4));
+
+    const uniquePool: TvBoxSite[] = [];
+    const seenKeys = new Set<string>();
+    for (const s of interleaved) {
+      if (seenKeys.has(s.key)) continue;
+      seenKeys.add(s.key);
+      uniquePool.push(s);
+    }
+
+    pool = uniquePool.slice(0, options.maxSites || 22);
+  }
+
+  const allResults: VodItem[] = [];
+  const seenResultKeys = new Set<string>();
+  const CONCURRENCY = 6;
+  let nextIdx = 0;
+
+  const runWorker = async (): Promise<void> => {
+    while (!options.signal?.aborted) {
+      const myIdx = nextIdx;
+      nextIdx += 1;
+      if (myIdx >= pool.length) break;
+      const site = pool[myIdx];
+      const timeoutMs = site.capability === 'netdisk' ? 9500 : 6500;
+      const siteSig = createTimeoutSignal(options.signal, timeoutMs);
+      try {
+        const hits = await searchSingleSite(site, kw, siteSig);
+        const uniqueHits = hits.filter((h) => {
+          const dedupeKey = `${h.siteKey}::${h.vod_id}::${h.vod_name}`;
+          if (seenResultKeys.has(dedupeKey)) return false;
+          seenResultKeys.add(dedupeKey);
+          return true;
+        });
+        if (uniqueHits.length > 0 && !options.signal?.aborted) {
+          allResults.push(...uniqueHits);
+          onBatchHits(uniqueHits, site.key);
+        }
+      } catch {
+        // Isolate single slow or unreachable site without blocking other workers
+      }
+    }
+  };
+
+  const workerCount = Math.min(CONCURRENCY, pool.length);
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+
+  return filterAndRankVodItems(
+    allResults.map((item) => ({ item })),
+    kw
+  );
+}
+
+export async function matchCrossSourcePlayLines(
+  vodName: string,
+  sites: TvBoxSite[],
+  onLineDiscovered: (lines: VodPlayLine[], metaPatch?: Partial<VodDetail>) => void,
+  signal?: AbortSignal,
+  includeNetdiskRescue = false
+): Promise<void> {
+  const cleanTarget = vodName.replace(/[（(【\[].*?[)）】\]]/g, '').trim() || vodName.trim();
+  if (!cleanTarget) return;
+
+  const seenNativeApis = new Set<string>();
+  const nativeCmsSites = sites.filter((s) => {
+    if (s.searchable === 0 || (s.type !== 0 && s.type !== 1 && s.type !== 4)) return false;
+    const normApi = s.api.trim().toLowerCase().replace(/\/+$/, '');
+    if (!normApi || seenNativeApis.has(normApi)) return false;
+    seenNativeApis.add(normApi);
+    return true;
+  });
+
+  const nativeTasks = Promise.all(
+    nativeCmsSites.slice(0, 8).map(async (site) => {
+      try {
+        const hits = await searchSingleSite(site, cleanTarget, signal);
+        if (!hits.length || signal?.aborted) return;
+        const strongHits = hits.filter(
+          (h) => scoreVodRelevance({ vod_name: h.vod_name }, cleanTarget) >= 75
+        );
+        const exact =
+          strongHits.find((h) => h.vod_name === vodName) ||
+          strongHits.find((h) => h.vod_name === cleanTarget) ||
+          strongHits[0];
+        if (!exact) return;
+
+        const detail = await fetchSiteDetail(site, exact.vod_id);
+        if (detail && detail.playLines.length > 0 && !signal?.aborted) {
+          onLineDiscovered(detail.playLines, {
+            vod_pic: detail.vod_pic,
+            vod_actor: detail.vod_actor,
+            vod_director: detail.vod_director,
+            vod_area: detail.vod_area,
+            vod_year: detail.vod_year,
+            vod_content: detail.vod_content,
+            type_name: detail.type_name,
+          });
+        }
+      } catch {
+        // Ignore single site error
+      }
+    })
+  );
+
+  const hasCspBridgeSites = sites.some(
+    (s) =>
+      s.type === 3 &&
+      (s.capability === 'bridge' || s.capability === 'netdisk' || s.api.includes('DouDou'))
+  );
+
+  const independentTasks = hasCspBridgeSites
+    ? searchIndependentVodUpstreams(cleanTarget, onLineDiscovered, signal)
+    : Promise.resolve();
+
+  const netdiskSite = sites.find((s) => s.capability === 'netdisk');
+  const netdiskTasks =
+    includeNetdiskRescue && isWebNetdiskAllowed() && netdiskSite
+      ? buildMultiCloudPlayLines([], netdiskSite, cleanTarget, true)
+          .then((cloudLines) => {
+            if (cloudLines.length > 0 && !signal?.aborted) {
+              onLineDiscovered(cloudLines);
+            }
+          })
+          .catch(() => {})
+      : Promise.resolve();
+
+  await Promise.all([nativeTasks, independentTasks, netdiskTasks]);
+}
+
+export function pickBestHlsVariantUrl(manifestText: string, baseUrl: string): string | null {
+  if (!manifestText.includes('#EXT-X-STREAM-INF')) return null;
+  const lines = manifestText.split(/\r?\n/).map((l) => l.trim());
+  let bestH264Uri: string | null = null;
+  let bestH264Score = -1;
+  let bestAnyUri: string | null = null;
+  let bestAnyScore = -1;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line.startsWith('#EXT-X-STREAM-INF')) continue;
+    let score = 0;
+    const bw = line.match(/BANDWIDTH=(\d+)/i);
+    if (bw) score += Number(bw[1]);
+    const res = line.match(/RESOLUTION=(\d+)x(\d+)/i);
+    if (res) score += Number(res[1]) * Number(res[2]);
+
+    const codecsMatch = line.match(/CODECS="([^"]+)"/i);
+    const codecs = codecsMatch?.[1] || '';
+    const isHevcOnly =
+      /\b(?:hev1|hvc1|hevc|dvh1|dvhe)\b/i.test(codecs) && !/\bavc1\b/i.test(codecs);
+
+    for (let j = i + 1; j < lines.length; j++) {
+      const next = lines[j];
+      if (!next) continue;
+      if (next.startsWith('#')) continue;
+      try {
+        const resolved = new URL(next, baseUrl).toString();
+        if (score >= bestAnyScore) {
+          bestAnyScore = score;
+          bestAnyUri = resolved;
+        }
+        if (!isHevcOnly && score >= bestH264Score) {
+          bestH264Score = score;
+          bestH264Uri = resolved;
+        }
+      } catch {
+        // Ignore malformed URI
+      }
+      break;
+    }
+  }
+  return bestH264Uri || bestAnyUri;
+}
+
+function extractEmbeddedStreamUrlFromHtml(bodyText: string, baseUrl: string): string | null {
+  if (!bodyText || bodyText.includes('#EXTM3U')) return null;
+  const unescaped = bodyText.replace(/\\\//g, '/');
+
+  const absMatch = unescaped.match(
+    /https?:\/\/[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=%-]+\.(?:m3u8|mp4)(?:\?[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=%-]*)?/i
+  );
+  if (absMatch?.[0]) {
+    return absMatch[0];
+  }
+
+  const varMatch = unescaped.match(
+    /(?:var\s+(?:main|url|vid|playurl)|"url"|'url')\s*[:=]\s*["']([^"']+\.(?:m3u8|mp4)[^"']*)["']/i
+  );
+  if (varMatch?.[1]) {
+    try {
+      return new URL(varMatch[1].trim(), baseUrl).toString();
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+interface HlsHeaderProfile {
+  ua: string;
+  origin?: string;
+  referer?: string;
+}
+
+function buildHlsHeaderProfiles(targetUrl: string): HlsHeaderProfile[] {
+  let targetOrigin = '';
+  try {
+    const parsed = new URL(targetUrl);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      targetOrigin = parsed.origin;
+    }
+  } catch {
+    targetOrigin = '';
+  }
+
+  const profiles: HlsHeaderProfile[] = [{ ua: BROWSER_HLS_UA }];
+  if (targetOrigin && !targetOrigin.includes('127.0.0.1') && !targetOrigin.includes('localhost')) {
+    profiles.push({
+      ua: BROWSER_HLS_UA,
+      origin: targetOrigin,
+      referer: `${targetOrigin}/`,
+    });
+  }
+  profiles.push({ ua: 'okhttp/3.15' });
+  return profiles;
+}
+
+export interface ResolvedPlaybackTarget {
+  streamUrl: string;
+  rawUrl: string;
+  upstreamHost?: string;
+  format: 'hls' | 'mp4' | 'mkv' | 'flv' | 'magnet';
+  resolutionLabel?: string;
+  manifestText?: string;
+  removedAdSegments?: number;
+}
+
+export async function resolveEpisodePlayback(
+  episode: VodEpisode,
+  subscription?: TvBoxSubscription | null
+): Promise<ResolvedPlaybackTarget> {
+  const raw = episode.url.trim();
+  const upstreamHost = extractStreamHostname(raw);
+
+  if (raw.startsWith('magnet:') || raw.endsWith('.torrent')) {
+    return { streamUrl: raw, rawUrl: raw, upstreamHost, format: 'magnet' };
+  }
+
+  if (raw.startsWith('bili:')) {
+    const targetUrl = await resolveBiliPlayableStream(raw);
+    return {
+      streamUrl: targetUrl,
+      rawUrl: raw,
+      upstreamHost: '哔哩直连',
+      format: 'mp4',
+    };
+  }
+
+  if (
+    raw.startsWith('nd:') ||
+    raw.startsWith('quark:') ||
+    raw.startsWith('quark-direct:') ||
+    raw.startsWith('quark-share:')
+  ) {
+    if (!isWebNetdiskAllowed()) {
+      throw makeWebNetdiskClientOnlyError();
+    }
+  }
+
+  if (
+    raw.startsWith('nd:quark:') ||
+    raw.startsWith('quark:') ||
+    raw.startsWith('quark-direct:') ||
+    raw.startsWith('quark-share:')
+  ) {
+    const resolved = await resolveQuarkPlayPlayback(raw);
+    return {
+      streamUrl: resolved.streamUrl,
+      rawUrl: resolved.rawUrl,
+      upstreamHost: '夸父云盘',
+      format: resolved.format,
+      resolutionLabel: resolved.resolutionLabel,
+    };
+  }
+
+  if (raw.startsWith('nd:uc:')) {
+    const resolved = await resolveUcPlayPlayback(raw);
+    return {
+      streamUrl: resolved.streamUrl,
+      rawUrl: resolved.rawUrl,
+      upstreamHost: '优汐云盘',
+      format: resolved.format,
+      resolutionLabel: resolved.resolutionLabel,
+    };
+  }
+
+  if (raw.startsWith('nd:baidu:')) {
+    const resolved = await resolveBaiduPlayPlayback(raw);
+    return {
+      streamUrl: resolved.streamUrl,
+      rawUrl: resolved.rawUrl,
+      upstreamHost: '嘟嘟云盘',
+      format: resolved.format,
+      resolutionLabel: resolved.resolutionLabel,
+    };
+  }
+
+  if (raw.startsWith('nd:ali:')) {
+    const resolved = await resolveAliPlayPlayback(raw);
+    return {
+      streamUrl: resolved.streamUrl,
+      rawUrl: resolved.rawUrl,
+      upstreamHost: '阿狸云盘',
+      format: resolved.format,
+      resolutionLabel: resolved.resolutionLabel,
+    };
+  }
+
+  if (raw.startsWith('nd:pan123:')) {
+    const targetUrl = await resolvePan123PlayStream(raw);
+    const isMkv = episode.isMkv || /\.mkv(\?|$)/i.test(episode.name);
+    return {
+      streamUrl: targetUrl,
+      rawUrl: raw,
+      upstreamHost: '123云盘',
+      format: isMkv ? 'mkv' : 'mp4',
+    };
+  }
+
+  const lower = raw.toLowerCase();
+  if (/\.mkv(\?|#|$)/i.test(lower)) {
+    return {
+      streamUrl: buildProxiedUrl(raw, { ua: BROWSER_HLS_UA, isMediaStream: true }),
+      rawUrl: raw,
+      upstreamHost,
+      format: 'mkv',
+    };
+  }
+  if (/\.flv(\?|#|$)/i.test(lower)) {
+    return { streamUrl: raw, rawUrl: raw, upstreamHost, format: 'flv' };
+  }
+  if (/\.mp4(\?|#|$)/i.test(lower)) {
+    return {
+      streamUrl: buildProxiedUrl(raw, { ua: BROWSER_HLS_UA, isMediaStream: true }),
+      rawUrl: raw,
+      upstreamHost,
+      format: 'mp4',
+    };
+  }
+
+  const settings = getPlayerSettings();
+  let currentUrl = raw;
+  let currentText = '';
+  let finalHost = upstreamHost;
+  let winningProfile: HlsHeaderProfile = { ua: BROWSER_HLS_UA };
+
+  for (let depth = 0; depth < 5; depth++) {
+    const candidateProfiles = buildHlsHeaderProfiles(currentUrl);
+    // Try last winning profile style first on child hops so Referer-requiring CDNs stay consistent
+    if (depth > 0 && winningProfile.referer) {
+      const withRefIdx = candidateProfiles.findIndex((p) => Boolean(p.referer));
+      if (withRefIdx > 0) {
+        const [picked] = candidateProfiles.splice(withRefIdx, 1);
+        candidateProfiles.unshift(picked);
+      }
+    } else if (depth > 0 && winningProfile.ua.startsWith('okhttp')) {
+      const okIdx = candidateProfiles.findIndex((p) => p.ua.startsWith('okhttp'));
+      if (okIdx > 0) {
+        const [picked] = candidateProfiles.splice(okIdx, 1);
+        candidateProfiles.unshift(picked);
+      }
+    }
+
+    let hopSucceeded = false;
+    for (const profile of candidateProfiles) {
+      const sig = createTimeoutSignal(undefined, 8000);
+      const res = await proxyFetch(currentUrl, {
+        ua: profile.ua,
+        origin: profile.origin,
+        referer: profile.referer,
+        signal: sig,
+      }).catch(() => null);
+      if (!res || !res.ok) continue;
+
+      const hopFinalUrl = res.headers.get('X-Final-Url') || currentUrl;
+      finalHost = extractStreamHostname(hopFinalUrl) || finalHost;
+      const contentType = (res.headers.get('Content-Type') || '').toLowerCase();
+      if (contentType.includes('video/mp4') || /\.mp4(\?|#|$)/i.test(hopFinalUrl)) {
+        return {
+          streamUrl: buildProxiedUrl(hopFinalUrl, {
+            ua: profile.ua,
+            origin: profile.origin,
+            referer: profile.referer,
+            isMediaStream: true,
+          }),
+          rawUrl: raw,
+          upstreamHost: finalHost,
+          format: 'mp4',
+        };
+      }
+
+      const bodyText = await res.text().catch(() => '');
+      if (bodyText.includes('#EXTM3U')) {
+        winningProfile = profile;
+        currentUrl = hopFinalUrl;
+        currentText = bodyText;
+        hopSucceeded = true;
+        break;
+      }
+
+      const embeddedUrl = extractEmbeddedStreamUrlFromHtml(bodyText, hopFinalUrl);
+      if (embeddedUrl && embeddedUrl !== currentUrl) {
+        winningProfile = profile;
+        currentUrl = embeddedUrl;
+        hopSucceeded = true;
+        break;
+      }
+    }
+
+    if (!hopSucceeded) {
+      break;
+    }
+
+    if (!currentText.includes('#EXTM3U')) {
+      // `currentUrl` was updated from an HTML wrapper; fetch the unwrapped stream on the next hop
+      continue;
+    }
+
+    const variantUrl = pickBestHlsVariantUrl(currentText, currentUrl);
+    if (!variantUrl || variantUrl === currentUrl) {
+      break;
+    }
+    currentUrl = variantUrl;
+    currentText = '';
+  }
+
+  if (currentText.includes('#EXTM3U')) {
+    const adRules = settings.adFilter ? subscription?.ads || [] : [];
+    const purified = await corePurifyM3u8(currentText, currentUrl, adRules).catch(() => ({
+      manifest: currentText,
+      removed_segments: 0,
+    }));
+    const proxiedManifest = rewriteHlsManifestWithProxy(purified.manifest, currentUrl, {
+      ua: winningProfile.ua,
+      origin: winningProfile.origin,
+      referer: winningProfile.referer,
+      stripTs: true,
+      enablePrefetchPlan: true,
+    });
+    const blobUrl =
+      typeof URL.createObjectURL === 'function'
+        ? URL.createObjectURL(
+            new Blob([proxiedManifest], {
+              type: 'application/vnd.apple.mpegurl',
+            })
+          )
+        : `data:application/vnd.apple.mpegurl;charset=utf-8,${encodeURIComponent(proxiedManifest)}`;
+    return {
+      streamUrl: blobUrl,
+      rawUrl: currentUrl,
+      upstreamHost: finalHost,
+      format: 'hls',
+      manifestText: proxiedManifest,
+      removedAdSegments: settings.adFilter ? purified.removed_segments : 0,
+    };
+  }
+
+  markStreamHostFailed(finalHost || upstreamHost || raw);
+  throw new Error('视频加载失败，请切换其他线路重试');
+}

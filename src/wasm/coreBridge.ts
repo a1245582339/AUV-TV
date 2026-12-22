@@ -1,0 +1,333 @@
+import type { LiveGroup } from '../types/tvbox';
+import initWasm, {
+  wasm_aes128_cbc_decrypt,
+  wasm_normalize_url,
+  wasm_parse_live,
+  wasm_purify_m3u8,
+  wasm_resolve_relative_url,
+  wasm_unwrap_subscription,
+} from './pkg/tvbox_core.js';
+import wasmBinaryUrl from './pkg/tvbox_core_bg.wasm?url';
+
+export interface UnwrapOutcome {
+  kind: 'single' | 'multi';
+  layers: string[];
+  clean_json: string;
+}
+
+export interface PurifiedM3u8 {
+  manifest: string;
+  removed_segments: number;
+  total_segments: number;
+  is_live: boolean;
+}
+
+interface WasmCoreExports {
+  wasm_normalize_url: (raw: string) => string;
+  wasm_resolve_relative_url: (baseUrl: string, target: string) => string;
+  wasm_unwrap_subscription: (rawBytes: Uint8Array) => string;
+  wasm_purify_m3u8: (rawM3u8: string, baseUrl: string, extraAdsJson: string) => string;
+  wasm_parse_live: (rawText: string, defaultUa?: string) => string;
+  wasm_aes128_cbc_decrypt: (cipherB64: string, key: string, iv: string) => string;
+}
+
+declare global {
+  interface Window {
+    __TVBOX_WASM_ACTIVE__?: boolean;
+  }
+}
+
+let wasmMod: WasmCoreExports | null = null;
+let wasmInitPromise: Promise<WasmCoreExports | null> | null = null;
+
+function isJsdomTestEnv(): boolean {
+  if (typeof window === 'undefined') return true;
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
+  return ua.toLowerCase().includes('jsdom');
+}
+
+/**
+ * Loads the compiled `crates/tvbox-core` WebAssembly binary bundled via Vite (`src/wasm/pkg/`).
+ * Works seamlessly in `vite dev` (`npm run dev`), `vite build`, Cloudflare Pages, and Tauri v2.
+ */
+export async function ensureCoreWasm(): Promise<WasmCoreExports | null> {
+  if (wasmMod) return wasmMod;
+  if (wasmInitPromise) return wasmInitPromise;
+
+  wasmInitPromise = (async () => {
+    try {
+      if (isJsdomTestEnv()) {
+        return null;
+      }
+      await initWasm({ module_or_path: wasmBinaryUrl });
+      wasmMod = {
+        wasm_normalize_url,
+        wasm_resolve_relative_url,
+        wasm_unwrap_subscription,
+        wasm_purify_m3u8,
+        wasm_parse_live,
+        wasm_aes128_cbc_decrypt,
+      };
+      window.__TVBOX_WASM_ACTIVE__ = true;
+      return wasmMod;
+    } catch {
+      if (typeof window !== 'undefined') {
+        window.__TVBOX_WASM_ACTIVE__ = false;
+      }
+      return null;
+    }
+  })();
+
+  return wasmInitPromise;
+}
+
+export function isRustWasmActive(): boolean {
+  return wasmMod !== null;
+}
+
+export async function coreNormalizeUrl(raw: string): Promise<string> {
+  const mod = await ensureCoreWasm();
+  if (mod) {
+    return mod.wasm_normalize_url(raw);
+  }
+  const cleaned = raw.trim().replace(/[\u200B-\u200D\uFEFF]/g, '');
+  if (!cleaned) throw new Error('URL 不能为空');
+  const withScheme = cleaned.includes('://') ? cleaned : `http://${cleaned}`;
+  return new URL(withScheme).toString();
+}
+
+export async function coreResolveRelativeUrl(baseUrl: string, target: string): Promise<string> {
+  const mod = await ensureCoreWasm();
+  if (mod) {
+    return mod.wasm_resolve_relative_url(baseUrl, target);
+  }
+  const trimmed = target.trim();
+  if (!trimmed) return '';
+  const semi = trimmed.indexOf(';');
+  const pathPart = semi >= 0 ? trimmed.slice(0, semi) : trimmed;
+  const suffix = semi >= 0 ? trimmed.slice(semi) : '';
+  if (pathPart.startsWith('csp_') || pathPart.startsWith('assets:')) return trimmed;
+  if (pathPart.includes('://')) return `${new URL(pathPart).toString()}${suffix}`;
+  const baseNorm = await coreNormalizeUrl(baseUrl);
+  return `${new URL(pathPart, baseNorm).toString()}${suffix}`;
+}
+
+export function sanitizeLooseJsonFallback(input: string): string {
+  const trimmed = input.replace(/^\uFEFF/, '').trim();
+  let noComments = '';
+  let inStr = false;
+  let esc = false;
+  for (let i = 0; i < trimmed.length; i++) {
+    const c = trimmed[i];
+    if (inStr) {
+      noComments += c;
+      if (esc) esc = false;
+      else if (c === '\\') esc = true;
+      else if (c === '"') inStr = false;
+      continue;
+    }
+    if (c === '"') {
+      inStr = true;
+      noComments += c;
+      continue;
+    }
+    if (c === '/' && trimmed[i + 1] === '/') {
+      i += 2;
+      while (i < trimmed.length && trimmed[i] !== '\n') i++;
+      continue;
+    }
+    if (c === '/' && trimmed[i + 1] === '*') {
+      i += 2;
+      while (i + 1 < trimmed.length && !(trimmed[i] === '*' && trimmed[i + 1] === '/')) i++;
+      i += 1;
+      continue;
+    }
+    noComments += c;
+  }
+
+  let out = '';
+  inStr = false;
+  esc = false;
+  for (let j = 0; j < noComments.length; j++) {
+    const c = noComments[j];
+    if (inStr) {
+      out += c;
+      if (esc) esc = false;
+      else if (c === '\\') esc = true;
+      else if (c === '"') inStr = false;
+      continue;
+    }
+    if (c === '"') {
+      inStr = true;
+      out += c;
+      continue;
+    }
+    if (c === ',') {
+      let k = j + 1;
+      while (k < noComments.length && /\s/.test(noComments[k])) k++;
+      if (noComments[k] === '}' || noComments[k] === ']') continue;
+    }
+    out += c;
+  }
+  return out;
+}
+
+function decodeBase64Flexible(b64: string): Uint8Array | null {
+  try {
+    const cleaned = b64.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+    const pad = cleaned.length % 4 === 0 ? cleaned : cleaned + '='.repeat(4 - (cleaned.length % 4));
+    const bin = atob(pad);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+export async function coreUnwrapSubscription(rawBytes: Uint8Array): Promise<UnwrapOutcome> {
+  const mod = await ensureCoreWasm();
+  if (mod) {
+    const jsonStr = mod.wasm_unwrap_subscription(rawBytes);
+    return JSON.parse(jsonStr) as UnwrapOutcome;
+  }
+
+  if (!rawBytes.length) throw new Error('订阅响应内容为空');
+  const layers: string[] = [];
+  let working = rawBytes;
+
+  for (let i = working.length - 2; i > 0; i--) {
+    if (working[i] === 0x2a && working[i + 1] === 0x2a) {
+      const tail = new TextDecoder().decode(working.subarray(i + 2)).replace(/\s+/g, '');
+      if (tail.length >= 16) {
+        const dec = decodeBase64Flexible(tail);
+        if (dec) {
+          const textCandidate = new TextDecoder().decode(dec).trim();
+          if (textCandidate.startsWith('{') || textCandidate.startsWith('//') || textCandidate.startsWith('/*')) {
+            working = dec;
+            layers.push('image_stego_base64');
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  let text = new TextDecoder('utf-8').decode(working).replace(/^\uFEFF/, '').trim();
+  if (/^<!doctype|^<html/i.test(text)) {
+    throw new Error('上游返回了 HTML 网页而非 TVBox 配置');
+  }
+  if (text.startsWith('**')) {
+    const dec = decodeBase64Flexible(text.slice(2));
+    if (dec) {
+      text = new TextDecoder().decode(dec);
+      layers.push('star_prefix_base64');
+    }
+  }
+  const sanitized = sanitizeLooseJsonFallback(text);
+  const parsed = JSON.parse(sanitized) as Record<string, unknown>;
+  const kind = parsed.urls || parsed.storeHouse ? 'multi' : parsed.sites || parsed.lives ? 'single' : null;
+  if (!kind) throw new Error('JSON 中未找到 sites、lives、urls 或 storeHouse 字段');
+  return {
+    kind,
+    layers,
+    clean_json: JSON.stringify(parsed),
+  };
+}
+
+export async function corePurifyM3u8(
+  rawM3u8: string,
+  baseUrl: string,
+  extraAds: string[] = []
+): Promise<PurifiedM3u8> {
+  const mod = await ensureCoreWasm();
+  if (mod) {
+    return JSON.parse(mod.wasm_purify_m3u8(rawM3u8, baseUrl, JSON.stringify(extraAds))) as PurifiedM3u8;
+  }
+
+  const isLive = !rawM3u8.includes('#EXT-X-ENDLIST');
+  const lines = rawM3u8
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .map((line) => {
+      if (line.startsWith('#') || line.includes('://')) return line;
+      try {
+        return new URL(line, baseUrl).toString();
+      } catch {
+        return line;
+      }
+    });
+  return {
+    manifest: lines.join('\n'),
+    removed_segments: 0,
+    total_segments: lines.filter((l) => !l.startsWith('#')).length,
+    is_live: isLive,
+  };
+}
+
+export async function coreParseLive(rawText: string, defaultUa?: string): Promise<LiveGroup[]> {
+  const mod = await ensureCoreWasm();
+  if (mod) {
+    return JSON.parse(mod.wasm_parse_live(rawText, defaultUa)) as LiveGroup[];
+  }
+
+  const groups = new Map<string, LiveGroup>();
+  const trimmed = rawText.trim();
+  if (!trimmed) return [];
+  if (trimmed.includes('#EXTINF:')) {
+    let curGroup = '综合直播';
+    let curName = '频道';
+    for (const rawLine of trimmed.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#EXTM3U')) continue;
+      if (line.startsWith('#EXTINF:')) {
+        const gMatch = line.match(/group-title="([^"]+)"/);
+        curGroup = gMatch?.[1] || '综合直播';
+        curName = line.split(',').pop()?.trim() || '频道';
+      } else if (!line.startsWith('#')) {
+        const [u, label] = line.split('$');
+        if (!groups.has(curGroup)) groups.set(curGroup, { name: curGroup, channels: [] });
+        const grp = groups.get(curGroup)!;
+        const existing = grp.channels.find((c) => c.name === curName);
+        if (existing) {
+          existing.lines.push({ label: label || `线路 ${existing.lines.length + 1}`, url: u.trim(), ua: defaultUa });
+        } else {
+          grp.channels.push({
+            id: `${curGroup}::${curName}`,
+            name: curName,
+            group: curGroup,
+            lines: [{ label: label || '线路 1', url: u.trim(), ua: defaultUa }],
+          });
+        }
+      }
+    }
+  } else {
+    let curGroup = '精选频道';
+    for (const rawLine of trimmed.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#')) continue;
+      const idx = line.indexOf(',');
+      if (idx <= 0) continue;
+      const left = line.slice(0, idx).trim();
+      const right = line.slice(idx + 1).trim();
+      if (right.toLowerCase() === '#genre#') {
+        curGroup = left || curGroup;
+        continue;
+      }
+      if (!groups.has(curGroup)) groups.set(curGroup, { name: curGroup, channels: [] });
+      const grp = groups.get(curGroup)!;
+      const lines = right.split('#').map((seg, i) => {
+        const [u, lbl] = seg.split('$');
+        return { label: lbl || `线路 ${i + 1}`, url: u.trim(), ua: defaultUa };
+      });
+      grp.channels.push({
+        id: `${curGroup}::${left}`,
+        name: left,
+        group: curGroup,
+        lines,
+      });
+    }
+  }
+  return Array.from(groups.values());
+}

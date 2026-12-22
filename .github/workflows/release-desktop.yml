@@ -1,0 +1,148 @@
+name: Release Desktop Client (Tauri v2)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Release tag name (e.g. v1.1.0, defaults to v<package.json version>)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  prepare-release:
+    runs-on: ubuntu-latest
+    outputs:
+      tag_name: ${{ steps.resolve.outputs.tag_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: resolve
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [[ -n "${{ inputs.tag_name }}" ]]; then
+            TAG="${{ inputs.tag_name }}"
+          else
+            PKG_VER=$(node -p "require('./package.json').version")
+            TAG="v${PKG_VER}"
+          fi
+          echo "tag_name=${TAG}" >> "$GITHUB_OUTPUT"
+
+  publish-tauri:
+    needs: prepare-release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            args: '--target aarch64-apple-darwin'
+            rust_target: 'aarch64-apple-darwin'
+            label: 'macOS Apple Silicon'
+          - platform: macos-latest
+            args: '--target x86_64-apple-darwin'
+            rust_target: 'x86_64-apple-darwin'
+            label: 'macOS Intel'
+          - platform: windows-latest
+            args: ''
+            rust_target: 'x86_64-pc-windows-msvc'
+            label: 'Windows x64'
+          - platform: ubuntu-22.04
+            args: ''
+            rust_target: 'x86_64-unknown-linux-gnu'
+            label: 'Linux x64'
+
+    runs-on: ${{ matrix.platform }}
+    name: Build ${{ matrix.label }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install Linux GTK / WebKit2GTK dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            pkg-config
+
+      - name: Setup Rust toolchain (host + wasm32 + target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown,${{ matrix.rust_target }}
+
+      - name: Cache Rust artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            crates/tvbox-core -> target
+            src-tauri -> target
+
+      - name: Install wasm-bindgen-cli (matching Cargo.lock)
+        shell: bash
+        run: |
+          WBG_VER=$(grep -A2 'name = "wasm-bindgen"' crates/tvbox-core/Cargo.lock | grep '^version' | head -n1 | cut -d'"' -f2)
+          WBG_VER="${WBG_VER:-0.2.100}"
+          echo "Using wasm-bindgen-cli v${WBG_VER}"
+          if ! command -v wasm-bindgen >/dev/null 2>&1 || [[ "$(wasm-bindgen --version | awk '{print $2}')" != "${WBG_VER}" ]]; then
+            cargo install --locked --version "${WBG_VER}" wasm-bindgen-cli
+          fi
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Rust Wasm core
+        shell: bash
+        run: |
+          cargo build \
+            --manifest-path crates/tvbox-core/Cargo.toml \
+            --target wasm32-unknown-unknown \
+            --release
+          mkdir -p src/wasm/pkg
+          wasm-bindgen \
+            crates/tvbox-core/target/wasm32-unknown-unknown/release/tvbox_core.wasm \
+            --target web \
+            --out-dir src/wasm/pkg
+
+      - name: Build and upload Tauri desktop installers to GitHub Release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ needs.prepare-release.outputs.tag_name }}
+          releaseName: 'TVBox Desktop ${{ needs.prepare-release.outputs.tag_name }}'
+          releaseBody: |
+            ## TVBox 桌面客户端 ${{ needs.prepare-release.outputs.tag_name }}
+
+            - 内置本机 Rust 高速流式代理（`127.0.0.1`），**无需登录网页账号**，无任何云端配额限制
+            - 支持夸克 / UC / 百度 / 阿里 / 123 云盘满速 4K 原画播放（32 并发 Range + 96 并发 HLS 预取）
+            - 内置 Rust 核心订阅解析器与双核自适应播放器
+
+            ### 安装包说明
+            - **macOS (Apple Silicon / M 系列)**：`*_aarch64.dmg`
+            - **macOS (Intel)**：`*_x64.dmg`
+            - **Windows (64位)**：`*_x64-setup.exe` / `*_x64_en-US.msi`
+            - **Linux (64位)**：`*.AppImage` / `*.deb`
+
+            > macOS 首次打开未公证应用如提示「已损坏」或「无法验证开发者」，在终端执行：
+            > ```bash
+            > xattr -cr /Applications/TVBox.app
+            > ```
+          releaseDraft: false
+          prerelease: false
+          args: ${{ matrix.args }}
