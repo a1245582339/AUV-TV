@@ -6,14 +6,14 @@
 
 1. **纯空壳实时挂载（零内置盗版资源）**
    - 冷启动仅呈现空壳配置弹窗，用户输入任意合规的 TVBox 订阅地址（如 `https://example.com/tvbox/config.json`，完整兼容中文 Punycode 域名、PNG 图片尾部 `**`+Base64 隐写、`2423` Hex-AES-128-CBC、Gzip、带注释与尾逗号的非标 JSON、单仓与多仓索引）后在客户端内存实时脱壳挂载。
-   - 订阅记录、观看历史进度、收藏列表、扫码登录云盘凭证与播放器偏好全部存储在用户本机客户端。
+   - 订阅记录、观看历史进度、扫码登录云盘凭证与播放器偏好全部存储在用户本机客户端。
 
 2. **Rust 核心库双端复用 (`crates/tvbox-core`)**
    - **Web 端**：通过 `wasm-bindgen` 编译至源码树 `src/wasm/pkg/`，由 Vite 原生 ESM 与 `?url` 静态资源管线同时兼容 `npm run dev` 开发热更新与 `vite build` 生产打包，在浏览器内运行订阅脱壳、Punycode 归一化、相对路径解析、HLS `.m3u8` `#EXT-X-DISCONTINUITY` 插播广告净洗及 M3U / `#genre#` 直播列表解析。
    - **Tauri 桌面端**：在 `src-tauri` 中作为原生 Cargo 依赖直接链接，零重复逻辑。
 
 3. **HTML5 History SPA 路由与完整前进后退栈 (`src/router/appRouter.ts`)**
-   - 全站路由映射 `/`, `/live`, `/search?q=...`, `/history`, `/favorites`, `/cloud`, `/settings`, `/detail/:siteKey/:vodId`, `/play/:siteKey/:vodId?line=0&ep=0&t=0`，并配备 Cloudflare Pages `public/_redirects` 深链回退。
+   - 全站路由映射 `/`, `/live`, `/search?q=...`, `/history`, `/cloud`, `/settings`, `/detail/:siteKey/:vodId`, `/play/:siteKey/:vodId?line=0&ep=0&t=0`，并配备 Cloudflare Pages `public/_redirects` 深链回退。
    - 详情页采用保留顶部导航栏的页面级路由视图，完整支持浏览器原生前进/后退键、触控板双指滑动返回、页内 `← 返回上一页` 以及搜索结果快照无损恢复。
 
 4. **多源独立 CDN 线路聚合、流指纹去重与真切线**

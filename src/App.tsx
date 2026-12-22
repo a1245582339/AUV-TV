@@ -10,7 +10,7 @@ import { AppDownloadGateModal } from './components/AppDownloadGateModal';
 import { CloudSettingsView } from './components/CloudSettingsView';
 import { ConfigModal } from './components/ConfigModal';
 import { DetailModalView, type PendingPlayAfterLogin } from './components/DetailModalView';
-import { HistoryFavView } from './components/HistoryFavView';
+import { HistoryView } from './components/HistoryView';
 import { HomeVodView } from './components/HomeVodView';
 import { LiveTvView } from './components/LiveTvView';
 import { QrLoginModal } from './components/QrLoginModal';
@@ -34,14 +34,11 @@ import {
   getActiveSiteKey,
   getActiveSubUrl,
   getCachedSubscriptionPayload,
-  getFavorites,
   getSavedSubscriptions,
   getWatchHistory,
-  isFavorited,
   removeSavedSubscription,
   setActiveSiteKey,
   setActiveSubUrl,
-  toggleFavorite,
   upsertSavedSubscription,
 } from './storage/localStore';
 import {
@@ -51,7 +48,6 @@ import {
 } from './transport/proxyClient';
 import type {
   CloudProviderKey,
-  FavoriteItem,
   MultiRepoEntry,
   SavedSubRecord,
   TvBoxSite,
@@ -124,7 +120,6 @@ export const App: React.FC = () => {
   const loadedDetailKeyRef = useRef<string>('');
 
   const [historyList, setHistoryList] = useState<WatchHistoryItem[]>(getWatchHistory);
-  const [favoritesList, setFavoritesList] = useState<FavoriteItem[]>(getFavorites);
 
   const openAppDownloadGate = useCallback((label?: string) => {
     setAppGateContext({ open: true, label });
@@ -450,7 +445,7 @@ export const App: React.FC = () => {
   };
 
   /**
-   * Clicking a specific resource card in Aggregate Search, Watch History, or Favorites
+   * Clicking a specific resource card in Aggregate Search or Watch History
    * opens THAT specific resource station's own Detail Page (`(siteKey, vod_id)`).
    */
   const handleOpenVodDetail = (item: VodItem) => {
@@ -609,11 +604,9 @@ export const App: React.FC = () => {
           />
         )}
 
-        {(route.view === 'history' || route.view === 'favorites') && (
-          <HistoryFavView
-            mode={route.view}
+        {route.view === 'history' && (
+          <HistoryView
             historyList={historyList}
-            favoritesList={favoritesList}
             onSelectVod={handleOpenVodDetail}
             onClearHistory={() => {
               clearWatchHistory();
@@ -645,11 +638,6 @@ export const App: React.FC = () => {
           <DetailModalView
             detail={effectiveDetail}
             loading={effectiveDetailLoading}
-            favorited={
-              effectiveDetail
-                ? isFavorited(effectiveDetail.siteKey, effectiveDetail.vod_id)
-                : false
-            }
             canUseNetdisk={webAccess.canUseWebNetdisk}
             historyRecord={
               effectiveDetail
@@ -679,18 +667,6 @@ export const App: React.FC = () => {
               if (!effectiveDetail) return;
               const kw = cleanTitleForAggregateSearch(effectiveDetail.vod_name);
               navigate({ view: 'search', searchQuery: kw }, { fromTab: 'search' });
-            }}
-            onToggleFavorite={() => {
-              if (!effectiveDetail) return;
-              const res = toggleFavorite({
-                vod_id: effectiveDetail.vod_id,
-                vod_name: effectiveDetail.vod_name,
-                vod_pic: effectiveDetail.vod_pic,
-                vod_remarks: effectiveDetail.vod_remarks,
-                siteKey: effectiveDetail.siteKey,
-                siteName: effectiveDetail.siteName,
-              });
-              setFavoritesList(res.list);
             }}
             onOpenQrLogin={(provider, pendingPlay) => openOnDemandQrLogin(provider, pendingPlay)}
             onOpenAppDownloadGate={(label) => openAppDownloadGate(label)}

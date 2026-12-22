@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
   Cloud,
-  Heart,
   History,
   Home,
   Search,
@@ -13,7 +12,7 @@ import type { WebAccessState } from '../auth/webAccess';
 import type { TvBoxSite } from '../types/tvbox';
 import { cleanSiteDisplayName } from '../utils/displayClean';
 
-export type TvTab = 'vod' | 'live' | 'search' | 'history' | 'favorites' | 'cloud' | 'settings';
+export type TvTab = 'vod' | 'live' | 'search' | 'history' | 'cloud' | 'settings';
 
 interface TopNavBarProps {
   activeTab: TvTab;
@@ -32,7 +31,6 @@ const NAV_ITEMS: Array<{ key: TvTab; label: string; Icon: LucideIcon }> = [
   { key: 'vod', label: '首页', Icon: Home },
   { key: 'live', label: '直播', Icon: Tv },
   { key: 'search', label: '搜索', Icon: Search },
-  { key: 'favorites', label: '收藏', Icon: Heart },
   { key: 'history', label: '历史', Icon: History },
   { key: 'cloud', label: '网盘', Icon: Cloud },
   { key: 'settings', label: '设置', Icon: Settings },

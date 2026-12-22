@@ -72,13 +72,11 @@ import { buildUrlForRoute, parseLocationToRoute } from '../../src/router/appRout
 import {
   clearWatchHistory,
   findWatchHistory,
-  getFavorites,
   getWatchHistory,
   hasCloudCredential,
   isValidUcCookie,
   saveCloudCredentials,
   saveWatchProgress,
-  toggleFavorite,
   upsertSavedSubscription,
 } from '../../src/storage/localStore';
 import type { TvBoxSite, VodItem, VodPlayLine } from '../../src/types/tvbox';
@@ -433,7 +431,7 @@ describe('HTML5 SPA Router, Multi-Cloud Credential Store & Cookie Jar Capture', 
     expect(serialized).not.toContain('HttpOnly');
   });
 
-  it('persists subscription URLs, deduplicates watch history, and toggles favorites', () => {
+  it('persists subscription URLs and deduplicates watch history', () => {
     const subs = upsertSavedSubscription('http://www.饭太硬.cc/tv', '饭太硬');
     expect(subs).toHaveLength(1);
     expect(subs[0].name).toBe('饭太硬');
@@ -457,16 +455,6 @@ describe('HTML5 SPA Router, Multi-Cloud Credential Store & Cookie Jar Capture', 
     expect(getWatchHistory()).toHaveLength(1);
     const matched = findWatchHistory('other_site', '999', '狂飙');
     expect(matched?.positionSec).toBe(185);
-
-    const fav1 = toggleFavorite({
-      vod_id: '101',
-      vod_name: '狂飙',
-      vod_pic: '/pic/kb.jpg',
-      siteKey: 'wogg',
-      siteName: '玩偶哥哥',
-    });
-    expect(fav1.favorited).toBe(true);
-    expect(getFavorites()).toHaveLength(1);
   });
 });
 

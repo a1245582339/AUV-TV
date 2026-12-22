@@ -21,7 +21,6 @@ const VALID_TABS = new Set<TvTab>([
   'live',
   'search',
   'history',
-  'favorites',
   'cloud',
   'settings',
 ]);

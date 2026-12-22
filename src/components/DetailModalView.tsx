@@ -14,12 +14,10 @@ export interface PendingPlayAfterLogin {
 interface DetailModalViewProps {
   detail: VodDetail | null;
   loading: boolean;
-  favorited: boolean;
   canUseNetdisk?: boolean;
   historyRecord?: WatchHistoryItem;
   onPlayEpisode: (lineIndex: number, episodeIndex: number, resumeSec?: number) => void;
   onSearchOtherSites?: () => void;
-  onToggleFavorite: () => void;
   onOpenQrLogin: (provider: CloudProviderKey, pendingPlay?: PendingPlayAfterLogin) => void;
   onOpenAppDownloadGate?: (contextLabel?: string) => void;
   onBack: () => void;
@@ -60,12 +58,10 @@ export function formatCleanLineLabel(line: VodPlayLine, allLines: VodPlayLine[])
 export const DetailModalView: React.FC<DetailModalViewProps> = ({
   detail,
   loading,
-  favorited,
   canUseNetdisk = true,
   historyRecord,
   onPlayEpisode,
   onSearchOtherSites,
-  onToggleFavorite,
   onOpenQrLogin,
   onOpenAppDownloadGate,
   onBack,
@@ -289,15 +285,6 @@ export const DetailModalView: React.FC<DetailModalViewProps> = ({
                   : canPlay
                     ? '▶ 立即播放'
                     : '暂无片源'}
-              </button>
-
-              <button
-                type="button"
-                className={`tv-pill-btn ${favorited ? 'is-active' : ''}`}
-                data-testid="detail-fav-btn"
-                onClick={onToggleFavorite}
-              >
-                {favorited ? '♥ 已收藏' : '♡ 收藏'}
               </button>
 
               {onSearchOtherSites && (

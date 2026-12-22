@@ -1,7 +1,6 @@
 import type {
   CloudDriveCredentials,
   CloudProviderKey,
-  FavoriteItem,
   PlayerSettings,
   SavedSubRecord,
   TvBoxSubscription,
@@ -15,7 +14,6 @@ const KEYS = {
   CACHED_SUB_PREFIX: 'tvbox.sub_cache.v1::',
   ACTIVE_SITE_KEY: 'tvbox.active_site.v1',
   HISTORY: 'tvbox.watch_history.v1',
-  FAVORITES: 'tvbox.favorites.v1',
   CLOUD_CREDS: 'tvbox.cloud_creds.v1',
   PLAYER_SETTINGS: 'tvbox.player_settings.v1',
   SEARCH_HISTORY: 'tvbox.search_history.v1',
@@ -190,29 +188,6 @@ export function removeWatchHistoryItem(id: string): WatchHistoryItem[] {
 
 export function clearWatchHistory(): void {
   localStorage.removeItem(KEYS.HISTORY);
-}
-
-export function getFavorites(): FavoriteItem[] {
-  return readJson<FavoriteItem[]>(KEYS.FAVORITES, []);
-}
-
-export function isFavorited(siteKey: string, vodId: string): boolean {
-  const id = `${siteKey}::${vodId}`;
-  return getFavorites().some((f) => f.id === id);
-}
-
-export function toggleFavorite(item: Omit<FavoriteItem, 'id' | 'addedAt'>): {
-  favorited: boolean;
-  list: FavoriteItem[];
-} {
-  const id = `${item.siteKey}::${item.vod_id}`;
-  const cur = getFavorites();
-  const exists = cur.some((f) => f.id === id);
-  const next = exists
-    ? cur.filter((f) => f.id !== id)
-    : [{ ...item, id, addedAt: Date.now() }, ...cur].slice(0, 200);
-  writeJson(KEYS.FAVORITES, next);
-  return { favorited: !exists, list: next };
 }
 
 export function getCloudCredentials(): CloudDriveCredentials {

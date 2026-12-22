@@ -166,17 +166,6 @@ export interface WatchHistoryItem {
   updatedAt: number;
 }
 
-export interface FavoriteItem {
-  id: string;
-  vod_id: string;
-  vod_name: string;
-  vod_pic: string;
-  vod_remarks?: string;
-  siteKey: string;
-  siteName: string;
-  addedAt: number;
-}
-
 export type CloudProviderKey = 'quark' | 'uc' | 'baidu' | 'ali' | 'pan123' | 'bili';
 
 export interface CloudDriveCredentials {
