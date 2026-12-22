@@ -806,6 +806,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
       data-active-line={currentLine?.name || ''}
       data-active-stream-url={rawPlayUrl}
       onMouseMove={revealOsd}
+      onTouchStart={revealOsd}
       onDoubleClick={handleStageDoubleClick}
       onClick={() => {
         if (!osdVisible) revealOsd();

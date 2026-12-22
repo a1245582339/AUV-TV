@@ -1,4 +1,14 @@
 import React, { useEffect, useState } from 'react';
+import {
+  Cloud,
+  Heart,
+  History,
+  Home,
+  Search,
+  Settings,
+  Tv,
+  type LucideIcon,
+} from 'lucide-react';
 import type { WebAccessState } from '../auth/webAccess';
 import type { TvBoxSite } from '../types/tvbox';
 import { cleanSiteDisplayName } from '../utils/displayClean';
@@ -18,14 +28,14 @@ interface TopNavBarProps {
   logoUrl?: string;
 }
 
-const NAV_ITEMS: Array<{ key: TvTab; label: string }> = [
-  { key: 'vod', label: '首页' },
-  { key: 'live', label: '直播' },
-  { key: 'search', label: '搜索' },
-  { key: 'favorites', label: '收藏' },
-  { key: 'history', label: '历史' },
-  { key: 'cloud', label: '网盘' },
-  { key: 'settings', label: '设置' },
+const NAV_ITEMS: Array<{ key: TvTab; label: string; Icon: LucideIcon }> = [
+  { key: 'vod', label: '首页', Icon: Home },
+  { key: 'live', label: '直播', Icon: Tv },
+  { key: 'search', label: '搜索', Icon: Search },
+  { key: 'favorites', label: '收藏', Icon: Heart },
+  { key: 'history', label: '历史', Icon: History },
+  { key: 'cloud', label: '网盘', Icon: Cloud },
+  { key: 'settings', label: '设置', Icon: Settings },
 ];
 
 export const TopNavBar: React.FC<TopNavBarProps> = ({
@@ -83,17 +93,21 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
       </div>
 
       <nav className="tv-nav-pills" aria-label="主导航">
-        {NAV_ITEMS.map((item) => (
-          <button
-            key={item.key}
-            type="button"
-            data-testid={`nav-tab-${item.key}`}
-            className={`tv-nav-pill ${activeTab === item.key ? 'is-active' : ''}`}
-            onClick={() => onSelectTab(item.key)}
-          >
-            {item.label}
-          </button>
-        ))}
+        {NAV_ITEMS.map((item) => {
+          const NavIcon = item.Icon;
+          return (
+            <button
+              key={item.key}
+              type="button"
+              data-testid={`nav-tab-${item.key}`}
+              className={`tv-nav-pill ${activeTab === item.key ? 'is-active' : ''}`}
+              onClick={() => onSelectTab(item.key)}
+            >
+              <NavIcon className="tv-nav-pill-icon" size={18} strokeWidth={1.9} aria-hidden="true" />
+              <span className="tv-nav-pill-label">{item.label}</span>
+            </button>
+          );
+        })}
       </nav>
 
       <div className="tv-topbar-right">

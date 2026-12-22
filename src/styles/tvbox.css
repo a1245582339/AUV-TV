@@ -2297,3 +2297,846 @@ a:focus-visible {
   margin-bottom: 10px;
   line-height: 1.5;
 }
+
+
+/* ============================================================================
+ * Responsive Mobile & Tablet Adaptation (iOS/Android Safe-Area + Touch UX)
+ * ============================================================================ */
+
+html,
+body,
+#root {
+  height: 100%;
+  height: 100dvh;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.tv-main-viewport {
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+}
+
+.tv-nav-pill-icon {
+  display: none;
+  flex-shrink: 0;
+}
+
+/* Disable sticky hover lifts on touch devices */
+@media (hover: none) {
+  .tv-poster-card:hover {
+    transform: none;
+  }
+  .tv-poster-card:hover .tv-poster-frame {
+    border-color: rgba(255, 255, 255, 0.07);
+    box-shadow: none;
+  }
+}
+
+/* Tablet Layout (769px – 1080px) */
+@media (max-width: 1080px) {
+  .tv-topbar {
+    flex-wrap: wrap;
+    gap: 10px 14px;
+    padding: 12px 20px 8px;
+  }
+
+  .tv-nav-pills {
+    order: 3;
+    width: 100%;
+    justify-content: center;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .tv-nav-pills::-webkit-scrollbar {
+    display: none;
+  }
+
+  .tv-main-viewport {
+    padding: 6px 20px 32px;
+  }
+
+  .tv-cloud-accounts-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .tv-source-grid,
+  .tv-repo-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+/* Mobile Phone Layout (<= 768px) */
+@media (max-width: 768px) {
+  /* Prevent iOS Safari auto-zoom when focusing inputs/selects */
+  input,
+  select,
+  textarea,
+  .tv-text-input,
+  .tv-search-main-input {
+    font-size: 16px;
+  }
+
+  /* Compact Top Header with Safe Area (no backdrop-filter so fixed bottom nav anchors to viewport!) */
+  .tv-topbar {
+    flex-wrap: nowrap;
+    gap: 8px;
+    padding: calc(10px + env(safe-area-inset-top)) 14px 8px;
+    background: rgba(9, 12, 18, 0.96);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  }
+
+  .tv-topbar-left {
+    gap: 6px;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .tv-brand-badge {
+    padding: 4px 6px 4px 2px;
+    gap: 6px;
+    font-size: 15px;
+    flex-shrink: 0;
+  }
+
+  .tv-source-capsule {
+    max-width: 155px;
+    padding: 6px 10px;
+    font-size: 13px;
+    gap: 5px;
+    min-width: 0;
+  }
+
+  .tv-topbar-right {
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .tv-clock {
+    display: none;
+  }
+
+  .tv-auth-pill {
+    padding: 5px 10px;
+    font-size: 12px;
+    max-width: 112px;
+  }
+
+  .tv-auth-pill span:last-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .tv-auth-logout-btn {
+    padding: 5px 7px;
+    font-size: 12px;
+  }
+
+  /* Native Fixed Frosted-Glass Bottom Tab Bar */
+  .tv-nav-pills {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 45;
+    width: 100%;
+    order: unset;
+    display: grid;
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+    gap: 2px;
+    padding: 6px 4px calc(6px + env(safe-area-inset-bottom));
+    border-radius: 0;
+    border: none;
+    border-top: 1px solid rgba(255, 255, 255, 0.1);
+    background: rgba(10, 14, 22, 0.94);
+    backdrop-filter: blur(22px);
+    box-shadow: 0 -8px 24px rgba(0, 0, 0, 0.45);
+  }
+
+  .tv-nav-pill {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    padding: 5px 2px;
+    border-radius: 10px;
+    font-size: 11px;
+    line-height: 1.1;
+    min-height: 46px;
+    color: var(--tv-text-muted);
+  }
+
+  .tv-nav-pill-icon {
+    display: block;
+  }
+
+  .tv-nav-pill.is-active {
+    background: rgba(56, 189, 248, 0.14);
+    color: #38bdf8;
+    font-weight: 600;
+  }
+
+  /* Main Scrollable Viewport clears Bottom Tab Bar */
+  .tv-main-viewport {
+    padding: 10px 14px calc(76px + env(safe-area-inset-bottom));
+  }
+
+  /* Category Strip */
+  .tv-category-strip {
+    gap: 6px;
+    padding: 2px 0 12px;
+  }
+
+  .tv-cat-pill {
+    padding: 6px 13px;
+    font-size: 13px;
+  }
+
+  /* Mobile 3-Column Cinema Poster Grid */
+  .tv-poster-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px 10px;
+    padding-bottom: 18px;
+  }
+
+  .tv-poster-grid.is-landscape-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px 10px;
+  }
+
+  .tv-poster-frame {
+    border-radius: 10px;
+  }
+
+  .tv-poster-top-badge {
+    top: 5px;
+    right: 5px;
+    padding: 2px 5px;
+    font-size: 10px;
+    border-radius: 5px;
+  }
+
+  .tv-poster-remark {
+    padding: 16px 6px 5px;
+    font-size: 10px;
+  }
+
+  .tv-poster-title {
+    margin-top: 6px;
+    font-size: 12.5px;
+    line-height: 1.3;
+  }
+
+  /* Search Page */
+  .tv-search-page {
+    gap: 10px;
+  }
+
+  .tv-search-header-card {
+    padding: 12px;
+    border-radius: 14px;
+    gap: 10px;
+  }
+
+  .tv-search-bar-main {
+    gap: 6px;
+  }
+
+  .tv-search-bar-main .tv-pill-btn {
+    padding: 9px 13px;
+    font-size: 13px;
+  }
+
+  .tv-search-meta-bar {
+    gap: 8px;
+  }
+
+  .tv-search-client-tip {
+    margin-left: 0;
+    width: 100%;
+    text-align: center;
+    padding: 7px 12px;
+    font-size: 12px;
+    white-space: normal;
+  }
+
+  .tv-search-collect-layout {
+    gap: 12px;
+  }
+
+  .tv-search-site-sidebar {
+    padding: 10px;
+    border-radius: 12px;
+    gap: 8px;
+  }
+
+  .tv-search-site-list {
+    flex-direction: row;
+    overflow-x: auto;
+    gap: 6px;
+    scrollbar-width: none;
+  }
+
+  .tv-search-site-list::-webkit-scrollbar {
+    display: none;
+  }
+
+  .tv-search-site-item {
+    flex-shrink: 0;
+    padding: 6px 10px;
+    font-size: 12.5px;
+    background: rgba(255, 255, 255, 0.045);
+  }
+
+  /* Detail Page */
+  .tv-detail-page {
+    padding: 0 0 24px;
+  }
+
+  .tv-detail-nav-row {
+    margin-bottom: 12px;
+  }
+
+  .tv-detail-hero {
+    display: flex;
+    flex-direction: row;
+    align-items: flex-start;
+    gap: 14px;
+    margin-bottom: 16px;
+  }
+
+  .tv-detail-poster {
+    width: 112px;
+    border-radius: 12px;
+  }
+
+  .tv-detail-meta {
+    gap: 7px;
+  }
+
+  .tv-detail-title {
+    font-size: 19px;
+    line-height: 1.25;
+  }
+
+  .tv-detail-title-row {
+    gap: 6px;
+  }
+
+  .tv-detail-site-pill,
+  .tv-score-pill {
+    font-size: 11px;
+    padding: 2px 8px;
+  }
+
+  .tv-meta-tags {
+    gap: 5px;
+  }
+
+  .tv-meta-chip {
+    font-size: 11px;
+    padding: 2px 7px;
+  }
+
+  .tv-meta-line {
+    font-size: 12px;
+  }
+
+  .tv-detail-desc {
+    font-size: 12.5px;
+    line-height: 1.5;
+    -webkit-line-clamp: 3;
+  }
+
+  .tv-detail-actions {
+    padding-top: 6px;
+    gap: 8px;
+  }
+
+  .tv-hero-play-btn {
+    flex: 1 1 100%;
+    padding: 10px 14px;
+    font-size: 14px;
+  }
+
+  .tv-detail-actions .tv-pill-btn:not(.tv-hero-play-btn) {
+    flex: 1 1 auto;
+    padding: 8px 12px;
+    font-size: 13px;
+  }
+
+  .tv-source-panel {
+    padding: 14px;
+    border-radius: 14px;
+  }
+
+  .tv-source-tabs {
+    padding-bottom: 12px;
+    gap: 6px;
+  }
+
+  .tv-source-tab {
+    padding: 6px 13px;
+    font-size: 13px;
+  }
+
+  .tv-episode-toolbar {
+    padding: 12px 0 10px;
+    gap: 8px;
+  }
+
+  .tv-episodes-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .tv-ep-chip {
+    min-height: 40px;
+    padding: 7px 6px;
+    border-radius: 9px;
+  }
+
+  .tv-ep-main-text {
+    font-size: 12.5px;
+  }
+
+  /* Live TV — Vertical Split (16:9 Player on Top, Channel Lists Below) */
+  .tv-live-stage {
+    height: calc(100dvh - 134px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+    min-height: 420px;
+    border-radius: 14px;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .tv-live-video-wrap {
+    width: 100%;
+    height: auto;
+    aspect-ratio: 16 / 9;
+    flex-shrink: 0;
+    background: #000;
+  }
+
+  .tv-live-hud-badge {
+    top: 8px;
+    right: 8px;
+    left: 8px;
+    padding: 5px 10px;
+    gap: 6px;
+    font-size: 12px;
+    flex-wrap: nowrap;
+    justify-content: space-between;
+  }
+
+  .tv-live-hud-badge strong {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .tv-live-hud-badge .tv-pill-btn.is-subtle {
+    padding: 4px 9px;
+    font-size: 11px;
+  }
+
+  .tv-live-drawer {
+    position: static;
+    inset: unset;
+    flex: 1;
+    min-height: 0;
+    flex-direction: column;
+    border-right: none;
+    border-top: 1px solid var(--tv-border);
+    background: rgba(12, 16, 25, 0.96);
+  }
+
+  .tv-live-col {
+    border-right: none;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    padding: 8px 10px;
+  }
+
+  .tv-live-sources-col,
+  .tv-live-groups-col {
+    width: 100%;
+    flex-direction: row;
+    align-items: center;
+    overflow-x: auto;
+    overflow-y: hidden;
+    flex-shrink: 0;
+    gap: 6px;
+    scrollbar-width: none;
+  }
+
+  .tv-live-sources-col::-webkit-scrollbar,
+  .tv-live-groups-col::-webkit-scrollbar {
+    display: none;
+  }
+
+  .tv-live-sources-col .tv-live-col-header,
+  .tv-live-groups-col .tv-live-col-header {
+    padding: 0 6px 0 2px;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .tv-live-sources-col .tv-live-item,
+  .tv-live-groups-col .tv-live-item {
+    padding: 6px 11px;
+    font-size: 12.5px;
+    white-space: nowrap;
+    background: rgba(255, 255, 255, 0.05);
+  }
+
+  .tv-live-channels-col {
+    width: 100%;
+    flex: 1;
+    min-height: 0;
+    border-bottom: none;
+    overflow-y: auto;
+  }
+
+  .tv-live-channels-col .tv-live-item {
+    padding: 10px 12px;
+    font-size: 13.5px;
+  }
+
+  /* Settings, Cloud & Admin Panel */
+  .tv-settings-stage {
+    margin: 2px auto 12px;
+  }
+
+  .tv-settings-card {
+    padding: 16px 14px;
+    border-radius: 16px;
+  }
+
+  .tv-settings-card h2 {
+    font-size: 17px;
+    margin-bottom: 12px;
+  }
+
+  .tv-section-topbar {
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+
+  .tv-setting-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+    padding: 12px 14px;
+  }
+
+  .tv-setting-row > .tv-pill-btn {
+    align-self: flex-start;
+    min-width: 84px;
+  }
+
+  .tv-setting-info span {
+    word-break: break-all;
+  }
+
+  .tv-text-input.is-compact {
+    max-width: none;
+    width: 100%;
+  }
+
+  .tv-cloud-accounts-grid {
+    grid-template-columns: 1fr;
+    gap: 10px;
+  }
+
+  .tv-config-form {
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .tv-config-form .tv-pill-btn {
+    width: 100%;
+  }
+
+  .tv-admin-form-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .tv-admin-form-footer {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .tv-admin-form-footer .tv-pill-btn {
+    width: 100%;
+  }
+
+  .tv-admin-user-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .tv-admin-user-row .tv-row-btns {
+    justify-content: flex-start;
+  }
+
+  /* App Download Gate */
+  .tv-app-gate-card {
+    margin: 4px auto;
+    padding: 20px 16px;
+    border-radius: 16px;
+    gap: 12px;
+  }
+
+  .tv-app-gate-title {
+    font-size: 19px;
+  }
+
+  .tv-app-gate-desc {
+    font-size: 13.5px;
+  }
+
+  .tv-gate-download-btn {
+    width: 100%;
+    font-size: 14.5px;
+    padding: 12px 16px;
+  }
+
+  .tv-gate-secondary-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .tv-gate-secondary-row .tv-pill-btn {
+    width: 100%;
+  }
+
+  /* Modals & Dialogs */
+  .tv-modal-backdrop {
+    padding: 12px;
+    padding-bottom: calc(12px + env(safe-area-inset-bottom));
+  }
+
+  .tv-modal-card {
+    padding: 16px 16px 18px;
+    border-radius: 18px;
+    max-height: 88dvh;
+    overflow-y: auto;
+  }
+
+  .tv-gate-dialog,
+  .tv-auth-dialog {
+    width: 100%;
+    padding: 16px 16px 18px;
+  }
+
+  .tv-modal-header {
+    margin-bottom: 12px;
+  }
+
+  .tv-modal-title {
+    font-size: 16px;
+  }
+
+  .tv-source-toolbar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .tv-filter-capsules {
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .tv-filter-capsules::-webkit-scrollbar {
+    display: none;
+  }
+
+  .tv-source-grid,
+  .tv-repo-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .tv-source-tile {
+    padding: 10px 10px;
+  }
+
+  .tv-tile-title {
+    font-size: 13px;
+  }
+
+  .tv-saved-select {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 3px;
+    padding: 10px 12px;
+  }
+
+  .tv-saved-url {
+    max-width: 100%;
+  }
+
+  .tv-auth-form-actions {
+    flex-direction: column-reverse;
+  }
+
+  .tv-auth-form-actions .tv-pill-btn {
+    width: 100%;
+  }
+
+  .tv-qr-box {
+    width: 200px;
+    height: 200px;
+  }
+
+  .tv-qr-box.is-zoomed {
+    width: min(260px, 76vw);
+    height: min(260px, 76vw);
+  }
+
+  /* Empty State */
+  .tv-empty-box {
+    padding: 24px 20px;
+    width: 100%;
+  }
+
+  /* Fullscreen Player & Touch OSD */
+  .tv-osd-top {
+    padding: calc(12px + env(safe-area-inset-top)) calc(12px + env(safe-area-inset-right)) 18px
+      calc(12px + env(safe-area-inset-left));
+    gap: 8px;
+  }
+
+  .tv-osd-title-group {
+    flex: 1;
+    min-width: 0;
+    gap: 6px;
+    flex-wrap: nowrap;
+  }
+
+  .tv-osd-title-group .tv-pill-btn {
+    padding: 6px 10px;
+    font-size: 12.5px;
+    flex-shrink: 0;
+  }
+
+  .tv-osd-title {
+    font-size: 14px;
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .tv-osd-clock {
+    display: none;
+  }
+
+  .tv-spec-badge {
+    font-size: 11px;
+    padding: 2px 6px;
+    flex-shrink: 0;
+  }
+
+  .tv-osd-bottom {
+    padding: 18px calc(12px + env(safe-area-inset-right)) calc(14px + env(safe-area-inset-bottom))
+      calc(12px + env(safe-area-inset-left));
+    gap: 10px;
+  }
+
+  .tv-progress-row {
+    gap: 8px;
+  }
+
+  .tv-time-text {
+    font-size: 11.5px;
+    min-width: 40px;
+  }
+
+  .tv-seek-slider {
+    height: 24px;
+  }
+
+  .tv-osd-controls-split {
+    gap: 8px;
+  }
+
+  .tv-osd-controls-left,
+  .tv-osd-controls-right {
+    gap: 6px;
+  }
+
+  .tv-osd-controls-split .tv-pill-btn {
+    padding: 6px 11px;
+    font-size: 12px;
+  }
+
+  .tv-osd-drawer {
+    max-height: 128px;
+    padding: 8px 0 2px;
+  }
+
+  .tv-subtitle-overlay {
+    font-size: 15px;
+    bottom: 84px;
+    left: 5%;
+    right: 5%;
+  }
+
+  .tv-player-center-status,
+  .tv-player-error-card {
+    max-width: 90vw;
+    padding: 16px 18px;
+    gap: 10px;
+    font-size: 13px;
+  }
+}
+
+/* Very Narrow Phones (<= 380px) */
+@media (max-width: 380px) {
+  .tv-brand-text {
+    display: none;
+  }
+
+  .tv-source-capsule {
+    max-width: 140px;
+  }
+
+  .tv-poster-grid {
+    gap: 12px 8px;
+  }
+
+  .tv-episodes-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .tv-source-grid,
+  .tv-repo-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Landscape Phone Player Optimization */
+@media (max-height: 500px) and (orientation: landscape) {
+  .tv-osd-top {
+    padding: 8px calc(16px + env(safe-area-inset-right)) 12px calc(16px + env(safe-area-inset-left));
+  }
+
+  .tv-osd-bottom {
+    padding: 10px calc(16px + env(safe-area-inset-right)) calc(8px + env(safe-area-inset-bottom))
+      calc(16px + env(safe-area-inset-left));
+    gap: 6px;
+  }
+
+  .tv-subtitle-overlay {
+    bottom: 58px;
+    font-size: 16px;
+  }
+}
