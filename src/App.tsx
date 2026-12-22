@@ -97,7 +97,9 @@ export const App: React.FC = () => {
     open: false,
   });
 
-  const [configModalOpen, setConfigModalOpen] = useState<boolean>(() => !getActiveSubUrl());
+  const [configModalOpen, setConfigModalOpen] = useState<boolean>(
+    () => !getActiveSubUrl() && route.view !== 'cloud' && route.view !== 'settings'
+  );
   const [configLoading, setConfigLoading] = useState(false);
   const [configError, setConfigError] = useState<string | null>(null);
   const [sourcePickerOpen, setSourcePickerOpen] = useState(false);
@@ -183,7 +185,9 @@ export const App: React.FC = () => {
     void Promise.all([resolveProxyBase(), ensureCoreWasm()]).then(() => {
       const savedUrl = getActiveSubUrl();
       if (!savedUrl) {
-        setConfigModalOpen(true);
+        if (route.view !== 'cloud' && route.view !== 'settings') {
+          setConfigModalOpen(true);
+        }
         return;
       }
       const cached = getCachedSubscriptionPayload(savedUrl);

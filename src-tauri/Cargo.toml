@@ -1,6 +1,6 @@
 [package]
 name = "tvbox-desktop"
-version = "1.1.0"
+version = "1.1.1"
 description = "TVBox Tauri v2 Desktop Host with Native Localhost Streaming Proxy"
 edition = "2021"
 

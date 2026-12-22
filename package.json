@@ -1,6 +1,6 @@
 {
   "name": "tvbox-web",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "private": true,
   "type": "module",
   "description": "Web (Cloudflare Pages + Wasm) & Tauri v2 Isomorphic Empty-Shell TVBox Media Player",
@@ -16,6 +16,7 @@
     "test:unit": "vitest run",
     "test:rust": "cargo test --manifest-path crates/tvbox-core/Cargo.toml",
     "test:e2e": "playwright test",
+    "tauri": "tauri",
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build"
   },

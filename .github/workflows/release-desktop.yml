@@ -33,6 +33,32 @@ jobs:
             TAG="v${PKG_VER}"
           fi
           echo "tag_name=${TAG}" >> "$GITHUB_OUTPUT"
+      - name: Ensure GitHub Release exists before parallel matrix uploads
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.resolve.outputs.tag_name }}
+        shell: bash
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --title "TVBox Desktop ${TAG}" \
+              --notes "$(cat <<EOF
+          ## TVBox 桌面客户端 ${TAG}
+
+          - 内置本机 Rust 高速流式代理（\`127.0.0.1\`），**无需登录网页账号**，无任何云端配额限制
+          - 支持夸克 / UC / 百度 / 阿里 / 123 云盘满速 4K 原画播放（32 并发 Range + 96 并发 HLS 预取）
+          - 内置 Rust 核心订阅解析器与双核自适应播放器
+
+          ### 安装包说明
+          - **macOS (Apple Silicon / M 系列)**：\`*_aarch64.dmg\`
+          - **macOS (Intel)**：\`*_x64.dmg\`
+          - **Windows (64位)**：\`*_x64-setup.exe\` / \`*_x64_en-US.msi\`
+          - **Linux (64位)**：\`*.AppImage\` / \`*.deb\`
+
+          > macOS 首次打开未公证应用如提示「已损坏」或「无法验证开发者」，在终端执行：\`xattr -cr /Applications/TVBox.app\`
+          EOF
+          )"
+          fi
 
   publish-tauri:
     needs: prepare-release
