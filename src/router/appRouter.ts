@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { TvTab } from '../components/TopNavBar';
 
-export type AppRouteView = TvTab | 'detail' | 'play';
+export type AppRouteView = TvTab | 'detail' | 'play' | 'admin';
 
 export interface AppRoute {
   view: AppRouteView;
@@ -32,6 +32,16 @@ export function parseLocationToRoute(pathname: string, search: string, stateObj?
   const prevTab = VALID_TABS.has(st.fromTab as TvTab) ? (st.fromTab as TvTab) : 'vod';
 
   const parts = cleanPath.split('/').filter(Boolean);
+
+  if (parts[0] === 'admin') {
+    return {
+      view: 'admin',
+      tab: 'settings',
+      lineIndex: 0,
+      episodeIndex: 0,
+      resumeSec: 0,
+    };
+  }
 
   if (parts[0] === 'detail' && parts[1] && parts[2]) {
     return {
@@ -98,6 +108,10 @@ export function buildUrlForRoute(route: Partial<AppRoute> & { view: AppRouteView
     if (route.searchQuery) qs.set('q', route.searchQuery);
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return `/search${suffix}`;
+  }
+
+  if (route.view === 'admin') {
+    return '/admin';
   }
 
   if (route.view === 'vod' || route.view === 'detail' || route.view === 'play') {

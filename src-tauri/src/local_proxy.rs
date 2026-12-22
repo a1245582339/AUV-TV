@@ -250,6 +250,7 @@ pub struct ProxyQuery {
     pub hosts: Option<String>,
     pub strip_ts: Option<String>,
     pub media: Option<String>,
+    pub live: Option<String>,
     pub stats: Option<String>,
     pub hls_plan: Option<String>,
     pub hls_seq: Option<usize>,
@@ -334,6 +335,9 @@ pub fn apply_hosts_override(raw_url: &str, hosts_rule: Option<&str>) -> (String,
     let Ok(mut parsed) = Url::parse(raw_url) else {
         return (raw_url.to_string(), None);
     };
+    if parsed.scheme().eq_ignore_ascii_case("https") {
+        return (raw_url.to_string(), None);
+    }
     let Some(cur_host) = parsed.host_str().map(|s| s.to_ascii_lowercase()) else {
         return (raw_url.to_string(), None);
     };
@@ -924,7 +928,8 @@ async fn proxy_handler(
     let hosts_rule = header_str("x-tvbox-hosts").or(query.hosts);
     let capture_cookies = header_str("x-tvbox-capture-cookies").as_deref() == Some("1");
     let strip_ts = query.strip_ts.as_deref() == Some("1");
-    let is_media = query.media.as_deref() == Some("1") || strip_ts;
+    let is_live = query.live.as_deref() == Some("1");
+    let is_media = !is_live && (query.media.as_deref() == Some("1") || strip_ts);
     let accept_hdr = header_str("accept").unwrap_or_else(|| "*/*".to_string());
     let range_hdr = header_str("range");
     let content_type_hdr = header_str("content-type");
@@ -1021,7 +1026,7 @@ async fn proxy_handler(
             .header("User-Agent", &custom_ua)
             .header("Accept", &accept_hdr);
 
-        if is_media {
+        if is_media || is_live {
             builder = builder.header("Accept-Encoding", "identity");
         }
         if let Some(ref rf) = custom_referer {

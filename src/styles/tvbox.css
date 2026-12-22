@@ -3140,3 +3140,127 @@ body,
     font-size: 16px;
   }
 }
+
+
+/* ============================================================================
+ * Cold-Start Douban Guide, TVBox Settings Sections & Player Icon Controls
+ * ============================================================================ */
+
+.tv-onboarding-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 12px 18px;
+  margin-bottom: 14px;
+  border-radius: 14px;
+  background:
+    linear-gradient(90deg, rgba(56, 189, 248, 0.14) 0%, rgba(30, 41, 59, 0.72) 100%);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+}
+
+.tv-onboarding-text {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tv-onboarding-text strong {
+  font-size: 14px;
+  color: #e0f2fe;
+}
+
+.tv-onboarding-text span {
+  font-size: 13px;
+  color: var(--tv-text-muted);
+}
+
+.tv-onboarding-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.tv-config-hint {
+  font-size: 13px;
+  color: #7dd3fc;
+  margin-bottom: 12px;
+  line-height: 1.5;
+}
+
+.tv-config-inline-action {
+  margin-top: 8px;
+  display: flex;
+  justify-content: flex-end;
+}
+
+.tv-settings-section-gap {
+  margin-top: 16px;
+}
+
+.tv-version-row {
+  cursor: default;
+  user-select: none;
+}
+
+.tv-version-tag {
+  font-size: 12px;
+  color: var(--tv-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.tv-admin-login-card {
+  max-width: 480px;
+  margin: 0 auto;
+}
+
+/* Crisp Icon-First Player Controls */
+.tv-player-ctrl-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+}
+
+.tv-icon-only-btn {
+  min-width: 38px;
+  height: 36px;
+  padding: 0 10px;
+}
+
+@media (max-width: 768px) {
+  .tv-onboarding-banner {
+    padding: 12px 14px;
+    gap: 10px;
+    margin-bottom: 10px;
+  }
+
+  .tv-onboarding-text {
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .tv-onboarding-actions {
+    width: 100%;
+  }
+
+  .tv-onboarding-actions .tv-pill-btn {
+    flex: 1;
+  }
+
+  .tv-icon-only-btn {
+    min-width: 34px;
+    height: 32px;
+    padding: 0 8px;
+  }
+}
+
+@media (max-width: 480px) {
+  .tv-hide-xs {
+    display: none;
+  }
+}

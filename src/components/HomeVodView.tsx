@@ -1,4 +1,5 @@
 import React from 'react';
+import { Tv, Link2 } from 'lucide-react';
 import type { WebAccessState } from '../auth/webAccess';
 import type { CloudProviderKey, TvBoxSite, VodCategory, VodItem } from '../types/tvbox';
 import { AppDownloadGateCard } from './AppDownloadGateModal';
@@ -6,6 +7,7 @@ import { PosterCard } from './PosterCard';
 
 interface HomeVodViewProps {
   site: TvBoxSite | null;
+  hasSubscription: boolean;
   categories: VodCategory[];
   activeCategoryId: string;
   items: VodItem[];
@@ -18,14 +20,14 @@ interface HomeVodViewProps {
   onLoadMore: () => void;
   onSelectVod: (item: VodItem) => void;
   onOpenConfig: () => void;
+  onOpenLiveConfig: () => void;
   onOpenCloudConfig: () => void;
   onOpenQrLogin: (provider: CloudProviderKey) => void;
-  onOpenAuthModal?: () => void;
-  onSignOut?: () => void;
 }
 
 export const HomeVodView: React.FC<HomeVodViewProps> = ({
   site,
+  hasSubscription,
   categories,
   activeCategoryId,
   items,
@@ -38,19 +40,23 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
   onLoadMore,
   onSelectVod,
   onOpenConfig,
+  onOpenLiveConfig,
   onOpenCloudConfig,
-  onOpenAuthModal,
-  onSignOut,
 }) => {
   if (!site) {
     return (
       <section className="tv-empty-stage" data-testid="empty-shell-welcome">
         <div className="tv-empty-box">
           <h2>添加影视订阅</h2>
-          <p>输入订阅地址以加载影视点播与直播频道</p>
-          <button type="button" className="tv-pill-btn is-primary" onClick={onOpenConfig}>
-            设置订阅地址
-          </button>
+          <p>输入点播源或直播源地址即可开始观看</p>
+          <div className="tv-row-btns">
+            <button type="button" className="tv-pill-btn is-primary" onClick={onOpenConfig}>
+              配置点播源
+            </button>
+            <button type="button" className="tv-pill-btn" onClick={onOpenLiveConfig}>
+              配置直播源
+            </button>
+          </div>
         </div>
       </section>
     );
@@ -59,12 +65,7 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
   if (site.capability === 'netdisk' && webAccess && !webAccess.canUseWebNetdisk) {
     return (
       <section className="tv-settings-stage" data-testid="home-netdisk-gate">
-        <AppDownloadGateCard
-          webAccess={webAccess}
-          contextLabel={site.name}
-          onOpenLogin={() => onOpenAuthModal?.()}
-          onSignOut={onSignOut}
-        />
+        <AppDownloadGateCard webAccess={webAccess} contextLabel={site.name} />
       </section>
     );
   }
@@ -87,6 +88,33 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
 
   return (
     <section className="tv-home-view" data-testid="home-vod-view">
+      {!hasSubscription && (
+        <div className="tv-onboarding-banner" data-testid="cold-start-guide-banner">
+          <div className="tv-onboarding-text">
+            <strong>豆瓣热播片单</strong>
+            <span>配置你的点播源后即可点击海报全站搜索并在线播放，也可单独配置电视直播源</span>
+          </div>
+          <div className="tv-onboarding-actions">
+            <button
+              type="button"
+              className="tv-pill-btn is-primary is-subtle"
+              data-testid="guide-add-vod-btn"
+              onClick={onOpenConfig}
+            >
+              <Link2 size={14} /> 配置点播源
+            </button>
+            <button
+              type="button"
+              className="tv-pill-btn is-subtle"
+              data-testid="guide-add-live-btn"
+              onClick={onOpenLiveConfig}
+            >
+              <Tv size={14} /> 配置直播源
+            </button>
+          </div>
+        </div>
+      )}
+
       <div className="tv-category-strip" role="tablist" aria-label="影视分类">
         <button
           type="button"

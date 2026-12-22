@@ -1,11 +1,11 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   isWebNetdiskAllowed,
   refreshWebAccessStatus,
   signOutWebAccount,
   useWebAccess,
 } from './auth/webAccess';
-import { AdminAuthModal } from './components/AdminAuthModal';
+import { AdminBackdoorView } from './components/AdminBackdoorView';
 import { AppDownloadGateModal } from './components/AppDownloadGateModal';
 import { CloudSettingsView } from './components/CloudSettingsView';
 import { ConfigModal } from './components/ConfigModal';
@@ -31,14 +31,19 @@ import {
   cacheSubscriptionPayload,
   clearWatchHistory,
   findWatchHistory,
+  getActiveLiveUrl,
   getActiveSiteKey,
   getActiveSubUrl,
   getCachedSubscriptionPayload,
+  getSavedLiveUrls,
   getSavedSubscriptions,
   getWatchHistory,
+  removeSavedLiveUrl,
   removeSavedSubscription,
+  setActiveLiveUrl,
   setActiveSiteKey,
   setActiveSubUrl,
+  upsertSavedLiveUrl,
   upsertSavedSubscription,
 } from './storage/localStore';
 import {
@@ -50,6 +55,7 @@ import type {
   CloudProviderKey,
   MultiRepoEntry,
   SavedSubRecord,
+  TvBoxLiveSource,
   TvBoxSite,
   TvBoxSubscription,
   VodCategory,
@@ -63,6 +69,17 @@ interface QrLoginRequestState {
   provider: CloudProviderKey;
   pendingPlay?: PendingPlayAfterLogin;
 }
+
+const DEFAULT_DOUBAN_HOME_SITE: TvBoxSite = {
+  key: '__douban_home__',
+  name: '豆瓣热播',
+  type: 3,
+  api: 'csp_DouDouGuard',
+  searchable: 0,
+  quickSearch: 0,
+  filterable: 1,
+  capability: 'ready',
+};
 
 export function cleanTitleForAggregateSearch(rawTitle: string): string {
   const trimmed = (rawTitle || '').trim();
@@ -85,24 +102,26 @@ export const App: React.FC = () => {
 
   const [subscription, setSubscription] = useState<TvBoxSubscription | null>(null);
   const [savedSubs, setSavedSubs] = useState<SavedSubRecord[]>(getSavedSubscriptions);
+  const [activeLiveUrl, setActiveLiveUrlState] = useState<string>(getActiveLiveUrl);
+  const [savedLiveUrls, setSavedLiveUrls] = useState<SavedSubRecord[]>(getSavedLiveUrls);
   const [multiRepos, setMultiRepos] = useState<MultiRepoEntry[] | null>(null);
 
   const webAccess = useWebAccess();
-  const [authModalOpen, setAuthModalOpen] = useState(false);
   const [appGateContext, setAppGateContext] = useState<{ open: boolean; label?: string }>({
     open: false,
   });
 
-  const [configModalOpen, setConfigModalOpen] = useState<boolean>(
-    () => !getActiveSubUrl() && route.view !== 'cloud' && route.view !== 'settings'
-  );
+  // Never auto-open ConfigModal on cold start — show Douban trending home immediately
+  const [configModalOpen, setConfigModalOpen] = useState<boolean>(false);
+  const [configModalMode, setConfigModalMode] = useState<'vod' | 'live'>('vod');
+  const [configModalHint, setConfigModalHint] = useState<string | null>(null);
   const [configLoading, setConfigLoading] = useState(false);
   const [configError, setConfigError] = useState<string | null>(null);
   const [sourcePickerOpen, setSourcePickerOpen] = useState(false);
   const [qrLoginReq, setQrLoginReq] = useState<QrLoginRequestState | null>(null);
   const [playerAuthRetryNonce, setPlayerAuthRetryNonce] = useState(0);
 
-  const [currentSite, setCurrentSite] = useState<TvBoxSite | null>(null);
+  const [currentSite, setCurrentSite] = useState<TvBoxSite | null>(DEFAULT_DOUBAN_HOME_SITE);
   const [categories, setCategories] = useState<VodCategory[]>([]);
   const [recommendCache, setRecommendCache] = useState<VodItem[]>([]);
   const [activeCategoryId, setActiveCategoryId] = useState<string>('__recommend__');
@@ -120,6 +139,22 @@ export const App: React.FC = () => {
   const loadedDetailKeyRef = useRef<string>('');
 
   const [historyList, setHistoryList] = useState<WatchHistoryItem[]>(getWatchHistory);
+
+  const openVodConfigModal = useCallback((hint?: string) => {
+    setConfigModalMode('vod');
+    setConfigModalHint(hint || null);
+    setConfigError(null);
+    setMultiRepos(null);
+    setConfigModalOpen(true);
+  }, []);
+
+  const openLiveConfigModal = useCallback((hint?: string) => {
+    setConfigModalMode('live');
+    setConfigModalHint(hint || null);
+    setConfigError(null);
+    setMultiRepos(null);
+    setConfigModalOpen(true);
+  }, []);
 
   const openAppDownloadGate = useCallback((label?: string) => {
     setAppGateContext({ open: true, label });
@@ -169,7 +204,7 @@ export const App: React.FC = () => {
       registerSubscriptionNetdiskSites(sub.sites);
       registerSubscriptionVodSites(sub.sites);
       const nextSite = pickDefaultSite(sub.sites, preferredSiteKey || getActiveSiteKey());
-      setCurrentSite(nextSite);
+      setCurrentSite(nextSite || DEFAULT_DOUBAN_HOME_SITE);
       if (nextSite) setActiveSiteKey(nextSite.key);
     },
     [pickDefaultSite]
@@ -180,15 +215,12 @@ export const App: React.FC = () => {
     void Promise.all([resolveProxyBase(), ensureCoreWasm()]).then(() => {
       const savedUrl = getActiveSubUrl();
       if (!savedUrl) {
-        if (route.view !== 'cloud' && route.view !== 'settings') {
-          setConfigModalOpen(true);
-        }
+        setCurrentSite(DEFAULT_DOUBAN_HOME_SITE);
         return;
       }
       const cached = getCachedSubscriptionPayload(savedUrl);
       if (cached) {
         applySubscription(cached);
-        setConfigModalOpen(false);
       } else {
         void handleLoadConfigUrl(savedUrl);
       }
@@ -216,6 +248,7 @@ export const App: React.FC = () => {
       setSavedSubs(upsertSavedSubscription(rawUrl));
       applySubscription(sub);
       setConfigModalOpen(false);
+      setConfigModalHint(null);
       navigate({ view: 'vod' });
     } catch (err) {
       setConfigError(err instanceof Error ? err.message : '加载失败');
@@ -223,6 +256,54 @@ export const App: React.FC = () => {
       setConfigLoading(false);
     }
   };
+
+  const handleSaveLiveUrl = (rawUrl: string) => {
+    const clean = rawUrl.trim();
+    if (!clean) return;
+    setActiveLiveUrl(clean);
+    setActiveLiveUrlState(clean);
+    setSavedLiveUrls(upsertSavedLiveUrl(clean));
+    setConfigModalOpen(false);
+    setConfigModalHint(null);
+    setConfigError(null);
+    if (route.view !== 'live') {
+      navigate({ view: 'live' }, { fromTab: 'live' });
+    }
+  };
+
+  const handleClearCustomLiveUrl = () => {
+    setActiveLiveUrl('');
+    setActiveLiveUrlState('');
+  };
+
+  // Merge standalone Live source URL (first priority) with subscription lives cleanly
+  const effectiveLiveSources = useMemo<TvBoxLiveSource[]>(() => {
+    const list: TvBoxLiveSource[] = [];
+    const seen = new Set<string>();
+    const customClean = activeLiveUrl.trim();
+    if (customClean) {
+      let label = '自定义直播源';
+      try {
+        const u = new URL(customClean.includes('://') ? customClean : `https://${customClean}`);
+        const tail = u.pathname.split('/').filter(Boolean).pop();
+        label = tail ? `自定义 · ${tail}` : `自定义 · ${u.hostname}`;
+      } catch {
+        // keep default label
+      }
+      list.push({
+        name: label,
+        type: 0,
+        url: customClean,
+      });
+      seen.add(customClean);
+    }
+    for (const lv of subscription?.lives || []) {
+      if (!lv.url || seen.has(lv.url)) continue;
+      seen.add(lv.url);
+      list.push(lv);
+    }
+    return list;
+  }, [activeLiveUrl, subscription?.lives]);
 
   useEffect(() => {
     if (!currentSite) return;
@@ -329,7 +410,6 @@ export const App: React.FC = () => {
     const vodId = route.vodId || '';
     if (!siteKey || !vodId) return;
 
-    // Douban meta cards have no playable stream themselves — route directly to Aggregate Search
     if (vodId.startsWith('msearch::')) {
       const kw = cleanTitleForAggregateSearch(
         route.titleHint || vodId.slice('msearch::'.length)
@@ -427,14 +507,13 @@ export const App: React.FC = () => {
     webAccess.loaded,
   ]);
 
-  /**
-   * 影视仓 / OK影视 / TVBox Standard Flow:
-   * Clicking ANY poster on Home (`首页`) opens the Multi-Site Aggregate Search Page (`CollectActivity`)
-   * for that title so the user can choose among all resource stations returning hits!
-   */
   const handleSelectHomePoster = (item: VodItem) => {
     const cleanKw = cleanTitleForAggregateSearch(item.vod_name);
     if (!cleanKw) return;
+    if (!subscription) {
+      openVodConfigModal(`配置点播源后即可全站搜索并播放「${cleanKw}」`);
+      return;
+    }
     navigate(
       {
         view: 'search',
@@ -444,17 +523,15 @@ export const App: React.FC = () => {
     );
   };
 
-  /**
-   * Clicking a specific resource card in Aggregate Search or Watch History
-   * opens THAT specific resource station's own Detail Page (`(siteKey, vod_id)`).
-   */
   const handleOpenVodDetail = (item: VodItem) => {
     if (item.vod_id.startsWith('msearch::')) {
       handleSelectHomePoster(item);
       return;
     }
     const sourceTab: TvTab =
-      route.view === 'detail' || route.view === 'play' ? route.tab : (route.view as TvTab);
+      route.view === 'detail' || route.view === 'play' || route.view === 'admin'
+        ? route.tab
+        : (route.view as TvTab);
     navigate(
       {
         view: 'detail',
@@ -487,35 +564,34 @@ export const App: React.FC = () => {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
-      if (authModalOpen) {
-        setAuthModalOpen(false);
-      } else if (appGateContext.open) {
+      if (appGateContext.open) {
         setAppGateContext({ open: false });
       } else if (qrLoginReq) {
         setQrLoginReq(null);
       } else if (sourcePickerOpen) {
         setSourcePickerOpen(false);
-      } else if (configModalOpen && subscription) {
+      } else if (configModalOpen) {
         setConfigModalOpen(false);
       } else if (route.view === 'play') {
         setHistoryList(getWatchHistory());
         goBack('vod');
       } else if (route.view === 'detail') {
         goBack(route.tab || 'search');
+      } else if (route.view === 'admin') {
+        navigate({ view: 'settings' }, { fromTab: 'settings' });
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     appGateContext.open,
-    authModalOpen,
     configModalOpen,
     goBack,
+    navigate,
     qrLoginReq,
     route.tab,
     route.view,
     sourcePickerOpen,
-    subscription,
   ]);
 
   const wallpaperBg = subscription?.wallpaper ? formatPosterUrl(subscription.wallpaper) : '';
@@ -549,10 +625,7 @@ export const App: React.FC = () => {
         currentSite={currentSite}
         totalSites={subscription?.sites.length || 0}
         onOpenSourcePicker={() => setSourcePickerOpen(true)}
-        onOpenConfigModal={() => setConfigModalOpen(true)}
-        webAccess={webAccess}
-        onOpenAuthModal={() => setAuthModalOpen(true)}
-        onSignOut={() => void handleWebSignOut()}
+        onOpenConfigModal={() => openVodConfigModal()}
         logoUrl={subscription?.logo}
       />
 
@@ -560,6 +633,7 @@ export const App: React.FC = () => {
         {route.view === 'vod' && (
           <HomeVodView
             site={currentSite}
+            hasSubscription={Boolean(subscription)}
             categories={categories}
             activeCategoryId={activeCategoryId}
             items={vodItems}
@@ -571,18 +645,18 @@ export const App: React.FC = () => {
             onSelectCategory={(id) => void handleSelectCategory(id)}
             onLoadMore={() => void handleLoadMore()}
             onSelectVod={handleSelectHomePoster}
-            onOpenConfig={() => setConfigModalOpen(true)}
+            onOpenConfig={() => openVodConfigModal()}
+            onOpenLiveConfig={() => openLiveConfigModal()}
             onOpenCloudConfig={() => navigate({ view: 'cloud' }, { fromTab: 'cloud' })}
             onOpenQrLogin={(provider) => openOnDemandQrLogin(provider)}
-            onOpenAuthModal={() => setAuthModalOpen(true)}
-            onSignOut={() => void handleWebSignOut()}
           />
         )}
 
         {route.view === 'live' && (
           <LiveTvView
-            liveSources={subscription?.lives || []}
-            onOpenConfig={() => setConfigModalOpen(true)}
+            liveSources={effectiveLiveSources}
+            customLiveUrl={activeLiveUrl}
+            onOpenLiveConfig={() => openLiveConfigModal()}
           />
         )}
 
@@ -619,18 +693,31 @@ export const App: React.FC = () => {
           <CloudSettingsView
             mode={route.view}
             subscription={subscription}
+            activeLiveUrl={activeLiveUrl}
             webAccess={webAccess}
-            onOpenConfigModal={() => setConfigModalOpen(true)}
+            onOpenConfigModal={() => openVodConfigModal()}
+            onOpenLiveConfigModal={() => openLiveConfigModal()}
+            onClearCustomLiveUrl={handleClearCustomLiveUrl}
             onReloadSubscription={() => {
               if (subscription?.sourceUrl) {
                 void handleLoadConfigUrl(subscription.sourceUrl);
               }
             }}
+            onClearWatchHistory={() => {
+              clearWatchHistory();
+              setHistoryList([]);
+            }}
             onOpenQrLogin={(provider) => openOnDemandQrLogin(provider)}
             onOpenDirectDetail={handleOpenDirectDetail}
-            onOpenAuthModal={() => setAuthModalOpen(true)}
-            onOpenAppDownloadGate={() => openAppDownloadGate()}
+            onOpenAdminBackdoor={() => navigate({ view: 'admin' }, { fromTab: 'settings' })}
+          />
+        )}
+
+        {route.view === 'admin' && (
+          <AdminBackdoorView
+            webAccess={webAccess}
             onSignOut={() => void handleWebSignOut()}
+            onBackToSettings={() => navigate({ view: 'settings' }, { fromTab: 'settings' })}
           />
         )}
 
@@ -694,7 +781,7 @@ export const App: React.FC = () => {
           }}
           onOpenConfigModal={() => {
             setSourcePickerOpen(false);
-            setConfigModalOpen(true);
+            openVodConfigModal();
           }}
           onClose={() => setSourcePickerOpen(false)}
         />
@@ -735,26 +822,7 @@ export const App: React.FC = () => {
         <AppDownloadGateModal
           webAccess={webAccess}
           contextLabel={appGateContext.label}
-          onOpenLogin={() => {
-            setAppGateContext({ open: false });
-            setAuthModalOpen(true);
-          }}
-          onSignOut={() => {
-            setAppGateContext({ open: false });
-            void handleWebSignOut().then(() => setAuthModalOpen(true));
-          }}
           onClose={() => setAppGateContext({ open: false })}
-        />
-      )}
-
-      {authModalOpen && (
-        <AdminAuthModal
-          webAccess={webAccess}
-          onSuccess={() => {
-            setAuthModalOpen(false);
-            setAppGateContext({ open: false });
-          }}
-          onClose={() => setAuthModalOpen(false)}
         />
       )}
 
@@ -798,18 +866,45 @@ export const App: React.FC = () => {
 
       {configModalOpen && (
         <ConfigModal
-          initialUrl={subscription?.sourceUrl || getActiveSubUrl()}
-          savedSubs={savedSubs}
-          multiRepos={multiRepos}
+          mode={configModalMode}
+          initialUrl={
+            configModalMode === 'live'
+              ? activeLiveUrl
+              : subscription?.sourceUrl || getActiveSubUrl()
+          }
+          savedSubs={configModalMode === 'live' ? savedLiveUrls : savedSubs}
+          multiRepos={configModalMode === 'live' ? null : multiRepos}
           loading={configLoading}
           errorMsg={configError}
-          canClose={Boolean(subscription)}
-          onSubmitUrl={(url) => void handleLoadConfigUrl(url)}
-          onDeleteSaved={(url) => {
-            const next = removeSavedSubscription(url);
-            setSavedSubs(next);
+          hintText={configModalHint}
+          canClose={true}
+          onSubmitUrl={(url) => {
+            if (configModalMode === 'live') {
+              handleSaveLiveUrl(url);
+            } else {
+              void handleLoadConfigUrl(url);
+            }
           }}
-          onClose={() => setConfigModalOpen(false)}
+          onDeleteSaved={(url) => {
+            if (configModalMode === 'live') {
+              setSavedLiveUrls(removeSavedLiveUrl(url));
+              if (activeLiveUrl === url) setActiveLiveUrlState('');
+            } else {
+              setSavedSubs(removeSavedSubscription(url));
+            }
+          }}
+          onClearActive={
+            configModalMode === 'live'
+              ? () => {
+                  handleClearCustomLiveUrl();
+                  setConfigModalOpen(false);
+                }
+              : undefined
+          }
+          onClose={() => {
+            setConfigModalOpen(false);
+            setConfigModalHint(null);
+          }}
         />
       )}
     </div>

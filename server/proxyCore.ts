@@ -1419,6 +1419,7 @@ export async function handleProxyRequest(
   const captureCookies = readHeader(req, 'x-tvbox-capture-cookies') === '1';
   const netdiskFlag = readHeader(req, 'x-tvbox-netdisk') || searchParams.get('netdisk');
   const stripTs = searchParams.get('strip_ts') === '1';
+  const isLive = searchParams.get('live') === '1';
   const isMedia = searchParams.get('media') === '1' || stripTs;
   const hlsSeqParam = searchParams.get('hls_seq');
   const range = readHeader(req, 'range');
@@ -1500,6 +1501,7 @@ export async function handleProxyRequest(
   if (
     (req.method === 'GET' || req.method === 'HEAD') &&
     isMedia &&
+    !isLive &&
     !stripTs &&
     !captureCookies &&
     !hlsPlanParam
@@ -1552,7 +1554,7 @@ export async function handleProxyRequest(
         Accept: readHeader(req, 'accept') || '*/*',
         'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
       };
-      if (isMedia) {
+      if (isMedia || isLive) {
         upstreamHeaders['Accept-Encoding'] = 'identity';
       }
       if (customReferer) upstreamHeaders['Referer'] = customReferer;
@@ -1615,8 +1617,14 @@ export async function handleProxyRequest(
     }
     outHeaders['X-Final-Url'] = upstreamRes.url || currentUrl;
     outHeaders['X-Upstream-Status'] = String(upstreamRes.status);
+    if (isLive) {
+      outHeaders['Cache-Control'] = 'no-store';
+    }
 
     if (!upstreamRes.body || req.method === 'HEAD') {
+      if (isLive) {
+        res.socket?.setNoDelay(true);
+      }
       res.writeHead(upstreamRes.status, outHeaders);
       res.end();
       return;
@@ -1665,15 +1673,27 @@ export async function handleProxyRequest(
       return;
     }
 
+    if (isLive) {
+      res.socket?.setNoDelay(true);
+    }
     res.writeHead(upstreamRes.status, outHeaders);
     const nodeStream = Readable.fromWeb(
       upstreamRes.body as unknown as import('node:stream/web').ReadableStream
     );
-    if (isMedia) {
+    if (isMedia || isLive) {
       nodeStream.on('data', (chunk: Buffer) => recordMediaBytes(chunk.length));
     }
+    const onClientClose = () => {
+      nodeStream.destroy();
+      abortController.abort();
+    };
+    res.once('close', onClientClose);
     nodeStream.on('error', () => {
+      res.off('close', onClientClose);
       if (!res.writableEnded) res.end();
+    });
+    nodeStream.on('end', () => {
+      res.off('close', onClientClose);
     });
     nodeStream.pipe(res);
   } catch (err) {

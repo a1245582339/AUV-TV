@@ -1,5 +1,20 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import Hls from 'hls.js';
+import {
+  ChevronLeft,
+  Gauge,
+  ListVideo,
+  Maximize2,
+  Minimize2,
+  Pause,
+  Play,
+  Radio,
+  RectangleHorizontal,
+  SkipForward,
+  SlidersHorizontal,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
 import mpegts from 'mpegts.js';
 import {
   isWebNetdiskClientOnlyError,
@@ -30,6 +45,7 @@ import type {
   VodEpisode,
   VodPlayLine,
 } from '../types/tvbox';
+import { isMobilePlaybackDevice } from '../utils/deviceEnv';
 import { MkvWebCodecsSession } from './mkvWebCodecsCore';
 
 interface DualCorePlayerProps {
@@ -199,12 +215,31 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [rawPlayUrl, setRawPlayUrl] = useState('');
   const [isPlaying, setIsPlaying] = useState(false);
+  const [isMuted, setIsMuted] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [resolutionBadge, setResolutionBadge] = useState('');
   const [speedIdx, setSpeedIdx] = useState(1);
   const [ratioIdx, setRatioIdx] = useState(0);
   const [osdVisible, setOsdVisible] = useState(true);
+  const [isMobilePlayback, setIsMobilePlayback] = useState<boolean>(() => isMobilePlaybackDevice());
+  const mobileTapTimerRef = useRef<number | null>(null);
+  const lastMobileTapAtRef = useRef<number>(0);
+
+  useEffect(() => {
+    const onResize = () => setIsMobilePlayback(isMobilePlaybackDevice());
+    const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    window.addEventListener('resize', onResize);
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      document.removeEventListener('fullscreenchange', onFsChange);
+      if (mobileTapTimerRef.current) {
+        window.clearTimeout(mobileTapTimerRef.current);
+      }
+    };
+  }, []);
   const [activeSubPanel, setActiveSubPanel] = useState<
     'none' | 'episodes' | 'lines' | 'more'
   >('none');
@@ -779,6 +814,52 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
     savePlayerSettings(updated);
   };
 
+  const toggleMute = () => {
+    const v = videoRef.current;
+    if (!v) return;
+    v.muted = !v.muted;
+    setIsMuted(v.muted);
+  };
+
+  const handleVideoSurfaceClick = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (isMobilePlayback) {
+      const now = Date.now();
+      const delta = now - lastMobileTapAtRef.current;
+      if (delta > 0 && delta < 280) {
+        // Double tap on mobile -> toggle play/pause & show OSD
+        if (mobileTapTimerRef.current) {
+          window.clearTimeout(mobileTapTimerRef.current);
+          mobileTapTimerRef.current = null;
+        }
+        lastMobileTapAtRef.current = 0;
+        revealOsd();
+        togglePlay();
+      } else {
+        // Single tap on mobile -> NEVER pause; toggle OSD playback controls visibility
+        lastMobileTapAtRef.current = now;
+        if (mobileTapTimerRef.current) {
+          window.clearTimeout(mobileTapTimerRef.current);
+        }
+        mobileTapTimerRef.current = window.setTimeout(() => {
+          mobileTapTimerRef.current = null;
+          if (osdVisible) {
+            if (osdTimerRef.current) window.clearTimeout(osdTimerRef.current);
+            setOsdVisible(false);
+            setActiveSubPanel('none');
+          } else {
+            revealOsd();
+          }
+        }, 260);
+      }
+      return;
+    }
+
+    // Desktop PC (Windows / Mac / Tauri client): single click pauses/resumes & shows OSD
+    revealOsd();
+    togglePlay();
+  };
+
   const handleExit = () => {
     if (videoRef.current && videoRef.current.currentTime > 2) {
       persistProgress(videoRef.current.currentTime, videoRef.current.duration);
@@ -805,9 +886,12 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
       data-testid="tv-player-stage"
       data-active-line={currentLine?.name || ''}
       data-active-stream-url={rawPlayUrl}
-      onMouseMove={revealOsd}
-      onTouchStart={revealOsd}
-      onDoubleClick={handleStageDoubleClick}
+      data-input-mode={isMobilePlayback ? 'mobile' : 'pc'}
+      onMouseMove={!isMobilePlayback ? revealOsd : undefined}
+      onDoubleClick={(e) => {
+        if (isMobilePlayback) return;
+        handleStageDoubleClick(e);
+      }}
       onClick={() => {
         if (!osdVisible) revealOsd();
       }}
@@ -819,11 +903,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
         style={{ objectFit: RATIO_OPTIONS[ratioIdx].key }}
         preload="auto"
         playsInline
-        onClick={(e) => {
-          e.stopPropagation();
-          revealOsd();
-          togglePlay();
-        }}
+        onClick={handleVideoSurfaceClick}
         onLoadedMetadata={(e) => {
           const v = e.currentTarget;
           setDuration(v.duration || 0);
@@ -941,6 +1021,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
         ref={canvasRef}
         data-testid="tv-wasm-canvas"
         className={`tv-video-surface ${activeCore === 'wasm-webcodecs' ? '' : 'is-hidden'}`}
+        onClick={handleVideoSurfaceClick}
       />
 
       {subtitleCue && <div className="tv-subtitle-overlay">{subtitleCue}</div>}
@@ -1007,11 +1088,13 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
             <div className="tv-osd-title-group">
               <button
                 type="button"
-                className="tv-pill-btn is-ghost"
+                className="tv-pill-btn is-ghost tv-player-ctrl-btn"
                 data-testid="player-back-btn"
                 onClick={handleExit}
+                aria-label="返回"
               >
-                ← 返回
+                <ChevronLeft size={18} />
+                <span className="tv-hide-xs">返回</span>
               </button>
               <h2 className="tv-osd-title">
                 {detail.vod_name}
@@ -1052,56 +1135,109 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
 
             <div className="tv-osd-controls-split">
               <div className="tv-osd-controls-left">
-                <button type="button" className="tv-pill-btn" onClick={togglePlay}>
-                  {isPlaying ? '暂停' : '播放'}
+                <button
+                  type="button"
+                  className="tv-pill-btn tv-player-ctrl-btn tv-icon-only-btn"
+                  data-testid="player-play-toggle-btn"
+                  onClick={togglePlay}
+                  aria-label={isPlaying ? '暂停' : '播放'}
+                  title={isPlaying ? '暂停' : '播放'}
+                >
+                  {isPlaying ? <Pause size={18} /> : <Play size={18} />}
                 </button>
                 {currentLine && currentLine.episodes.length > 1 && (
                   <button
                     type="button"
-                    className="tv-pill-btn"
+                    className="tv-pill-btn tv-player-ctrl-btn tv-icon-only-btn"
+                    data-testid="player-next-ep-btn"
                     onClick={handleNextEpisode}
                     disabled={safeEpIdx + 1 >= currentLine.episodes.length}
+                    aria-label="下一集"
+                    title="下一集"
                   >
-                    下一集
+                    <SkipForward size={17} />
                   </button>
                 )}
+                <button
+                  type="button"
+                  className="tv-pill-btn tv-player-ctrl-btn tv-icon-only-btn"
+                  data-testid="player-mute-btn"
+                  onClick={toggleMute}
+                  aria-label={isMuted ? '取消静音' : '静音'}
+                  title={isMuted ? '取消静音' : '静音'}
+                >
+                  {isMuted ? <VolumeX size={17} /> : <Volume2 size={17} />}
+                </button>
               </div>
 
               <div className="tv-osd-controls-right">
                 {currentLine && currentLine.episodes.length > 1 && (
                   <button
                     type="button"
-                    className={`tv-pill-btn ${activeSubPanel === 'episodes' ? 'is-active' : ''}`}
+                    className={`tv-pill-btn tv-player-ctrl-btn ${activeSubPanel === 'episodes' ? 'is-active' : ''}`}
+                    data-testid="player-episodes-btn"
                     onClick={() =>
                       setActiveSubPanel(activeSubPanel === 'episodes' ? 'none' : 'episodes')
                     }
+                    aria-label="选集"
+                    title="选集"
                   >
-                    选集
+                    <ListVideo size={16} />
+                    <span className="tv-hide-xs">选集</span>
                   </button>
                 )}
                 <button
                   type="button"
                   data-testid="player-lines-drawer-btn"
-                  className={`tv-pill-btn ${activeSubPanel === 'lines' ? 'is-active' : ''}`}
+                  className={`tv-pill-btn tv-player-ctrl-btn ${activeSubPanel === 'lines' ? 'is-active' : ''}`}
                   onClick={() => setActiveSubPanel(activeSubPanel === 'lines' ? 'none' : 'lines')}
+                  aria-label="切换线路"
+                  title="切换线路"
                 >
-                  线路{activeLineCleanName ? ` · ${activeLineCleanName}` : ''}
-                </button>
-                <button type="button" className="tv-pill-btn" onClick={cycleSpeed}>
-                  {SPEED_OPTIONS[speedIdx]}x
-                </button>
-                <button type="button" className="tv-pill-btn" onClick={cycleRatio}>
-                  {RATIO_OPTIONS[ratioIdx].label}
+                  <Radio size={15} />
+                  <span>{activeLineCleanName || '线路'}</span>
                 </button>
                 <button
                   type="button"
-                  className={`tv-pill-btn ${activeSubPanel === 'more' ? 'is-active' : ''}`}
-                  onClick={() => setActiveSubPanel(activeSubPanel === 'more' ? 'none' : 'more')}
+                  className="tv-pill-btn tv-player-ctrl-btn"
+                  data-testid="player-speed-btn"
+                  onClick={cycleSpeed}
+                  aria-label="倍速"
+                  title="切换倍速"
                 >
-                  更多
+                  <Gauge size={15} />
+                  <span>{SPEED_OPTIONS[speedIdx]}x</span>
                 </button>
-                <button type="button" className="tv-pill-btn" onClick={toggleFullscreen}>
-                  全屏
+                <button
+                  type="button"
+                  className="tv-pill-btn tv-player-ctrl-btn"
+                  data-testid="player-ratio-btn"
+                  onClick={cycleRatio}
+                  aria-label="画面比例"
+                  title={`画面比例：${RATIO_OPTIONS[ratioIdx].label}`}
+                >
+                  <RectangleHorizontal size={16} />
+                  <span className="tv-hide-xs">{RATIO_OPTIONS[ratioIdx].label}</span>
+                </button>
+                <button
+                  type="button"
+                  className={`tv-pill-btn tv-player-ctrl-btn tv-icon-only-btn ${activeSubPanel === 'more' ? 'is-active' : ''}`}
+                  data-testid="player-more-btn"
+                  onClick={() => setActiveSubPanel(activeSubPanel === 'more' ? 'none' : 'more')}
+                  aria-label="更多"
+                  title="更多设置与外部播放"
+                >
+                  <SlidersHorizontal size={16} />
+                </button>
+                <button
+                  type="button"
+                  className="tv-pill-btn tv-player-ctrl-btn tv-icon-only-btn"
+                  data-testid="player-fullscreen-btn"
+                  onClick={toggleFullscreen}
+                  aria-label={isFullscreen ? '退出全屏' : '全屏'}
+                  title={isFullscreen ? '退出全屏' : '全屏'}
+                >
+                  {isFullscreen ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
                 </button>
               </div>
             </div>

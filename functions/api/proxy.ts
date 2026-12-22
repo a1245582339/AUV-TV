@@ -68,6 +68,11 @@ export function applyHostsOverride(rawTargetUrl: string, hostsHeader: string | n
   if (!hostsHeader) return { connectUrl: rawTargetUrl, originalHostHeader: null };
   try {
     const parsed = new URL(rawTargetUrl);
+    // Rewriting URL hostname on HTTPS changes TLS SNI and causes Cloudflare/CDNs to reject with HTTP 403.
+    // Only apply URL-level hosts mapping to plaintext HTTP where SNI is not negotiated.
+    if (parsed.protocol === 'https:') {
+      return { connectUrl: rawTargetUrl, originalHostHeader: null };
+    }
     const entries = hostsHeader.split(',').map((s) => s.trim()).filter(Boolean);
     for (const rule of entries) {
       const eq = rule.indexOf('=');
@@ -244,6 +249,7 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
   const captureCookies = request.headers.get('X-TVBox-Capture-Cookies') === '1';
   const netdiskFlag = request.headers.get('X-TVBox-Netdisk') || reqUrl.searchParams.get('netdisk');
   const stripTs = reqUrl.searchParams.get('strip_ts') === '1';
+  const isLive = reqUrl.searchParams.get('live') === '1';
 
   // Enforce Better Auth netdisk guard on Cloudflare Pages Functions (protects edge Function quota)
   const initiallyNetdisk = isNetdiskProxyRequest(rawTarget, {
@@ -369,7 +375,9 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
       if (val) outHeaders.set(key, val);
     }
     const cacheTtl = reqUrl.searchParams.get('cache_ttl');
-    if (cacheTtl && upstreamRes.status === 200 && !range && !captureCookies) {
+    if (isLive) {
+      outHeaders.set('Cache-Control', 'no-store');
+    } else if (cacheTtl && upstreamRes.status === 200 && !range && !captureCookies) {
       outHeaders.set('Cache-Control', `public, max-age=${Number(cacheTtl) || 300}`);
     }
     if (cookieJar.size > 0) {

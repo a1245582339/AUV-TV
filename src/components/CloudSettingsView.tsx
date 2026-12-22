@@ -1,13 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import {
-  adminCreateUser,
-  adminDeleteUser,
-  adminListUsers,
-  adminSaveAppDownloadUrl,
-  adminUpdateUser,
-  type WebAccessState,
-  type WebAuthUser,
-} from '../auth/webAccess';
+import type { WebAccessState } from '../auth/webAccess';
 import { listNetdiskShareEpisodes } from '../engine/adapters/netdiskAdapter';
 import {
   CLOUD_PROVIDER_META,
@@ -17,6 +9,7 @@ import {
   type QuarkCloudFileEntry,
 } from '../engine/cloudQrAuth';
 import {
+  clearSearchHistory,
   getCloudCredentials,
   getPlayerSettings,
   isValidUcCookie,
@@ -36,14 +29,16 @@ import { AppDownloadGateCard } from './AppDownloadGateModal';
 interface CloudSettingsViewProps {
   mode: 'cloud' | 'settings';
   subscription: TvBoxSubscription | null;
+  activeLiveUrl: string;
   webAccess: WebAccessState;
   onOpenConfigModal: () => void;
+  onOpenLiveConfigModal: () => void;
+  onClearCustomLiveUrl: () => void;
   onReloadSubscription: () => void;
+  onClearWatchHistory: () => void;
   onOpenQrLogin: (provider: CloudProviderKey) => void;
   onOpenDirectDetail: (detail: VodDetail) => void;
-  onOpenAuthModal: () => void;
-  onOpenAppDownloadGate: () => void;
-  onSignOut: () => void;
+  onOpenAdminBackdoor: () => void;
 }
 
 function formatBytes(bytes: number): string {
@@ -57,140 +52,39 @@ function formatBytes(bytes: number): string {
 export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
   mode,
   subscription,
+  activeLiveUrl,
   webAccess,
   onOpenConfigModal,
+  onOpenLiveConfigModal,
+  onClearCustomLiveUrl,
   onReloadSubscription,
+  onClearWatchHistory,
   onOpenQrLogin,
   onOpenDirectDetail,
-  onOpenAuthModal,
-  onOpenAppDownloadGate,
-  onSignOut,
+  onOpenAdminBackdoor,
 }) => {
   const [creds, setCreds] = useState<CloudDriveCredentials>(getCloudCredentials);
   const [settings, setSettings] = useState<PlayerSettings>(getPlayerSettings);
   const [savedBanner, setSavedBanner] = useState('');
 
-  // Admin panel state (only active when webAccess.isAdmin on Web)
-  const [adminUsers, setAdminUsers] = useState<WebAuthUser[]>([]);
-  const [adminLoading, setAdminLoading] = useState(false);
-  const [adminError, setAdminError] = useState('');
-  const [adminNotice, setAdminNotice] = useState('');
-  const [newUserName, setNewUserName] = useState('');
-  const [newUserEmail, setNewUserEmail] = useState('');
-  const [newUserPassword, setNewUserPassword] = useState('');
-  const [newUserRole, setNewUserRole] = useState<'user' | 'admin'>('user');
-  const [newUserNetdisk, setNewUserNetdisk] = useState(true);
-  const [creatingUser, setCreatingUser] = useState(false);
-  const [downloadUrlDraft, setDownloadUrlDraft] = useState(webAccess.appDownloadUrl || '');
-  const [savingDownloadUrl, setSavingDownloadUrl] = useState(false);
+  // Hidden 5-tap trigger on version row to reach /admin backdoor
+  const versionTapCountRef = useRef(0);
+  const versionTapTimerRef = useRef<number | null>(null);
 
-  const loadAdminData = useCallback(async () => {
-    if (!webAccess.isAdmin || webAccess.isDesktopClient) return;
-    setAdminLoading(true);
-    setAdminError('');
-    try {
-      const data = await adminListUsers();
-      setAdminUsers(data.users);
-      setDownloadUrlDraft(data.appDownloadUrl || webAccess.appDownloadUrl || '');
-    } catch (err) {
-      setAdminError(err instanceof Error ? err.message : '读取用户列表失败');
-    } finally {
-      setAdminLoading(false);
+  const handleVersionTap = () => {
+    if (webAccess.isDesktopClient) return;
+    versionTapCountRef.current += 1;
+    if (versionTapTimerRef.current) {
+      window.clearTimeout(versionTapTimerRef.current);
     }
-  }, [webAccess.appDownloadUrl, webAccess.isAdmin, webAccess.isDesktopClient]);
-
-  useEffect(() => {
-    if (mode === 'settings' && webAccess.isAdmin && !webAccess.isDesktopClient) {
-      void loadAdminData();
-    }
-  }, [loadAdminData, mode, webAccess.isAdmin, webAccess.isDesktopClient]);
-
-  const showAdminToast = (msg: string) => {
-    setAdminNotice(msg);
-    window.setTimeout(() => setAdminNotice(''), 2600);
-  };
-
-  const handleAdminCreateUser = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newUserEmail.trim() || !newUserPassword.trim()) {
-      setAdminError('请填写邮箱和初始密码');
+    if (versionTapCountRef.current >= 5) {
+      versionTapCountRef.current = 0;
+      onOpenAdminBackdoor();
       return;
     }
-    setCreatingUser(true);
-    setAdminError('');
-    try {
-      await adminCreateUser({
-        name: newUserName.trim() || newUserEmail.trim().split('@')[0],
-        email: newUserEmail.trim().toLowerCase(),
-        password: newUserPassword,
-        role: newUserRole,
-        netdiskAllowed: newUserRole === 'admin' ? true : newUserNetdisk,
-      });
-      setNewUserName('');
-      setNewUserEmail('');
-      setNewUserPassword('');
-      setNewUserRole('user');
-      setNewUserNetdisk(true);
-      showAdminToast('账号创建成功');
-      await loadAdminData();
-    } catch (err) {
-      setAdminError(err instanceof Error ? err.message : '创建用户失败');
-    } finally {
-      setCreatingUser(false);
-    }
-  };
-
-  const handleToggleUserNetdisk = async (u: WebAuthUser) => {
-    setAdminError('');
-    try {
-      const updated = await adminUpdateUser({
-        userId: u.id,
-        netdiskAllowed: !u.netdiskAllowed,
-      });
-      setAdminUsers((prev) => prev.map((item) => (item.id === u.id ? updated : item)));
-      showAdminToast(updated.netdiskAllowed ? '已开通网页端网盘权限' : '已关闭网页端网盘权限');
-    } catch (err) {
-      setAdminError(err instanceof Error ? err.message : '更新权限失败');
-    }
-  };
-
-  const handleToggleUserBanned = async (u: WebAuthUser) => {
-    setAdminError('');
-    try {
-      const updated = await adminUpdateUser({
-        userId: u.id,
-        banned: !u.banned,
-      });
-      setAdminUsers((prev) => prev.map((item) => (item.id === u.id ? updated : item)));
-      showAdminToast(updated.banned ? '账号已禁用' : '账号已恢复');
-    } catch (err) {
-      setAdminError(err instanceof Error ? err.message : '更新账号状态失败');
-    }
-  };
-
-  const handleDeleteUser = async (u: WebAuthUser) => {
-    setAdminError('');
-    try {
-      await adminDeleteUser(u.id);
-      setAdminUsers((prev) => prev.filter((item) => item.id !== u.id));
-      showAdminToast(`已删除 ${u.email}`);
-    } catch (err) {
-      setAdminError(err instanceof Error ? err.message : '删除用户失败');
-    }
-  };
-
-  const handleSaveDownloadUrl = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSavingDownloadUrl(true);
-    setAdminError('');
-    try {
-      await adminSaveAppDownloadUrl(downloadUrlDraft);
-      showAdminToast('客户端下载地址已保存');
-    } catch (err) {
-      setAdminError(err instanceof Error ? err.message : '保存下载地址失败');
-    } finally {
-      setSavingDownloadUrl(false);
-    }
+    versionTapTimerRef.current = window.setTimeout(() => {
+      versionTapCountRef.current = 0;
+    }, 3000);
   };
 
   const [shareInput, setShareInput] = useState('');
@@ -290,6 +184,11 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
     mode,
     webAccess.canUseWebNetdisk,
   ]);
+
+  const showToast = (msg: string) => {
+    setSavedBanner(msg);
+    window.setTimeout(() => setSavedBanner(''), 2200);
+  };
 
   const handleLogoutProvider = (provider: CloudProviderKey) => {
     const next = { ...creds };
@@ -436,8 +335,7 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
   const handleSaveManualCreds = (e: React.FormEvent) => {
     e.preventDefault();
     saveCloudCredentials(creds);
-    setSavedBanner('已保存');
-    window.setTimeout(() => setSavedBanner(''), 2200);
+    showToast('已保存');
   };
 
   const updateSetting = <K extends keyof PlayerSettings>(key: K, val: PlayerSettings[K]) => {
@@ -452,7 +350,7 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
         <section className="tv-settings-stage" data-testid="cloud-drive-view">
           <div className="tv-loading-stage">
             <div className="tv-spinner" />
-            <span>检查访问权限…</span>
+            <span>加载中…</span>
           </div>
         </section>
       );
@@ -461,11 +359,7 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
     if (!webAccess.canUseWebNetdisk) {
       return (
         <section className="tv-settings-stage" data-testid="cloud-drive-view">
-          <AppDownloadGateCard
-            webAccess={webAccess}
-            onOpenLogin={onOpenAuthModal}
-            onSignOut={onSignOut}
-          />
+          <AppDownloadGateCard webAccess={webAccess} />
         </section>
       );
     }
@@ -769,271 +663,30 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
     );
   }
 
+  const subLiveCount = subscription?.lives.length || 0;
+
   return (
     <section className="tv-settings-stage" data-testid="settings-view">
-      {!webAccess.isDesktopClient && (
-        <div className="tv-settings-card tv-account-card" data-testid="web-account-card">
-          <div className="tv-section-topbar">
-            <h2>网页端账号与网盘权限</h2>
-            {webAccess.canUseWebNetdisk ? (
-              <span className="tv-perm-pill is-ok" data-testid="account-netdisk-status">
-                网页端网盘已授权
-              </span>
-            ) : (
-              <span className="tv-perm-pill is-locked" data-testid="account-netdisk-status">
-                网盘仅限客户端 App
-              </span>
-            )}
-          </div>
-
-          <div className="tv-setting-row">
-            <div className="tv-setting-info">
-              <strong>
-                {webAccess.authenticated && webAccess.user
-                  ? `${webAccess.user.name} (${webAccess.user.email})`
-                  : '当前为访客模式'}
-              </strong>
-              <span>
-                {webAccess.authenticated && webAccess.user
-                  ? webAccess.isAdmin
-                    ? '角色：管理员 · 可管理指定授权用户并无限制使用网页端网盘'
-                    : webAccess.canUseWebNetdisk
-                      ? '角色：授权用户 · 已开通网页端网盘检索与播放权限'
-                      : '角色：普通用户 · 网页端网盘未开通，请下载桌面客户端或联系管理员授权'
-                  : '访客可正常使用在线点播与直播；网盘功能请下载桌面客户端或登录授权账号'}
-              </span>
-            </div>
-            <div className="tv-row-btns">
-              {!webAccess.canUseWebNetdisk && (
-                <button
-                  type="button"
-                  className="tv-pill-btn is-subtle"
-                  data-testid="settings-download-app-btn"
-                  onClick={onOpenAppDownloadGate}
-                >
-                  下载客户端 App
-                </button>
-              )}
-              {webAccess.authenticated ? (
-                <button
-                  type="button"
-                  className="tv-pill-btn is-subtle"
-                  data-testid="settings-logout-btn"
-                  onClick={onSignOut}
-                >
-                  退出登录
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className="tv-pill-btn is-primary"
-                  data-testid="settings-login-btn"
-                  onClick={onOpenAuthModal}
-                >
-                  {webAccess.needsBootstrap ? '初始化管理员' : '登录账号'}
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
-
-      {!webAccess.isDesktopClient && webAccess.isAdmin && (
-        <div className="tv-settings-card tv-admin-card" data-testid="admin-panel">
-          <div className="tv-section-topbar">
-            <h2>管理员后台 · 授权用户管理</h2>
-            <div className="tv-row-btns">
-              {adminNotice && <span className="tv-save-toast">{adminNotice}</span>}
-              <button
-                type="button"
-                className="tv-text-action-btn"
-                onClick={() => void loadAdminData()}
-              >
-                刷新列表
-              </button>
-            </div>
-          </div>
-
-          {adminError && (
-            <div className="tv-inline-alert" data-testid="admin-error-banner">
-              {adminError}
-            </div>
-          )}
-
-          <form
-            className="tv-admin-create-form"
-            data-testid="admin-create-user-form"
-            onSubmit={(e) => void handleAdminCreateUser(e)}
-          >
-            <h3>新增指定用户</h3>
-            <div className="tv-admin-form-grid">
-              <input
-                type="text"
-                className="tv-text-input"
-                data-testid="admin-new-name"
-                placeholder="昵称（选填）"
-                value={newUserName}
-                onChange={(e) => setNewUserName(e.target.value)}
-              />
-              <input
-                type="email"
-                className="tv-text-input"
-                data-testid="admin-new-email"
-                placeholder="用户邮箱（必填）"
-                value={newUserEmail}
-                onChange={(e) => setNewUserEmail(e.target.value)}
-                required
-              />
-              <input
-                type="password"
-                className="tv-text-input"
-                data-testid="admin-new-password"
-                placeholder="初始密码（至少 8 位）"
-                value={newUserPassword}
-                onChange={(e) => setNewUserPassword(e.target.value)}
-                required
-              />
-              <select
-                className="tv-text-input tv-select-input"
-                data-testid="admin-new-role"
-                value={newUserRole}
-                onChange={(e) => setNewUserRole(e.target.value === 'admin' ? 'admin' : 'user')}
-              >
-                <option value="user">普通 / 指定用户</option>
-                <option value="admin">管理员</option>
-              </select>
-            </div>
-            <div className="tv-admin-form-footer">
-              <label className="tv-checkbox-label">
-                <input
-                  type="checkbox"
-                  data-testid="admin-new-netdisk-checkbox"
-                  checked={newUserRole === 'admin' ? true : newUserNetdisk}
-                  disabled={newUserRole === 'admin'}
-                  onChange={(e) => setNewUserNetdisk(e.target.checked)}
-                />
-                <span>允许该账号在网页端使用网盘功能</span>
-              </label>
-              <button
-                type="submit"
-                className="tv-pill-btn is-primary"
-                data-testid="admin-create-user-btn"
-                disabled={creatingUser}
-              >
-                {creatingUser ? '创建中…' : '创建用户'}
-              </button>
-            </div>
-          </form>
-
-          <div className="tv-admin-users-section">
-            <h3>账号列表（{adminUsers.length}）</h3>
-            {adminLoading ? (
-              <div className="tv-drive-empty">加载中…</div>
-            ) : adminUsers.length === 0 ? (
-              <div className="tv-drive-empty">暂无用户</div>
-            ) : (
-              <div className="tv-admin-users-list" data-testid="admin-users-list">
-                {adminUsers.map((u) => {
-                  const isSelf = u.id === webAccess.user?.id;
-                  return (
-                    <div
-                      key={u.id}
-                      className={`tv-admin-user-row ${u.banned ? 'is-banned' : ''}`}
-                      data-testid={`admin-user-row-${u.email}`}
-                    >
-                      <div className="tv-admin-user-meta">
-                        <div className="tv-admin-user-title">
-                          <strong>{u.name}</strong>
-                          <span className="tv-admin-user-email">{u.email}</span>
-                          <span className={`tv-role-chip ${u.role === 'admin' ? 'is-admin' : ''}`}>
-                            {u.role === 'admin' ? '管理员' : '用户'}
-                          </span>
-                          {u.banned && <span className="tv-role-chip is-banned">已禁用</span>}
-                        </div>
-                      </div>
-                      <div className="tv-row-btns">
-                        {u.role !== 'admin' && (
-                          <button
-                            type="button"
-                            className={`tv-pill-btn is-subtle ${u.netdiskAllowed ? 'is-active' : ''}`}
-                            data-testid={`admin-toggle-netdisk-${u.email}`}
-                            onClick={() => void handleToggleUserNetdisk(u)}
-                          >
-                            {u.netdiskAllowed ? '网盘：已开通' : '网盘：已关闭'}
-                          </button>
-                        )}
-                        {!isSelf && (
-                          <>
-                            <button
-                              type="button"
-                              className="tv-pill-btn is-subtle"
-                              data-testid={`admin-toggle-ban-${u.email}`}
-                              onClick={() => void handleToggleUserBanned(u)}
-                            >
-                              {u.banned ? '恢复' : '禁用'}
-                            </button>
-                            <button
-                              type="button"
-                              className="tv-pill-btn is-subtle tv-danger-btn"
-                              data-testid={`admin-delete-user-${u.email}`}
-                              onClick={() => void handleDeleteUser(u)}
-                            >
-                              删除
-                            </button>
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
-          <form
-            className="tv-admin-download-form"
-            data-testid="admin-download-url-form"
-            onSubmit={(e) => void handleSaveDownloadUrl(e)}
-          >
-            <h3>桌面客户端 App 下载地址</h3>
-            <p className="tv-admin-hint">
-              非授权访客在网页端尝试使用网盘功能时，将展示此下载链接引导安装桌面客户端（可填写
-              GitHub Releases、R2 或自定义安装包页面地址）。
-            </p>
-            <div className="tv-config-form">
-              <input
-                type="url"
-                className="tv-text-input"
-                data-testid="admin-download-url-input"
-                placeholder="https://github.com/your-org/tvbox-web/releases/latest"
-                value={downloadUrlDraft}
-                onChange={(e) => setDownloadUrlDraft(e.target.value)}
-              />
-              <button
-                type="submit"
-                className="tv-pill-btn is-primary"
-                data-testid="admin-save-download-url-btn"
-                disabled={savingDownloadUrl}
-              >
-                {savingDownloadUrl ? '保存中…' : '保存下载地址'}
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
-
       <div className="tv-settings-card">
-        <h2>偏好设置</h2>
+        <div className="tv-section-topbar">
+          <h2>数据源配置</h2>
+          {savedBanner && <span className="tv-save-toast">{savedBanner}</span>}
+        </div>
 
         <div className="tv-settings-rows">
-          <div className="tv-setting-row">
+          <div className="tv-setting-row" data-testid="settings-vod-source-row">
             <div className="tv-setting-info">
-              <strong>订阅地址</strong>
-              <span>{subscription ? subscription.sourceUrl : '未设置'}</span>
+              <strong>点播源</strong>
+              <span>{subscription ? subscription.sourceUrl : '未配置（首页展示豆瓣热播）'}</span>
             </div>
             <div className="tv-row-btns">
-              <button type="button" className="tv-pill-btn is-subtle" onClick={onOpenConfigModal}>
-                更换
+              <button
+                type="button"
+                className="tv-pill-btn is-subtle is-primary"
+                data-testid="settings-vod-config-btn"
+                onClick={onOpenConfigModal}
+              >
+                {subscription ? '更换' : '配置'}
               </button>
               {subscription && (
                 <button
@@ -1044,6 +697,87 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
                   刷新
                 </button>
               )}
+            </div>
+          </div>
+
+          <div className="tv-setting-row" data-testid="settings-live-source-row">
+            <div className="tv-setting-info">
+              <strong>直播源</strong>
+              <span>
+                {activeLiveUrl
+                  ? activeLiveUrl
+                  : subLiveCount > 0
+                    ? `跟随点播订阅内置直播源（${subLiveCount} 路）`
+                    : '未单独配置'}
+              </span>
+            </div>
+            <div className="tv-row-btns">
+              <button
+                type="button"
+                className="tv-pill-btn is-subtle"
+                data-testid="settings-live-config-btn"
+                onClick={onOpenLiveConfigModal}
+              >
+                {activeLiveUrl ? '更换' : '配置'}
+              </button>
+              {activeLiveUrl && (
+                <button
+                  type="button"
+                  className="tv-pill-btn is-subtle"
+                  data-testid="settings-live-reset-btn"
+                  onClick={() => {
+                    onClearCustomLiveUrl();
+                    showToast('已恢复默认直播源');
+                  }}
+                >
+                  重置
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="tv-setting-row">
+            <div className="tv-setting-info">
+              <strong>自定义代理节点</strong>
+              <span>留空默认使用内置连接</span>
+            </div>
+            <input
+              type="text"
+              className="tv-text-input is-compact"
+              placeholder="选填代理地址"
+              value={settings.customStreamProxy}
+              onChange={(e) => updateSetting('customStreamProxy', e.target.value)}
+            />
+          </div>
+        </div>
+      </div>
+
+      <div className="tv-settings-card tv-settings-section-gap">
+        <h2>播放设置</h2>
+
+        <div className="tv-settings-rows">
+          <div className="tv-setting-row">
+            <div className="tv-setting-info">
+              <strong>播放模式</strong>
+              <span>根据视频格式自动匹配最佳播放方式</span>
+            </div>
+            <div className="tv-row-btns">
+              {(
+                [
+                  ['auto', '自动'],
+                  ['hls', '兼容'],
+                  ['wasm4k', '增强'],
+                ] as Array<[PlayerCoreMode, string]>
+              ).map(([modeKey, lbl]) => (
+                <button
+                  key={modeKey}
+                  type="button"
+                  className={`tv-pill-btn is-subtle ${settings.preferredCore === modeKey ? 'is-active' : ''}`}
+                  onClick={() => updateSetting('preferredCore', modeKey)}
+                >
+                  {lbl}
+                </button>
+              ))}
             </div>
           </div>
 
@@ -1059,6 +793,25 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
                   type="button"
                   className={`tv-pill-btn is-subtle ${settings.skipIntroSec === sec ? 'is-active' : ''}`}
                   onClick={() => updateSetting('skipIntroSec', sec)}
+                >
+                  {sec === 0 ? '关闭' : `${sec}秒`}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="tv-setting-row">
+            <div className="tv-setting-info">
+              <strong>自动跳过片尾</strong>
+              <span>临近片尾时自动切换下一集</span>
+            </div>
+            <div className="tv-row-btns">
+              {[0, 30, 60, 90, 120].map((sec) => (
+                <button
+                  key={sec}
+                  type="button"
+                  className={`tv-pill-btn is-subtle ${settings.skipOutroSec === sec ? 'is-active' : ''}`}
+                  onClick={() => updateSetting('skipOutroSec', sec)}
                 >
                   {sec === 0 ? '关闭' : `${sec}秒`}
                 </button>
@@ -1093,44 +846,52 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
               {settings.dvToneMap ? '开启' : '关闭'}
             </button>
           </div>
+        </div>
+      </div>
 
+      <div className="tv-settings-card tv-settings-section-gap">
+        <h2>数据与关于</h2>
+
+        <div className="tv-settings-rows">
           <div className="tv-setting-row">
             <div className="tv-setting-info">
-              <strong>播放模式</strong>
-              <span>根据视频格式自动匹配最佳播放方式</span>
+              <strong>本地缓存清理</strong>
+              <span>清空搜索历史与播放进度记录</span>
             </div>
             <div className="tv-row-btns">
-              {(
-                [
-                  ['auto', '自动'],
-                  ['hls', '兼容'],
-                  ['wasm4k', '增强'],
-                ] as Array<[PlayerCoreMode, string]>
-              ).map(([modeKey, lbl]) => (
-                <button
-                  key={modeKey}
-                  type="button"
-                  className={`tv-pill-btn is-subtle ${settings.preferredCore === modeKey ? 'is-active' : ''}`}
-                  onClick={() => updateSetting('preferredCore', modeKey)}
-                >
-                  {lbl}
-                </button>
-              ))}
+              <button
+                type="button"
+                className="tv-pill-btn is-subtle"
+                onClick={() => {
+                  clearSearchHistory();
+                  showToast('已清除搜索记录');
+                }}
+              >
+                清搜索
+              </button>
+              <button
+                type="button"
+                className="tv-pill-btn is-subtle"
+                onClick={() => {
+                  onClearWatchHistory();
+                  showToast('已清空观看历史');
+                }}
+              >
+                清历史
+              </button>
             </div>
           </div>
 
-          <div className="tv-setting-row">
+          <div
+            className="tv-setting-row tv-version-row"
+            data-testid="settings-version-row"
+            onClick={handleVersionTap}
+          >
             <div className="tv-setting-info">
-              <strong>自定义代理节点</strong>
-              <span>留空默认使用内置连接</span>
+              <strong>版本信息</strong>
+              <span>{webAccess.isDesktopClient ? 'TVBox 桌面客户端 v1.1.1' : 'TVBox 网页版 v1.1.1'}</span>
             </div>
-            <input
-              type="text"
-              className="tv-text-input is-compact"
-              placeholder="选填代理地址"
-              value={settings.customStreamProxy}
-              onChange={(e) => updateSetting('customStreamProxy', e.target.value)}
-            />
+            <span className="tv-version-tag">v1.1.1</span>
           </div>
         </div>
       </div>

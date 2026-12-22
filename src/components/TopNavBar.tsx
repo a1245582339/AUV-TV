@@ -8,7 +8,6 @@ import {
   Tv,
   type LucideIcon,
 } from 'lucide-react';
-import type { WebAccessState } from '../auth/webAccess';
 import type { TvBoxSite } from '../types/tvbox';
 import { cleanSiteDisplayName } from '../utils/displayClean';
 
@@ -21,9 +20,6 @@ interface TopNavBarProps {
   totalSites: number;
   onOpenSourcePicker: () => void;
   onOpenConfigModal: () => void;
-  webAccess: WebAccessState;
-  onOpenAuthModal: () => void;
-  onSignOut: () => void;
   logoUrl?: string;
 }
 
@@ -43,9 +39,6 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
   totalSites,
   onOpenSourcePicker,
   onOpenConfigModal,
-  webAccess,
-  onOpenAuthModal,
-  onSignOut,
 }) => {
   const [clock, setClock] = useState('');
 
@@ -61,9 +54,10 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
     return () => window.clearInterval(timer);
   }, []);
 
-  const cleanSiteLabel = currentSite
-    ? cleanSiteDisplayName(currentSite.name, { compact: true })
-    : '选择站点';
+  const cleanSiteLabel =
+    totalSites > 0 && currentSite
+      ? cleanSiteDisplayName(currentSite.name, { compact: true })
+      : '配置点播源';
 
   return (
     <header className="tv-topbar" data-testid="tv-topbar">
@@ -109,44 +103,6 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
       </nav>
 
       <div className="tv-topbar-right">
-        {!webAccess.isDesktopClient && (
-          <div className="tv-topbar-auth">
-            {webAccess.authenticated && webAccess.user ? (
-              <>
-                <button
-                  type="button"
-                  className={`tv-auth-pill ${webAccess.isAdmin ? 'is-admin' : ''}`}
-                  data-testid="topbar-user-btn"
-                  onClick={() => onSelectTab('settings')}
-                  title={`${webAccess.user.email}（点击管理账号与权限）`}
-                >
-                  <span
-                    className={`tv-auth-dot ${webAccess.canUseWebNetdisk ? 'is-ok' : ''}`}
-                  />
-                  <span>{webAccess.isAdmin ? '管理员' : webAccess.user.name}</span>
-                </button>
-                <button
-                  type="button"
-                  className="tv-auth-logout-btn"
-                  data-testid="topbar-logout-btn"
-                  onClick={onSignOut}
-                  title="退出登录"
-                >
-                  退出
-                </button>
-              </>
-            ) : (
-              <button
-                type="button"
-                className="tv-auth-pill"
-                data-testid="topbar-login-btn"
-                onClick={onOpenAuthModal}
-              >
-                {webAccess.needsBootstrap ? '初始化管理员' : '登录'}
-              </button>
-            )}
-          </div>
-        )}
         <span className="tv-clock" data-testid="tv-clock">
           {clock}
         </span>

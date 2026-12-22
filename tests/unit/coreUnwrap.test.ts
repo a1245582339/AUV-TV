@@ -22,21 +22,29 @@ describe('Isomorphic Proxy Security & Hosts Override', () => {
     expect(isBlockedSsrfHost('bfzyapi.com')).toBe(false);
   });
 
-  it('applies TVBox hosts domain mappings while preserving original Host header', () => {
-    const res = applyHostsOverride(
-      'https://bfzyapi.com/api.php/provide/vod',
+  it('applies TVBox hosts domain mappings on HTTP while preserving HTTPS TLS SNI', () => {
+    const httpRes = applyHostsOverride(
+      'http://bfzyapi.com/api.php/provide/vod',
       'fiizvfck.top=cmcc.vvvv.ee,bfzyapi.com=cmcc.vvvv.ee'
     );
-    expect(res.connectUrl).toContain('cmcc.vvvv.ee/api.php/provide/vod');
-    expect(res.originalHostHeader).toBe('bfzyapi.com');
+    expect(httpRes.connectUrl).toContain('cmcc.vvvv.ee/api.php/provide/vod');
+    expect(httpRes.originalHostHeader).toBe('bfzyapi.com');
+
+    // HTTPS must NOT rewrite hostname to preferred IP/CDN host (breaks TLS SNI -> HTTP 403 on Cloudflare)
+    const httpsRes = applyHostsOverride(
+      'https://sub.ottiptv.cc/huyayqk.m3u',
+      'sub.ottiptv.cc=cmcc.vvvv.ee'
+    );
+    expect(httpsRes.connectUrl).toBe('https://sub.ottiptv.cc/huyayqk.m3u');
+    expect(httpsRes.originalHostHeader).toBeNull();
   });
 
   it('refuses hosts override pointing to an internal SSRF address', () => {
     const res = applyHostsOverride(
-      'https://bfzyapi.com/api.php/provide/vod',
+      'http://bfzyapi.com/api.php/provide/vod',
       'bfzyapi.com=127.0.0.1'
     );
-    expect(res.connectUrl).toBe('https://bfzyapi.com/api.php/provide/vod');
+    expect(res.connectUrl).toBe('http://bfzyapi.com/api.php/provide/vod');
     expect(res.originalHostHeader).toBeNull();
   });
 });

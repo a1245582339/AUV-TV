@@ -1,30 +1,42 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import type { MultiRepoEntry, SavedSubRecord } from '../types/tvbox';
 
 interface ConfigModalProps {
+  mode?: 'vod' | 'live';
   initialUrl: string;
   savedSubs: SavedSubRecord[];
   multiRepos: MultiRepoEntry[] | null;
   loading: boolean;
   errorMsg: string | null;
+  hintText?: string | null;
   canClose: boolean;
   onSubmitUrl: (url: string) => void;
   onDeleteSaved: (url: string) => void;
+  onClearActive?: () => void;
   onClose: () => void;
 }
 
 export const ConfigModal: React.FC<ConfigModalProps> = ({
+  mode = 'vod',
   initialUrl,
   savedSubs,
   multiRepos,
   loading,
   errorMsg,
+  hintText,
   canClose,
   onSubmitUrl,
   onDeleteSaved,
+  onClearActive,
   onClose,
 }) => {
   const [urlInput, setUrlInput] = useState(initialUrl);
+
+  useEffect(() => {
+    setUrlInput(initialUrl);
+  }, [initialUrl, mode]);
+
+  const isLiveMode = mode === 'live';
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -36,13 +48,14 @@ export const ConfigModal: React.FC<ConfigModalProps> = ({
     <div
       className="tv-modal-backdrop"
       data-testid="config-modal"
+      data-config-mode={mode}
       onClick={() => {
         if (canClose) onClose();
       }}
     >
       <div className="tv-modal-card tv-config-dialog" onClick={(e) => e.stopPropagation()}>
         <div className="tv-modal-header">
-          <h2 className="tv-modal-title">订阅地址</h2>
+          <h2 className="tv-modal-title">{isLiveMode ? '直播源地址' : '点播源地址'}</h2>
           {canClose && (
             <button
               type="button"
@@ -55,6 +68,8 @@ export const ConfigModal: React.FC<ConfigModalProps> = ({
           )}
         </div>
 
+        {hintText && <p className="tv-config-hint">{hintText}</p>}
+
         <form className="tv-config-form" onSubmit={handleSubmit}>
           <input
             type="text"
@@ -62,7 +77,11 @@ export const ConfigModal: React.FC<ConfigModalProps> = ({
             data-testid="config-url-input"
             value={urlInput}
             onChange={(e) => setUrlInput(e.target.value)}
-            placeholder="输入订阅地址"
+            placeholder={
+              isLiveMode
+                ? '输入直播源地址（支持 M3U / TXT 格式）'
+                : '输入点播订阅地址（支持 TVBox JSON 单仓 / 多仓）'
+            }
             autoFocus
           />
           <button
@@ -71,9 +90,22 @@ export const ConfigModal: React.FC<ConfigModalProps> = ({
             data-testid="config-submit-btn"
             disabled={loading || !urlInput.trim()}
           >
-            {loading ? '加载中…' : '连接'}
+            {loading ? '加载中…' : isLiveMode ? '保存' : '连接'}
           </button>
         </form>
+
+        {isLiveMode && initialUrl && onClearActive && (
+          <div className="tv-config-inline-action">
+            <button
+              type="button"
+              className="tv-text-action-btn"
+              data-testid="clear-custom-live-btn"
+              onClick={onClearActive}
+            >
+              恢复跟随点播订阅内置直播源
+            </button>
+          </div>
+        )}
 
         {errorMsg && (
           <div className="tv-inline-alert" data-testid="config-error-msg">
@@ -81,7 +113,7 @@ export const ConfigModal: React.FC<ConfigModalProps> = ({
           </div>
         )}
 
-        {multiRepos && multiRepos.length > 0 && (
+        {!isLiveMode && multiRepos && multiRepos.length > 0 && (
           <div className="tv-sub-section">
             <div className="tv-sub-label">选择线路仓库</div>
             <div className="tv-repo-grid">

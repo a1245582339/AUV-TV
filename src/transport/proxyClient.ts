@@ -19,6 +19,7 @@ export interface ProxyFetchOptions {
   cacheTtl?: number;
   signal?: AbortSignal;
   isMediaStream?: boolean;
+  isLiveStream?: boolean;
   range?: string;
   captureCookies?: boolean;
   netdisk?: boolean;
@@ -105,6 +106,7 @@ export function buildProxiedUrl(
     hosts?: string[];
     cacheTtl?: number;
     isMediaStream?: boolean;
+    isLiveStream?: boolean;
     stripTs?: boolean;
     hlsPlanId?: string;
     hlsSeq?: number;
@@ -134,7 +136,9 @@ export function buildProxiedUrl(
   if (opts.cacheTtl) {
     params.set('cache_ttl', String(opts.cacheTtl));
   }
-  if (opts.isMediaStream) {
+  if (opts.isLiveStream) {
+    params.set('live', '1');
+  } else if (opts.isMediaStream) {
     params.set('media', '1');
   }
   if (opts.stripTs) {
@@ -239,7 +243,9 @@ export async function proxyFetch(targetUrl: string, opts: ProxyFetchOptions = {}
   if (opts.cacheTtl && !opts.captureCookies) {
     params.set('cache_ttl', String(opts.cacheTtl));
   }
-  if (opts.isMediaStream) {
+  if (opts.isLiveStream) {
+    params.set('live', '1');
+  } else if (opts.isMediaStream) {
     params.set('media', '1');
   }
 

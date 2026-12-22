@@ -11,6 +11,8 @@ import type {
 const KEYS = {
   ACTIVE_SUB_URL: 'tvbox.active_sub_url.v1',
   SAVED_SUBS: 'tvbox.saved_subs.v1',
+  ACTIVE_LIVE_URL: 'tvbox.active_live_url.v1',
+  SAVED_LIVE_URLS: 'tvbox.saved_live_urls.v1',
   CACHED_SUB_PREFIX: 'tvbox.sub_cache.v1::',
   ACTIVE_SITE_KEY: 'tvbox.active_site.v1',
   HISTORY: 'tvbox.watch_history.v1',
@@ -109,6 +111,55 @@ export function removeSavedSubscription(url: string): SavedSubRecord[] {
   localStorage.removeItem(KEYS.CACHED_SUB_PREFIX + url);
   if (getActiveSubUrl() === url) {
     setActiveSubUrl(next[0]?.url || '');
+  }
+  return next;
+}
+
+export function getActiveLiveUrl(): string {
+  return localStorage.getItem(KEYS.ACTIVE_LIVE_URL) || '';
+}
+
+export function setActiveLiveUrl(url: string): void {
+  const clean = url.trim();
+  if (!clean) {
+    localStorage.removeItem(KEYS.ACTIVE_LIVE_URL);
+    return;
+  }
+  localStorage.setItem(KEYS.ACTIVE_LIVE_URL, clean);
+}
+
+export function getSavedLiveUrls(): SavedSubRecord[] {
+  return readJson<SavedSubRecord[]>(KEYS.SAVED_LIVE_URLS, []);
+}
+
+export function upsertSavedLiveUrl(url: string, name?: string): SavedSubRecord[] {
+  const clean = url.trim();
+  if (!clean) return getSavedLiveUrls();
+  const list = getSavedLiveUrls().filter((s) => s.url !== clean);
+  let label = name?.trim() || '';
+  if (!label) {
+    try {
+      const withScheme = clean.includes('://') ? clean : `https://${clean}`;
+      const u = new URL(withScheme);
+      const tail = u.pathname.split('/').filter(Boolean).pop();
+      label = tail ? `${u.hostname.replace(/^www\./, '')}/${tail}` : u.hostname.replace(/^www\./, '');
+    } catch {
+      label = clean.slice(0, 28);
+    }
+  }
+  const next: SavedSubRecord[] = [{ name: label, url: clean, updatedAt: Date.now() }, ...list].slice(
+    0,
+    20
+  );
+  writeJson(KEYS.SAVED_LIVE_URLS, next);
+  return next;
+}
+
+export function removeSavedLiveUrl(url: string): SavedSubRecord[] {
+  const next = getSavedLiveUrls().filter((s) => s.url !== url);
+  writeJson(KEYS.SAVED_LIVE_URLS, next);
+  if (getActiveLiveUrl() === url) {
+    setActiveLiveUrl('');
   }
   return next;
 }
