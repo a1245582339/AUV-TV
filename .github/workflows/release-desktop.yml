@@ -14,6 +14,10 @@ on:
         description: 'Optional user-facing Chinese release notes (used in GitHub Release & in-app updater)'
         required: false
         default: ''
+      target_filter:
+        description: 'Optional single platform to rebuild (all, macos-arm64, macos-intel, windows-x64, linux-x64)'
+        required: false
+        default: 'all'
 
 permissions:
   contents: write
@@ -104,11 +108,16 @@ jobs:
 
   publish-tauri:
     needs: prepare-release
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      inputs.target_filter == '' ||
+      inputs.target_filter == 'all' ||
+      inputs.target_filter == matrix.target_id
     strategy:
       fail-fast: false
       matrix:
         include:
-          - platform: macos-latest
+          - platform: macos-14
             target_id: macos-arm64
             tauri_args: '--target aarch64-apple-darwin --bundles app,dmg'
             rust_target: 'aarch64-apple-darwin'
