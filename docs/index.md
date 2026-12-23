@@ -38,6 +38,11 @@ features:
 
 **地道影视 · AUV** 是一款兼容 TVBox 格式的免费跨平台影视播放器，同时提供免安装的 **[在线网页版](https://auvtv.bbroot.com)**（手机、平板、电脑浏览器直开）和 **[Mac / Windows / Linux 桌面客户端](/download)**。你只需粘贴自己准备好的点播源或电视直播链接，就能在一个干净、无广告的界面里搜索片源、追剧、看电视频道，或在电脑客户端绑定个人网盘观看 4K 超清影片。
 
+<figure class="auv-shot-figure">
+  <img class="auv-shot" src="/screenshots/home-desktop.png" alt="地道影视 · AUV 网页版与桌面端黑金影院首页界面，展示顶部导航、点播源与直播源配置入口以及热播海报墙" width="1440" height="900" decoding="async" />
+  <figcaption class="auv-shot-caption">地道影视 · AUV 网页版与桌面端黑金影院首页界面：打开即看，顶部一键切换首页、电视直播、搜索、历史、网盘与设置</figcaption>
+</figure>
+
 ---
 
 ## 核心功能速览

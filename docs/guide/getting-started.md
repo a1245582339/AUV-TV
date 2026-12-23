@@ -31,6 +31,11 @@ description: 3 分钟学会怎么用地道影视 · AUV（TVBox 网页版）：�
 
 在网站页面右上角点击 **「备用域名」** 按钮，也可以随时查看和一键复制所有官方网址。
 
+<figure class="auv-shot-figure">
+  <img class="auv-shot" src="/screenshots/backup-domains.png" alt="地道影视 · AUV 右上角备用域名弹窗，列出主用与备用网址并支持一键复制与访问" width="1440" height="900" decoding="async" />
+  <figcaption class="auv-shot-caption">点击页面右上角「备用域名」，一键查看、复制或直连切换多条官方线路，预防主网址波动失联</figcaption>
+</figure>
+
 > [!TIP]
 > 每个网址都会在你的浏览器里单独保存片源配置，建议选定一个打开最快的网址长期使用，就不用每次重新粘贴链接了。
 
@@ -51,6 +56,11 @@ https://example.com/your-source.json
 
 3. 如果你的链接属于包含多个线路的多仓地址，屏幕会自动弹出仓库列表，随便点选一个仓库即可立即加载站点。
 
+<figure class="auv-shot-figure">
+  <img class="auv-shot" src="/screenshots/config-source.png" alt="地道影视 · AUV 配置点播源弹窗界面，演示在点播源地址输入框粘贴订阅链接并点击连接" width="1440" height="900" decoding="async" />
+  <figcaption class="auv-shot-caption">在「配置点播源」弹窗粘贴你的点播订阅地址（图中为格式占位示例），点击「连接」即可开始搜片观影</figcaption>
+</figure>
+
 ### 2）导入电视直播源（看央视、卫视与地方台）
 
 - **点播源自带直播**：如果你刚才粘贴的点播源里已经附带了电视直播频道，直接点顶部 **「直播」** 就能看，不用再单独填写。
@@ -59,6 +69,11 @@ https://example.com/your-source.json
 ```text
 https://example.com/your-live.m3u
 ```
+
+<figure class="auv-shot-figure">
+  <img class="auv-shot" src="/screenshots/settings-sources.png" alt="地道影视 · AUV 设置页面数据源配置与播放设置界面，展示点播源与直播源分开配置以及跳过片头片尾选项" width="1440" height="900" decoding="async" />
+  <figcaption class="auv-shot-caption">在「设置 → 数据源配置」中可将点播源与电视直播源分开管理，下方同时支持播放模式、跳过片头片尾与广告过滤设置</figcaption>
+</figure>
 
 > [!TIP]
 > 你填写的点播源链接、直播源链接、观看历史和播放设置全部保存在**你自己的设备本地**，不会上传到别处。
@@ -94,6 +109,15 @@ https://example.com/your-live.m3u
 | 自动跳过片头 | 在 **「设置」** 里填好跳过秒数，或在播放栏 **「更多」** 里把当前时间一键设为片头 |
 | 遇到个别视频没画面或没声音 | 在播放栏 **「更多」** 里切换线路，或复制链接交给本机播放器（如 IINA / PotPlayer / VLC）打开 |
 | 返回上一页 | 按键盘 `Esc` 键，或点击页面左上角返回按钮 |
+
+### 手机浏览器自适应界面一览
+
+在 iPhone、iPad 或安卓手机浏览器直接打开主用或备用网址即可观看，顶部单行工具栏、三列高清海报墙与底部导航栏专为触控单手操作优化：
+
+<figure class="auv-shot-figure">
+  <img class="auv-shot-mobile" src="/screenshots/mobile-home.png" alt="地道影视 · AUV 手机浏览器自适应首页界面，展示单行顶栏、点播与直播配置入口、三列海报墙与底部导航栏" width="390" height="844" decoding="async" />
+  <figcaption class="auv-shot-caption">手机浏览器自适应首页：单行顶栏 + 三列海报 + 底部导航，免装 App 打开即看</figcaption>
+</figure>
 
 ---
 

@@ -327,3 +327,58 @@
     height: 184px;
   }
 }
+
+/* Documentation Screenshots */
+.vp-doc .auv-shot-figure {
+  margin: 1.5rem 0 1.75rem;
+  padding: 0;
+  text-align: center;
+}
+
+.vp-doc .auv-shot {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  height: auto;
+  margin: 0 auto;
+  border-radius: 12px;
+  border: 1px solid var(--auv-border-gold);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.36);
+  background: #070709;
+  box-sizing: border-box;
+}
+
+.VPHome .vp-doc .auv-shot {
+  max-width: 960px;
+}
+
+:root:not(.dark) .vp-doc .auv-shot {
+  border-color: rgba(154, 116, 56, 0.28);
+  box-shadow: 0 10px 26px rgba(20, 16, 10, 0.14);
+}
+
+.vp-doc .auv-shot-mobile {
+  display: block;
+  width: 100%;
+  max-width: 300px;
+  height: auto;
+  margin: 16px auto;
+  border-radius: 16px;
+  border: 1px solid var(--auv-border-gold);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.38);
+  background: #070709;
+  box-sizing: border-box;
+}
+
+:root:not(.dark) .vp-doc .auv-shot-mobile {
+  border-color: rgba(154, 116, 56, 0.28);
+  box-shadow: 0 10px 26px rgba(20, 16, 10, 0.14);
+}
+
+.vp-doc .auv-shot-caption {
+  margin-top: 0.65rem;
+  font-size: 0.86rem;
+  line-height: 1.55;
+  color: var(--vp-c-text-2);
+  text-align: center;
+}

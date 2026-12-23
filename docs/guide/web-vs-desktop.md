@@ -28,6 +28,28 @@ description: 一图看懂地道影视 · AUV 在线网页版与 Mac/Windows/Linu
 
 ---
 
+## 界面实拍：网页版手机端 vs 电脑桌面客户端
+
+### 网页版手机端：随时打开即看
+
+无需下载安装，手机或平板浏览器直开即可追剧、看电视直播，界面自动适配竖屏触控布局：
+
+<figure class="auv-shot-figure">
+  <img class="auv-shot-mobile" src="/screenshots/mobile-home.png" alt="地道影视 · AUV 在线网页版手机端自适应首页，无需安装即可在浏览器观看点播与直播" width="390" height="844" decoding="async" />
+  <figcaption class="auv-shot-caption">在线网页版手机端界面：打开浏览器即可配置片源与追剧，零安装门槛</figcaption>
+</figure>
+
+### 桌面客户端：专属软件更新与本机高速代理
+
+安装 Mac / Windows / Linux 桌面客户端后，可在 **「设置」** 页面直接使用桌面端专属的 **本机 32 线程高速代理** 与 **自动检查更新 / 一键升级**，并支持网盘 4K 超清播放：
+
+<figure class="auv-shot-figure">
+  <img class="auv-shot" src="/screenshots/desktop-settings-update.png" alt="地道影视 · AUV 桌面客户端设置页面，展示本机 32 线程高速代理与专属软件更新和自动检查更新功能" width="1440" height="900" decoding="async" />
+  <figcaption class="auv-shot-caption">桌面客户端设置页：默认启用本机 32 线程高速代理，并内置「自动检查更新」与一键检查升级</figcaption>
+</figure>
+
+---
+
 ## 常见疑问解答
 
 ### 1. 为什么看夸克、百度、阿里网盘 4K 推荐下载桌面客户端？

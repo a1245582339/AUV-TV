@@ -18,6 +18,11 @@ description: 地道影视 · AUV 桌面客户端官方下载与安装指南，�
 > [!TIP]
 > 本项目已在 GitHub 公开开源（[MIT License](https://github.com/a1245582339/tvbox-web/blob/main/LICENSE)），所有桌面安装包均公开托管在 GitHub Releases 页面，**无需登录账号即可直接免费下载**。如果偶尔打开较慢，刷新重试即可；安装完成后，后续版本支持在应用内 **「设置」** 页面自动检查更新。
 
+<figure class="auv-shot-figure">
+  <img class="auv-shot" src="/screenshots/desktop-settings-update.png" alt="地道影视 · AUV 桌面客户端设置界面预览，展示数据源配置、自动检查更新开关与立即检查更新按钮" width="1440" height="900" decoding="async" />
+  <figcaption class="auv-shot-caption">桌面客户端界面与「软件更新」预览：安装一次后即可开启「自动检查更新」，有新版本时在应用内一键升级</figcaption>
+</figure>
+
 ---
 
 ## 第 2 步：10 秒判断该下哪个版本

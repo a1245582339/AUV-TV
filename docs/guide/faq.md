@@ -46,6 +46,11 @@ Windows 10 和 Windows 11 的 SmartScreen 筛选器会对首次运行的开源�
 
 如果日常使用的主用网址 https://auvtv.bbroot.com 暂时打不开或加载变慢，可以随时切换以下任意官方备用网址继续观看：备用网址 1 为 https://auvbox.bbroot.com，备用网址 2 为 https://auvtv.ccwu.cc，备用网址 3 为 https://tvbox-web-87r.pages.dev。在网页版右上角点击「备用域名」按钮，也可以一键查看和复制所有线路，建议提前全部加入浏览器收藏夹。
 
+<figure class="auv-shot-figure">
+  <img class="auv-shot" src="/screenshots/backup-domains.png" alt="地道影视 · AUV 备用域名弹窗截图，展示主用与三条备用网址的一键复制与访问按钮" width="1440" height="900" decoding="async" />
+  <figcaption class="auv-shot-caption">点击网页版右上角「备用域名」弹窗即可查看、复制并切换全部官方线路。</figcaption>
+</figure>
+
 ## 地道影视 · AUV 是否免费？里面有没有广告？
 
 地道影视 · AUV 网页版与全平台电脑桌面客户端均完全免费，并遵循 MIT License 在 GitHub（https://github.com/a1245582339/tvbox-web）公开开源，没有任何强制付费会员、开屏广告或播放弹窗广告，也不需要注册账号即可观看在线点播与电视直播。如果你觉得这款工具好用，欢迎在页面底部的赞赏支持卡片里自愿请作者喝杯咖啡，支持项目长期更新维护。
