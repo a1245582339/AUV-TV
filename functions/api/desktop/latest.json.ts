@@ -217,12 +217,35 @@ export function validateAndRewriteManifest(
   };
 }
 
+interface RedirectFetchResult {
+  response: Response;
+  resolvedTag?: string;
+}
+
+function extractTagFromReleaseUrl(rawUrl: string): string | undefined {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    if (host !== 'github.com' && host !== 'www.github.com') {
+      return undefined;
+    }
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    if (segments.length >= 6 && segments[2] === 'releases' && segments[3] === 'download') {
+      return safeDecodeSegment(segments[4]) ?? undefined;
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 async function fetchAssetFollowingRedirects(
   initialUrl: string,
   token: string | undefined,
   useApiAccept: boolean
-): Promise<Response> {
+): Promise<RedirectFetchResult> {
   let currentUrl = initialUrl;
+  let resolvedTag = extractTagFromReleaseUrl(initialUrl);
   const initialOrigin = new URL(initialUrl).origin;
 
   for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
@@ -253,20 +276,26 @@ async function fetchAssetFollowingRedirects(
     ) {
       const location = res.headers.get('Location');
       if (!location) {
-        return res;
+        return { response: res, resolvedTag };
       }
       await res.body?.cancel?.();
       currentUrl = new URL(location, currentUrl).toString();
+      if (!resolvedTag) {
+        resolvedTag = extractTagFromReleaseUrl(currentUrl);
+      }
       continue;
     }
 
-    return res;
+    return { response: res, resolvedTag };
   }
 
-  return new Response(JSON.stringify({ error: 'Too many redirects while fetching manifest' }), {
-    status: 502,
-    headers: { 'Content-Type': 'application/json; charset=utf-8' },
-  });
+  return {
+    response: new Response(JSON.stringify({ error: 'Too many redirects while fetching manifest' }), {
+      status: 502,
+      headers: { 'Content-Type': 'application/json; charset=utf-8' },
+    }),
+    resolvedTag,
+  };
 }
 
 function noManifestResponse(): Response {
@@ -327,63 +356,81 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
   const repo = resolveDesktopReleaseRepo(env?.DESKTOP_RELEASE_REPO);
   const token = resolveGitHubToken(env?.GITHUB_RELEASE_TOKEN);
 
-  const releaseHeaders = new Headers({
-    Accept: 'application/vnd.github+json',
-    'User-Agent': UPDATER_USER_AGENT,
-    'X-GitHub-Api-Version': GITHUB_API_VERSION,
-  });
+  let releaseTag: string | undefined;
+  let assets: GitHubReleaseAsset[] | undefined;
+  let manifestUrl: string | undefined;
+  let useApiAssetEndpoint = false;
+
   if (token) {
-    releaseHeaders.set('Authorization', `Bearer ${token}`);
-  }
-
-  let releaseRes: Response;
-  try {
-    releaseRes = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
-      method: 'GET',
-      headers: releaseHeaders,
+    // Private repo or authenticated mode: use GitHub Releases API so private release assets are accessible.
+    const releaseHeaders = new Headers({
+      Accept: 'application/vnd.github+json',
+      'User-Agent': UPDATER_USER_AGENT,
+      'X-GitHub-Api-Version': GITHUB_API_VERSION,
+      Authorization: `Bearer ${token}`,
     });
-  } catch {
-    return upstreamErrorResponse('Failed to reach GitHub Releases API');
-  }
 
-  if (releaseRes.status === 404 || releaseRes.status === 401 || releaseRes.status === 403) {
-    await releaseRes.body?.cancel?.();
-    return noManifestResponse();
-  }
+    let releaseRes: Response;
+    try {
+      releaseRes = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
+        method: 'GET',
+        headers: releaseHeaders,
+      });
+    } catch {
+      return upstreamErrorResponse('Failed to reach GitHub Releases API');
+    }
 
-  if (!releaseRes.ok) {
-    await releaseRes.body?.cancel?.();
-    return upstreamErrorResponse('GitHub Releases API returned an error', releaseRes.status);
-  }
+    if (releaseRes.status === 404 || releaseRes.status === 401) {
+      await releaseRes.body?.cancel?.();
+      return noManifestResponse();
+    }
 
-  let releaseData: GitHubReleaseResponse;
-  try {
-    releaseData = (await releaseRes.json()) as GitHubReleaseResponse;
-  } catch {
-    return noManifestResponse();
-  }
+    if (releaseRes.status === 403 || releaseRes.status === 429) {
+      // Rate-limited or restricted token: fall back to direct public release download URL.
+      await releaseRes.body?.cancel?.();
+      manifestUrl = `https://github.com/${repo}/releases/latest/download/latest.json`;
+    } else if (!releaseRes.ok) {
+      await releaseRes.body?.cancel?.();
+      return upstreamErrorResponse('GitHub Releases API returned an error', releaseRes.status);
+    } else {
+      let releaseData: GitHubReleaseResponse;
+      try {
+        releaseData = (await releaseRes.json()) as GitHubReleaseResponse;
+      } catch {
+        return noManifestResponse();
+      }
 
-  const assets = Array.isArray(releaseData.assets) ? releaseData.assets : [];
-  const manifestAsset = assets.find((item) => item && item.name === 'latest.json');
-  if (!manifestAsset) {
-    return noManifestResponse();
-  }
+      releaseTag = releaseData.tag_name;
+      assets = Array.isArray(releaseData.assets) ? releaseData.assets : [];
+      const manifestAsset = assets.find((item) => item && item.name === 'latest.json');
+      if (!manifestAsset) {
+        return noManifestResponse();
+      }
 
-  const useApiAssetEndpoint = Boolean(token && manifestAsset.url);
-  const manifestUrl = useApiAssetEndpoint
-    ? manifestAsset.url!
-    : manifestAsset.browser_download_url || manifestAsset.url;
-  if (!manifestUrl) {
-    return noManifestResponse();
+      useApiAssetEndpoint = Boolean(manifestAsset.url);
+      manifestUrl = useApiAssetEndpoint
+        ? manifestAsset.url!
+        : manifestAsset.browser_download_url || manifestAsset.url;
+      if (!manifestUrl) {
+        return noManifestResponse();
+      }
+    }
+  } else {
+    // Public repo mode: fetch directly from github.com release download URL to avoid
+    // GitHub's 60 req/hr unauthenticated api.github.com rate limit on shared Cloudflare egress IPs.
+    manifestUrl = `https://github.com/${repo}/releases/latest/download/latest.json`;
   }
 
   let manifestRes: Response;
+  let redirectResolvedTag: string | undefined;
   try {
-    manifestRes = await fetchAssetFollowingRedirects(
+    const result = await fetchAssetFollowingRedirects(
       manifestUrl,
       useApiAssetEndpoint ? token : undefined,
-      useApiAssetEndpoint || !manifestAsset.browser_download_url
+      useApiAssetEndpoint
     );
+    manifestRes = result.response;
+    redirectResolvedTag = result.resolvedTag;
   } catch {
     return upstreamErrorResponse('Failed to fetch latest.json asset');
   }
@@ -409,7 +456,7 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
   const rewritten = validateAndRewriteManifest(
     parsedManifest,
     requestUrl.host,
-    releaseData.tag_name,
+    releaseTag || redirectResolvedTag,
     assets
   );
   if (!rewritten) {

@@ -159,7 +159,8 @@ async function fetchBinaryFollowingRedirects(
   initialUrl: string,
   token: string | undefined,
   useApiAccept: boolean,
-  rangeHeader: string | null
+  rangeHeader: string | null,
+  requestMethod: 'GET' | 'HEAD' = 'GET'
 ): Promise<Response> {
   let currentUrl = initialUrl;
   const initialOrigin = new URL(initialUrl).origin;
@@ -176,12 +177,12 @@ async function fetchBinaryFollowingRedirects(
     if (sameOrigin && token) {
       headers.Authorization = `Bearer ${token}`;
     }
-    if (rangeHeader && (!sameOrigin || !useApiAccept)) {
+    if (rangeHeader && requestMethod === 'GET' && (!sameOrigin || !useApiAccept)) {
       headers.Range = rangeHeader;
     }
 
     const res = await fetch(currentUrl, {
-      method: 'GET',
+      method: requestMethod,
       headers,
       redirect: 'manual',
     });
@@ -248,68 +249,93 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
   const repo = resolveDesktopReleaseRepo(env?.DESKTOP_RELEASE_REPO);
   const token = resolveGitHubToken(env?.GITHUB_RELEASE_TOKEN);
 
-  const releaseHeaders = new Headers({
-    Accept: 'application/vnd.github+json',
-    'User-Agent': UPDATER_USER_AGENT,
-    'X-GitHub-Api-Version': GITHUB_API_VERSION,
-  });
+  let matched: GitHubReleaseAsset | undefined;
+  let useApiAssetEndpoint = false;
+  let downloadUrl: string | undefined;
+
   if (token) {
-    releaseHeaders.set('Authorization', `Bearer ${token}`);
-  }
+    // Private repo or authenticated mode: query GitHub Releases API for asset URL.
+    const releaseHeaders = new Headers({
+      Accept: 'application/vnd.github+json',
+      'User-Agent': UPDATER_USER_AGENT,
+      'X-GitHub-Api-Version': GITHUB_API_VERSION,
+      Authorization: `Bearer ${token}`,
+    });
 
-  let releaseRes: Response;
-  try {
-    releaseRes = await fetch(
-      `https://api.github.com/repos/${repo}/releases/tags/${encodeURIComponent(tag)}`,
-      {
-        method: 'GET',
-        headers: releaseHeaders,
+    let releaseRes: Response;
+    try {
+      releaseRes = await fetch(
+        `https://api.github.com/repos/${repo}/releases/tags/${encodeURIComponent(tag)}`,
+        {
+          method: 'GET',
+          headers: releaseHeaders,
+        }
+      );
+    } catch {
+      return jsonError(502, 'Failed to reach GitHub Releases API');
+    }
+
+    if (releaseRes.status === 404) {
+      await releaseRes.body?.cancel?.();
+      return jsonError(404, 'Release tag not found');
+    }
+
+    if (releaseRes.status === 403 || releaseRes.status === 429) {
+      // Fall back to direct public release download URL on API rate-limit.
+      await releaseRes.body?.cancel?.();
+      downloadUrl = `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(asset)}`;
+    } else if (!releaseRes.ok) {
+      await releaseRes.body?.cancel?.();
+      return jsonError(502, `GitHub Releases API error (${releaseRes.status})`);
+    } else {
+      let releaseData: GitHubReleaseResponse;
+      try {
+        releaseData = (await releaseRes.json()) as GitHubReleaseResponse;
+      } catch {
+        return jsonError(502, 'Invalid release metadata response');
       }
-    );
-  } catch {
-    return jsonError(502, 'Failed to reach GitHub Releases API');
-  }
 
-  if (releaseRes.status === 404) {
-    await releaseRes.body?.cancel?.();
-    return jsonError(404, 'Release tag not found');
-  }
+      const assets = Array.isArray(releaseData.assets) ? releaseData.assets : [];
+      matched = assets.find((item) => item && item.name === asset);
+      if (!matched) {
+        return jsonError(404, 'Release asset not found');
+      }
 
-  if (!releaseRes.ok) {
-    await releaseRes.body?.cancel?.();
-    return jsonError(502, `GitHub Releases API error (${releaseRes.status})`);
-  }
-
-  let releaseData: GitHubReleaseResponse;
-  try {
-    releaseData = (await releaseRes.json()) as GitHubReleaseResponse;
-  } catch {
-    return jsonError(502, 'Invalid release metadata response');
-  }
-
-  const assets = Array.isArray(releaseData.assets) ? releaseData.assets : [];
-  const matched = assets.find((item) => item && item.name === asset);
-  if (!matched) {
-    return jsonError(404, 'Release asset not found');
-  }
-
-  const useApiAssetEndpoint = Boolean(token && matched.url);
-  const downloadUrl = useApiAssetEndpoint
-    ? matched.url!
-    : matched.browser_download_url || matched.url;
-  if (!downloadUrl) {
-    return jsonError(404, 'Release asset download URL unavailable');
+      useApiAssetEndpoint = Boolean(matched.url);
+      downloadUrl = useApiAssetEndpoint
+        ? matched.url!
+        : matched.browser_download_url || matched.url;
+      if (!downloadUrl) {
+        return jsonError(404, 'Release asset download URL unavailable');
+      }
+    }
+  } else {
+    // Public repo mode: stream directly from github.com release download URL to avoid
+    // GitHub's 60 req/hr unauthenticated api.github.com rate limit on shared Cloudflare egress IPs.
+    downloadUrl = `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(asset)}`;
   }
 
   const rangeHeader = request.headers.get('Range');
+  const upstreamMethod: 'GET' | 'HEAD' = method === 'HEAD' && !useApiAssetEndpoint ? 'HEAD' : 'GET';
   let binaryRes: Response;
   try {
     binaryRes = await fetchBinaryFollowingRedirects(
       downloadUrl,
       useApiAssetEndpoint ? token : undefined,
-      useApiAssetEndpoint || !matched.browser_download_url,
-      rangeHeader
+      useApiAssetEndpoint,
+      rangeHeader,
+      upstreamMethod
     );
+    if (upstreamMethod === 'HEAD' && binaryRes.status === 405) {
+      await binaryRes.body?.cancel?.();
+      binaryRes = await fetchBinaryFollowingRedirects(
+        downloadUrl,
+        undefined,
+        false,
+        rangeHeader,
+        'GET'
+      );
+    }
   } catch {
     return jsonError(502, 'Failed to download release asset from upstream');
   }
@@ -327,7 +353,7 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
   const headers = new Headers({
     ...CORS_HEADERS,
     'Content-Type':
-      binaryRes.headers.get('Content-Type') || matched.content_type || inferContentType(asset),
+      binaryRes.headers.get('Content-Type') || matched?.content_type || inferContentType(asset),
     'Content-Disposition': `attachment; filename="${asset}"`,
     'Cache-Control': 'public, max-age=3600',
     'X-Content-Type-Options': 'nosniff',
@@ -336,7 +362,7 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
   const contentLength = binaryRes.headers.get('Content-Length');
   if (contentLength) {
     headers.set('Content-Length', contentLength);
-  } else if (binaryRes.status === 200 && typeof matched.size === 'number' && matched.size > 0) {
+  } else if (binaryRes.status === 200 && typeof matched?.size === 'number' && matched.size > 0) {
     headers.set('Content-Length', String(matched.size));
   }
 
