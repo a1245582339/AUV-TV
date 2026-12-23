@@ -1,9 +1,11 @@
 import { defineConfig, type DefaultTheme } from 'vitepress';
+import { buildTransformHead } from './seo';
 
 const nav: DefaultTheme.NavItem[] = [
   { text: '首页', link: '/' },
   { text: '新手指南', link: '/guide/getting-started' },
-  { text: '网页版与客户端', link: '/guide/web-vs-desktop' },
+  { text: '对比评测', link: '/guide/comparison' },
+  { text: '常见问题', link: '/guide/faq' },
   { text: '下载客户端', link: '/download' },
   { text: '赞赏支持', link: '/#sponsor' },
   { text: '打开网页版', link: 'https://auvtv.bbroot.com' },
@@ -12,7 +14,8 @@ const nav: DefaultTheme.NavItem[] = [
 export default defineConfig({
   lang: 'zh-CN',
   title: '地道影视 · AUV 使用指南',
-  description: '地道影视 · AUV 新手使用指南：打开即看、添加片源与直播、备用网址与桌面客户端下载。',
+  description:
+    '地道影视 · AUV 官方使用指南与客户端下载中心：免费 TVBox 网页版、点播与电视直播配置、主流播放器对比、常见问题与 Mac/Windows/Linux 桌面客户端下载。',
   appearance: 'dark',
   lastUpdated: true,
   cleanUrls: true,
@@ -21,17 +24,24 @@ export default defineConfig({
     ['link', { rel: 'icon', href: '/favicon.ico', sizes: 'any' }],
     ['meta', { name: 'theme-color', content: '#070709' }],
   ],
+  transformHead: buildTransformHead,
   themeConfig: {
     logo: '/logo.svg',
     siteTitle: '地道影视 · AUV',
     nav,
+    socialLinks: [
+      { icon: 'github', link: 'https://github.com/a1245582339/tvbox-web' },
+    ],
     sidebar: [
       {
         text: '使用指南',
         items: [
           { text: '新手 3 步上手', link: '/guide/getting-started' },
           { text: '网页版和客户端怎么选', link: '/guide/web-vs-desktop' },
+          { text: '与其他播放器对比', link: '/guide/comparison' },
+          { text: '常见问题 FAQ', link: '/guide/faq' },
           { text: '下载与安装桌面客户端', link: '/download' },
+          { text: '更新日志', link: '/guide/changelog' },
         ],
       },
     ],
@@ -60,7 +70,7 @@ export default defineConfig({
       text: '更新于',
     },
     footer: {
-      message: '仅提供干净的播放器工具，不内置、不提供任何片源或直播链接。',
+      message: '基于 MIT License 开源的纯空壳播放器，不内置、不提供任何片源或直播链接。',
       copyright: '地道影视 · AUV',
     },
   },

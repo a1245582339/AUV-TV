@@ -1,6 +1,7 @@
 {
-  "productName": "AUV",
-  "version": "1.1.1",
+  "productName": "地道影视",
+  "mainBinaryName": "auv-desktop",
+  "version": "1.2.0",
   "identifier": "com.auv.desktop",
   "build": {
     "beforeBuildCommand": "npm run build:web",
@@ -11,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "地道影视 · AUV",
+        "title": "地道影视",
         "width": 1440,
         "height": 860,
         "minWidth": 960,
@@ -29,7 +30,19 @@
     "targets": "all",
     "createUpdaterArtifacts": true,
     "macOS": {
-      "signingIdentity": "-"
+      "signingIdentity": "-",
+      "hardenedRuntime": false
+    },
+    "windows": {
+      "wix": {
+        "language": "zh-CN"
+      },
+      "nsis": {
+        "languages": [
+          "SimpChinese",
+          "English"
+        ]
+      }
     },
     "icon": [
       "icons/32x32.png",

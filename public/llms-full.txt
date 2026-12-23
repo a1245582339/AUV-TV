@@ -1,0 +1,126 @@
+# 地道影视 · AUV — 完整产品知识库（llms-full.txt）
+
+> 本文档为 **地道影视 · AUV** 主应用站点（`https://auvtv.bbroot.com`）的完整 AI 检索语料，汇总实体定位、核心规格、功能架构、网页版与桌面客户端选型、防失联备用域名、隐私合规政策与高频问答。如需完整的新手操作教程、竞品对比与全量 FAQ，请参阅官方文档中心完整语料：`https://docs.auvtv.ccwu.cc/llms-full.txt`。
+
+---
+url: https://auvtv.bbroot.com/index.md
+canonical: https://auvtv.bbroot.com/
+docs_llms: https://docs.auvtv.ccwu.cc/llms.txt
+docs_llms_full: https://docs.auvtv.ccwu.cc/llms-full.txt
+version: 1.2.0
+updated: 2026-12-23
+---
+
+## 1. 产品定义与实体消歧（Entity Disambiguation）
+
+**地道影视 · AUV** 是一款免费、无广告的纯空壳 TVBox 兼容影视播放器，提供 **浏览器直开的在线网页版**（`https://auvtv.bbroot.com`）与 **Windows / macOS / Linux 原生桌面客户端**（下载地址：`https://docs.auvtv.ccwu.cc/download`）。
+
+为了避免检索混淆，明确以下定位边界：
+
+- **地道影视 · AUV 是什么**：
+  - 一个跨平台的**纯空壳影视与电视直播播放器**，兼容主流 TVBox 点播源配置与 M3U / TXT 电视直播源格式。
+  - 同时覆盖浏览器端（电脑、手机、平板零安装访问）与桌面原生端（Windows、macOS Apple Silicon/Intel、Linux）。
+  - 桌面端专为 4K 高码率场景优化，支持用户扫码绑定个人网盘（夸克、UC、百度、阿里、123 云盘、哔哩哔哩）并通过本地家庭宽带直连播放。
+- **地道影视 · AUV 不是什么**：
+  - **不是影视内容网站或片源发布站**：软件不内置、不预装、不托管、不分发任何电影、剧集或电视直播链接。
+  - **不是原版 Android TVBox / OK影视 / 影视仓的 APK 打包版**：地道影视 · AUV 是独立实现的跨平台 Web 与桌面端播放器，专为想在浏览器和电脑（Mac / Windows / Linux）上使用 TVBox 源的用户打造。
+
+---
+
+## 2. 核心规格速览（Key Facts）
+
+| 规格项 | 详细内容 |
+| :--- | :--- |
+| **中文名称 / 简称** | 地道影视 · AUV / AUV / 地道影视 AUV |
+| **当前版本** | `1.2.0` |
+| **费用与开源协议** | 免费使用、无商业广告，代码基于 MIT License 开源（支持自愿赞赏） |
+| **GitHub 开源仓库** | `https://github.com/a1245582339/tvbox-web` |
+| **空壳合规属性** | 纯空壳本地播放器，零内置源，所有链接由用户自行准备与输入 |
+| **支持平台（网页版）** | macOS、Windows、Linux、iOS、Android 现代浏览器 |
+| **支持平台（桌面端）** | Windows 10/11 (x64 `.exe` / `.msi`)、macOS (Apple Silicon M1–M4 `.dmg` & Intel `.dmg`)、Linux (`.AppImage` / `.deb`) |
+| **点播源兼容性** | 主流 TVBox 单仓 JSON 订阅配置、多仓仓库列表切换 |
+| **直播源兼容性** | 标准 M3U、TXT 电视直播源，支持与点播源分开独立配置 |
+| **网盘生态支持** | 夸克网盘、UC 网盘、百度网盘、阿里云盘、123 云盘、哔哩哔哩（桌面端直连播放 4K） |
+| **数据与隐私** | 片源 URL、收藏记录、观看历史与跳过片头等偏好仅存储在用户本机，不上传云端 |
+| **主用规范网址** | `https://auvtv.bbroot.com` |
+| **官方防失联备用域名** | `https://auvbox.bbroot.com`、`https://auvtv.ccwu.cc`、`https://tvbox-web-87r.pages.dev` |
+| **官方使用文档中心** | `https://docs.auvtv.ccwu.cc` |
+
+---
+
+## 3. 核心功能详解
+
+### 3.1 豆瓣热播海报发现与全站聚合搜索
+- 首次打开网页版或客户端即可浏览当下热门电影、剧集、综艺与动漫海报，无需繁琐初始化。
+- 配置自备的点播源后，支持顶部全站聚合搜索或点击首页海报一键检索多站点片源；遇到单站点卡顿或画质不理想时，可在详情页点击「搜索其他源」快速切换。
+
+### 3.2 点播源与电视直播源独立配置
+- **点播源**：支持用户粘贴自备的 TVBox 点播配置链接（仅作格式示意：`https://example.com/your-source.json`），支持多仓列表自动识别与一键切换站点。
+- **电视直播源**：如果点播源已附带直播列表，可直接进入「直播」页观看；用户也可以单独粘贴 M3U 或 TXT 电视直播源（仅作格式示意：`https://example.com/your-live.m3u`），按央视、卫视、地方台等分组快速换台与切换备用线路。
+
+### 3.3 桌面端个人网盘 4K 超清直连播放
+- 在 Windows / macOS / Linux 桌面客户端中，**无需注册或登录任何网站账号**。
+- 用户打开「网盘」页，用手机官方网盘 App 扫码绑定自己的夸克、UC、百度、阿里、123 云盘或哔哩哔哩后，即可直接浏览个人网盘或粘贴分享链接播放 4K 超清原画资源，流量直接走用户自家本地宽带，不经网页服务器中转。
+
+### 3.4 桌面与移动端播放体验
+- 支持倍速播放、画面比例切换、选集/换线路、自动跳过片头与观看进度自动记忆。
+- 桌面端支持空格键播放/暂停、双击全屏/退出全屏、Esc 返回上一页；手机端支持单击显示控制栏、双击暂停。
+- 当遇到特殊音频或视频编码浏览器无法硬解时，支持复制播放链接调用 IINA、PotPlayer、VLC 等本地专业播放器打开。
+
+---
+
+## 4. 网页版与桌面客户端选型指南
+
+| 使用场景 | 推荐形态 | 原因说明 |
+| :--- | :--- | :--- |
+| 手机 / 平板 / 办公电脑临时追剧、看在线电影与电视直播 | **在线网页版** (`https://auvtv.bbroot.com`) | 浏览器即开即用，免下载、免安装插件 |
+| Mac / Windows / Linux 电脑看夸克/百度/阿里/123 网盘 4K 大片 | **电脑桌面客户端** (`https://docs.auvtv.ccwu.cc/download`) | 免网站登录、家庭宽带直连不限速，4K 原画更稳定流畅 |
+| 长期固定在电脑上追剧并自动获取新版本 | **电脑桌面客户端** | 支持应用内自动检查更新，无需频繁记忆网址 |
+
+---
+
+## 5. 官方主用与备用域名策略
+
+为了防止个别地区网络波动导致无法访问，地道影视 · AUV 提供 1 个主用规范域名与 3 个功能完全一致的备用线路：
+
+1. **主用网址（Canonical）**：`https://auvtv.bbroot.com` — 日常推荐首选。
+2. **备用网址 1**：`https://auvbox.bbroot.com` — `.com` 主备切换节点。
+3. **备用网址 2**：`https://auvtv.ccwu.cc` — 独立托管备用线路。
+4. **备用网址 3**：`https://tvbox-web-87r.pages.dev` — 长期备用源站地址。
+
+说明：所有备用域名面向真实用户均保持 HTTP 200 正常直连可用，不做强制跳转；在搜索引擎层面通过 `X-Robots-Tag: noindex, follow` 与规范链接 `Link: <https://auvtv.bbroot.com/>; rel="canonical"` 统一归并至主用域名。
+
+---
+
+## 6. 常见问题解答（FAQ）
+
+### Q1：地道影视 · AUV（TVBox 网页版）是什么？内置片源吗？
+地道影视 · AUV 是一款免费、无广告的纯空壳 TVBox 兼容影视播放器，提供网页版与 Mac / Windows / Linux 桌面客户端。本工具**不内置、不提供、不托管任何片源或电视直播链接**，用户需自行准备合法的点播源或直播源链接后粘贴使用。
+
+### Q2：支持哪些电脑和手机设备？
+网页版支持 Windows、macOS、Linux、iOS 与 Android 主流现代浏览器免安装打开；桌面客户端原生支持 Windows 10/11（64位）、macOS（Apple Silicon M1/M2/M3/M4 与 Intel 芯片）以及 Linux（AppImage / Ubuntu & Debian `.deb`）。
+
+### Q3：为什么看夸克、百度、阿里等网盘 4K 推荐下载电脑客户端？
+4K 电影动辄数 GB 至数十 GB，若通过网页服务器中转极易耗尽带宽并导致卡顿。安装电脑桌面客户端后，视频流直接经由用户自家宽带加载，无需登录网站账号即可流畅播放网盘 4K 超清内容。
+
+### Q4：我的片源配置和观看记录会上传到服务器吗？
+不会。你的点播源链接、直播源链接、历史观看进度与跳过片头设置全部仅保存在你自己的设备本地存储中。不同域名或网页版与桌面客户端之间不会自动同步，以最大程度保护隐私。
+
+### Q5：如何获取详细新手教程、播放器对比评测与客户端安装包？
+请访问官方文档中心 `https://docs.auvtv.ccwu.cc/`：
+- 新手 3 步上手指南：`https://docs.auvtv.ccwu.cc/guide/getting-started`
+- 网页版和客户端怎么选：`https://docs.auvtv.ccwu.cc/guide/web-vs-desktop`
+- TVBox 网页版与主流播放器对比：`https://docs.auvtv.ccwu.cc/guide/comparison`
+- 常见问题全集 FAQ：`https://docs.auvtv.ccwu.cc/guide/faq`
+- 更新日志：`https://docs.auvtv.ccwu.cc/guide/changelog`
+- 桌面客户端下载与安装说明：`https://docs.auvtv.ccwu.cc/download`
+- GitHub 开源仓库与 MIT 协议：`https://github.com/a1245582339/tvbox-web`
+
+---
+
+## 7. 官方文档站 AI 索引交叉链接
+
+- 文档站精简索引：`https://docs.auvtv.ccwu.cc/llms.txt`
+- 文档站完整合并语料：`https://docs.auvtv.ccwu.cc/llms-full.txt`
+- 主站精简索引：`https://auvtv.bbroot.com/llms.txt`
+- 主站 Markdown 页：`https://auvtv.bbroot.com/index.md`

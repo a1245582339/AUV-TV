@@ -89,43 +89,14 @@ export function formatDurationClock(sec: number): string {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
-export function buildCloudHlsRescueEpisodeUrl(rawEpUrl: string): string | null {
+export function isNetdiskEpisodeUrl(rawEpUrl: string | undefined): boolean {
   const url = (rawEpUrl || '').trim();
-  if (!url) return null;
-  if (url.startsWith('nd:quark:raw:')) {
-    return `nd:quark:hls:${url.slice('nd:quark:raw:'.length)}`;
-  }
-  if (url.startsWith('nd:quark:file:')) {
-    return `nd:quark:hls:${url.slice('nd:quark:file:'.length)}`;
-  }
-  if (url.startsWith('nd:quark:direct:')) {
-    return `nd:quark:directhls:${url.slice('nd:quark:direct:'.length)}`;
-  }
-  if (url.startsWith('nd:uc:raw:')) {
-    return `nd:uc:hls:${url.slice('nd:uc:raw:'.length)}`;
-  }
-  if (url.startsWith('nd:uc:file:')) {
-    return `nd:uc:hls:${url.slice('nd:uc:file:'.length)}`;
-  }
-  if (url.startsWith('nd:baidu:file:')) {
-    return `nd:baidu:hls:${url.slice('nd:baidu:file:'.length)}`;
-  }
-  if (url.startsWith('nd:baidu:raw:')) {
-    return `nd:baidu:hls:${url.slice('nd:baidu:raw:'.length)}`;
-  }
-  if (url.startsWith('nd:baidu:direct:')) {
-    return `nd:baidu:directhls:${url.slice('nd:baidu:direct:'.length)}`;
-  }
-  if (url.startsWith('nd:ali:raw:')) {
-    return `nd:ali:hls:${url.slice('nd:ali:raw:'.length)}`;
-  }
-  if (url.startsWith('nd:ali:file:')) {
-    return `nd:ali:hls:${url.slice('nd:ali:file:'.length)}`;
-  }
-  if (url.startsWith('nd:ali:direct:')) {
-    return `nd:ali:directhls:${url.slice('nd:ali:direct:'.length)}`;
-  }
-  return null;
+  return (
+    url.startsWith('nd:') ||
+    url.startsWith('quark:') ||
+    url.startsWith('quark-direct:') ||
+    url.startsWith('quark-share:')
+  );
 }
 
 export function shouldIgnoreStageDoubleClick(target: EventTarget | null): boolean {
@@ -186,7 +157,6 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
   const pendingSeekSecRef = useRef<number>(initialPositionSec);
   const mp4ProxyRetriedRef = useRef<boolean>(false);
   const mkvFallbackTriedRef = useRef<boolean>(false);
-  const cloudHlsRescueTriedRef = useRef<boolean>(false);
   const triedOnlineLinesRef = useRef<Set<number>>(new Set());
   const resolvedStreamUrlRef = useRef<string>('');
   const resolvedFormatRef = useRef<'hls' | 'mp4' | 'mkv' | 'flv' | 'magnet'>('hls');
@@ -195,19 +165,15 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
 
   const [lineIdx, setLineIdx] = useState(initialLineIndex);
   const [epIdx, setEpIdx] = useState(initialEpisodeIndex);
-  const [rescueOverrideUrl, setRescueOverrideUrl] = useState<string | null>(null);
+  const [manualRetryNonce, setManualRetryNonce] = useState(0);
 
   useEffect(() => {
-    cloudHlsRescueTriedRef.current = false;
     triedOnlineLinesRef.current.clear();
-    setRescueOverrideUrl(null);
     setLineIdx(initialLineIndex);
   }, [initialLineIndex]);
 
   useEffect(() => {
-    cloudHlsRescueTriedRef.current = false;
     triedOnlineLinesRef.current.clear();
-    setRescueOverrideUrl(null);
     setEpIdx(initialEpisodeIndex);
   }, [initialEpisodeIndex]);
 
@@ -267,7 +233,12 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
       ? epIdx
       : Math.max(0, (currentLine?.episodes.length || 1) - 1);
   const currentEpisode = currentLine?.episodes[safeEpIdx];
-  const effectiveEpisodeUrl = rescueOverrideUrl || currentEpisode?.url || '';
+  const effectiveEpisodeUrl = currentEpisode?.url || '';
+  const isCurrentNetdiskLine = Boolean(
+    currentLine?.cloudProvider ||
+      currentEpisode?.netdiskType ||
+      isNetdiskEpisodeUrl(effectiveEpisodeUrl)
+  );
 
   const getVodSourceKind = useCallback((): string => {
     const cloudProvider = currentLine?.cloudProvider || currentEpisode?.netdiskType;
@@ -300,60 +271,8 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
     [getVodSourceKind]
   );
 
-  const tryAutoCloudHlsRescue = useCallback(
-    (reasonMsg?: string): boolean => {
-      if (cloudHlsRescueTriedRef.current) return false;
-      if (isCloudAuthRequiredError(reasonMsg)) return false;
-      if (reasonMsg && /分享(?:链接)?已失效|剩余空间不足/.test(reasonMsg)) return false;
-
-      if (currentLine?.cloudProvider) {
-        const siblingIdx = detail.playLines.findIndex(
-          (ln, idx) =>
-            idx !== safeLineIdx &&
-            ln.cloudProvider === currentLine.cloudProvider &&
-            ln.name.includes('普画') &&
-            (!currentLine.shareUrl || !ln.shareUrl || ln.shareUrl === currentLine.shareUrl)
-        );
-        if (siblingIdx >= 0) {
-          const siblingLine = detail.playLines[siblingIdx];
-          const matchedEp = findBestMatchingEpisodeIndex(
-            currentEpisode?.name,
-            siblingLine.episodes,
-            safeEpIdx
-          );
-          cloudHlsRescueTriedRef.current = true;
-          const livePos = videoRef.current?.currentTime || currentTime || 0;
-          if (livePos > 3) pendingSeekSecRef.current = Math.floor(livePos);
-          setRescueOverrideUrl(null);
-          setLineIdx(siblingIdx);
-          setEpIdx(matchedEp);
-          onRouteSelectionChange?.(siblingIdx, matchedEp);
-          return true;
-        }
-      }
-
-      const rescueUrl = buildCloudHlsRescueEpisodeUrl(effectiveEpisodeUrl);
-      if (rescueUrl && rescueUrl !== effectiveEpisodeUrl) {
-        cloudHlsRescueTriedRef.current = true;
-        setRescueOverrideUrl(rescueUrl);
-        return true;
-      }
-      return false;
-    },
-    [
-      currentEpisode?.name,
-      currentLine,
-      currentTime,
-      detail.playLines,
-      effectiveEpisodeUrl,
-      onRouteSelectionChange,
-      safeEpIdx,
-      safeLineIdx,
-    ]
-  );
-
   const tryAutoOnlineLineFailover = useCallback((): boolean => {
-    if (currentLine?.cloudProvider || detail.playLines.length <= 1) {
+    if (isCurrentNetdiskLine || detail.playLines.length <= 1) {
       return false;
     }
     if (currentLine?.upstreamHost || currentEpisode?.url) {
@@ -377,16 +296,17 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
     );
     const livePos = videoRef.current?.currentTime || currentTime || 0;
     if (livePos > 3) pendingSeekSecRef.current = Math.floor(livePos);
-    setRescueOverrideUrl(null);
     setLineIdx(nextIdx);
     setEpIdx(matchedEp);
     onRouteSelectionChange?.(nextIdx, matchedEp);
     return true;
   }, [
     currentEpisode?.name,
-    currentLine?.cloudProvider,
+    currentEpisode?.url,
+    currentLine?.upstreamHost,
     currentTime,
     detail.playLines,
+    isCurrentNetdiskLine,
     onRouteSelectionChange,
     safeEpIdx,
     safeLineIdx,
@@ -497,6 +417,29 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
   const launchMkvWebCodecsFallback = useCallback(
     (targetStreamUrl: string) => {
       if (!canvasRef.current) return false;
+      if (noVideoTrackTimerRef.current) {
+        window.clearTimeout(noVideoTrackTimerRef.current);
+        noVideoTrackTimerRef.current = null;
+      }
+      if (initialStallTimerRef.current) {
+        window.clearTimeout(initialStallTimerRef.current);
+        initialStallTimerRef.current = null;
+      }
+      // Always stop <video> first so it does not compete with MkvWebCodecsSession for the same netdisk stream
+      const v = videoRef.current;
+      if (v) {
+        try {
+          v.pause();
+          v.removeAttribute('src');
+          v.load();
+        } catch {
+          // Ignore media reset errors in headless/test environments
+        }
+      }
+      if (mkvSessionRef.current) {
+        mkvSessionRef.current.destroy();
+        mkvSessionRef.current = null;
+      }
       mkvFallbackTriedRef.current = true;
       activeCoreKindRef.current = 'wasm-webcodecs';
       setActiveCore('wasm-webcodecs');
@@ -519,9 +462,6 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
           onSubtitleText: (txt) => setSubtitleCue(txt),
           onThroughputBytes: recordClientStreamBytes,
           onError: (msg) => {
-            if (tryAutoCloudHlsRescue(msg)) {
-              return;
-            }
             setLoading(false);
             setErrorMsg(msg);
             reportVodPlayFailed(msg, 'wasm-webcodecs');
@@ -538,7 +478,6 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
       reportVodPlayFailed,
       reportVodPlayStarted,
       settings.dvToneMap,
-      tryAutoCloudHlsRescue,
     ]
   );
 
@@ -624,10 +563,10 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
               // `transmuxer-interface push error` on half-received ciphertext chunks). Keep false!
               progressive: false,
               startFragPrefetch: true,
-              maxBufferLength: 120,
-              maxMaxBufferLength: 240,
-              maxBufferSize: 240 * 1000 * 1000,
-              backBufferLength: 30,
+              maxBufferLength: 30,
+              maxMaxBufferLength: 60,
+              maxBufferSize: 60 * 1000 * 1000,
+              backBufferLength: 15,
               abrEwmaDefaultEstimate: 80_000_000,
               fragLoadingTimeOut: 25000,
               fragLoadingMaxRetry: 4,
@@ -680,17 +619,23 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
                 mountHls(true);
                 return;
               }
-              if (tryAutoCloudHlsRescue() || tryAutoOnlineLineFailover()) {
+              if (tryAutoOnlineLineFailover()) {
                 return;
               }
+              hls.destroy();
+              hlsRef.current = null;
               setLoading(false);
-              setErrorMsg('视频加载失败，请切换其他线路重试');
+              setErrorMsg(
+                isCurrentNetdiskLine
+                  ? '网盘视频流加载失败，请点击重试、使用外部播放器或手动切换线路'
+                  : '视频加载失败，请重试或切换其他线路'
+              );
               reportVodPlayFailed('network_error', 'hls-js');
             });
           };
 
           mountHls(false);
-          if (!currentLine?.cloudProvider && detail.playLines.length > 1) {
+          if (!isCurrentNetdiskLine && detail.playLines.length > 1) {
             if (initialStallTimerRef.current) window.clearTimeout(initialStallTimerRef.current);
             initialStallTimerRef.current = window.setTimeout(() => {
               if (cancelled) return;
@@ -704,11 +649,43 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
         }
 
         video.src = resolved.streamUrl;
-        await video.play().catch(() => {});
+        void video.play().catch(() => {});
+
+        // Guard large direct MP4/MKV streams against spinning indefinitely at readyState < 2
+        if (initialStallTimerRef.current) window.clearTimeout(initialStallTimerRef.current);
+        initialStallTimerRef.current = window.setTimeout(() => {
+          if (cancelled) return;
+          const v = videoRef.current;
+          if (!v || v.readyState >= 2 || v.currentTime >= 0.1) return;
+          if (
+            resolvedFormatRef.current === 'mkv' &&
+            !mkvFallbackTriedRef.current &&
+            typeof VideoDecoder !== 'undefined' &&
+            canvasRef.current &&
+            resolvedStreamUrlRef.current
+          ) {
+            launchMkvWebCodecsFallback(resolvedStreamUrlRef.current);
+            return;
+          }
+          try {
+            v.pause();
+            v.removeAttribute('src');
+            v.load();
+          } catch {
+            // ignore
+          }
+          setLoading(false);
+          setErrorMsg(
+            isCurrentNetdiskLine
+              ? '当前原画视频加载超时或内置播放器不支持该封装/编码，请点击重试、使用外部播放器（IINA/VLC/PotPlayer）或手动切换线路'
+              : '视频加载超时，请重试或切换其他线路'
+          );
+          reportVodPlayFailed('timeout', 'native');
+        }, 25_000);
       } catch (err) {
         if (!cancelled) {
           const msg = err instanceof Error ? err.message : '播放失败';
-          if (tryAutoCloudHlsRescue(msg) || tryAutoOnlineLineFailover()) {
+          if (tryAutoOnlineLineFailover()) {
             return;
           }
           setLoading(false);
@@ -730,6 +707,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
     authRetryNonce,
     cleanupEnginesAndFlushBuffer,
     effectiveEpisodeUrl,
+    manualRetryNonce,
     safeLineIdx,
     safeEpIdx,
     settings.dvToneMap,
@@ -800,16 +778,14 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
 
   const handleSelectEpisode = (targetEpIdx: number) => {
     pendingSeekSecRef.current = 0;
-    cloudHlsRescueTriedRef.current = false;
     triedOnlineLinesRef.current.clear();
-    setRescueOverrideUrl(null);
     setEpIdx(targetEpIdx);
     onRouteSelectionChange?.(safeLineIdx, targetEpIdx);
     setActiveSubPanel('none');
   };
 
   const handleSwitchLine = (targetLineIdx: number) => {
-    if (targetLineIdx === safeLineIdx && !rescueOverrideUrl) {
+    if (targetLineIdx === safeLineIdx) {
       setActiveSubPanel('none');
       return;
     }
@@ -829,13 +805,26 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
       targetLine.episodes,
       safeEpIdx
     );
-    cloudHlsRescueTriedRef.current = false;
     triedOnlineLinesRef.current.clear();
-    setRescueOverrideUrl(null);
     setLineIdx(targetLineIdx);
     setEpIdx(matchedEpIdx);
     onRouteSelectionChange?.(targetLineIdx, matchedEpIdx);
     setActiveSubPanel('none');
+  };
+
+  const handleManualRetry = () => {
+    setErrorMsg(null);
+    setLoading(true);
+    setManualRetryNonce((n) => n + 1);
+  };
+
+  const openSubPanelFromError = (panel: 'lines' | 'more') => {
+    if (osdTimerRef.current) {
+      window.clearTimeout(osdTimerRef.current);
+      osdTimerRef.current = null;
+    }
+    setOsdVisible(true);
+    setActiveSubPanel(panel);
   };
 
   const handleNextEpisode = () => {
@@ -978,18 +967,30 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
             if (noVideoTrackTimerRef.current) window.clearTimeout(noVideoTrackTimerRef.current);
             noVideoTrackTimerRef.current = window.setTimeout(() => {
               const curV = videoRef.current;
-              if (!curV || curV.videoWidth > 0) return;
+              if (!curV || !curV.getAttribute('src') || curV.videoWidth > 0) return;
               if (
                 resolvedFormatRef.current === 'mkv' &&
                 !mkvFallbackTriedRef.current &&
                 typeof VideoDecoder !== 'undefined' &&
+                canvasRef.current &&
                 resolvedStreamUrlRef.current
               ) {
                 launchMkvWebCodecsFallback(resolvedStreamUrlRef.current);
                 return;
               }
-              tryAutoCloudHlsRescue();
-            }, 450);
+              try {
+                curV.pause();
+                curV.removeAttribute('src');
+                curV.load();
+              } catch {
+                // ignore
+              }
+              setLoading(false);
+              setErrorMsg(
+                '当前原画视频编码暂不被内置播放器支持（仅音频无画面），请使用外部播放器（IINA/VLC/PotPlayer）或手动切换线路'
+              );
+              reportVodPlayFailed('decode_error');
+            }, 1500);
           }
           const seekTarget =
             pendingSeekSecRef.current > 3
@@ -1005,7 +1006,23 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
             v.playbackRate = SPEED_OPTIONS[speedIdx];
           }
         }}
-        onCanPlay={() => {
+        onLoadedData={(e) => {
+          const v = e.currentTarget;
+          if (v.videoWidth > 0 && noVideoTrackTimerRef.current) {
+            window.clearTimeout(noVideoTrackTimerRef.current);
+            noVideoTrackTimerRef.current = null;
+          }
+          if (initialStallTimerRef.current) {
+            window.clearTimeout(initialStallTimerRef.current);
+            initialStallTimerRef.current = null;
+          }
+        }}
+        onCanPlay={(e) => {
+          const v = e.currentTarget;
+          if (v.videoWidth > 0 && noVideoTrackTimerRef.current) {
+            window.clearTimeout(noVideoTrackTimerRef.current);
+            noVideoTrackTimerRef.current = null;
+          }
           if (initialStallTimerRef.current) {
             window.clearTimeout(initialStallTimerRef.current);
             initialStallTimerRef.current = null;
@@ -1040,8 +1057,19 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
         onEnded={handleNextEpisode}
         onError={() => {
           const v = videoRef.current;
+          // Ignore reset errors triggered after intentionally unloading <video>
+          if (!v || !v.getAttribute('src')) {
+            return;
+          }
+          if (initialStallTimerRef.current) {
+            window.clearTimeout(initialStallTimerRef.current);
+            initialStallTimerRef.current = null;
+          }
+          if (noVideoTrackTimerRef.current) {
+            window.clearTimeout(noVideoTrackTimerRef.current);
+            noVideoTrackTimerRef.current = null;
+          }
           if (
-            v &&
             !mp4ProxyRetriedRef.current &&
             rawPlayUrl &&
             !v.src.includes('/api/proxy') &&
@@ -1062,12 +1090,23 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
             launchMkvWebCodecsFallback(resolvedStreamUrlRef.current);
             return;
           }
-          if (tryAutoCloudHlsRescue() || tryAutoOnlineLineFailover()) {
+          if (tryAutoOnlineLineFailover()) {
             return;
           }
           if (!hlsRef.current && !mpegtsRef.current && activeCore === 'hls-native') {
+            try {
+              v.pause();
+              v.removeAttribute('src');
+              v.load();
+            } catch {
+              // ignore
+            }
             setLoading(false);
-            setErrorMsg('无法播放该视频流，请尝试切换其他线路');
+            setErrorMsg(
+              isCurrentNetdiskLine
+                ? '当前原画视频播放失败（可能编码不兼容或直链失效），请点击重试、使用外部播放器（IINA/VLC/PotPlayer）或手动切换线路'
+                : '无法播放该视频流，请点击重试或切换其他线路'
+            );
             reportVodPlayFailed('decode_error');
           }
         }}
@@ -1114,11 +1153,22 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
                 登录{CLOUD_PROVIDER_META[targetQrProvider].brandName}
               </button>
             )}
+            {!needsDesktopApp && !needsCloudQr && (
+              <button
+                type="button"
+                className="tv-pill-btn is-primary"
+                data-testid="player-retry-btn"
+                onClick={handleManualRetry}
+              >
+                重试
+              </button>
+            )}
             {detail.playLines.length > 1 && (
               <button
                 type="button"
                 className="tv-pill-btn"
-                onClick={() => setActiveSubPanel('lines')}
+                data-testid="player-error-switch-line-btn"
+                onClick={() => openSubPanelFromError('lines')}
               >
                 切换线路
               </button>
@@ -1127,7 +1177,8 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
               <button
                 type="button"
                 className="tv-pill-btn"
-                onClick={() => setActiveSubPanel('more')}
+                data-testid="player-error-external-btn"
+                onClick={() => openSubPanelFromError('more')}
               >
                 外部播放
               </button>

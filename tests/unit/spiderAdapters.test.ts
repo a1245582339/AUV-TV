@@ -10,7 +10,6 @@ import {
   setUpstreamOpenerForTest,
 } from '../../server/proxyCore';
 import {
-  buildCloudHlsRescueEpisodeUrl,
   formatTransferSpeed,
   shouldIgnoreStageDoubleClick,
 } from '../../src/player/DualCorePlayer';
@@ -864,20 +863,6 @@ describe('OK影视-Grade Multi-Connection Streaming Accelerator (32x 512KiB Rang
     const hevcCands = buildHevcWebCodecsCandidates(hvcCMain10);
     expect(hevcCands[0]).toBe('hvc1.2.4.L153.B0');
     expect(hevcCands[1]).toBe('hev1.2.4.L153.B0');
-
-    // Cloud HLS auto-rescue protocol rewrites across Quark, UC, and Baidu
-    expect(buildCloudHlsRescueEpisodeUrl('nd:quark:raw:pwd1:st:f1:tk:0:ep1.mkv')).toBe(
-      'nd:quark:hls:pwd1:st:f1:tk:0:ep1.mkv'
-    );
-    expect(buildCloudHlsRescueEpisodeUrl('nd:quark:direct:f99:ep1.mkv')).toBe(
-      'nd:quark:directhls:f99:ep1.mkv'
-    );
-    expect(buildCloudHlsRescueEpisodeUrl('nd:uc:raw:pwd2:st:f2:tk:0:ep1.mkv')).toBe(
-      'nd:uc:hls:pwd2:st:f2:tk:0:ep1.mkv'
-    );
-    expect(buildCloudHlsRescueEpisodeUrl('nd:baidu:file:surl1:fs1:ep1.mkv')).toBe(
-      'nd:baidu:hls:surl1:fs1:ep1.mkv'
-    );
   });
 
   it('rescues a 180 KB/s per-socket throttled Netdisk CDN to >4.8 MB/s with <450ms first-byte and zero timeout', async () => {
@@ -1250,13 +1235,5 @@ describe('OK影视-Grade Multi-Connection Streaming Accelerator (32x 512KiB Rang
     expect(sawAliPreviewApi).toBe(true);
     expect(aliRes.format).toBe('hls');
     expect(aliRes.resolutionLabel).toBe('1080P');
-
-    // 7. Cloud HLS rescue covers Ali & Baidu direct/raw URNs
-    expect(buildCloudHlsRescueEpisodeUrl('nd:ali:raw:sid:tok:fid:ep.mkv')).toBe(
-      'nd:ali:hls:sid:tok:fid:ep.mkv'
-    );
-    expect(buildCloudHlsRescueEpisodeUrl('nd:baidu:direct:%2Ftest.mp4')).toBe(
-      'nd:baidu:directhls:%2Ftest.mp4'
-    );
   });
 });

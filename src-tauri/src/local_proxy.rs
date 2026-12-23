@@ -9,7 +9,7 @@ use axum::{
 use futures_util::{stream, StreamExt};
 use serde::Deserialize;
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     net::SocketAddr,
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -24,16 +24,61 @@ use tokio::{
 use url::Url;
 
 const RANGE_PROBE_BYTES: u64 = 64 * 1024; // 64 KiB instant cold probe
-const RANGE_CHUNK_SIZE: u64 = 512 * 1024; // 512 KiB micro-chunks
-const RANGE_PARALLEL_WORKERS: usize = 32; // 32 concurrent Range connections
-const RANGE_READAHEAD_CHUNKS: u64 = 128; // 64 MiB sliding read-ahead
-const MAX_RANGE_CACHE_CHUNKS: usize = 384; // 192 MiB LRU RAM cache
-const STREAM_META_TTL: Duration = Duration::from_secs(600);
+const RANGE_SMALL_DIRECT_MAX_BYTES: u64 = 2 * 1024 * 1024; // <= 2 MiB probes bypass multi-worker fanout
+const RANGE_CHUNK_SIZE: u64 = 512 * 1024; // 512 KiB chunks
+const RANGE_INITIAL_WORKERS: usize = 2; // Fast-start before consumer confirms sustained reads
+const RANGE_RAMP_WORKERS: usize = 4; // Ramp after first chunk accepted
+const RANGE_PARALLEL_WORKERS: usize = 6; // Bounded 6x concurrency avoids CDN 403/429 & starvation
+const RANGE_CHANNEL_CAPACITY: usize = 1; // 1-chunk channel enforces strict downstream backpressure
+const MAX_RANGE_CACHE_CHUNKS: usize = 64; // 32 MiB LRU RAM cache
+const UPSTREAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const STREAM_META_TTL: Duration = Duration::from_secs(300);
 
-const HLS_PREFETCH_CONCURRENCY: usize = 96; // High-concurrency prefetch for throttled cloud HLS
-const HLS_LOOKAHEAD_SEGMENTS: usize = 64;
-const HLS_LOOKAHEAD_CLOUD_SEGMENTS: usize = 160;
-const MAX_HLS_CACHE_BYTES: usize = 256 * 1024 * 1024; // 256 MiB
+const HLS_PREFETCH_CONCURRENCY: usize = 8; // Bounded concurrency for HLS prefetch
+const HLS_LOOKAHEAD_SEGMENTS: usize = 6;
+const HLS_LOOKAHEAD_CLOUD_SEGMENTS: usize = 10;
+const MAX_HLS_CACHE_BYTES: usize = 48 * 1024 * 1024; // 48 MiB
+
+struct ActiveWorkerGuard {
+    meter: Arc<ThroughputMeter>,
+}
+
+impl ActiveWorkerGuard {
+    fn new(meter: Arc<ThroughputMeter>) -> Self {
+        meter.active_workers.fetch_add(1, Ordering::Relaxed);
+        Self { meter }
+    }
+}
+
+impl Drop for ActiveWorkerGuard {
+    fn drop(&mut self) {
+        self.meter.active_workers.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct WindowGuard {
+    tasks: BTreeMap<u64, tokio::task::JoinHandle<Result<Bytes, String>>>,
+}
+
+impl WindowGuard {
+    fn new() -> Self {
+        Self {
+            tasks: BTreeMap::new(),
+        }
+    }
+
+    fn abort_all(&mut self) {
+        for (_, handle) in std::mem::take(&mut self.tasks) {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for WindowGuard {
+    fn drop(&mut self) {
+        self.abort_all();
+    }
+}
 
 struct ThroughputMeter {
     bucket_ids: [AtomicU64; 12],
@@ -91,6 +136,7 @@ struct StreamMeta {
     final_url: String,
     total_size: u64,
     content_type: String,
+    probe_head: Bytes,
     updated_at: Instant,
 }
 
@@ -153,6 +199,7 @@ struct HlsCacheStore {
     plans: VecDeque<(String, HlsPlan)>,
     seg_order: VecDeque<String>,
     segs: HashMap<String, CachedHlsSeg>,
+    in_flight: HashSet<String>,
     total_bytes: usize,
 }
 
@@ -162,6 +209,7 @@ impl HlsCacheStore {
             plans: VecDeque::new(),
             seg_order: VecDeque::new(),
             segs: HashMap::new(),
+            in_flight: HashSet::new(),
             total_bytes: 0,
         }
     }
@@ -431,11 +479,117 @@ struct BinaryReqContext {
     extra: BTreeMap<String, String>,
 }
 
+pub fn infer_media_content_type(
+    upstream_ct: Option<&str>,
+    target_url: &str,
+    final_url: &str,
+    content_disposition: Option<&str>,
+    head_bytes: &[u8],
+) -> String {
+    if let Some(ct_raw) = upstream_ct {
+        let base = ct_raw.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        if base == "video/mkv" {
+            return "video/x-matroska".to_string();
+        }
+        if (base.starts_with("video/") || base.starts_with("audio/"))
+            && base != "video/octet-stream"
+        {
+            return ct_raw.trim().to_string();
+        }
+    }
+
+    // 1) Magic-byte container sniffing (essential when netdisk CDNs serve application/octet-stream)
+    if head_bytes.len() >= 12 && &head_bytes[4..8] == b"ftyp" {
+        if &head_bytes[8..12] == b"qt  " {
+            return "video/quicktime".to_string();
+        }
+        return "video/mp4".to_string();
+    }
+    if head_bytes.len() >= 4 && head_bytes[0..4] == [0x1A, 0x45, 0xDF, 0xA3] {
+        let scan_end = std::cmp::min(head_bytes.len(), 64);
+        if head_bytes[..scan_end]
+            .windows(4)
+            .any(|w| w.eq_ignore_ascii_case(b"webm"))
+        {
+            return "video/webm".to_string();
+        }
+        return "video/x-matroska".to_string();
+    }
+    if head_bytes.len() >= 3 && &head_bytes[0..3] == b"FLV" {
+        return "video/x-flv".to_string();
+    }
+    if head_bytes.len() >= 189 && head_bytes[0] == 0x47 && head_bytes[188] == 0x47 {
+        return "video/mp2t".to_string();
+    }
+
+    // 2) Extension hint from Content-Disposition or target/final URL path/query
+    for candidate in [content_disposition.unwrap_or(""), final_url, target_url] {
+        let lower = candidate.to_ascii_lowercase();
+        if lower.contains(".mp4") || lower.contains(".m4v") {
+            return "video/mp4".to_string();
+        }
+        if lower.contains(".mkv") {
+            return "video/x-matroska".to_string();
+        }
+        if lower.contains(".mov") {
+            return "video/quicktime".to_string();
+        }
+        if lower.contains(".webm") {
+            return "video/webm".to_string();
+        }
+        if lower.contains(".flv") {
+            return "video/x-flv".to_string();
+        }
+        if lower.contains(".ts") {
+            return "video/mp2t".to_string();
+        }
+    }
+
+    upstream_ct
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "application/octet-stream".to_string())
+}
+
+fn build_binary_get_request(
+    client: &reqwest::Client,
+    connect_url: &str,
+    orig_host: Option<String>,
+    range_val: &str,
+    ctx: &BinaryReqContext,
+) -> reqwest::RequestBuilder {
+    let mut b = client
+        .get(connect_url)
+        .timeout(UPSTREAM_REQUEST_TIMEOUT)
+        .header("User-Agent", &ctx.ua)
+        .header("Accept", "*/*")
+        .header("Accept-Encoding", "identity")
+        .header("Range", range_val);
+    if let Some(ref rf) = ctx.referer {
+        b = b.header("Referer", rf);
+    }
+    if let Some(ref og) = ctx.origin {
+        b = b.header("Origin", og);
+    }
+    if let Some(ref ck) = ctx.cookie {
+        b = b.header("Cookie", ck);
+    }
+    if let Some(oh) = orig_host {
+        b = b.header("Host", oh);
+    }
+    for (hk, hv) in &ctx.extra {
+        if !hk.eq_ignore_ascii_case("host") && !hk.eq_ignore_ascii_case("content-length") {
+            b = b.header(hk.as_str(), hv.as_str());
+        }
+    }
+    b
+}
+
 async fn read_response_metered(
     res: reqwest::Response,
-    meter: &ThroughputMeter,
+    meter: Arc<ThroughputMeter>,
 ) -> Result<Bytes, String> {
-    meter.active_workers.fetch_add(1, Ordering::Relaxed);
+    let _worker_guard = ActiveWorkerGuard::new(meter.clone());
     let mut stream = res.bytes_stream();
     let mut buf = Vec::new();
     while let Some(item) = stream.next().await {
@@ -445,12 +599,10 @@ async fn read_response_metered(
                 buf.extend_from_slice(&chunk);
             }
             Err(e) => {
-                meter.active_workers.fetch_sub(1, Ordering::Relaxed);
                 return Err(e.to_string());
             }
         }
     }
-    meter.active_workers.fetch_sub(1, Ordering::Relaxed);
     Ok(Bytes::from(buf))
 }
 
@@ -481,34 +633,26 @@ async fn fetch_range_chunk_tauri(
             continue;
         };
         let (connect_url, orig_host) = apply_hosts_override(&norm, ctx.hosts.as_deref());
-        let mut b = state
-            .follow_client
-            .get(&connect_url)
-            .header("User-Agent", &ctx.ua)
-            .header("Accept", "*/*")
-            .header("Accept-Encoding", "identity")
-            .header("Range", &range_val);
-        if let Some(ref rf) = ctx.referer {
-            b = b.header("Referer", rf);
-        }
-        if let Some(ref og) = ctx.origin {
-            b = b.header("Origin", og);
-        }
-        if let Some(ref ck) = ctx.cookie {
-            b = b.header("Cookie", ck);
-        }
-        if let Some(oh) = orig_host {
-            b = b.header("Host", oh);
-        }
-        for (hk, hv) in &ctx.extra {
-            if !hk.eq_ignore_ascii_case("host") && !hk.eq_ignore_ascii_case("content-length") {
-                b = b.header(hk.as_str(), hv.as_str());
-            }
-        }
+        let b = build_binary_get_request(
+            &state.follow_client,
+            &connect_url,
+            orig_host,
+            &range_val,
+            &ctx,
+        );
         if let Ok(res) = b.send().await {
             let code = res.status().as_u16();
+            if matches!(code, 401 | 403 | 404 | 410 | 412) {
+                if attempt == 0 && final_url != orig_url {
+                    if let Ok(mut g) = state.meta_cache.lock() {
+                        g.remove(&stream_key);
+                    }
+                    continue;
+                }
+                return Err(format!("Upstream HTTP {} for chunk {}", code, chunk_idx));
+            }
             if code == 206 || (code == 200 && c_start == 0 && total_size <= RANGE_CHUNK_SIZE) {
-                if let Ok(raw) = read_response_metered(res, &state.meter).await {
+                if let Ok(raw) = read_response_metered(res, state.meter.clone()).await {
                     if raw.len() >= expected {
                         let exact = raw.slice(0..expected);
                         if let Ok(mut guard) = state.range_cache.lock() {
@@ -543,6 +687,7 @@ async fn fetch_hls_seg_tauri(
     let mut b = state
         .follow_client
         .get(&connect_url)
+        .timeout(UPSTREAM_REQUEST_TIMEOUT)
         .header("User-Agent", &plan.ua)
         .header("Accept", "*/*")
         .header("Accept-Encoding", "identity");
@@ -571,7 +716,7 @@ async fn fetch_hls_seg_tauri(
         .unwrap_or("video/mp2t")
         .to_string();
 
-    let full = read_response_metered(res, &state.meter).await?;
+    let full = read_response_metered(res, state.meter.clone()).await?;
     let out_bytes = if plan.strip_ts {
         let (sliced, did_strip) = strip_disguised_ts_header(&full);
         if did_strip {
@@ -596,6 +741,19 @@ async fn fetch_hls_seg_tauri(
         guard.put_seg(seg_key, entry.clone());
     }
     Ok(entry)
+}
+
+struct HlsInFlightGuard {
+    store: Arc<Mutex<HlsCacheStore>>,
+    key: String,
+}
+
+impl Drop for HlsInFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.store.lock() {
+            g.in_flight.remove(&self.key);
+        }
+    }
 }
 
 fn spawn_hls_lookahead_tauri(state: Arc<ProxyState>, plan_id: String, cursor: usize) {
@@ -623,24 +781,138 @@ fn spawn_hls_lookahead_tauri(state: Arc<ProxyState>, plan_id: String, cursor: us
     let end = std::cmp::min(plan.segments.len(), cursor + lookahead);
     for seq in cursor..end {
         let seg_key = format!("{}::{}", plan.id, seq);
-        let already = state
+        let claimed = state
             .hls_store
             .lock()
             .ok()
-            .and_then(|g| g.get_seg(&seg_key))
-            .is_some();
-        if already {
+            .map(|mut g| {
+                if g.get_seg(&seg_key).is_some() || g.in_flight.contains(&seg_key) {
+                    false
+                } else {
+                    g.in_flight.insert(seg_key.clone());
+                    true
+                }
+            })
+            .unwrap_or(false);
+        if !claimed {
             continue;
         }
         let st = state.clone();
         let pl = plan.clone();
         tokio::spawn(async move {
+            let _in_flight_guard = HlsInFlightGuard {
+                store: st.hls_store.clone(),
+                key: seg_key,
+            };
             let Ok(_permit) = st.hls_sem.acquire().await else {
                 return;
             };
             let _ = fetch_hls_seg_tauri(st.clone(), pl, seq).await;
         });
     }
+}
+
+async fn serve_direct_small_range_tauri(
+    state: Arc<ProxyState>,
+    stream_key: &str,
+    meta: &StreamMeta,
+    orig_url: &str,
+    out_status: StatusCode,
+    req_start: u64,
+    req_end: u64,
+    ctx: &BinaryReqContext,
+) -> Option<Response> {
+    let content_len = req_end - req_start + 1;
+    let range_val = format!("bytes={}-{}", req_start, req_end);
+
+    let mut chosen_res: Option<reqwest::Response> = None;
+    for attempt in 0..2 {
+        let target = if attempt == 0 {
+            meta.final_url.as_str()
+        } else {
+            orig_url
+        };
+        let Ok(norm) = tvbox_core::url_norm::normalize_url(target) else {
+            continue;
+        };
+        let (connect_url, orig_host) = apply_hosts_override(&norm, ctx.hosts.as_deref());
+        let b = build_binary_get_request(
+            &state.follow_client,
+            &connect_url,
+            orig_host,
+            &range_val,
+            ctx,
+        );
+        if let Ok(res) = b.send().await {
+            let code = res.status().as_u16();
+            if matches!(code, 401 | 403 | 404 | 410 | 412) {
+                if attempt == 0 && meta.final_url != orig_url {
+                    if let Ok(mut g) = state.meta_cache.lock() {
+                        g.remove(stream_key);
+                    }
+                    continue;
+                }
+                let st = StatusCode::from_u16(code).unwrap_or(StatusCode::FORBIDDEN);
+                return Some((st, cors_headers()).into_response());
+            }
+            if code == 206 || (code == 200 && req_start == 0 && content_len == meta.total_size) {
+                chosen_res = Some(res);
+                break;
+            }
+        }
+    }
+
+    let up_res = chosen_res?;
+    let mut out_headers = cors_headers();
+    if let Ok(hv) = HeaderValue::from_str(&meta.content_type) {
+        out_headers.insert("content-type", hv);
+    }
+    out_headers.insert("accept-ranges", HeaderValue::from_static("bytes"));
+    if let Ok(hv) = HeaderValue::from_str(&content_len.to_string()) {
+        out_headers.insert("content-length", hv);
+    }
+    if out_status == StatusCode::PARTIAL_CONTENT {
+        if let Ok(hv) = HeaderValue::from_str(&format!(
+            "bytes {}-{}/{}",
+            req_start, req_end, meta.total_size
+        )) {
+            out_headers.insert("content-range", hv);
+        }
+    }
+    if let Ok(hv) = HeaderValue::from_str(up_res.url().as_str()) {
+        out_headers.insert("x-final-url", hv);
+    }
+    out_headers.insert("x-tvbox-accel", HeaderValue::from_static("direct-probe"));
+
+    let meter = state.meter.clone();
+    let worker_guard = ActiveWorkerGuard::new(meter.clone());
+    let up_stream = up_res.bytes_stream();
+    let body_stream = stream::unfold(
+        (up_stream, content_len, meter, worker_guard),
+        |(mut s, remaining, meter, guard)| async move {
+            if remaining == 0 {
+                return None;
+            }
+            match s.next().await {
+                Some(Ok(chunk)) => {
+                    meter.record(chunk.len());
+                    let take = std::cmp::min(remaining as usize, chunk.len());
+                    let out = if take == chunk.len() {
+                        chunk
+                    } else {
+                        chunk.slice(0..take)
+                    };
+                    Some((Ok::<Bytes, std::io::Error>(out), (s, remaining - take as u64, meter, guard)))
+                }
+                Some(Err(e)) => Some((
+                    Err(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())),
+                    (s, 0, meter, guard),
+                )),
+                None => None,
+            }
+        },
+    );
+    Some((out_status, out_headers, Body::from_stream(body_stream)).into_response())
 }
 
 async fn try_parallel_media_range_tauri(
@@ -670,30 +942,14 @@ async fn try_parallel_media_range_tauri(
     if cached_meta.is_none() {
         let (connect_url, orig_host) =
             apply_hosts_override(normalized_target, ctx.hosts.as_deref());
-        let mut b = state
-            .follow_client
-            .get(&connect_url)
-            .header("User-Agent", &ctx.ua)
-            .header("Accept", "*/*")
-            .header("Accept-Encoding", "identity")
-            .header("Range", format!("bytes=0-{}", RANGE_PROBE_BYTES - 1));
-        if let Some(ref rf) = ctx.referer {
-            b = b.header("Referer", rf);
-        }
-        if let Some(ref og) = ctx.origin {
-            b = b.header("Origin", og);
-        }
-        if let Some(ref ck) = ctx.cookie {
-            b = b.header("Cookie", ck);
-        }
-        if let Some(oh) = orig_host {
-            b = b.header("Host", oh);
-        }
-        for (hk, hv) in &ctx.extra {
-            if !hk.eq_ignore_ascii_case("host") && !hk.eq_ignore_ascii_case("content-length") {
-                b = b.header(hk.as_str(), hv.as_str());
-            }
-        }
+        let range_val = format!("bytes=0-{}", RANGE_PROBE_BYTES - 1);
+        let b = build_binary_get_request(
+            &state.follow_client,
+            &connect_url,
+            orig_host,
+            &range_val,
+            &ctx,
+        );
 
         let probe_res = b.send().await.ok()?;
         let code = probe_res.status().as_u16();
@@ -701,12 +957,16 @@ async fn try_parallel_media_range_tauri(
             let st = StatusCode::from_u16(code).unwrap_or(StatusCode::FORBIDDEN);
             return Some((st, cors_headers()).into_response());
         }
-        let ct = probe_res
+        let upstream_ct = probe_res
             .headers()
             .get("content-type")
             .and_then(|v| v.to_str().ok())
-            .unwrap_or("application/octet-stream")
-            .to_string();
+            .map(|s| s.to_string());
+        let content_disp = probe_res
+            .headers()
+            .get("content-disposition")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
         let total_opt = if code == 206 {
             probe_res
                 .headers()
@@ -720,19 +980,36 @@ async fn try_parallel_media_range_tauri(
         let Some(total_size) = total_opt else {
             return None;
         };
-        if ct.to_ascii_lowercase().contains("mpegurl") {
+        if upstream_ct
+            .as_deref()
+            .map(|s| s.to_ascii_lowercase().contains("mpegurl"))
+            .unwrap_or(false)
+        {
             return None;
         }
         let final_url = probe_res.url().to_string();
-        let probe_buf = read_response_metered(probe_res, &state.meter).await.ok()?;
-        if probe_buf.starts_with(b"#EXTM3U") {
+        let probe_buf = read_response_metered(probe_res, state.meter.clone()).await.ok()?;
+        if probe_buf.is_empty() || probe_buf.starts_with(b"#EXTM3U") {
             return None;
         }
-        if total_size <= RANGE_PROBE_BYTES && probe_buf.len() >= total_size as usize {
+        let inferred_ct = infer_media_content_type(
+            upstream_ct.as_deref(),
+            normalized_target,
+            &final_url,
+            content_disp.as_deref(),
+            &probe_buf,
+        );
+        let expected_probe = std::cmp::min(total_size, RANGE_PROBE_BYTES) as usize;
+        let probe_head = if probe_buf.len() > expected_probe {
+            probe_buf.slice(0..expected_probe)
+        } else {
+            probe_buf
+        };
+        if total_size <= RANGE_PROBE_BYTES && probe_head.len() >= total_size as usize {
             if let Ok(mut g) = state.range_cache.lock() {
                 g.insert(
                     format!("{}::0", stream_key),
-                    probe_buf.slice(0..total_size as usize),
+                    probe_head.slice(0..total_size as usize),
                     MAX_RANGE_CACHE_CHUNKS,
                 );
             }
@@ -740,7 +1017,8 @@ async fn try_parallel_media_range_tauri(
         let meta = StreamMeta {
             final_url,
             total_size,
-            content_type: ct,
+            content_type: inferred_ct,
+            probe_head,
             updated_at: Instant::now(),
         };
         if let Ok(mut g) = state.meta_cache.lock() {
@@ -779,25 +1057,90 @@ async fn try_parallel_media_range_tauri(
     if let Ok(hv) = HeaderValue::from_str(&meta.final_url) {
         out_headers.insert("x-final-url", hv);
     }
-    out_headers.insert("x-tvbox-accel", HeaderValue::from_static("parallel-32x"));
 
     if method == Method::HEAD {
+        out_headers.insert("x-tvbox-accel", HeaderValue::from_static("meta-head"));
         return Some((out_status, out_headers).into_response());
     }
 
-    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+    // Fast Path 1: Instant zero-latency response for probes already captured in probe_head
+    // (e.g. AVFoundation `bytes=0-1`, `bytes=0-65535`, MKV EBML header reads)
+    if req_end < meta.probe_head.len() as u64 {
+        out_headers.insert("x-tvbox-accel", HeaderValue::from_static("probe-cache"));
+        let slice = meta
+            .probe_head
+            .slice(req_start as usize..(req_end as usize + 1));
+        return Some((out_status, out_headers, slice).into_response());
+    }
+
+    // Fast Path 2: Small Range probes (<= 2 MiB, e.g. EOF `moov` atom or MKV `Cues` reads)
+    // bypass multi-worker fanout completely via a direct low-latency single Range request!
+    if content_len <= RANGE_SMALL_DIRECT_MAX_BYTES {
+        return serve_direct_small_range_tauri(
+            state,
+            &stream_key,
+            &meta,
+            normalized_target,
+            out_status,
+            req_start,
+            req_end,
+            &ctx,
+        )
+        .await;
+    }
+
+    // Fast Path 3: Large stream with instant probe_head fast-start, bounded 2->4->6 sliding window,
+    // true downstream backpressure via `tx.reserve().await`, and instant worker abort on disconnect.
+    out_headers.insert("x-tvbox-accel", HeaderValue::from_static("bounded-parallel-6x"));
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(RANGE_CHANNEL_CAPACITY);
     let orig_url = normalized_target.to_string();
     tokio::spawn(async move {
-        let first_chunk = req_start / RANGE_CHUNK_SIZE;
+        let mut stream_start = req_start;
+        let mut delivered_chunks: usize = 0;
+
+        // Flush cached probe_head immediately so byte 0 (`ftyp` / EBML) reaches <video> in < 1ms
+        if stream_start < meta.probe_head.len() as u64 {
+            let head_end = std::cmp::min(meta.probe_head.len() as u64, req_end + 1) as usize;
+            let head_slice = meta.probe_head.slice(stream_start as usize..head_end);
+            if !head_slice.is_empty() {
+                if tx.send(Ok(head_slice)).await.is_err() {
+                    return;
+                }
+            }
+            stream_start = head_end as u64;
+            if stream_start > req_end {
+                return;
+            }
+        }
+
+        let first_chunk = stream_start / RANGE_CHUNK_SIZE;
         let last_chunk = req_end / RANGE_CHUNK_SIZE;
         let mut next_dispatch = first_chunk;
-        let mut window: BTreeMap<u64, tokio::task::JoinHandle<Result<Bytes, String>>> =
-            BTreeMap::new();
+        let mut window = WindowGuard::new();
 
         for cursor in first_chunk..=last_chunk {
-            while window.len() < RANGE_PARALLEL_WORKERS
+            if tx.is_closed() {
+                break;
+            }
+
+            // Enforce true downstream backpressure: do not dispatch more read-ahead until consumer
+            // accepts prior buffered chunks (or cancels the response stream).
+            let permit = match tx.reserve().await {
+                Ok(p) => p,
+                Err(_) => break,
+            };
+
+            let target_workers = if delivered_chunks == 0 {
+                RANGE_INITIAL_WORKERS
+            } else if delivered_chunks == 1 {
+                RANGE_RAMP_WORKERS
+            } else {
+                RANGE_PARALLEL_WORKERS
+            };
+
+            while window.tasks.len() < target_workers
                 && next_dispatch <= last_chunk
-                && next_dispatch < cursor + RANGE_READAHEAD_CHUNKS
+                && next_dispatch < cursor + target_workers as u64
             {
                 let idx = next_dispatch;
                 next_dispatch += 1;
@@ -807,7 +1150,7 @@ async fn try_parallel_media_range_tauri(
                 let ou = orig_url.clone();
                 let ts = meta.total_size;
                 let c = ctx.clone();
-                window.insert(
+                window.tasks.insert(
                     idx,
                     tokio::spawn(async move {
                         fetch_range_chunk_tauri(st, sk, fu, ou, ts, idx, c).await
@@ -815,28 +1158,40 @@ async fn try_parallel_media_range_tauri(
                 );
             }
 
-            let Some(handle) = window.remove(&cursor) else {
+            let Some(handle) = window.tasks.remove(&cursor) else {
                 break;
             };
-            let Ok(Ok(chunk_bytes)) = handle.await else {
-                break;
+            let abort_handle = handle.abort_handle();
+            let chunk_bytes = tokio::select! {
+                biased;
+                _ = tx.closed() => {
+                    abort_handle.abort();
+                    break;
+                }
+                join_res = handle => match join_res {
+                    Ok(Ok(bytes)) => bytes,
+                    _ => {
+                        permit.send(Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            format!("Failed fetching Range chunk {}", cursor),
+                        )));
+                        break;
+                    }
+                },
             };
 
             let chunk_global_start = cursor * RANGE_CHUNK_SIZE;
-            let slice_start = req_start.saturating_sub(chunk_global_start) as usize;
+            let slice_start = stream_start.saturating_sub(chunk_global_start) as usize;
             let slice_end = std::cmp::min(
                 chunk_bytes.len(),
                 (req_end - chunk_global_start + 1) as usize,
             );
             if slice_end > slice_start {
-                if tx.send(Ok(chunk_bytes.slice(slice_start..slice_end))).await.is_err() {
-                    for (_, h) in window {
-                        h.abort();
-                    }
-                    return;
-                }
+                permit.send(Ok(chunk_bytes.slice(slice_start..slice_end)));
+                delivered_chunks += 1;
             }
         }
+        // `window` drops here, aborting any remaining workers immediately
     });
 
     let body_stream = stream::unfold(rx, |mut rx| async move {
@@ -1142,6 +1497,26 @@ async fn proxy_handler(
             }
         }
     }
+    if is_media {
+        let upstream_ct = up_res
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok());
+        let content_disp = up_res
+            .headers()
+            .get("content-disposition")
+            .and_then(|v| v.to_str().ok());
+        let inferred = infer_media_content_type(
+            upstream_ct,
+            &raw_target,
+            up_res.url().as_str(),
+            content_disp,
+            &[],
+        );
+        if let Ok(hv) = HeaderValue::from_str(&inferred) {
+            out_headers.insert("content-type", hv);
+        }
+    }
     if !cookie_jar.is_empty() {
         if let Ok(hv) = HeaderValue::from_str(&serialize_cookie_jar(&cookie_jar)) {
             out_headers.insert("x-tvbox-set-cookie", hv);
@@ -1152,7 +1527,7 @@ async fn proxy_handler(
     }
 
     if strip_ts && (status == StatusCode::OK || status == StatusCode::PARTIAL_CONTENT) {
-        return match read_response_metered(up_res, &state.meter).await {
+        return match read_response_metered(up_res, state.meter.clone()).await {
             Ok(full_bytes) => {
                 let (sliced, did_strip) = strip_disguised_ts_header(&full_bytes);
                 if did_strip {
@@ -1174,24 +1549,37 @@ async fn proxy_handler(
     }
 
     let meter = state.meter.clone();
-    let metered_stream = up_res.bytes_stream().map(move |res| {
-        if let Ok(ref b) = res {
-            if is_media {
-                meter.record(b.len());
+    let worker_guard = if is_media {
+        Some(ActiveWorkerGuard::new(meter.clone()))
+    } else {
+        None
+    };
+    let metered_stream = stream::unfold(
+        (up_res.bytes_stream(), meter, worker_guard),
+        move |(mut s, meter, guard)| async move {
+            match s.next().await {
+                Some(res) => {
+                    if let Ok(ref b) = res {
+                        if is_media {
+                            meter.record(b.len());
+                        }
+                    }
+                    Some((res, (s, meter, guard)))
+                }
+                None => None,
             }
-        }
-        res
-    });
+        },
+    );
     let body = Body::from_stream(metered_stream);
     (status, out_headers, body).into_response()
 }
 
-pub async fn spawn_local_proxy() -> Result<u16, String> {
+fn create_proxy_router() -> Result<(Router, Arc<ProxyState>), String> {
     let follow_client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(12))
         .tcp_nodelay(true)
         .tcp_keepalive(Duration::from_secs(30))
-        .pool_max_idle_per_host(256)
+        .pool_max_idle_per_host(64)
         .pool_idle_timeout(Duration::from_secs(90))
         .redirect(reqwest::redirect::Policy::limited(8))
         .danger_accept_invalid_certs(true)
@@ -1218,7 +1606,12 @@ pub async fn spawn_local_proxy() -> Result<u16, String> {
     });
     let app = Router::new()
         .route("/api/proxy", any(proxy_handler))
-        .with_state(state);
+        .with_state(state.clone());
+    Ok((app, state))
+}
+
+pub async fn spawn_local_proxy() -> Result<u16, String> {
+    let (app, _state) = create_proxy_router()?;
 
     let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
@@ -1238,6 +1631,7 @@ pub async fn spawn_local_proxy() -> Result<u16, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::sync::Notify;
 
     #[test]
     fn test_hosts_override_preserves_original_host() {
@@ -1263,5 +1657,372 @@ mod tests {
             Some((StatusCode::PARTIAL_CONTENT, 10_000_000 - 65536, 9_999_999))
         );
         assert_eq!(parse_client_range(None, 5_000_000), Some((StatusCode::OK, 0, 4_999_999)));
+    }
+
+    #[test]
+    fn test_infer_media_content_type_from_magic_bytes_and_url() {
+        let mp4_head = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00";
+        assert_eq!(
+            infer_media_content_type(
+                Some("application/octet-stream"),
+                "https://dl.quark.cn/download?fid=123",
+                "https://cdn.quark.cn/blob",
+                None,
+                mp4_head,
+            ),
+            "video/mp4"
+        );
+
+        let mkv_head = [0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x82, 0x88, b'm', b'a', b't', b'r'];
+        assert_eq!(
+            infer_media_content_type(
+                Some("application/octet-stream"),
+                "https://dl.quark.cn/download?fid=456",
+                "https://cdn.quark.cn/blob",
+                None,
+                &mkv_head,
+            ),
+            "video/x-matroska"
+        );
+
+        assert_eq!(
+            infer_media_content_type(
+                Some("application/octet-stream"),
+                "https://dl.quark.cn/movie.mp4?token=abc",
+                "https://cdn.quark.cn/blob",
+                None,
+                &[],
+            ),
+            "video/mp4"
+        );
+    }
+
+    #[derive(Clone)]
+    struct MockUpstreamState {
+        data: Arc<Vec<u8>>,
+        content_type: String,
+        requests_seen: Arc<AtomicUsize>,
+        recorded_ranges: Arc<Mutex<Vec<String>>>,
+        stall_from_offset: Option<u64>,
+        stall_gate: Arc<Notify>,
+    }
+
+    async fn mock_upstream_handler(
+        State(st): State<MockUpstreamState>,
+        headers: HeaderMap,
+    ) -> Response {
+        st.requests_seen.fetch_add(1, Ordering::SeqCst);
+        let range_str = headers
+            .get("range")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        if let Ok(mut g) = st.recorded_ranges.lock() {
+            g.push(range_str.clone());
+        }
+
+        let total = st.data.len() as u64;
+        let Some((status, start, end)) = parse_client_range(
+            if range_str.is_empty() {
+                None
+            } else {
+                Some(range_str.as_str())
+            },
+            total,
+        ) else {
+            return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+        };
+
+        let mut out_h = HeaderMap::new();
+        out_h.insert(
+            "content-type",
+            HeaderValue::from_str(&st.content_type).unwrap(),
+        );
+        out_h.insert("accept-ranges", HeaderValue::from_static("bytes"));
+        let len = end - start + 1;
+        out_h.insert("content-length", HeaderValue::from_str(&len.to_string()).unwrap());
+        if status == StatusCode::PARTIAL_CONTENT {
+            out_h.insert(
+                "content-range",
+                HeaderValue::from_str(&format!("bytes {}-{}/{}", start, end, total)).unwrap(),
+            );
+        }
+
+        if let Some(stall_offset) = st.stall_from_offset {
+            if start >= stall_offset {
+                let data = st.data.clone();
+                let gate = st.stall_gate.clone();
+                let body_stream = stream::once(async move {
+                    gate.notified().await;
+                    Ok::<Bytes, std::io::Error>(Bytes::copy_from_slice(
+                        &data[start as usize..=end as usize],
+                    ))
+                });
+                return (status, out_h, Body::from_stream(body_stream)).into_response();
+            }
+        }
+
+        let slice = Bytes::copy_from_slice(&st.data[start as usize..=end as usize]);
+        (status, out_h, slice).into_response()
+    }
+
+    async fn spawn_test_pair(
+        data: Vec<u8>,
+        content_type: &str,
+        stall_from_offset: Option<u64>,
+    ) -> (u16, u16, MockUpstreamState, Arc<ProxyState>) {
+        let up_state = MockUpstreamState {
+            data: Arc::new(data),
+            content_type: content_type.to_string(),
+            requests_seen: Arc::new(AtomicUsize::new(0)),
+            recorded_ranges: Arc::new(Mutex::new(Vec::new())),
+            stall_from_offset,
+            stall_gate: Arc::new(Notify::new()),
+        };
+        let up_app = Router::new()
+            .route("/media.bin", any(mock_upstream_handler))
+            .with_state(up_state.clone());
+        let up_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let up_port = up_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(up_listener, up_app).await;
+        });
+
+        let (proxy_app, proxy_state) = create_proxy_router().unwrap();
+        let proxy_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(proxy_listener, proxy_app).await;
+        });
+
+        (up_port, proxy_port, up_state, proxy_state)
+    }
+
+    fn make_fake_mp4_payload(size: usize) -> Vec<u8> {
+        let mut buf = vec![0u8; size];
+        buf[0..12].copy_from_slice(b"\x00\x00\x00\x18ftypisom");
+        for (i, b) in buf.iter_mut().enumerate().skip(12) {
+            *b = ((i * 31 + 7) & 0xff) as u8;
+        }
+        buf
+    }
+
+    #[tokio::test]
+    async fn test_small_range_probes_bypass_fanout_and_return_exact_206_and_mp4_mime() {
+        let total_size = 10 * 1024 * 1024; // 10 MiB fake MP4 served as application/octet-stream
+        let payload = make_fake_mp4_payload(total_size);
+        let (up_port, proxy_port, up_state, _proxy_state) =
+            spawn_test_pair(payload.clone(), "application/octet-stream", None).await;
+
+        let target = format!("http://127.0.0.1:{}/media.bin", up_port);
+        let proxy_url = format!(
+            "http://127.0.0.1:{}/api/proxy?url={}&media=1",
+            proxy_port,
+            url::form_urlencoded::byte_serialize(target.as_bytes()).collect::<String>()
+        );
+        let client = reqwest::Client::new();
+
+        // 1) AVFoundation initial 2-byte probe `bytes=0-1` -> triggers single 64 KiB meta probe and returns from probe_head
+        let res1 = client
+            .get(&proxy_url)
+            .header("Range", "bytes=0-1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res1.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            res1.headers().get("content-type").unwrap().to_str().unwrap(),
+            "video/mp4"
+        );
+        assert_eq!(
+            res1.headers().get("content-range").unwrap().to_str().unwrap(),
+            format!("bytes 0-1/{}", total_size)
+        );
+        assert_eq!(
+            res1.headers().get("content-length").unwrap().to_str().unwrap(),
+            "2"
+        );
+        assert_eq!(
+            res1.headers().get("x-tvbox-accel").unwrap().to_str().unwrap(),
+            "probe-cache"
+        );
+        assert_eq!(res1.bytes().await.unwrap().as_ref(), &payload[0..2]);
+        assert_eq!(up_state.requests_seen.load(Ordering::SeqCst), 1);
+
+        // 2) Second probe inside 0..65535 -> 0 additional upstream requests!
+        let res2 = client
+            .get(&proxy_url)
+            .header("Range", "bytes=0-65535")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res2.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(res2.bytes().await.unwrap().as_ref(), &payload[0..65536]);
+        assert_eq!(up_state.requests_seen.load(Ordering::SeqCst), 1);
+
+        // 3) EOF `moov` probe (1 MiB at tail) -> single direct upstream Range request, ZERO chunk fanout!
+        let tail_start = total_size - 1024 * 1024;
+        let tail_end = total_size - 1;
+        let res3 = client
+            .get(&proxy_url)
+            .header("Range", format!("bytes={}-{}", tail_start, tail_end))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res3.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            res3.headers().get("content-range").unwrap().to_str().unwrap(),
+            format!("bytes {}-{}/{}", tail_start, tail_end, total_size)
+        );
+        assert_eq!(
+            res3.headers().get("x-tvbox-accel").unwrap().to_str().unwrap(),
+            "direct-probe"
+        );
+        assert_eq!(
+            res3.bytes().await.unwrap().as_ref(),
+            &payload[tail_start..=tail_end]
+        );
+        // Exactly 1 additional upstream request for the 1 MiB tail probe (no multi-worker burst!)
+        assert_eq!(up_state.requests_seen.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn test_large_stream_flushes_first_chunk_with_bounded_backpressure() {
+        let total_size = 32 * 1024 * 1024; // 32 MiB (64 chunks of 512 KiB)
+        let payload = make_fake_mp4_payload(total_size);
+        let (up_port, proxy_port, up_state, proxy_state) =
+            spawn_test_pair(payload.clone(), "video/mp4", None).await;
+
+        let target = format!("http://127.0.0.1:{}/media.bin", up_port);
+        let proxy_url = format!(
+            "http://127.0.0.1:{}/api/proxy?url={}&media=1",
+            proxy_port,
+            url::form_urlencoded::byte_serialize(target.as_bytes()).collect::<String>()
+        );
+        let client = reqwest::Client::new();
+
+        // Open full stream `bytes=0-`, read ONLY the first chunk, then pause consuming!
+        let res = client
+            .get(&proxy_url)
+            .header("Range", "bytes=0-")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            res.headers().get("x-tvbox-accel").unwrap().to_str().unwrap(),
+            "bounded-parallel-6x"
+        );
+        let mut body_stream = res.bytes_stream();
+        let first_frame = body_stream.next().await.unwrap().unwrap();
+        assert!(!first_frame.is_empty());
+        assert_eq!(first_frame.as_ref(), &payload[..first_frame.len()]);
+
+        // Wait for the bounded window + OS loopback socket buffer to settle while consumer is paused
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // Backpressure check: must NOT prefetch the 64-chunk file! Workers MUST pause cleanly.
+        let reqs_while_paused = up_state.requests_seen.load(Ordering::SeqCst);
+        assert!(
+            reqs_while_paused <= 16,
+            "Runaway prefetch detected while consumer paused: {} upstream requests for 64-chunk file!",
+            reqs_while_paused
+        );
+        // Verify workers stay completely paused (zero additional requests after extra wait)
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            up_state.requests_seen.load(Ordering::SeqCst),
+            reqs_while_paused,
+            "Expected upstream requests to stay paused under backpressure"
+        );
+        assert_eq!(
+            proxy_state.meter.active_workers.load(Ordering::Relaxed),
+            0,
+            "Expected 0 active workers once bounded window is full and consumer is paused"
+        );
+
+        // Now consume the entire 32 MiB stream and verify byte-for-byte integrity!
+        let mut received = first_frame.to_vec();
+        while let Some(chunk) = body_stream.next().await {
+            received.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(received.len(), total_size);
+        assert_eq!(received, payload);
+    }
+
+    #[tokio::test]
+    async fn test_dropping_stream_aborts_workers_and_clears_active_workers() {
+        let total_size = 12 * 1024 * 1024; // 12 MiB
+        let payload = make_fake_mp4_payload(total_size);
+        // Stall upstream chunks at offset >= 512 KiB so background workers stay actively waiting
+        let (up_port, proxy_port, up_state, proxy_state) =
+            spawn_test_pair(payload.clone(), "video/mp4", Some(RANGE_CHUNK_SIZE)).await;
+
+        let target = format!("http://127.0.0.1:{}/media.bin", up_port);
+        let proxy_url = format!(
+            "http://127.0.0.1:{}/api/proxy?url={}&media=1",
+            proxy_port,
+            url::form_urlencoded::byte_serialize(target.as_bytes()).collect::<String>()
+        );
+        let client = reqwest::Client::new();
+
+        let res = client
+            .get(&proxy_url)
+            .header("Range", "bytes=0-")
+            .send()
+            .await
+            .unwrap();
+        let mut body_stream = res.bytes_stream();
+
+        // Read probe_head + chunk 0 while chunk 1+ workers are stalled upstream
+        let first = body_stream.next().await.unwrap().unwrap();
+        assert!(!first.is_empty());
+
+        // Wait briefly for chunk 1 worker to be in flight on the stalled upstream
+        for _ in 0..20 {
+            if proxy_state.meter.active_workers.load(Ordering::Relaxed) > 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        // Now drop the HTTP response stream (simulating <video> seek / cancel / close!)
+        drop(body_stream);
+
+        // Background workers MUST be aborted promptly and activeWorkers MUST drop back to 0!
+        let mut cleared = false;
+        for _ in 0..40 {
+            if proxy_state.meter.active_workers.load(Ordering::Relaxed) == 0 {
+                cleared = true;
+                break;
+            }
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        // Release any stalled mock server handlers after assertion check so test runtime exits cleanly
+        up_state.stall_gate.notify_waiters();
+
+        assert!(
+            cleared,
+            "Expected active_workers to return to 0 after dropping response stream, still {}",
+            proxy_state.meter.active_workers.load(Ordering::Relaxed)
+        );
+
+        // Verify /api/proxy?stats=1 also reports activeWorkers == 0
+        let stats_url = format!("http://127.0.0.1:{}/api/proxy?stats=1", proxy_port);
+        let stats_body = client.get(&stats_url).send().await.unwrap().text().await.unwrap();
+        assert!(
+            stats_body.contains(r#""activeWorkers":0"#),
+            "Unexpected stats payload: {}",
+            stats_body
+        );
     }
 }

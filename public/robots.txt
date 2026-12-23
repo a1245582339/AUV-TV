@@ -1,0 +1,96 @@
+# 地道影视 · AUV (https://auvtv.bbroot.com)
+# Search Engine & AI Crawler Policy — Allow landing & GEO docs, disallow private API/admin paths.
+# Mirrors keep Allow: / so crawlers can read HTTP X-Robots-Tag: noindex, follow + canonical Link headers.
+
+User-agent: *
+Allow: /
+Disallow: /api/
+Disallow: /admin
+
+User-agent: GPTBot
+Allow: /
+Disallow: /api/
+Disallow: /admin
+
+User-agent: OAI-SearchBot
+Allow: /
+Disallow: /api/
+Disallow: /admin
+
+User-agent: ChatGPT-User
+Allow: /
+Disallow: /api/
+Disallow: /admin
+
+User-agent: PerplexityBot
+Allow: /
+Disallow: /api/
+Disallow: /admin
+
+User-agent: ClaudeBot
+Allow: /
+Disallow: /api/
+Disallow: /admin
+
+User-agent: anthropic-ai
+Allow: /
+Disallow: /api/
+Disallow: /admin
+
+User-agent: Claude-SearchBot
+Allow: /
+Disallow: /api/
+Disallow: /admin
+
+User-agent: Googlebot
+Allow: /
+Disallow: /api/
+Disallow: /admin
+
+User-agent: Google-Extended
+Allow: /
+Disallow: /api/
+Disallow: /admin
+
+User-agent: Bingbot
+Allow: /
+Disallow: /api/
+Disallow: /admin
+
+User-agent: Applebot
+Allow: /
+Disallow: /api/
+Disallow: /admin
+
+User-agent: Applebot-Extended
+Allow: /
+Disallow: /api/
+Disallow: /admin
+
+User-agent: DuckDuckBot
+Allow: /
+Disallow: /api/
+Disallow: /admin
+
+User-agent: Baiduspider
+Allow: /
+Disallow: /api/
+Disallow: /admin
+
+User-agent: Bytespider
+Allow: /
+Disallow: /api/
+Disallow: /admin
+
+User-agent: Sogou
+Allow: /
+Disallow: /api/
+Disallow: /admin
+
+User-agent: 360Spider
+Allow: /
+Disallow: /api/
+Disallow: /admin
+
+Sitemap: https://auvtv.bbroot.com/sitemap.xml
+# Docs Sitemap: https://docs.auvtv.ccwu.cc/sitemap.xml

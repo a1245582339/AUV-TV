@@ -1,0 +1,25 @@
+{
+  "name": "地道影视 · AUV",
+  "short_name": "地道影视",
+  "description": "免费 TVBox 网页版与桌面端影视播放器，支持点播源、电视直播与网盘 4K 播放",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#060608",
+  "theme_color": "#060608",
+  "lang": "zh-CN",
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}

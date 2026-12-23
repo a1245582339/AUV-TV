@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<urlset
+  xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"
+  xmlns:image="http://www.google.com/schemas/sitemap-image/1.1"
+>
+  <url>
+    <loc>https://auvtv.bbroot.com/</loc>
+    <lastmod>2026-12-23</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>1.0</priority>
+    <image:image>
+      <image:loc>https://auvtv.bbroot.com/og-card.png</image:loc>
+      <image:title>地道影视 · AUV — 免费 TVBox 网页版与电脑端影视播放器</image:title>
+      <image:caption>地道影视 · AUV 是纯空壳、零广告的 TVBox 网页版与 macOS/Windows/Linux 桌面播放器，支持点播源、电视直播与网盘 4K 播放</image:caption>
+    </image:image>
+  </url>
+</urlset>

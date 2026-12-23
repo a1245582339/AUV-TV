@@ -1,8 +1,15 @@
 # 地道影视 · AUV（Web + Tauri v2 双端同构空壳播放器）
 
-**地道影视（AUV）** 是基于 **Rust 跨端核心库 (`tvbox-core` -> Wasm / Native) + 三态同构流式加速代理 (`/api/proxy`) + 影视仓/OK影视 (`FongMi`) 标准交互模型 + 双核自适应 4K 容灾播放器** 的纯空壳实时订阅播放器。同一套代码既可零成本部署至 **Cloudflare Pages**，也可直接编译为 **Tauri v2** 跨平台原生桌面客户端（`AUV`，支持 macOS / Windows / Linux）。
+[![License: MIT](https://img.shields.io/badge/License-MIT-d4b47c.svg)](./LICENSE)
+[![GitHub Repo](https://img.shields.io/badge/GitHub-tvbox--web-18181b?logo=github)](https://github.com/a1245582339/tvbox-web)
+[![Web App](https://img.shields.io/badge/在线网页版-auvtv.bbroot.com-c9a66b)](https://auvtv.bbroot.com)
+[![Docs](https://img.shields.io/badge/官方文档-docs.auvtv.ccwu.cc-8c672d)](https://docs.auvtv.ccwu.cc)
 
-> 完整架构设计与时序图请参阅 **[`docs/architecture.md`](./docs/architecture.md)**，部署与管理后台指南请参阅 **[`docs/deploy.md`](./docs/deploy.md)**（可通过 `npm run docs:dev` 本地启动 VitePress 文档中心）。
+**地道影视（AUV）** 是基于 **Rust 跨端核心库 (`tvbox-core` -> Wasm / Native) + 三态同构流式加速代理 (`/api/proxy`) + 影视仓/OK影视 (`FongMi`) 标准交互模型 + 双核自适应 4K 播放器** 的开源纯空壳实时订阅播放器。同一套代码既可零成本部署至 **Cloudflare Pages**，也可直接编译为 **Tauri v2** 跨平台原生桌面客户端（`地道影视`，支持 macOS / Windows / Linux）。
+
+> 🌐 **在线网页版**：[https://auvtv.bbroot.com](https://auvtv.bbroot.com) ｜ 📖 **官方文档中心**：[https://docs.auvtv.ccwu.cc](https://docs.auvtv.ccwu.cc) ｜ 🐙 **开源仓库**：[GitHub](https://github.com/a1245582339/tvbox-web) ｜ 🗺️ **演进规划**：[未来规划 (ROADMAP.md)](./ROADMAP.md) ｜ 📜 **协议与声明**：[MIT License](./LICENSE) · [免责声明](./DISCLAIMER.md)
+>
+> 快速入口：[新手 3 步上手](https://docs.auvtv.ccwu.cc/guide/getting-started) · [网页版与客户端对比](https://docs.auvtv.ccwu.cc/guide/web-vs-desktop) · [与主流播放器对比评测](https://docs.auvtv.ccwu.cc/guide/comparison) · [常见问题 FAQ](https://docs.auvtv.ccwu.cc/guide/faq) · [下载桌面客户端](https://docs.auvtv.ccwu.cc/download) · [更新日志](https://docs.auvtv.ccwu.cc/guide/changelog)（本地预览文档：`npm run docs:dev`）。
 
 ---
 
@@ -96,8 +103,7 @@ tvbox-web/
 │   ├── player/                     # 双核 4K 容灾播放器与 MKV WebCodecs + WebGL2 渲染管线
 │   ├── components/                 # 影院视图、双栏聚合搜索、扫码弹窗、隐藏管理后台与下载引导
 │   └── styles/tvbox.css            # 深色影院主题样式
-├── docs/                           # VitePress 在线文档中心（含完整架构图、上手指南、部署与下载页）
-├── miniprogram/                    # 配套《TV亿佳》微信小程序（独立导航与激励广告开关配置）
+├── docs/                           # VitePress 官方文档中心（新手指南、播放器对比、FAQ、更新日志与客户端下载页）
 ├── tests/
 │   ├── unit/                       # Vitest 单元测试与多线程吞吐基准测试
 │   └── e2e/                        # Playwright 全栈确定性验收 + 实网真源播放验收
@@ -160,6 +166,15 @@ npm run test:unit                 # 前端适配器、流式并发基准、网�
 npm run test:e2e                  # Playwright 全栈闭环与实网真源播放验收
 bash scripts/bootstrap_and_verify.sh  # 一键执行全部 7 阶段构建与验收
 ```
+
+---
+
+## ⚖️ 开源协议与免责声明
+
+- **开源协议**：本项目源代码基于 **[MIT License](./LICENSE)** 开源，按「现状（AS IS）」提供，不附带任何明示或默示担保。
+- **纯空壳工具声明**：**地道影视 · AUV** 仅作为开源纯空壳播放器软件，**不内置、不存储、不托管、不传播、不分发**任何第三方影视片源、电视直播流地址或网盘资源。
+- **合法使用与责任归属**：所有点播源、直播地址及网盘链接均需由用户自行合法获取与配置；本项目仅限学习交流与个人合法媒体播放研究使用，严禁用于任何违法或侵犯版权 / 知识产权的行为。因使用第三方资源产生的一切法律与版权责任由用户自行承担，与本项目及作者无关。
+- 完整条款请参阅 **[免责声明（DISCLAIMER.md）](./DISCLAIMER.md)** 与 **[MIT License（LICENSE）](./LICENSE)**。
 
 ---
 

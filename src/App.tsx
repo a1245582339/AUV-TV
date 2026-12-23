@@ -74,6 +74,7 @@ import type {
 } from './types/tvbox';
 import { ensureCoreWasm, toError } from './wasm/coreBridge';
 import { getBuildAppVersion, useDesktopUpdater } from './updater/desktopUpdater';
+import { syncDocumentTitle } from './utils/seoMeta';
 
 interface QrLoginRequestState {
   provider: CloudProviderKey;
@@ -676,6 +677,13 @@ export const App: React.FC = () => {
   const effectiveDetail = isActiveDetailMatched ? activeDetail : null;
   const effectiveDetailLoading =
     detailLoading || (Boolean(routeDetailCompoundKey) && !isActiveDetailMatched);
+
+  useEffect(() => {
+    syncDocumentTitle(route.view, {
+      searchQuery: route.searchQuery,
+      detailTitle: effectiveDetail?.vod_name || route.titleHint,
+    });
+  }, [route.view, route.searchQuery, route.titleHint, effectiveDetail?.vod_name]);
 
   return (
     <div className="tv-app-shell">

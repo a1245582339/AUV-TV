@@ -2124,6 +2124,7 @@ export async function resolveQuarkOwnedFilePlayback(
   let lastDlMsg: string | undefined;
   let lastPlayCode: number | undefined;
   let lastPlayMsg: string | undefined;
+  let rawAuthRejected = false;
 
   const tryRawDownload = async (): Promise<CloudResolvedStream | null> => {
     const uaVariants: Array<{ ua: string; ve: string }> = [
@@ -2188,13 +2189,18 @@ export async function resolveQuarkOwnedFilePlayback(
             resolutionLabel: '原画',
           };
         }
-        if (liveness === 'auth_rejected' && !didForceReFlush) {
-          didForceReFlush = true;
-          cookie = await ensureFreshQuarkSessionCookie(cookie, true);
-          idx -= 1;
+        if (liveness === 'auth_rejected') {
+          if (!didForceReFlush) {
+            didForceReFlush = true;
+            cookie = await ensureFreshQuarkSessionCookie(cookie, true);
+            idx -= 1;
+            continue;
+          }
+          rawAuthRejected = true;
           continue;
         }
-        return null;
+        lastDlMsg = lastDlMsg || '原画直链响应异常';
+        continue;
       }
 
       if (dlJson.code !== 23018) {
@@ -2285,20 +2291,27 @@ export async function resolveQuarkOwnedFilePlayback(
   if (preferMode === 'raw') {
     const rawStream = await tryRawDownload();
     if (rawStream) return rawStream;
-    const fallbackHls = await tryCloudHls();
-    if (fallbackHls) return fallbackHls;
+    if (rawAuthRejected) {
+      throw makeCloudAuthError('quark', '夸克网盘原画播放鉴权失败，请重新扫码登录');
+    }
+    if (lastDlCode === 23018) {
+      throw new Error('夸克网盘原画直链暂不可用（触发限流/风控），请稍后重试或手动切换其他线路');
+    }
+    throw new Error(
+      lastDlMsg
+        ? `无法获取夸克网盘原画直链：${lastDlMsg}`
+        : '无法获取夸克网盘原画直链，请重试、使用外部播放器或手动切换线路'
+    );
   } else {
     const hlsStream = await tryCloudHls();
     if (hlsStream) return hlsStream;
-    const fallbackRaw = await tryRawDownload();
-    if (fallbackRaw) return fallbackRaw;
   }
 
-  if (lastPlayCode === 21002 || lastDlCode === 23018) {
-    throw new Error('云端正在准备超清播放流，请稍候几秒重试或切换其他线路');
+  if (lastPlayCode === 21002) {
+    throw new Error('云端正在准备转码播放流，请稍候几秒重试或手动切换其他线路');
   }
 
-  throw new Error(lastDlMsg || lastPlayMsg || '无法获取播放流，请切换其他线路');
+  throw new Error(lastPlayMsg || '无法获取播放流，请重试或手动切换其他线路');
 }
 
 export async function resolveQuarkOwnedFileStream(fid: string): Promise<string> {
@@ -2974,19 +2987,20 @@ export async function resolveUcPlayPlayback(protoUrl: string): Promise<CloudReso
   if (preferMode === 'raw') {
     const raw = await tryUcRawDownload();
     if (raw) return raw;
-    const hls = await tryUcCloudHls();    if (hls) return hls;
   } else {
     const hls = await tryUcCloudHls();
     if (hls) return hls;
-    const raw = await tryUcRawDownload();
-    if (raw) return raw;
   }
 
   if (saveHitAuthFailure) {
     throw makeCloudAuthError('uc', 'UC 网盘登录已失效，请重新扫码登录');
   }
 
-  throw new Error('无法获取 UC 网盘播放流，请切换其他线路');
+  throw new Error(
+    preferMode === 'raw'
+      ? '无法获取 UC 网盘原画直链，请重试、使用外部播放器或手动切换线路'
+      : '无法获取 UC 网盘普画播放流，请重试或手动切换线路'
+  );
 }
 
 export async function resolveUcPlayStream(protoUrl: string): Promise<string> {
@@ -3306,15 +3320,21 @@ async function resolveBaiduOwnedPathPlayback(
     return null;
   };
 
-  let preferHlsFirst = mode === 'hls';
-  if (mode === 'auto') {
-    // Non-SVIP accounts are heavily throttled on raw dlink (~130 KB/s) while /api/streaming M3U8_AUTO_4K
-    // delivers full-bandwidth 4K (~40-45 MB/s). Prefer HLS first for non-SVIP, raw first for SVIP.
-    const isSvip = await detectBaiduIsSvip(cookie, referer);
-    preferHlsFirst = !isSvip;
+  if (mode === 'raw') {
+    const raw = await tryBaiduRawDownload();
+    if (raw) return raw;
+    throw new Error('无法获取百度网盘原画直链，请重试、使用外部播放器或手动切换线路');
   }
 
-  if (preferHlsFirst) {
+  if (mode === 'hls') {
+    const hls = await tryBaiduCloudHls();
+    if (hls) return hls;
+    throw new Error('无法获取百度网盘转码播放流，请重试或手动切换线路');
+  }
+
+  // Unified auto mode: non-SVIP accounts use /api/streaming M3U8_AUTO_4K; SVIP uses raw原画 without silent downgrade.
+  const isSvip = await detectBaiduIsSvip(cookie, referer);
+  if (!isSvip) {
     const hls = await tryBaiduCloudHls();
     if (hls) return hls;
     const raw = await tryBaiduRawDownload();
@@ -3322,11 +3342,10 @@ async function resolveBaiduOwnedPathPlayback(
   } else {
     const raw = await tryBaiduRawDownload();
     if (raw) return raw;
-    const hls = await tryBaiduCloudHls();
-    if (hls) return hls;
+    throw new Error('无法获取百度网盘原画直链，请重试、使用外部播放器或手动切换线路');
   }
 
-  throw new Error('无法获取百度网盘播放流，请检查网盘剩余空间或切换线路');
+  throw new Error('无法获取百度网盘播放流，请检查网盘剩余空间或手动切换线路');
 }
 
 export async function resolveBaiduPlayPlayback(protoUrl: string): Promise<CloudResolvedStream> {
@@ -3950,8 +3969,7 @@ export async function resolveAliPlayPlayback(protoUrl: string): Promise<CloudRes
   if (preferRaw) {
     const raw = await tryAliShareRaw();
     if (raw) return raw;
-    const hls = await tryAliShareHls();
-    if (hls) return hls;
+    throw new Error('无法获取阿里云盘原画直链，请重试、使用外部播放器或手动切换线路');
   } else {
     const hls = await tryAliShareHls();
     if (hls) return hls;
@@ -3959,7 +3977,7 @@ export async function resolveAliPlayPlayback(protoUrl: string): Promise<CloudRes
     if (raw) return raw;
   }
 
-  throw new Error('无法获取阿里云盘播放流，请切换其他线路');
+  throw new Error('无法获取阿里云盘播放流，请重试或手动切换线路');
 }
 
 export async function resolveAliPlayStream(protoUrl: string): Promise<string> {

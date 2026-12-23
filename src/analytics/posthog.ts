@@ -58,6 +58,7 @@ export interface AnalyticsEventMap {
   sponsor_modal_opened: Record<string, never>;
   sponsor_kofi_clicked: Record<string, never>;
   docs_link_clicked: { placement: string };
+  github_link_clicked: { placement: string };
   desktop_download_clicked: { placement: string };
   desktop_update_checked: {
     manual: boolean;

@@ -1,7 +1,7 @@
 /**
  * Streaming EBML / Matroska (`.mkv`) Demuxer + WebCodecs GPU `VideoDecoder` + WebGL2 DV Tone-Mapping Pipeline
- * Upgraded with a 64 MiB Decoupled Read-Ahead Network Queue + Reusable In-Place Slab Buffer
- * to sustain 40–100+ MB/s 4K Remux streaming without O(N^2) Uint8Array reallocation stalls.
+ * Uses a strictly bounded 8 MiB read-ahead queue, streaming-skip for large attachments/padding,
+ * first-keyframe gating, and wall-clock pacing so large 4K Remux files start quickly without over-buffering.
  */
 
 export interface MkvTrackInfo {
@@ -24,8 +24,13 @@ export interface MkvPlayerCallbacks {
   onError?: (msg: string) => void;
 }
 
-const READAHEAD_MAX_BYTES = 64 * 1024 * 1024; // 64 MiB network read-ahead buffer
-const SLAB_COMPACT_THRESHOLD = 2 * 1024 * 1024; // Compact in-place every 2 MiB consumed
+const READAHEAD_MAX_BYTES = 8 * 1024 * 1024; // 8 MiB bounded network read-ahead buffer
+const DRAIN_BURST_MAX_BYTES = 512 * 1024; // 512 KiB per demux slice for fast frame-1 startup
+const SLAB_COMPACT_THRESHOLD = 1024 * 1024; // Compact in-place every 1 MiB consumed
+const SLAB_MAX_UNREAD_BYTES = 24 * 1024 * 1024; // Hard safety cap against malformed huge elements
+const FIRST_FRAME_MAX_BYTES = 24 * 1024 * 1024; // Abort if >24 MiB read with zero decoded frames
+const FIRST_FRAME_MAX_CHUNKS = 90; // Abort if >90 encoded video chunks fed with zero decoded frames
+const FIRST_FRAME_TIMEOUT_MS = 12_000; // Abort if decoder yields zero frames within 12s after Tracks parsed
 
 const VERTEX_SHADER_SRC = `#version 300 es
 in vec2 a_pos;
@@ -75,6 +80,16 @@ export function readEbmlVint(
     val = val * 256 + buf[offset + i];
   }
   return { value: val, length: len };
+}
+
+export function isEbmlUnknownSize(buf: Uint8Array, offset: number, length: number): boolean {
+  if (length < 1 || length > 8 || offset + length > buf.length) return false;
+  const mask = 0x80 >> (length - 1);
+  if ((buf[offset] & (mask - 1)) !== mask - 1) return false;
+  for (let i = 1; i < length; i++) {
+    if (buf[offset + i] !== 0xff) return false;
+  }
+  return true;
 }
 
 function readUintBE(buf: Uint8Array, offset: number, len: number): number {
@@ -304,12 +319,25 @@ export class WebGlFrameRenderer {
 
 export class MkvWebCodecsSession {
   private aborted = false;
+  private errorReported = false;
   private abortController = new AbortController();
+  private activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  private wakeWaiters: (() => void) | null = null;
   private videoDecoder: VideoDecoder | null = null;
   private audioDecoder: AudioDecoder | null = null;
   private audioCtx: AudioContext | null = null;
   private nextAudioTime = 0;
   private renderer: WebGlFrameRenderer;
+  private sawFirstVideoKeyframe = false;
+  private decodedVideoFrames = 0;
+  private fedVideoChunks = 0;
+  private pendingWidth = 0;
+  private pendingHeight = 0;
+  private resolutionNotified = false;
+  private playbackWallOriginMs = 0;
+  private playbackPtsOriginMs = 0;
+  private hasPtsOrigin = false;
+  private lastVideoPtsMs = 0;
   public paused = false;
 
   constructor(
@@ -326,9 +354,18 @@ export class MkvWebCodecsSession {
     this.renderer.dvToneMap = enabled;
   }
 
+  private failAndAbort(msg: string): void {
+    const shouldReport = !this.aborted && !this.errorReported;
+    this.errorReported = true;
+    this.destroy();
+    if (shouldReport) {
+      this.callbacks.onError?.(msg);
+    }
+  }
+
   public async start(): Promise<void> {
     if (typeof VideoDecoder === 'undefined') {
-      this.callbacks.onError?.('当前浏览器环境未开启 WebCodecs 硬件解码接口');
+      this.failAndAbort('当前浏览器环境未开启 WebCodecs 硬件解码接口，请使用外部播放器');
       return;
     }
 
@@ -337,14 +374,17 @@ export class MkvWebCodecsSession {
         headers: { Range: 'bytes=0-' },
         signal: this.abortController.signal,
       });
+      if (this.aborted) return;
       if (!res.ok || !res.body) {
-        this.callbacks.onError?.(`拉取 4K MKV 流失败 (HTTP ${res.status})`);
+        this.failAndAbort(`拉取原画 MKV 流失败 (HTTP ${res.status})`);
         return;
       }
 
       const reader = res.body.getReader();
+      this.activeReader = reader;
       const readQueue: Uint8Array[] = [];
       let queuedBytes = 0;
+      let totalDownloadedBytes = 0;
       let networkDone = false;
       const syncWaiters: {
         consumer: (() => void) | null;
@@ -363,8 +403,12 @@ export class MkvWebCodecsSession {
         syncWaiters.reader = null;
         if (fn) fn();
       };
+      this.wakeWaiters = () => {
+        notifyConsumer();
+        notifyReader();
+      };
 
-      // Decoupled full-speed network prefetch pump (fills up to 64 MiB ahead without stalling TCP!)
+      // Strictly bounded network prefetch pump (max 8 MiB ahead; pauses immediately under backpressure)
       void (async () => {
         try {
           while (!this.aborted) {
@@ -383,6 +427,7 @@ export class MkvWebCodecsSession {
             if (value && value.length > 0) {
               readQueue.push(value);
               queuedBytes += value.length;
+              totalDownloadedBytes += value.length;
               this.callbacks.onThroughputBytes?.(value.length);
               notifyConsumer();
             }
@@ -395,6 +440,9 @@ export class MkvWebCodecsSession {
 
       const slab = new GrowableByteSlab();
       let tracksParsed = false;
+      let tracksParsedAtMs = 0;
+      let checkedEbmlMagic = false;
+      let skipBytesRemaining = 0;
       let videoTrackNum = -1;
       let audioTrackNum = -1;
       let subTrackNum = -1;
@@ -404,9 +452,12 @@ export class MkvWebCodecsSession {
       while (!this.aborted) {
         while (
           !this.aborted &&
-          (this.paused || (this.videoDecoder && this.videoDecoder.decodeQueueSize > 24))
+          (this.paused || (this.videoDecoder && this.videoDecoder.decodeQueueSize > 16))
         ) {
-          await new Promise((r) => setTimeout(r, 24));
+          if (this.paused) {
+            this.hasPtsOrigin = false;
+          }
+          await new Promise((r) => setTimeout(r, 20));
         }
         if (this.aborted) break;
 
@@ -415,38 +466,109 @@ export class MkvWebCodecsSession {
           await new Promise<void>((r) => {
             syncWaiters.consumer = r;
           });
+          if (this.aborted) break;
         }
 
-        // Drain a burst of arrived network chunks into the zero-copy slab
+        // Drain a compact burst into the slab (and stream-skip large attachments/padding directly)
         let drained = 0;
-        while (readQueue.length > 0 && drained < 4 * 1024 * 1024) {
+        while (readQueue.length > 0 && drained < DRAIN_BURST_MAX_BYTES) {
           const ch = readQueue.shift()!;
           queuedBytes -= ch.length;
           drained += ch.length;
-          slab.append(ch);
+          if (skipBytesRemaining > 0) {
+            if (ch.length <= skipBytesRemaining) {
+              skipBytesRemaining -= ch.length;
+              continue;
+            }
+            const rest = ch.subarray(skipBytesRemaining);
+            skipBytesRemaining = 0;
+            slab.append(rest);
+          } else {
+            slab.append(ch);
+          }
         }
         if (queuedBytes < READAHEAD_MAX_BYTES) {
           notifyReader();
         }
 
+        if (slab.readableLength === 0) {
+          continue;
+        }
+
         const buffer = slab.view();
+        if (!checkedEbmlMagic && buffer.length >= 4) {
+          checkedEbmlMagic = true;
+          const isEbml =
+            buffer[0] === 0x1a &&
+            buffer[1] === 0x45 &&
+            buffer[2] === 0xdf &&
+            buffer[3] === 0xa3;
+          if (!isEbml) {
+            this.failAndAbort('该视频流不是标准 MKV 封装，内置解码无法读取，请使用外部播放器');
+            return;
+          }
+        }
+
         let offset = 0;
-        while (offset + 12 < buffer.length && !this.aborted) {
+        while (offset + 2 < buffer.length && !this.aborted) {
           const idVint = readEbmlVint(buffer, offset, true);
-          if (!idVint) break;
+          if (!idVint) {
+            if (buffer[offset] === 0) {
+              this.failAndAbort('MKV 封装解析异常，请重试或使用外部播放器');
+              return;
+            }
+            break;
+          }
           const sizeVint = readEbmlVint(buffer, offset + idVint.length, false);
-          if (!sizeVint) break;
+          if (!sizeVint) {
+            if (offset + idVint.length < buffer.length && buffer[offset + idVint.length] === 0) {
+              this.failAndAbort('MKV 封装尺寸标记异常，请重试或使用外部播放器');
+              return;
+            }
+            break;
+          }
 
           const headerLen = idVint.length + sizeVint.length;
           const id = idVint.value;
           const dataSize = sizeVint.value;
+          const unknownSize = isEbmlUnknownSize(buffer, offset + idVint.length, sizeVint.length);
 
+          // Master containers we descend into directly (Segment, Cluster)
           if (id === 0x18538067 || id === 0x1f43b675) {
             offset += headerLen;
             continue;
           }
 
+          if (unknownSize) {
+            // Unknown-size container other than Segment/Cluster cannot be skipped safely
+            this.failAndAbort('该 MKV 包含未知长度封装块，请使用外部播放器播放');
+            return;
+          }
+
+          const isNeededElement =
+            id === 0x1549a966 || // Info
+            id === 0x1654ae6b || // Tracks
+            id === 0xe7 || // Cluster Timestamp
+            id === 0xa3 || // SimpleBlock
+            id === 0xa0; // BlockGroup
+
+          if (!isNeededElement) {
+            // Skip EBML header, SeekHead, Attachments (fonts!), Cues, Chapters, Void, Tags without buffering them!
+            const availableAfterHeader = buffer.length - (offset + headerLen);
+            if (dataSize <= availableAfterHeader) {
+              offset += headerLen + dataSize;
+              continue;
+            }
+            skipBytesRemaining = dataSize - availableAfterHeader;
+            offset = buffer.length;
+            break;
+          }
+
           if (offset + headerLen + dataSize > buffer.length) {
+            if (dataSize > SLAB_MAX_UNREAD_BYTES) {
+              this.failAndAbort('单个 MKV 数据块过大，请使用外部播放器播放');
+              return;
+            }
             break;
           }
 
@@ -458,19 +580,26 @@ export class MkvWebCodecsSession {
           } else if (id === 0x1654ae6b && !tracksParsed) {
             const tracks = this.parseTracksElement(payload);
             tracksParsed = true;
+            tracksParsedAtMs = Date.now();
             this.callbacks.onTracks?.(tracks);
 
             const vTrack = tracks.find((t) => t.type === 'video');
             const aTrack = tracks.find((t) => t.type === 'audio');
             const sTrack = tracks.find((t) => t.type === 'subtitle');
 
-            if (vTrack) {
-              videoTrackNum = vTrack.number;
-              if (vTrack.width && vTrack.height) {
-                this.callbacks.onResolution?.(vTrack.width, vTrack.height);
-              }
-              await this.configureVideoDecoder(vTrack);
+            if (!vTrack) {
+              this.failAndAbort('未能解析到受支持的视频轨道，请使用外部播放器');
+              return;
             }
+
+            videoTrackNum = vTrack.number;
+            this.pendingWidth = vTrack.width || 0;
+            this.pendingHeight = vTrack.height || 0;
+            const configured = await this.configureVideoDecoder(vTrack);
+            if (!configured || this.aborted) {
+              return;
+            }
+
             if (aTrack) {
               audioTrackNum = aTrack.number;
               await this.configureAudioDecoder(aTrack);
@@ -507,14 +636,46 @@ export class MkvWebCodecsSession {
         if (offset > 0) {
           slab.consume(offset);
         }
+
+        // Guard against silent decoder stall (downloading MB/s with zero decoded video frames)
+        if (!this.aborted && this.decodedVideoFrames === 0) {
+          const stalledAfterTracks =
+            tracksParsed &&
+            tracksParsedAtMs > 0 &&
+            (this.fedVideoChunks >= FIRST_FRAME_MAX_CHUNKS ||
+              Date.now() - tracksParsedAtMs >= FIRST_FRAME_TIMEOUT_MS);
+          const stalledBeforeTracks =
+            !tracksParsed && totalDownloadedBytes >= FIRST_FRAME_MAX_BYTES;
+          if (stalledAfterTracks || stalledBeforeTracks) {
+            this.failAndAbort(
+              '原画 MKV 解码未输出画面（可能为杜比视界或高规格封装），请重试、使用外部播放器（IINA/VLC/PotPlayer）或手动切换线路'
+            );
+            return;
+          }
+        }
+
+        // Gentle wall-clock pacing once frames are decoding so we don't burn through GBs faster than 1x
+        if (!this.aborted && this.decodedVideoFrames > 0 && this.hasPtsOrigin && !this.paused) {
+          const mediaElapsedMs = this.lastVideoPtsMs - this.playbackPtsOriginMs;
+          const wallElapsedMs = Date.now() - this.playbackWallOriginMs;
+          if (mediaElapsedMs < -2000 || mediaElapsedMs - wallElapsedMs > 10_000) {
+            this.playbackWallOriginMs = Date.now();
+            this.playbackPtsOriginMs = this.lastVideoPtsMs;
+          } else if (mediaElapsedMs - wallElapsedMs > 250) {
+            const sleepMs = Math.min(80, mediaElapsedMs - wallElapsedMs - 200);
+            if (sleepMs > 0) {
+              await new Promise((r) => setTimeout(r, sleepMs));
+            }
+          }
+        }
       }
 
-      if (!this.aborted && (!tracksParsed || videoTrackNum < 0)) {
-        this.callbacks.onError?.('未能解析到受支持的视频轨道');
+      if (!this.aborted && (!tracksParsed || videoTrackNum < 0 || this.decodedVideoFrames === 0)) {
+        this.failAndAbort('未能解码该原画视频轨道，请重试或使用外部播放器');
       }
     } catch (err) {
       if (!this.aborted) {
-        this.callbacks.onError?.(err instanceof Error ? err.message : 'MKV WebCodecs 解码中断');
+        this.failAndAbort(err instanceof Error ? err.message : 'MKV WebCodecs 解码中断');
       }
     }
   }
@@ -611,39 +772,47 @@ export class MkvWebCodecsSession {
     };
   }
 
-  private async configureVideoDecoder(track: MkvTrackInfo): Promise<void> {
+  private async configureVideoDecoder(track: MkvTrackInfo): Promise<boolean> {
     const candidates = mapMkvCodecCandidates(track);
     if (candidates.length === 0) {
-      this.callbacks.onError?.(`不支持的视频编码格式 (${track.codecId})`);
-      return;
+      this.failAndAbort(`不支持的视频编码格式 (${track.codecId})，请使用外部播放器或手动切换线路`);
+      return false;
     }
 
     let matchedConfig: VideoDecoderConfig | null = null;
     for (const accel of ['prefer-hardware', 'no-preference'] as const) {
       for (const codec of candidates) {
-        const tryCfg: VideoDecoderConfig = {
+        const tryConfigs: VideoDecoderConfig[] = [];
+        if (track.codecPrivate) {
+          tryConfigs.push({
+            codec,
+            hardwareAcceleration: accel,
+            description: track.codecPrivate,
+          });
+        }
+        tryConfigs.push({
           codec,
           hardwareAcceleration: accel,
-        };
-        if (track.codecPrivate && !codec.startsWith('hev1.')) {
-          tryCfg.description = track.codecPrivate;
+        });
+        for (const tryCfg of tryConfigs) {
+          const sup = await VideoDecoder.isConfigSupported(tryCfg).catch(() => ({
+            supported: false,
+          }));
+          if (sup.supported) {
+            matchedConfig = tryCfg;
+            break;
+          }
         }
-        const sup = await VideoDecoder.isConfigSupported(tryCfg).catch(() => ({
-          supported: false,
-        }));
-        if (sup.supported) {
-          matchedConfig = tryCfg;
-          break;
-        }
+        if (matchedConfig) break;
       }
       if (matchedConfig) break;
     }
 
     if (!matchedConfig) {
-      this.callbacks.onError?.(
-        `当前浏览器不支持解码该原盘视频编码 (${candidates[0]})，可切换普画或外部播放器`
+      this.failAndAbort(
+        `当前播放器不支持解码该原画视频编码 (${candidates[0]})，请使用外部播放器（IINA/VLC/PotPlayer）或手动切换线路`
       );
-      return;
+      return false;
     }
     const config = matchedConfig;
 
@@ -653,15 +822,29 @@ export class MkvWebCodecsSession {
           frame.close();
           return;
         }
+        this.decodedVideoFrames += 1;
+        if (!this.resolutionNotified) {
+          this.resolutionNotified = true;
+          const w = frame.displayWidth || frame.codedWidth || this.pendingWidth;
+          const h = frame.displayHeight || frame.codedHeight || this.pendingHeight;
+          if (w > 0 && h > 0) {
+            this.callbacks.onResolution?.(w, h);
+          }
+        }
         this.renderer.drawFrame(frame);
         this.callbacks.onTimeUpdate?.(frame.timestamp / 1_000_000);
         frame.close();
       },
       error: (e) => {
-        if (!this.aborted) this.callbacks.onError?.(e.message);
+        this.failAndAbort(
+          e?.message
+            ? `原画视频解码失败：${e.message}`
+            : '原画视频解码失败，请重试或使用外部播放器'
+        );
       },
     });
     this.videoDecoder.configure(config);
+    return true;
   }
 
   private async configureAudioDecoder(track: MkvTrackInfo): Promise<void> {
@@ -777,6 +960,20 @@ export class MkvWebCodecsSession {
     );
 
     if (trackNum === vNum && this.videoDecoder && this.videoDecoder.state === 'configured') {
+      if (!this.sawFirstVideoKeyframe) {
+        if (!isKeyframe) {
+          return;
+        }
+        this.sawFirstVideoKeyframe = true;
+      }
+      const ptsMs = ptsUs / 1000;
+      this.lastVideoPtsMs = ptsMs;
+      if (!this.hasPtsOrigin) {
+        this.hasPtsOrigin = true;
+        this.playbackWallOriginMs = Date.now();
+        this.playbackPtsOriginMs = ptsMs;
+      }
+      this.fedVideoChunks += 1;
       try {
         this.videoDecoder.decode(
           new EncodedVideoChunk({
@@ -786,7 +983,7 @@ export class MkvWebCodecsSession {
           })
         );
       } catch {
-        // Ignore single malformed packet
+        // Ignore single malformed packet; stall guard aborts if zero frames decode
       }
     } else if (trackNum === aNum && this.audioDecoder && this.audioDecoder.state === 'configured') {
       try {
@@ -811,6 +1008,16 @@ export class MkvWebCodecsSession {
   public destroy(): void {
     this.aborted = true;
     this.abortController.abort();
+    if (this.activeReader) {
+      const r = this.activeReader;
+      this.activeReader = null;
+      void r.cancel().catch(() => {});
+    }
+    if (this.wakeWaiters) {
+      const wake = this.wakeWaiters;
+      this.wakeWaiters = null;
+      wake();
+    }
     try {
       if (this.videoDecoder && this.videoDecoder.state !== 'closed') {
         this.videoDecoder.close();
@@ -826,7 +1033,9 @@ export class MkvWebCodecsSession {
       // ignore
     }
     if (this.audioCtx) {
-      void this.audioCtx.close();
+      const ctx = this.audioCtx;
+      this.audioCtx = null;
+      void ctx.close().catch(() => {});
     }
   }
 }

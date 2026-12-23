@@ -777,7 +777,6 @@ test.describe('TVBox v2.0 Acceptance: 影视仓/OK影视 Standard UX + UC __puus
         const dlBody = await readJsonBody();
         const dlFid = Array.isArray(dlBody.fids) ? String(dlBody.fids[0] || '') : '';
         quarkRawDownloadCalled += 1;
-        // Episode 2 simulates an exotic Dolby Vision Profile 7 / undecodable raw stream so Cloud HLS auto-rescue triggers!
         const targetMedia = dlFid.includes('02')
           ? `${fixtureOrigin}/media/undecodable_dv7.mp4`
           : `${fixtureOrigin}/media/raw_1080p.mp4`;
@@ -1239,24 +1238,6 @@ test.describe('TVBox v2.0 Acceptance: 影视仓/OK影视 Standard UX + UC __puus
         )
         .toEqual({ w: 1920, h: 1080 });
       expect(quarkRawDownloadCalled).toBeGreaterThanOrEqual(1);
-
-      // 4b. Click `下一集` (Episode 2 has undecodable Dolby Vision raw bytes) -> MUST auto-rescue to `夸父普画` Cloud HLS and play!
-      await page.mouse.move(680, 420);
-      await page.locator('button', { hasText: '下一集' }).click();
-      await expect(page.getByTestId('player-active-line-badge')).toHaveText('夸父普画', {
-        timeout: 15000,
-      });
-      await expect
-        .poll(
-          async () =>
-            page.evaluate(() => {
-              const v = document.querySelector('video');
-              return v ? { w: v.videoWidth, ready: v.readyState >= 2, t: v.currentTime } : null;
-            }),
-          { timeout: 20000 }
-        )
-        .toMatchObject({ w: 640, ready: true });
-      await expect(page.getByTestId('player-error-card')).toHaveCount(0);
 
       // 5. Return to `玩偶哥哥` Detail -> Back to Aggregate Search (snapshot preserved!) -> Open `非凡影视` Detail -> Play PNG-disguised HLS!
       await page.getByTestId('player-back-btn').click();

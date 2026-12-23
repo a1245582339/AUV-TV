@@ -1,0 +1,533 @@
+#!/usr/bin/env node
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT_DIR = path.resolve(__dirname, '..');
+const DOCS_DIR = path.join(ROOT_DIR, 'docs');
+const DIST_DIR = path.join(DOCS_DIR, '.vitepress', 'dist');
+
+const DOCS_ORIGIN = 'https://docs.auvtv.ccwu.cc';
+const APP_ORIGIN = 'https://auvtv.bbroot.com';
+const OG_IMAGE_URL = `${DOCS_ORIGIN}/og-card.png`;
+const OG_IMAGE_TITLE = '地道影视 · AUV 使用指南与全平台 TVBox 客户端下载中心';
+
+const DOC_ROUTES = [
+  {
+    route: '/',
+    src: 'docs/index.md',
+    distMd: 'index.md',
+    title: '地道影视 · AUV 使用指南（首页）',
+    summary:
+      '产品总览、核心功能速览、纯空壳播放器定位说明、网页版与桌面客户端选型、主用与备用网址及文档导航。',
+    priority: '1.0',
+    changefreq: 'weekly',
+    includeOgImage: true,
+  },
+  {
+    route: '/guide/getting-started',
+    src: 'docs/guide/getting-started.md',
+    distMd: 'guide/getting-started.md',
+    title: 'TVBox 网页版新手 3 步上手教程',
+    summary:
+      '3 分钟学会打开地道影视 · AUV 网页版、分别导入 TVBox 点播源与 M3U/TXT 电视直播源、搜片换源与手机电脑播放操作。',
+    priority: '0.9',
+    changefreq: 'weekly',
+    includeOgImage: false,
+  },
+  {
+    route: '/download',
+    src: 'docs/download.md',
+    distMd: 'download.md',
+    title: '下载与安装桌面客户端（Mac / Windows / Linux）',
+    summary:
+      '10 秒选对 Windows 10/11、Mac（Apple Silicon M1–M4 / Intel）与 Linux 桌面安装包，含系统安全拦截一步解决方法。',
+    priority: '0.9',
+    changefreq: 'weekly',
+    includeOgImage: false,
+  },
+  {
+    route: '/guide/web-vs-desktop',
+    src: 'docs/guide/web-vs-desktop.md',
+    distMd: 'guide/web-vs-desktop.md',
+    title: 'TVBox 网页版和桌面客户端有什么区别',
+    summary:
+      '在线网页版与 Mac/Windows/Linux 桌面客户端对比，说明网盘 4K 播放体验差异、自动更新与本地隐私保存机制。',
+    priority: '0.8',
+    changefreq: 'monthly',
+    includeOgImage: false,
+  },
+  {
+    route: '/guide/comparison',
+    src: 'docs/guide/comparison.md',
+    distMd: 'guide/comparison.md',
+    title: 'TVBox 网页版与主流播放器对比评测',
+    summary:
+      '客观对比地道影视 · AUV、原版 TVBox、OK影视、影视仓与普通网页影视站，附不同场景的选型建议。',
+    priority: '0.8',
+    changefreq: 'monthly',
+    includeOgImage: false,
+  },
+  {
+    route: '/guide/faq',
+    src: 'docs/guide/faq.md',
+    distMd: 'guide/faq.md',
+    title: '常见问题解答（FAQ）',
+    summary:
+      '14 个高频问题解答：与 TVBox 关系、Mac/Windows 安装、旧源失效排查、网盘 4K、隐私保护与备用域名切换。',
+    priority: '0.9',
+    changefreq: 'weekly',
+    includeOgImage: false,
+  },
+  {
+    route: '/guide/changelog',
+    src: 'docs/guide/changelog.md',
+    distMd: 'guide/changelog.md',
+    title: '更新日志',
+    summary:
+      '地道影视 · AUV 网页版与桌面客户端的近期版本更新记录，含更名地道影视、黑金主题、自动更新与直播优化。',
+    priority: '0.7',
+    changefreq: 'weekly',
+    includeOgImage: false,
+  },
+];
+
+function readPackageVersion() {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf8'));
+    return typeof pkg.version === 'string' && pkg.version.trim() ? pkg.version.trim() : '1.2.0';
+  } catch {
+    return '1.2.0';
+  }
+}
+
+function getTodayIsoDate() {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function getGitLastMod(relativeFilePath) {
+  try {
+    const out = execFileSync('git', ['log', '-1', '--format=%cs', '--', relativeFilePath], {
+      cwd: ROOT_DIR,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(out)) {
+      return out;
+    }
+  } catch {
+    // fallback below
+  }
+  return getTodayIsoDate();
+}
+
+function escapeXml(str) {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function splitFrontmatter(raw) {
+  const match = raw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/);
+  if (!match) {
+    return { frontmatter: '', body: raw };
+  }
+  return {
+    frontmatter: match[1],
+    body: raw.slice(match[0].length),
+  };
+}
+
+function extractHomeHeaderFromFrontmatter(frontmatter) {
+  const lines = frontmatter.split(/\r?\n/);
+  let heroName = '';
+  let heroText = '';
+  let heroTagline = '';
+  const features = [];
+
+  let section = '';
+  let currentFeature = null;
+
+  for (const line of lines) {
+    if (/^hero:\s*$/.test(line)) {
+      section = 'hero';
+      continue;
+    }
+    if (/^features:\s*$/.test(line)) {
+      section = 'features';
+      continue;
+    }
+    if (/^[a-zA-Z0-9_-]+:/.test(line)) {
+      section = '';
+      continue;
+    }
+
+    if (section === 'hero') {
+      const m = line.match(/^\s{2}(name|text|tagline):\s*(.+)$/);
+      if (m) {
+        const val = m[2].trim().replace(/^['"]|['"]$/g, '');
+        if (m[1] === 'name') heroName = val;
+        if (m[1] === 'text') heroText = val;
+        if (m[1] === 'tagline') heroTagline = val;
+      }
+    } else if (section === 'features') {
+      const itemStart = line.match(/^\s*-\s+(icon|title|details):\s*(.+)$/);
+      if (itemStart) {
+        if (currentFeature) features.push(currentFeature);
+        currentFeature = {};
+        currentFeature[itemStart[1]] = itemStart[2].trim().replace(/^['"]|['"]$/g, '');
+        continue;
+      }
+      const field = line.match(/^\s{4}(icon|title|details):\s*(.+)$/);
+      if (field && currentFeature) {
+        currentFeature[field[1]] = field[2].trim().replace(/^['"]|['"]$/g, '');
+      }
+    }
+  }
+  if (currentFeature) features.push(currentFeature);
+
+  const chunks = [];
+  if (heroName || heroText) {
+    chunks.push(`# ${heroName}${heroText ? ` — ${heroText}` : ''}`);
+  }
+  if (heroTagline) {
+    chunks.push('', `> ${heroTagline}`);
+  }
+  if (features.length > 0) {
+    chunks.push('', '## 核心亮点', '');
+    for (const f of features) {
+      if (f.title && f.details) {
+        chunks.push(`- **${f.title}**：${f.details}`);
+      }
+    }
+  }
+  return chunks.join('\n').trim();
+}
+
+function cleanDocMarkdown(raw, isHome) {
+  const { frontmatter, body } = splitFrontmatter(raw);
+  let cleaned = body
+    // Remove HTML comments
+    .replace(/<!--[\s\S]*?-->/g, '')
+    // Remove self-closing Vue components like <SupportSection />
+    .replace(/^\s*<[A-Z][A-Za-z0-9]*(?:\s+[^>]*)?\/>\s*$/gm, '')
+    // Remove paired custom Vue components if any
+    .replace(/<([A-Z][A-Za-z0-9]*)(?:\s+[^>]*)?>[\s\S]*?<\/\1>/g, '')
+    // Convert root-relative Markdown links to canonical absolute docs URLs
+    .replace(/\]\(\/([^)#\s][^)\s]*)\)/g, (_, relPath) => `](${DOCS_ORIGIN}/${relPath})`)
+    .replace(/\]\(\/#([^)\s]+)\)/g, (_, hash) => `](${DOCS_ORIGIN}/#${hash})`)
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  if (isHome) {
+    const heroIntro = extractHomeHeaderFromFrontmatter(frontmatter);
+    if (heroIntro) {
+      cleaned = `${heroIntro}\n\n${cleaned}`;
+    }
+  }
+
+  return `${cleaned}\n`;
+}
+
+function buildSitemapXml(routeRecords) {
+  const lines = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:image="http://www.google.com/schemas/sitemap-image/1.1">',
+  ];
+
+  for (const item of routeRecords) {
+    const loc = item.route === '/' ? `${DOCS_ORIGIN}/` : `${DOCS_ORIGIN}${item.route}`;
+    lines.push('  <url>');
+    lines.push(`    <loc>${escapeXml(loc)}</loc>`);
+    lines.push(`    <lastmod>${escapeXml(item.lastmod)}</lastmod>`);
+    lines.push(`    <changefreq>${escapeXml(item.changefreq)}</changefreq>`);
+    lines.push(`    <priority>${escapeXml(item.priority)}</priority>`);
+    if (item.includeOgImage) {
+      lines.push('    <image:image>');
+      lines.push(`      <image:loc>${escapeXml(OG_IMAGE_URL)}</image:loc>`);
+      lines.push(`      <image:title>${escapeXml(OG_IMAGE_TITLE)}</image:title>`);
+      lines.push('    </image:image>');
+    }
+    lines.push('  </url>');
+  }
+
+  lines.push('</urlset>');
+  return `${lines.join('\n')}\n`;
+}
+
+function buildLlmsTxt(version, latestDate) {
+  const pageLines = DOC_ROUTES.map(
+    (item) => `- [${item.title}](${DOCS_ORIGIN}/${item.distMd}): ${item.summary}`,
+  );
+
+  return `# 地道影视 · AUV 使用指南
+
+> 地道影视 · AUV 是一款兼容 TVBox 点播源与 M3U/TXT 电视直播源的免费跨平台纯空壳影视播放器，提供免安装在线网页版（${APP_ORIGIN}）与 Windows / macOS / Linux 桌面客户端。本工具不内置、不托管、不分发任何视频片源或电视直播链接。
+
+## Key Facts
+
+- **产品名称**：地道影视 · AUV（桌面端应用名称：地道影视）
+- **当前版本**：v${version}（最近更新：${latestDate}）
+- **定位说明（Entity Disambiguation）**：纯空壳实时订阅播放器工具，兼容 TVBox 点播源与 M3U/TXT 直播源；不是影视资源站，不提供任何第三方片源或直播地址。
+- **支持平台**：
+  - 在线网页版：手机、平板、Mac、Windows、Linux 任意现代浏览器打开即看
+  - 桌面客户端：Windows 10/11（64 位 .exe / .msi）、macOS（Apple Silicon M1–M4 与 Intel .dmg）、Linux（.AppImage / .deb）
+- **网盘 4K 播放**：桌面客户端免登录网站账号，支持扫码绑定夸克网盘、UC 网盘、百度网盘、阿里云盘、123 云盘及哔哩哔哩流畅播放 4K 超清影片。
+- **费用与隐私**：完全免费、无开屏广告与贴片弹窗；点播源、直播源与观看记录全部保存在用户本地设备，不上传云端。
+- **主用与备用网址**：
+  - 主用网页版：${APP_ORIGIN}
+  - 备用网址 1：https://auvbox.bbroot.com
+  - 备用网址 2：https://auvtv.ccwu.cc
+  - 备用网址 3：https://tvbox-web-87r.pages.dev
+- **官方文档与下载**：
+  - 使用指南首页：${DOCS_ORIGIN}/
+  - 客户端下载指南：${DOCS_ORIGIN}/download
+  - 最新发布页：https://github.com/a1245582339/tvbox-web/releases/latest
+
+## Documentation Pages (Markdown)
+
+${pageLines.join('\n')}
+
+## Full Corpus & Discovery
+
+- [完整文档语料（llms-full.txt）](${DOCS_ORIGIN}/llms-full.txt)
+- [网站地图（sitemap.xml）](${DOCS_ORIGIN}/sitemap.xml)
+- [网页版产品说明（主站 llms.txt）](${APP_ORIGIN}/llms.txt)
+`;
+}
+
+function buildLlmsFullTxt(renderedDocs) {
+  const sections = renderedDocs.map((doc) => {
+    const mdUrl = `${DOCS_ORIGIN}/${doc.distMd}`;
+    return `--- url: ${mdUrl} ---\n\n${doc.markdown.trim()}`;
+  });
+  return `${sections.join('\n\n')}\n`;
+}
+
+function buildCloudflareWorker() {
+  return `// Auto-generated by scripts/build-docs-seo.mjs for Cloudflare Pages Advanced Mode (docs.auvtv.ccwu.cc)
+const CANONICAL_ORIGIN = '${DOCS_ORIGIN}';
+
+const STATIC_REDIRECTS = new Map([
+  ['/guide', '/guide/getting-started'],
+  ['/guide/', '/guide/getting-started'],
+  ['/architecture', '/'],
+  ['/architecture/', '/'],
+  ['/deploy', '/'],
+  ['/deploy/', '/'],
+]);
+
+function applySecurityHeaders(headers) {
+  headers.set('X-Content-Type-Options', 'nosniff');
+  headers.set('X-Frame-Options', 'SAMEORIGIN');
+  headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');
+  headers.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+}
+
+function appendVary(headers, token) {
+  const existing = headers.get('Vary');
+  if (!existing) {
+    headers.set('Vary', token);
+    return;
+  }
+  const parts = existing.split(',').map((s) => s.trim().toLowerCase());
+  if (!parts.includes(token.toLowerCase())) {
+    headers.set('Vary', existing + ', ' + token);
+  }
+}
+
+function resolveMarkdownShadowPath(pathname) {
+  if (pathname === '/' || pathname === '/index.html') {
+    return '/index.md';
+  }
+  const trimmed = pathname.replace(/\\/+$/, '');
+  if (!trimmed || trimmed === '/404' || trimmed === '/404.html') {
+    return null;
+  }
+  if (trimmed.endsWith('.html')) {
+    return trimmed.slice(0, -5) + '.md';
+  }
+  const lastSegment = trimmed.slice(trimmed.lastIndexOf('/') + 1);
+  if (lastSegment.includes('.')) {
+    return null;
+  }
+  return trimmed + '.md';
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const host = url.hostname.toLowerCase();
+
+    // 1. Canonical 301 redirect for default Cloudflare Pages subdomains
+    if (host === 'tvbox-web-docs.pages.dev' || host.endsWith('.tvbox-web-docs.pages.dev')) {
+      return new Response(null, {
+        status: 301,
+        headers: {
+          Location: CANONICAL_ORIGIN + url.pathname + url.search,
+          'X-Robots-Tag': 'noindex, nofollow',
+          'Cache-Control': 'public, max-age=3600',
+        },
+      });
+    }
+
+    // 2. Clean 301 redirects for legacy or directory paths
+    const redirectTarget = STATIC_REDIRECTS.get(url.pathname);
+    if (redirectTarget) {
+      return new Response(null, {
+        status: 301,
+        headers: {
+          Location: CANONICAL_ORIGIN + redirectTarget,
+          'Cache-Control': 'public, max-age=3600',
+        },
+      });
+    }
+
+    // 3. Serve /robots.txt directly from ASSETS to preserve full crawler directives
+    if (url.pathname === '/robots.txt') {
+      const robotsResp = await env.ASSETS.fetch(request);
+      const headers = new Headers(robotsResp.headers);
+      headers.set('Content-Type', 'text/plain; charset=utf-8');
+      headers.set('Cache-Control', 'public, max-age=3600');
+      applySecurityHeaders(headers);
+      return new Response(robotsResp.body, { status: robotsResp.status, headers });
+    }
+
+    // 4. HTTP content negotiation for AI agents requesting Accept: text/markdown
+    const accept = (request.headers.get('Accept') || '').toLowerCase();
+    if (
+      (request.method === 'GET' || request.method === 'HEAD') &&
+      accept.includes('text/markdown')
+    ) {
+      const mdPath = resolveMarkdownShadowPath(url.pathname);
+      if (mdPath) {
+        const mdUrl = new URL(mdPath, url.origin);
+        const mdResp = await env.ASSETS.fetch(new Request(mdUrl.toString(), request));
+        const mdType = (mdResp.headers.get('Content-Type') || '').toLowerCase();
+        if (mdResp.ok && !mdType.includes('text/html')) {
+          const headers = new Headers(mdResp.headers);
+          headers.set('Content-Type', 'text/markdown; charset=utf-8');
+          headers.set('Cache-Control', 'public, max-age=0, must-revalidate');
+          headers.set('Content-Signal', 'search=yes, ai-input=yes');
+          appendVary(headers, 'Accept');
+          applySecurityHeaders(headers);
+          return new Response(mdResp.body, { status: 200, headers });
+        }
+      }
+    }
+
+    // 5. Default static asset serving from Cloudflare Pages ASSETS
+    const assetResp = await env.ASSETS.fetch(request);
+    if (assetResp.status >= 300 && assetResp.status < 400) {
+      return assetResp;
+    }
+
+    const headers = new Headers(assetResp.headers);
+    applySecurityHeaders(headers);
+
+    if (url.pathname.startsWith('/assets/')) {
+      headers.set('Cache-Control', 'public, max-age=31536000, immutable');
+    } else if (
+      url.pathname === '/og-card.png' ||
+      url.pathname === '/favicon.ico' ||
+      url.pathname === '/favicon.svg' ||
+      url.pathname === '/logo.svg' ||
+      url.pathname === '/icon-192.png' ||
+      url.pathname === '/icon-512.png' ||
+      url.pathname === '/apple-touch-icon.png'
+    ) {
+      headers.set('Cache-Control', 'public, max-age=86400');
+    } else if (url.pathname === '/sitemap.xml') {
+      headers.set('Content-Type', 'text/xml; charset=utf-8');
+      headers.set('Cache-Control', 'public, max-age=3600');
+    } else if (url.pathname === '/site.webmanifest') {
+      headers.set('Content-Type', 'application/manifest+json; charset=utf-8');
+      headers.set('Cache-Control', 'public, max-age=86400');
+    } else if (
+      url.pathname === '/llms.txt' ||
+      url.pathname === '/llms-full.txt' ||
+      url.pathname.endsWith('.md')
+    ) {
+      headers.set('Content-Type', 'text/markdown; charset=utf-8');
+      headers.set('Cache-Control', 'public, max-age=3600');
+      headers.set('Content-Signal', 'search=yes, ai-input=yes');
+      appendVary(headers, 'Accept');
+    }
+
+    const contentType = (headers.get('Content-Type') || '').toLowerCase();
+    if (contentType.includes('text/html')) {
+      headers.set('Content-Signal', 'search=yes, ai-input=yes');
+      appendVary(headers, 'Accept');
+    }
+
+    if (assetResp.status === 404) {
+      headers.set('X-Robots-Tag', 'noindex, nofollow');
+    }
+
+    return new Response(assetResp.body, {
+      status: assetResp.status,
+      statusText: assetResp.statusText,
+      headers,
+    });
+  },
+};
+`;
+}
+
+function main() {
+  if (!fs.existsSync(DIST_DIR)) {
+    console.error(`[build-docs-seo] Dist directory not found: ${DIST_DIR}`);
+    console.error('[build-docs-seo] Run "npx vitepress build docs" before running this script.');
+    process.exit(1);
+  }
+
+  const version = readPackageVersion();
+  const routeRecords = [];
+  const renderedDocs = [];
+
+  for (const item of DOC_ROUTES) {
+    const absSrc = path.join(ROOT_DIR, item.src);
+    if (!fs.existsSync(absSrc)) {
+      throw new Error(`Source doc missing: ${item.src}`);
+    }
+
+    const raw = fs.readFileSync(absSrc, 'utf8');
+    const markdown = cleanDocMarkdown(raw, item.route === '/');
+    const lastmod = getGitLastMod(item.src);
+
+    const outMdPath = path.join(DIST_DIR, item.distMd);
+    fs.mkdirSync(path.dirname(outMdPath), { recursive: true });
+    fs.writeFileSync(outMdPath, markdown, 'utf8');
+
+    routeRecords.push({ ...item, lastmod });
+    renderedDocs.push({ ...item, lastmod, markdown });
+  }
+
+  const latestDate = routeRecords
+    .map((r) => r.lastmod)
+    .sort()
+    .at(-1) || getTodayIsoDate();
+
+  const sitemapXml = buildSitemapXml(routeRecords);
+  fs.writeFileSync(path.join(DIST_DIR, 'sitemap.xml'), sitemapXml, 'utf8');
+
+  const llmsTxt = buildLlmsTxt(version, latestDate);
+  fs.writeFileSync(path.join(DIST_DIR, 'llms.txt'), llmsTxt, 'utf8');
+
+  const llmsFullTxt = buildLlmsFullTxt(renderedDocs);
+  fs.writeFileSync(path.join(DIST_DIR, 'llms-full.txt'), llmsFullTxt, 'utf8');
+
+  const workerJs = buildCloudflareWorker();
+  fs.writeFileSync(path.join(DIST_DIR, '_worker.js'), workerJs, 'utf8');
+
+  console.log(
+    `[build-docs-seo] Generated sitemap.xml (${routeRecords.length} URLs), ${renderedDocs.length} .md shadow files, llms.txt, llms-full.txt, and _worker.js in ${path.relative(ROOT_DIR, DIST_DIR)}`,
+  );
+}
+
+main();

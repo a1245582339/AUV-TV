@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release tag name (e.g. v1.1.2, defaults to v<package.json version>)'
+        description: 'Release tag name (e.g. v1.2.0, defaults to v<package.json version>)'
         required: false
         default: ''
       release_notes:
@@ -49,15 +49,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          TITLE="地道影视 AUV 桌面客户端 ${TAG}"
+          TITLE="地道影视 桌面客户端 ${TAG}"
           TEMPLATE_FILE="$(mktemp)"
           NOTES_FILE="$(mktemp)"
           trap 'rm -f "$TEMPLATE_FILE" "$NOTES_FILE"' EXIT
 
           cat <<'EOF' > "$TEMPLATE_FILE"
-          ## 地道影视 · AUV 桌面客户端 __TAG__
+          ## 地道影视 桌面客户端 __TAG__
 
-          - **打开即用**：无需注册或登录网站账号
+          - **正式更名为「地道影视」**：macOS 安装后为 **`地道影视.app`**，Windows 安装后为 **`地道影视`**，全新黑金图标，打开即用、无需注册或登录
           - **网盘 4K 更流畅**：绑定夸克 / UC / 百度 / 阿里 / 123 云盘后，直接通过本地宽带流畅播放高清大片
           - **点播与直播全支持**：支持粘贴你自己的点播源和电视直播源随时观看
 
@@ -65,14 +65,14 @@ jobs:
 
           ### 10 秒看懂该下载哪个文件
 
-          | 你的电脑 | 请下载这个文件 | 说明 |
+          | 你的电脑 | 请下载这个文件 | 安装后应用名 / 说明 |
           | :--- | :--- | :--- |
-          | **Windows 电脑**（Win 10 / 11，推荐） | `AUV-__TAG__-Windows-64bit-Setup.exe` | 大多数 Windows 用户直接选这个，双击安装 |
+          | **苹果 Mac（新款 M1 / M2 / M3 / M4 芯片）** | `AUV-__TAG__-macOS-AppleSilicon-M1-M4.dmg` | 安装后为 **`地道影视.app`**（2020 年底及之后新款 Mac） |
+          | **苹果 Mac（老款 Intel 芯片）** | `AUV-__TAG__-macOS-Intel.dmg` | 安装后为 **`地道影视.app`**（2020 年及之前老款 Mac） |
+          | **Windows 电脑**（Win 10 / 11，推荐） | `AUV-__TAG__-Windows-64bit-Setup.exe` | 安装后为 **`地道影视`**，大多数 Windows 用户直接选这个 |
           | **Windows 电脑**（备用安装包） | `AUV-__TAG__-Windows-64bit-MSI.msi` | `.exe` 装不上时换用这个 |
-          | **苹果 Mac（新款 M1 / M2 / M3 / M4 芯片）** | `AUV-__TAG__-macOS-AppleSilicon-M1-M4.dmg` | 2020 年底及之后的新款 Mac |
-          | **苹果 Mac（老款 Intel 芯片）** | `AUV-__TAG__-macOS-Intel.dmg` | 2020 年及之前的老款 Mac |
           | **Linux 电脑（通用免安装版）** | `AUV-__TAG__-Linux-64bit.AppImage` | 赋予可执行权限后直接运行 |
-          | **Linux 电脑（Ubuntu / Debian）** | `AUV-__TAG__-Linux-64bit-Ubuntu-Debian.deb` | Ubuntu / Debian 系统安装包 |
+          | **Linux 电脑（Ubuntu / Debian）** | `AUV-__TAG__-Linux-64bit-Ubuntu-Debian.deb` | Ubuntu / Debian 系统安装包（包名 `auv-desktop`） |
 
           > **怎么看苹果 Mac 是哪种芯片？**
           > 点屏幕左上角 **🍎 苹果图标 → 关于本机**：看到 `Apple M1 / M2 / M3 / M4` 下 `macOS-AppleSilicon-M1-M4.dmg`，看到 `Intel` 下 `macOS-Intel.dmg`。
@@ -81,11 +81,9 @@ jobs:
 
           ### 首次安装小贴士
 
+          - **苹果 Mac 安装说明**：双击 `.dmg` 后将 **`地道影视.app`** 拖进 **「应用程序」** 文件夹即可打开；首次打开如系统弹出安全提示，前往 **「系统设置 → 隐私与安全性」** 点击 **「仍要打开」** 即可直接使用。
           - **Windows 提示「Windows 已保护你的电脑」**：点击 **「更多信息」→「仍要运行」** 即可完成安装。
-          - **苹果 Mac 提示「已损坏」或「无法验证开发者」**：先把 `AUV` 拖进「应用程序」文件夹，再打开「终端」复制运行一次下面这行命令即可：
-            ```bash
-            xattr -cr /Applications/AUV.app
-            ```
+          - **Linux 双击 `.AppImage` 没反应**：右键文件 →「属性」→「权限」勾选「允许作为程序执行」，或运行 `chmod +x AUV-__TAG__-Linux-64bit.AppImage`。
           - **详细新手图文说明**：https://docs.auvtv.ccwu.cc/download
           EOF
 
@@ -199,13 +197,74 @@ jobs:
             --target web \
             --out-dir src/wasm/pkg
 
+      - name: Import macOS self-signed code-signing certificate into temporary keychain
+        if: startsWith(matrix.target_id, 'macos-')
+        env:
+          MACOS_CODESIGN_P12_BASE64: ${{ secrets.MACOS_CODESIGN_P12_BASE64 }}
+          MACOS_CODESIGN_P12_PASSWORD: ${{ secrets.MACOS_CODESIGN_P12_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+
+          if [[ -z "${MACOS_CODESIGN_P12_BASE64:-}" || -z "${MACOS_CODESIGN_P12_PASSWORD:-}" ]]; then
+            echo "::error::Missing MACOS_CODESIGN_P12_BASE64 or MACOS_CODESIGN_P12_PASSWORD secret for macOS X.509 code signing."
+            exit 1
+          fi
+
+          CERT_IDENTITY="DidaoTV Code Signing"
+          SIGN_TMP_DIR="$(mktemp -d "${RUNNER_TEMP}/didaotv-codesign.XXXXXX")"
+          P12_FILE="${SIGN_TMP_DIR}/codesign.p12"
+          KC_PATH="${SIGN_TMP_DIR}/didaotv-codesign.keychain-db"
+          KC_PW="$(openssl rand -base64 24 | tr -d '/+=' | cut -c1-24)"
+          trap 'rm -f "$P12_FILE"' EXIT
+
+          printf '%s' "${MACOS_CODESIGN_P12_BASE64}" | base64 --decode > "${P12_FILE}"
+          chmod 600 "${P12_FILE}"
+
+          ORIG_KC_LIST="$(security list-keychains -d user | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//')"
+          ORIG_KEYCHAINS=()
+          while IFS= read -r kc; do
+            [[ -n "$kc" ]] && ORIG_KEYCHAINS+=("$kc")
+          done <<< "${ORIG_KC_LIST}"
+
+          security create-keychain -p "${KC_PW}" "${KC_PATH}"
+          security set-keychain-settings -lut 21600 "${KC_PATH}"
+          security unlock-keychain -p "${KC_PW}" "${KC_PATH}"
+          security import "${P12_FILE}" -k "${KC_PATH}" -f pkcs12 -P "${MACOS_CODESIGN_P12_PASSWORD}" -A -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KC_PW}" "${KC_PATH}" >/dev/null
+          security list-keychains -d user -s "${KC_PATH}" ${ORIG_KEYCHAINS[@]+"${ORIG_KEYCHAINS[@]}"}
+
+          if ! security find-identity -p codesigning "${KC_PATH}" | grep -qF "${CERT_IDENTITY}"; then
+            echo "::error::Imported keychain does not contain expected identity: ${CERT_IDENTITY}"
+            security find-identity -p codesigning "${KC_PATH}" || true
+            exit 1
+          fi
+          echo "Imported X.509 code-signing identity '${CERT_IDENTITY}' into temporary keychain."
+
+          ORIG_KC_FILE="${SIGN_TMP_DIR}/original-keychains.txt"
+          if [[ ${#ORIG_KEYCHAINS[@]} -gt 0 ]]; then
+            printf '%s\n' "${ORIG_KEYCHAINS[@]}" > "${ORIG_KC_FILE}"
+          else
+            : > "${ORIG_KC_FILE}"
+          fi
+
+          {
+            echo "APPLE_SIGNING_IDENTITY=${CERT_IDENTITY}"
+            echo "MACOS_CODESIGN_KEYCHAIN=${KC_PATH}"
+            echo "MACOS_CODESIGN_TMP_DIR=${SIGN_TMP_DIR}"
+            echo "MACOS_ORIGINAL_KEYCHAINS_FILE=${ORIG_KC_FILE}"
+          } >> "$GITHUB_ENV"
+
       - name: Build Tauri desktop installers
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          BUNDLE_DIR: ${{ matrix.bundle_dir }}
         shell: bash
         run: |
           set -euo pipefail
+          rm -rf "${BUNDLE_DIR}"
           if [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
             echo "TAURI_SIGNING_PRIVATE_KEY is configured: building signed installers and updater artifacts."
             npx --no-install tauri build --ci ${{ matrix.tauri_args }}
@@ -213,6 +272,105 @@ jobs:
             echo "::warning::TAURI_SIGNING_PRIVATE_KEY is not configured; building unsigned installers without updater artifacts."
             unset TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
             npx --no-install tauri build --ci --config '{"bundle":{"createUpdaterArtifacts":false}}' ${{ matrix.tauri_args }}
+          fi
+
+      - name: Verify macOS app bundle metadata and X.509 code signature
+        if: startsWith(matrix.target_id, 'macos-')
+        env:
+          BUNDLE_DIR: ${{ matrix.bundle_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          APP_PATH="${BUNDLE_DIR}/macos/地道影视.app"
+          if [[ ! -d "${APP_PATH}" ]]; then
+            echo "::error::Expected macOS app bundle not found at ${APP_PATH}"
+            ls -la "${BUNDLE_DIR}/macos" || true
+            exit 1
+          fi
+
+          verify_signed_app() {
+            local target_app="$1"
+            local plist="${target_app}/Contents/Info.plist"
+            local bundle_name display_name exec_name short_ver
+            bundle_name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleName' "${plist}")"
+            display_name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "${plist}")"
+            exec_name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "${plist}")"
+            short_ver="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${plist}")"
+            echo "Verified Info.plist (${target_app}): CFBundleName=${bundle_name}, CFBundleDisplayName=${display_name}, CFBundleExecutable=${exec_name}, CFBundleShortVersionString=${short_ver}"
+
+            if [[ "${bundle_name}" != "地道影视" || "${display_name}" != "地道影视" ]]; then
+              echo "::error::Unexpected macOS bundle display name in Info.plist"
+              exit 1
+            fi
+            if [[ "${exec_name}" != "auv-desktop" ]]; then
+              echo "::error::Unexpected CFBundleExecutable=${exec_name} (expected auv-desktop)"
+              exit 1
+            fi
+
+            codesign --verify --deep --strict --verbose=2 "${target_app}"
+            local info
+            info="$(codesign -dv --verbose=4 "${target_app}" 2>&1)"
+            echo "${info}"
+
+            if ! grep -qF "Authority=DidaoTV Code Signing" <<< "${info}"; then
+              echo "::error::Missing expected Authority=DidaoTV Code Signing on ${target_app}"
+              exit 1
+            fi
+            if ! grep -qF "Sealed Resources version=2" <<< "${info}"; then
+              echo "::error::Missing expected Sealed Resources version=2 on ${target_app}"
+              exit 1
+            fi
+            if ! grep -qF "flags=0x0(none)" <<< "${info}"; then
+              echo "::error::Expected flags=0x0(none) on ${target_app}"
+              exit 1
+            fi
+            if grep -qE "Signature=adhoc|Sealed Resources=none|Info\.plist=not bound" <<< "${info}"; then
+              echo "::error::Detected invalid ad-hoc or unsealed signature on ${target_app}"
+              exit 1
+            fi
+          }
+
+          verify_signed_app "${APP_PATH}"
+
+          dmg_matches=( "${BUNDLE_DIR}/dmg"/*.dmg )
+          if [[ ${#dmg_matches[@]} -eq 0 ]]; then
+            echo "::error::No DMG found in ${BUNDLE_DIR}/dmg"
+            exit 1
+          fi
+          MNT_DIR="$(mktemp -d)"
+          cleanup_dmg() {
+            hdiutil detach "${MNT_DIR}" -quiet >/dev/null 2>&1 || true
+            rmdir "${MNT_DIR}" >/dev/null 2>&1 || true
+          }
+          trap cleanup_dmg EXIT
+          hdiutil attach -nobrowse -readonly -mountpoint "${MNT_DIR}" "${dmg_matches[0]}" >/dev/null
+          verify_signed_app "${MNT_DIR}/地道影视.app"
+          cleanup_dmg
+          trap - EXIT
+
+      - name: Cleanup temporary macOS code-signing keychain
+        if: always() && startsWith(matrix.target_id, 'macos-')
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "${MACOS_ORIGINAL_KEYCHAINS_FILE:-}" && -f "${MACOS_ORIGINAL_KEYCHAINS_FILE}" ]]; then
+            ORIG_KEYCHAINS=()
+            while IFS= read -r kc; do
+              [[ -n "$kc" ]] && ORIG_KEYCHAINS+=("$kc")
+            done < "${MACOS_ORIGINAL_KEYCHAINS_FILE}"
+            if [[ ${#ORIG_KEYCHAINS[@]} -gt 0 ]]; then
+              security list-keychains -d user -s "${ORIG_KEYCHAINS[@]}" >/dev/null 2>&1 || true
+            fi
+            rm -f "${MACOS_ORIGINAL_KEYCHAINS_FILE}"
+          fi
+          if [[ -n "${MACOS_CODESIGN_KEYCHAIN:-}" ]]; then
+            security delete-keychain "${MACOS_CODESIGN_KEYCHAIN}" >/dev/null 2>&1 || true
+            rm -f "${MACOS_CODESIGN_KEYCHAIN}"
+          fi
+          if [[ -n "${MACOS_CODESIGN_TMP_DIR:-}" && -d "${MACOS_CODESIGN_TMP_DIR}" ]]; then
+            rm -rf "${MACOS_CODESIGN_TMP_DIR}"
           fi
 
       - name: Rename installers and signed updater artifacts, then upload to GitHub Release
@@ -385,7 +543,8 @@ jobs:
               notes = custom_notes
           else:
               notes = (
-                  f"地道影视 · AUV v{version} 更新内容：\n"
+                  f"地道影视 v{version} 更新内容：\n"
+                  "- 正式更名为「地道影视」（macOS 安装包内为 地道影视.app），焕新黑金图标\n"
                   "- 优化桌面客户端播放性能与连接稳定性\n"
                   "- 修复已知问题，提升整体使用体验"
               )
