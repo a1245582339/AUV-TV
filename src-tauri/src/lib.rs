@@ -1,12 +1,58 @@
 pub mod local_proxy;
 
-use std::sync::atomic::{AtomicU16, Ordering};
+use serde::Serialize;
+use std::sync::{
+    atomic::{AtomicU16, Ordering},
+    Arc,
+};
+use tauri::Manager;
+use tauri_plugin_opener::OpenerExt;
 
-static LOCAL_PROXY_PORT: AtomicU16 = AtomicU16::new(0);
+#[derive(Clone, Default)]
+pub struct LocalProxyState {
+    port: Arc<AtomicU16>,
+}
+
+impl LocalProxyState {
+    pub fn port(&self) -> u16 {
+        self.port.load(Ordering::Relaxed)
+    }
+
+    pub fn set_port(&self, port: u16) {
+        self.port.store(port, Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopEnvInfo {
+    pub version: String,
+    pub os: String,
+    pub arch: String,
+    pub platform_label: String,
+    pub proxy_port: u16,
+    pub app_data_dir: String,
+}
+
+pub fn format_platform_label(os: &str, arch: &str) -> String {
+    match (os, arch) {
+        ("macos", "aarch64") => "macOS Apple Silicon".to_string(),
+        ("macos", "x86_64") => "macOS Intel".to_string(),
+        ("macos", other) => format!("macOS ({})", other),
+        ("windows", "x86_64") => "Windows 64位".to_string(),
+        ("windows", "aarch64") => "Windows ARM64".to_string(),
+        ("windows", "x86") => "Windows 32位".to_string(),
+        ("windows", other) => format!("Windows ({})", other),
+        ("linux", "x86_64") => "Linux 64位".to_string(),
+        ("linux", "aarch64") => "Linux ARM64".to_string(),
+        ("linux", other) => format!("Linux ({})", other),
+        (other_os, other_arch) => format!("{} ({})", other_os, other_arch),
+    }
+}
 
 #[tauri::command]
-fn get_local_proxy_port() -> u16 {
-    LOCAL_PROXY_PORT.load(Ordering::Relaxed)
+fn get_local_proxy_port(state: tauri::State<'_, LocalProxyState>) -> u16 {
+    state.port()
 }
 
 #[tauri::command]
@@ -15,21 +61,123 @@ fn native_unwrap_subscription(raw_bytes: Vec<u8>) -> Result<String, String> {
     serde_json::to_string(&outcome).map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+fn get_desktop_env_info(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, LocalProxyState>,
+) -> DesktopEnvInfo {
+    let os = std::env::consts::OS.to_string();
+    let arch = std::env::consts::ARCH.to_string();
+    let platform_label = format_platform_label(&os, &arch);
+    let version = app.package_info().version.to_string();
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    DesktopEnvInfo {
+        version,
+        os,
+        arch,
+        platform_label,
+        proxy_port: state.port(),
+        app_data_dir,
+    }
+}
+
+#[tauri::command]
+fn open_app_data_dir(app: tauri::AppHandle) -> Result<String, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("无法获取应用数据目录: {}", e))?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建应用数据目录: {}", e))?;
+    let dir_str = dir.to_string_lossy().into_owned();
+    app.opener()
+        .open_path(dir_str.clone(), None::<&str>)
+        .map_err(|e| format!("无法打开应用数据目录: {}", e))?;
+    Ok(dir_str)
+}
+
+#[tauri::command]
+fn focus_main_window(app: tauri::AppHandle) -> Result<(), String> {
+    let window = app
+        .get_webview_window("main")
+        .or_else(|| app.webview_windows().into_values().next())
+        .ok_or_else(|| "Main window not found".to_string())?;
+    if window.is_minimized().unwrap_or(false) {
+        let _ = window.unminimize();
+    }
+    window.show().map_err(|e| e.to_string())?;
+    window.set_focus().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .setup(|_app| {
-            tauri::async_runtime::spawn(async {
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_opener::init())
+        .manage(LocalProxyState::default())
+        .setup(|app| {
+            let proxy_state = app.state::<LocalProxyState>().inner().clone();
+            tauri::async_runtime::spawn(async move {
                 if let Ok(port) = local_proxy::spawn_local_proxy().await {
-                    LOCAL_PROXY_PORT.store(port, Ordering::Relaxed);
+                    proxy_state.set_port(port);
                 }
             });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             get_local_proxy_port,
-            native_unwrap_subscription
+            native_unwrap_subscription,
+            get_desktop_env_info,
+            open_app_data_dir,
+            focus_main_window
         ])
         .run(tauri::generate_context!())
         .expect("error while running AUV desktop application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_platform_label() {
+        assert_eq!(format_platform_label("macos", "aarch64"), "macOS Apple Silicon");
+        assert_eq!(format_platform_label("macos", "x86_64"), "macOS Intel");
+        assert_eq!(format_platform_label("windows", "x86_64"), "Windows 64位");
+        assert_eq!(format_platform_label("linux", "x86_64"), "Linux 64位");
+    }
+
+    #[test]
+    fn test_local_proxy_state_roundtrip() {
+        let state = LocalProxyState::default();
+        assert_eq!(state.port(), 0);
+        state.set_port(45123);
+        assert_eq!(state.port(), 45123);
+    }
+
+    #[test]
+    fn test_desktop_env_info_camel_case_json() {
+        let info = DesktopEnvInfo {
+            version: "1.1.1".to_string(),
+            os: "macos".to_string(),
+            arch: "aarch64".to_string(),
+            platform_label: "macOS Apple Silicon".to_string(),
+            proxy_port: 51234,
+            app_data_dir: "/tmp/auv".to_string(),
+        };
+        let val = serde_json::to_value(&info).unwrap();
+        assert_eq!(val["version"], "1.1.1");
+        assert_eq!(val["os"], "macos");
+        assert_eq!(val["arch"], "aarch64");
+        assert_eq!(val["platformLabel"], "macOS Apple Silicon");
+        assert_eq!(val["proxyPort"], 51234);
+        assert_eq!(val["appDataDir"], "/tmp/auv");
+    }
 }

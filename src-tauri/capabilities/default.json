@@ -3,6 +3,9 @@
   "description": "Default capabilities for TVBox Desktop",
   "windows": ["main"],
   "permissions": [
-    "core:default"
+    "core:default",
+    "updater:default",
+    "process:default",
+    "opener:default"
   ]
 }

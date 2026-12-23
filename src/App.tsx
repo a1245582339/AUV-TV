@@ -17,6 +17,7 @@ import { QrLoginModal } from './components/QrLoginModal';
 import { SearchView } from './components/SearchView';
 import { SourcePickerModal } from './components/SourcePickerModal';
 import { TopNavBar, type TvTab } from './components/TopNavBar';
+import { UpdateModal } from './components/UpdateModal';
 import { registerSubscriptionVodSites } from './engine/adapters/cspVodAdapter';
 import { registerSubscriptionNetdiskSites } from './engine/adapters/netdiskAdapter';
 import { loadSubscriptionFromUrl } from './engine/configLoader';
@@ -67,6 +68,7 @@ import type {
   WatchHistoryItem,
 } from './types/tvbox';
 import { ensureCoreWasm, toError } from './wasm/coreBridge';
+import { useDesktopUpdater } from './updater/desktopUpdater';
 
 interface QrLoginRequestState {
   provider: CloudProviderKey;
@@ -113,6 +115,7 @@ export const App: React.FC = () => {
   const [multiRepos, setMultiRepos] = useState<MultiRepoEntry[] | null>(null);
 
   const webAccess = useWebAccess();
+  const updater = useDesktopUpdater({ isDesktopClient: webAccess.isDesktopClient });
   const [appGateContext, setAppGateContext] = useState<{ open: boolean; label?: string }>({
     open: false,
   });
@@ -584,6 +587,7 @@ export const App: React.FC = () => {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
+      if (updater.state.modalOpen) return;
       if (appGateContext.open) {
         setAppGateContext({ open: false });
       } else if (qrLoginReq) {
@@ -612,6 +616,7 @@ export const App: React.FC = () => {
     route.tab,
     route.view,
     sourcePickerOpen,
+    updater.state.modalOpen,
   ]);
 
   const wallpaperBg = subscription?.wallpaper ? formatPosterUrl(subscription.wallpaper) : '';
@@ -647,6 +652,9 @@ export const App: React.FC = () => {
         onOpenSourcePicker={() => setSourcePickerOpen(true)}
         onOpenConfigModal={() => openVodConfigModal()}
         logoUrl={subscription?.logo}
+        isDesktopClient={webAccess.isDesktopClient}
+        hasAvailableUpdate={updater.hasAvailableUpdate}
+        onOpenExternalUrl={(url) => void updater.openExternalUrl(url)}
       />
 
       <main className="tv-main-viewport">
@@ -730,6 +738,14 @@ export const App: React.FC = () => {
             onOpenQrLogin={(provider) => openOnDemandQrLogin(provider)}
             onOpenDirectDetail={handleOpenDirectDetail}
             onOpenAdminBackdoor={() => navigate({ view: 'admin' }, { fromTab: 'settings' })}
+            onSignOut={() => void handleWebSignOut()}
+            onRefreshWebAccess={() => void refreshWebAccessStatus()}
+            updaterState={updater.state}
+            onToggleAutoCheckUpdates={updater.setAutoCheckUpdates}
+            onCheckForUpdates={() => void updater.checkForUpdates({ manual: true })}
+            onOpenUpdateModal={updater.openModal}
+            onOpenAppDataDir={() => void updater.openAppDataDir()}
+            onOpenExternalUrl={(url) => void updater.openExternalUrl(url)}
           />
         )}
 
@@ -881,6 +897,19 @@ export const App: React.FC = () => {
             }
           }}
           onClose={() => setQrLoginReq(null)}
+        />
+      )}
+
+      {updater.state.modalOpen && (
+        <UpdateModal
+          state={updater.state}
+          onClose={updater.closeModal}
+          onCancel={updater.cancelActiveOperation}
+          onSkipVersion={updater.skipCurrentUpdate}
+          onRemindLater={updater.remindLater}
+          onInstallUpdate={() => void updater.installAvailableUpdate()}
+          onRelaunchNow={() => void updater.relaunchNow()}
+          onOpenDownloadPage={() => void updater.openDownloadPage()}
         />
       )}
 

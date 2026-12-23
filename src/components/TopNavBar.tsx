@@ -23,6 +23,7 @@ import {
 } from '../config/support';
 import { useBackdropClose } from '../hooks/useBackdropClose';
 import type { TvBoxSite } from '../types/tvbox';
+import { openExternalUrl } from '../updater/desktopUpdater';
 import { cleanSiteDisplayName } from '../utils/displayClean';
 
 export type TvTab = 'vod' | 'live' | 'search' | 'history' | 'cloud' | 'settings';
@@ -70,6 +71,9 @@ interface TopNavBarProps {
   onOpenConfigModal: () => void;
   logoUrl?: string;
   sponsorOverrides?: SponsorChannelOverrides;
+  isDesktopClient?: boolean;
+  hasAvailableUpdate?: boolean;
+  onOpenExternalUrl?: (url: string) => void;
 }
 
 const NAV_ITEMS: Array<{ key: TvTab; label: string; Icon: LucideIcon }> = [
@@ -89,6 +93,9 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
   onOpenSourcePicker,
   onOpenConfigModal,
   sponsorOverrides,
+  isDesktopClient = false,
+  hasAvailableUpdate = false,
+  onOpenExternalUrl,
 }) => {
   const [clock, setClock] = useState('');
   const [domainsModalOpen, setDomainsModalOpen] = useState(false);
@@ -135,6 +142,16 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
     window.setTimeout(() => {
       setCopiedUrl((prev) => (prev === url ? null : prev));
     }, 1800);
+  };
+
+  const handleExternalClick = (url: string) => (e: React.MouseEvent<HTMLAnchorElement>) => {
+    if (!isDesktopClient) return;
+    e.preventDefault();
+    if (onOpenExternalUrl) {
+      onOpenExternalUrl(url);
+    } else {
+      void openExternalUrl(url, true);
+    }
   };
 
   const currentHost = typeof window !== 'undefined' ? window.location.hostname.toLowerCase() : '';
@@ -190,25 +207,35 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
                   aria-hidden="true"
                 />
                 <span className="tv-nav-pill-label">{item.label}</span>
+                {isDesktopClient && hasAvailableUpdate && item.key === 'settings' && (
+                  <span
+                    className="tv-nav-update-dot"
+                    data-testid="nav-settings-update-dot"
+                    aria-label="有可用更新"
+                    title="发现新版本"
+                  />
+                )}
               </button>
             );
           })}
         </nav>
 
         <div className="tv-topbar-right">
-          <button
-            type="button"
-            className="tv-topbar-action-btn"
-            data-testid="backup-domains-btn"
-            onClick={() => {
-              setSponsorModalOpen(false);
-              setDomainsModalOpen(true);
-            }}
-            title="查看全部备用域名"
-          >
-            <Globe size={14} strokeWidth={2} />
-            <span>备用域名</span>
-          </button>
+          {!isDesktopClient && (
+            <button
+              type="button"
+              className="tv-topbar-action-btn"
+              data-testid="backup-domains-btn"
+              onClick={() => {
+                setSponsorModalOpen(false);
+                setDomainsModalOpen(true);
+              }}
+              title="查看全部备用域名"
+            >
+              <Globe size={14} strokeWidth={2} />
+              <span>备用域名</span>
+            </button>
+          )}
 
           {showSponsorEntry && (
             <button
@@ -235,6 +262,7 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
             data-testid="topbar-docs-link"
             aria-label="使用文档"
             title="使用文档 (docs.auvtv.ccwu.cc)"
+            onClick={handleExternalClick(DOCS_SITE_URL)}
           >
             <BookOpen size={16} strokeWidth={1.9} />
           </a>
@@ -245,7 +273,8 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
         </div>
       </header>
 
-      {domainsModalOpen &&
+      {!isDesktopClient &&
+        domainsModalOpen &&
         typeof document !== 'undefined' &&
         createPortal(
           <div
@@ -382,8 +411,12 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
                         className="tv-sponsor-qr-img"
                       />
                     </div>
-                    <div className="tv-sponsor-qr-caption">微信扫一扫赞赏</div>
-                    <div className="tv-sponsor-qr-hint">手机端可长按保存图片后在微信中识别</div>
+                    <div className="tv-sponsor-qr-caption">
+                      {isDesktopClient ? '打开微信扫一扫赞赏' : '微信扫一扫赞赏'}
+                    </div>
+                    {!isDesktopClient && (
+                      <div className="tv-sponsor-qr-hint">手机端可长按保存图片后在微信中识别</div>
+                    )}
                   </div>
                 )}
 
@@ -402,6 +435,7 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
                           rel="noopener noreferrer"
                           className="tv-pill-btn is-subtle is-primary tv-sponsor-channel-btn"
                           data-testid="sponsor-kofi-link"
+                          onClick={handleExternalClick(koFiUrl)}
                         >
                           <span>前往 Ko-fi</span>
                           <ExternalLink size={13} />

@@ -1,5 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import type { WebAccessState } from '../auth/webAccess';
+import { BookOpen, Download, FolderOpen, RefreshCw, ShieldCheck, Sparkles } from 'lucide-react';
+import {
+  bootstrapWebAdmin,
+  signInWebAccount,
+  signOutWebAccount,
+  type WebAccessState,
+} from '../auth/webAccess';
 import { listNetdiskShareEpisodes } from '../engine/adapters/netdiskAdapter';
 import {
   CLOUD_PROVIDER_META,
@@ -24,7 +30,17 @@ import type {
   TvBoxSubscription,
   VodDetail,
 } from '../types/tvbox';
+import {
+  DESKTOP_DOWNLOAD_PAGE_URL,
+  formatVersion,
+  getAutoCheckUpdates,
+  getBuildAppVersion,
+  normalizeVersion,
+  openExternalUrl,
+  type DesktopUpdaterState,
+} from '../updater/desktopUpdater';
 import { AppDownloadGateCard } from './AppDownloadGateModal';
+import { DOCS_SITE_URL } from './TopNavBar';
 
 interface CloudSettingsViewProps {
   mode: 'cloud' | 'settings';
@@ -39,6 +55,15 @@ interface CloudSettingsViewProps {
   onOpenQrLogin: (provider: CloudProviderKey) => void;
   onOpenDirectDetail: (detail: VodDetail) => void;
   onOpenAdminBackdoor: () => void;
+  onSignOut?: () => void | Promise<void>;
+  onAuthChanged?: (nextState: WebAccessState) => void;
+  onRefreshWebAccess?: () => void | Promise<void>;
+  updaterState?: DesktopUpdaterState;
+  onToggleAutoCheckUpdates?: (enabled: boolean) => void;
+  onCheckForUpdates?: () => void;
+  onOpenUpdateModal?: () => void;
+  onOpenAppDataDir?: () => void | Promise<void>;
+  onOpenExternalUrl?: (url: string) => void | Promise<void>;
 }
 
 function formatBytes(bytes: number): string {
@@ -62,14 +87,39 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
   onOpenQrLogin,
   onOpenDirectDetail,
   onOpenAdminBackdoor,
+  onSignOut,
+  onAuthChanged,
+  onRefreshWebAccess,
+  updaterState,
+  onToggleAutoCheckUpdates,
+  onCheckForUpdates,
+  onOpenUpdateModal,
+  onOpenAppDataDir,
+  onOpenExternalUrl,
 }) => {
   const [creds, setCreds] = useState<CloudDriveCredentials>(getCloudCredentials);
   const [settings, setSettings] = useState<PlayerSettings>(getPlayerSettings);
   const [savedBanner, setSavedBanner] = useState('');
 
+  // Inline bottom Web Admin Login state
+  const [adminLoginName, setAdminLoginName] = useState('管理员');
+  const [adminLoginEmail, setAdminLoginEmail] = useState('');
+  const [adminLoginPassword, setAdminLoginPassword] = useState('');
+  const [adminLoginSubmitting, setAdminLoginSubmitting] = useState(false);
+  const [adminLoginError, setAdminLoginError] = useState('');
+  const [localAutoCheck, setLocalAutoCheck] = useState<boolean>(getAutoCheckUpdates);
+
   // Hidden 5-tap trigger on version row to reach /admin backdoor
   const versionTapCountRef = useRef(0);
   const versionTapTimerRef = useRef<number | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (versionTapTimerRef.current) window.clearTimeout(versionTapTimerRef.current);
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    };
+  }, []);
 
   const handleVersionTap = () => {
     if (webAccess.isDesktopClient) return;
@@ -187,7 +237,61 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
 
   const showToast = (msg: string) => {
     setSavedBanner(msg);
-    window.setTimeout(() => setSavedBanner(''), 2200);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setSavedBanner(''), 2200);
+  };
+
+  const handleAdminLoginSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (webAccess.isDesktopClient) return;
+    const cleanEmail = adminLoginEmail.trim().toLowerCase();
+    if (!cleanEmail || !adminLoginPassword) {
+      setAdminLoginError('请填写邮箱和密码');
+      return;
+    }
+    if (webAccess.needsBootstrap && adminLoginPassword.length < 8) {
+      setAdminLoginError('管理员密码长度至少需要 8 位');
+      return;
+    }
+    setAdminLoginSubmitting(true);
+    setAdminLoginError('');
+    try {
+      const nextState = webAccess.needsBootstrap
+        ? await bootstrapWebAdmin({
+            name: adminLoginName.trim() || '管理员',
+            email: cleanEmail,
+            password: adminLoginPassword,
+          })
+        : await signInWebAccount(cleanEmail, adminLoginPassword);
+      setAdminLoginPassword('');
+      onAuthChanged?.(nextState);
+      if (onRefreshWebAccess) {
+        void onRefreshWebAccess();
+      }
+      showToast(webAccess.needsBootstrap ? '管理员已初始化并登录' : '登录成功');
+    } catch (err) {
+      setAdminLoginError(err instanceof Error ? err.message : '登录失败');
+    } finally {
+      setAdminLoginSubmitting(false);
+    }
+  };
+
+  const handleAdminSignOut = async () => {
+    if (onSignOut) {
+      await onSignOut();
+    } else {
+      const nextState = await signOutWebAccount();
+      onAuthChanged?.(nextState);
+    }
+    showToast('已退出登录');
+  };
+
+  const handleOpenExternal = (url: string) => {
+    if (onOpenExternalUrl) {
+      void onOpenExternalUrl(url);
+    } else {
+      void openExternalUrl(url, webAccess.isDesktopClient);
+    }
   };
 
   const handleLogoutProvider = (provider: CloudProviderKey) => {
@@ -664,6 +768,19 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
   }
 
   const subLiveCount = subscription?.lives.length || 0;
+  const appVersion =
+    normalizeVersion(updaterState?.currentVersion) ||
+    normalizeVersion(updaterState?.desktopEnv?.version) ||
+    getBuildAppVersion();
+  const appVersionTag = formatVersion(appVersion) || 'v0.0.0';
+  const autoCheckUpdates = updaterState ? updaterState.autoCheckUpdates : localAutoCheck;
+  const updaterPhase = updaterState?.phase ?? 'idle';
+  const isUpdateBusy =
+    updaterPhase === 'checking' || updaterPhase === 'downloading' || updaterPhase === 'installing';
+  const availableUpdate = updaterState?.availableUpdate ?? null;
+  const desktopEnv = updaterState?.desktopEnv ?? null;
+  const platformLabel = desktopEnv?.platformLabel || '';
+  const localProxyPort = desktopEnv?.proxyPort ?? 0;
 
   return (
     <section className="tv-settings-stage" data-testid="settings-view">
@@ -739,7 +856,11 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
           <div className="tv-setting-row">
             <div className="tv-setting-info">
               <strong>自定义代理节点</strong>
-              <span>留空默认使用内置连接</span>
+              <span>
+                {webAccess.isDesktopClient
+                  ? '留空默认使用本机 32 线程高速代理（仅高级用户填写）'
+                  : '留空默认使用网页内置代理'}
+              </span>
             </div>
             <input
               type="text"
@@ -751,6 +872,88 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
           </div>
         </div>
       </div>
+
+      {webAccess.isDesktopClient && (
+        <div
+          className="tv-settings-card tv-settings-section-gap"
+          data-testid="settings-software-update-card"
+        >
+          <h2>软件更新</h2>
+
+          <div className="tv-settings-rows">
+            <div className="tv-setting-row" data-testid="settings-auto-update-row">
+              <div className="tv-setting-info">
+                <strong>自动检查更新</strong>
+                <span>启动应用时自动检查是否有新版本。</span>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={autoCheckUpdates}
+                aria-label="自动检查更新"
+                data-testid="auto-update-toggle"
+                className={`tv-toggle-switch ${autoCheckUpdates ? 'is-on' : ''}`}
+                onClick={() => {
+                  const next = !autoCheckUpdates;
+                  setLocalAutoCheck(next);
+                  onToggleAutoCheckUpdates?.(next);
+                }}
+              >
+                <span className="tv-toggle-thumb" />
+              </button>
+            </div>
+
+            <div className="tv-setting-row" data-testid="settings-check-update-row">
+              <div className="tv-setting-info">
+                <div className="tv-setting-title-inline">
+                  <strong>版本与更新</strong>
+                  {availableUpdate && (
+                    <button
+                      type="button"
+                      className="tv-update-available-pill"
+                      data-testid="settings-update-available-pill"
+                      onClick={() => onOpenUpdateModal?.()}
+                    >
+                      <Sparkles size={11} aria-hidden="true" />
+                      <span>
+                        {updaterPhase === 'ready-to-relaunch'
+                          ? `${formatVersion(availableUpdate.version)} 待重启`
+                          : `发现 ${formatVersion(availableUpdate.version)}`}
+                      </span>
+                    </button>
+                  )}
+                </div>
+                <span>
+                  当前版本：{appVersionTag}
+                  {platformLabel ? ` · ${platformLabel}` : ''}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="tv-pill-btn is-subtle is-primary tv-check-update-btn"
+                data-testid="check-update-btn"
+                disabled={isUpdateBusy}
+                onClick={() => onCheckForUpdates?.()}
+              >
+                <RefreshCw
+                  size={13}
+                  className={isUpdateBusy ? 'tv-spin-icon' : undefined}
+                  aria-hidden="true"
+                />
+                <span>
+                  {updaterPhase === 'checking'
+                    ? '检查中…'
+                    : updaterPhase === 'downloading'
+                      ? '下载中…'
+                      : updaterPhase === 'installing'
+                        ? '安装中…'
+                        : '立即检查更新'}
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <div className="tv-settings-card tv-settings-section-gap">
         <h2>播放设置</h2>
@@ -849,6 +1052,58 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
         </div>
       </div>
 
+      {webAccess.isDesktopClient && (
+        <div
+          className="tv-settings-card tv-settings-section-gap"
+          data-testid="settings-desktop-env-card"
+        >
+          <h2>桌面客户端环境</h2>
+
+          <div className="tv-settings-rows">
+            <div className="tv-setting-row" data-testid="settings-local-proxy-row">
+              <div className="tv-setting-info">
+                <strong>本机高速代理</strong>
+                <span>本机 Rust 32 线程加速引擎，直连网盘与高码率流媒体</span>
+              </div>
+              <span
+                className={`tv-proxy-status-pill ${localProxyPort > 0 ? 'is-running' : ''}`}
+                data-testid="settings-local-proxy-status"
+              >
+                <span className="tv-proxy-status-dot" aria-hidden="true" />
+                {localProxyPort > 0 ? `运行中 · 127.0.0.1:${localProxyPort}` : '初始化中'}
+              </span>
+            </div>
+
+            <div className="tv-setting-row" data-testid="settings-desktop-tools-row">
+              <div className="tv-setting-info">
+                <strong>快捷工具</strong>
+                <span>快速打开本地应用数据目录或查阅完整桌面端使用指南</span>
+              </div>
+              <div className="tv-row-btns">
+                <button
+                  type="button"
+                  className="tv-pill-btn is-subtle tv-icon-label-btn"
+                  data-testid="open-app-data-dir-btn"
+                  onClick={() => void onOpenAppDataDir?.()}
+                >
+                  <FolderOpen size={13} aria-hidden="true" />
+                  <span>打开数据目录</span>
+                </button>
+                <button
+                  type="button"
+                  className="tv-pill-btn is-subtle tv-icon-label-btn"
+                  data-testid="desktop-docs-btn"
+                  onClick={() => handleOpenExternal(DOCS_SITE_URL)}
+                >
+                  <BookOpen size={13} aria-hidden="true" />
+                  <span>使用文档</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       <div className="tv-settings-card tv-settings-section-gap">
         <h2>数据与关于</h2>
 
@@ -882,23 +1137,193 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
             </div>
           </div>
 
+          {!webAccess.isDesktopClient && (
+            <div className="tv-setting-row" data-testid="settings-desktop-download-row">
+              <div className="tv-setting-info">
+                <strong>桌面客户端下载</strong>
+                <span>支持 macOS / Windows / Linux，本机高速代理无网盘流量限制</span>
+              </div>
+              <a
+                href={DESKTOP_DOWNLOAD_PAGE_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="tv-pill-btn is-subtle is-primary tv-icon-label-btn"
+                data-testid="settings-desktop-download-link"
+              >
+                <Download size={13} aria-hidden="true" />
+                <span>下载客户端</span>
+              </a>
+            </div>
+          )}
+
           <div
             className="tv-setting-row tv-version-row"
             data-testid="settings-version-row"
-            onClick={handleVersionTap}
+            onClick={webAccess.isDesktopClient ? undefined : handleVersionTap}
           >
             <div className="tv-setting-info">
               <strong>版本信息</strong>
               <span>
                 {webAccess.isDesktopClient
-                  ? '地道影视 · AUV 桌面客户端 v1.1.1'
-                  : '地道影视 · AUV 网页版 v1.1.1'}
+                  ? `地道影视 · AUV 桌面客户端 ${appVersionTag}`
+                  : `地道影视 · AUV 网页版 ${appVersionTag}`}
               </span>
             </div>
-            <span className="tv-version-tag">v1.1.1</span>
+            <span className="tv-version-tag">{appVersionTag}</span>
           </div>
         </div>
       </div>
+
+      {!webAccess.isDesktopClient && (
+        <div
+          className="tv-settings-card tv-settings-section-gap tv-settings-admin-card"
+          data-testid="settings-admin-section"
+        >
+          <div className="tv-section-topbar">
+            <h2 className="tv-settings-admin-title">
+              <ShieldCheck size={18} className="tv-settings-admin-icon" aria-hidden="true" />
+              <span>
+                {!webAccess.authenticated && webAccess.needsBootstrap
+                  ? '首次初始化管理员'
+                  : '管理员登录'}
+              </span>
+            </h2>
+            {webAccess.authenticated && (
+              <span
+                className={`tv-perm-pill ${webAccess.canUseWebNetdisk ? 'is-ok' : 'is-locked'}`}
+              >
+                {webAccess.canUseWebNetdisk ? '网页端网盘已授权' : '网页端网盘未开通'}
+              </span>
+            )}
+          </div>
+
+          {!webAccess.authenticated ? (
+            <>
+              <p className="tv-settings-admin-desc">
+                {webAccess.needsBootstrap
+                  ? '首次部署请创建管理员账号，初始化后公开注册将自动关闭。'
+                  : '管理员与内部授权测试账号登录入口，登录后可管理授权用户或开启网页端网盘权限。'}
+              </p>
+
+              {!webAccess.authConfigured && (
+                <div className="tv-inline-alert">
+                  服务端尚未绑定 D1 数据库或配置 BETTER_AUTH_SECRET。
+                </div>
+              )}
+
+              <form
+                className="tv-settings-admin-form"
+                data-testid="settings-admin-login-form"
+                onSubmit={(e) => void handleAdminLoginSubmit(e)}
+              >
+                <div
+                  className={`tv-settings-admin-fields ${webAccess.needsBootstrap ? 'has-three' : ''}`}
+                >
+                  {webAccess.needsBootstrap && (
+                    <label className="tv-field">
+                      <span>管理员昵称</span>
+                      <input
+                        type="text"
+                        className="tv-text-input"
+                        data-testid="settings-admin-name-input"
+                        value={adminLoginName}
+                        onChange={(e) => setAdminLoginName(e.target.value)}
+                      />
+                    </label>
+                  )}
+
+                  <label className="tv-field">
+                    <span>邮箱账号</span>
+                    <input
+                      type="email"
+                      className="tv-text-input"
+                      data-testid="settings-admin-email-input"
+                      placeholder="admin@example.com"
+                      value={adminLoginEmail}
+                      onChange={(e) => setAdminLoginEmail(e.target.value)}
+                      autoComplete="username"
+                      required
+                    />
+                  </label>
+
+                  <label className="tv-field">
+                    <span>登录密码</span>
+                    <input
+                      type="password"
+                      className="tv-text-input"
+                      data-testid="settings-admin-password-input"
+                      placeholder={webAccess.needsBootstrap ? '至少 8 位密码' : '输入密码'}
+                      value={adminLoginPassword}
+                      onChange={(e) => setAdminLoginPassword(e.target.value)}
+                      autoComplete={webAccess.needsBootstrap ? 'new-password' : 'current-password'}
+                      required
+                    />
+                  </label>
+                </div>
+
+                {adminLoginError && (
+                  <div className="tv-inline-alert" data-testid="settings-admin-error">
+                    {adminLoginError}
+                  </div>
+                )}
+
+                <div className="tv-settings-admin-actions">
+                  <button
+                    type="submit"
+                    className="tv-pill-btn is-primary"
+                    data-testid="settings-admin-submit-btn"
+                    disabled={adminLoginSubmitting || !webAccess.authConfigured}
+                  >
+                    {adminLoginSubmitting
+                      ? '处理中…'
+                      : webAccess.needsBootstrap
+                        ? '初始化并登录'
+                        : '登录'}
+                  </button>
+                </div>
+              </form>
+            </>
+          ) : (
+            <div className="tv-setting-row" data-testid="settings-admin-account-row">
+              <div className="tv-setting-info">
+                <div className="tv-setting-title-inline">
+                  <strong>{webAccess.user?.email || webAccess.user?.name || '已登录账号'}</strong>
+                  <span className={`tv-role-chip ${webAccess.isAdmin ? 'is-admin' : ''}`}>
+                    {webAccess.isAdmin ? '管理员' : '普通用户'}
+                  </span>
+                </div>
+                <span>
+                  {webAccess.user?.name && webAccess.user.name !== webAccess.user.email
+                    ? `${webAccess.user.name} · `
+                    : ''}
+                  {webAccess.isAdmin ? '已拥有后台用户管理与授权权限' : '当前以内部授权账号登录'}
+                </span>
+              </div>
+
+              <div className="tv-row-btns">
+                {webAccess.isAdmin && (
+                  <button
+                    type="button"
+                    className="tv-pill-btn is-subtle is-primary"
+                    data-testid="settings-open-admin-btn"
+                    onClick={onOpenAdminBackdoor}
+                  >
+                    进入后台管理
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="tv-pill-btn is-subtle"
+                  data-testid="settings-admin-logout-btn"
+                  onClick={() => void handleAdminSignOut()}
+                >
+                  退出登录
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
     </section>
   );
 };

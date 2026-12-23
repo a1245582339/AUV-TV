@@ -1,0 +1,561 @@
+// @vitest-environment node
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  onRequest as downloadOnRequest,
+  validateReleaseAsset,
+  validateReleaseTag,
+} from '../../functions/api/desktop/download/[tag]/[asset]';
+import {
+  onRequest as latestOnRequest,
+  rewritePlatformAssetUrl,
+} from '../../functions/api/desktop/latest.json';
+
+type FetchMock = ReturnType<typeof vi.fn>;
+
+function installFetchMock(impl: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>): FetchMock {
+  const mock = vi.fn(impl);
+  vi.stubGlobal('fetch', mock);
+  return mock;
+}
+
+function getHeader(init: RequestInit | undefined, name: string): string | null {
+  if (!init?.headers) return null;
+  return new Headers(init.headers).get(name);
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+describe('Cloudflare Pages Desktop Updater Feed (/api/desktop/latest.json)', () => {
+  it('fetches latest.json from a public repo, rewrites GitHub asset URLs to request host, and preserves non-GitHub URLs', async () => {
+    const manifestPayload = {
+      version: '1.1.2',
+      notes: '地道影视 · AUV v1.1.2 更新内容：\n- 支持应用内自动更新',
+      pub_date: '2026-12-23T05:30:00Z',
+      platforms: {
+        'darwin-aarch64': {
+          signature: 'SIG_MAC_ARM64',
+          url: 'https://github.com/a1245582339/auv-releases/releases/download/v1.1.2/AUV-v1.1.2-macOS-AppleSilicon-M1-M4.app.tar.gz',
+        },
+        'darwin-x86_64': {
+          signature: 'SIG_MAC_INTEL',
+          url: 'https://github.com/a1245582339/auv-releases/releases/latest/download/AUV-v1.1.2-macOS-Intel.app.tar.gz',
+        },
+        'windows-x86_64-nsis': {
+          signature: 'SIG_WIN_NSIS',
+          url: 'https://api.github.com/repos/a1245582339/auv-releases/releases/assets/9001',
+        },
+        'windows-x86_64-msi': {
+          signature: 'SIG_WIN_MSI',
+          url: 'https://cdn.example.com/auv/AUV-v1.1.2-Windows-64bit-MSI.msi',
+        },
+      },
+    };
+
+    const fetchMock = installFetchMock(async (input, init) => {
+      const url = String(input);
+      if (url === 'https://api.github.com/repos/a1245582339/auv-releases/releases/latest') {
+        expect(getHeader(init, 'User-Agent')).toBe('AUV-Desktop-Updater');
+        expect(getHeader(init, 'Authorization')).toBeNull();
+        return new Response(
+          JSON.stringify({
+            tag_name: 'v1.1.2',
+            assets: [
+              {
+                id: 9000,
+                name: 'latest.json',
+                url: 'https://api.github.com/repos/a1245582339/auv-releases/releases/assets/9000',
+                browser_download_url:
+                  'https://github.com/a1245582339/auv-releases/releases/download/v1.1.2/latest.json',
+              },
+              {
+                id: 9001,
+                name: 'AUV-v1.1.2-Windows-64bit-Setup.exe',
+                url: 'https://api.github.com/repos/a1245582339/auv-releases/releases/assets/9001',
+                browser_download_url:
+                  'https://github.com/a1245582339/auv-releases/releases/download/v1.1.2/AUV-v1.1.2-Windows-64bit-Setup.exe',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (url === 'https://github.com/a1245582339/auv-releases/releases/download/v1.1.2/latest.json') {
+        return new Response(JSON.stringify(manifestPayload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    const res = await latestOnRequest({
+      request: new Request('https://auvtv.bbroot.com/api/desktop/latest.json'),
+      env: { DESKTOP_RELEASE_REPO: 'a1245582339/auv-releases' },
+    });
+
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Cache-Control')).toBe('public, max-age=120');
+    expect(res.headers.get('Content-Type')).toContain('application/json');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    const body = await res.json();
+    expect(body.version).toBe('1.1.2');
+    expect(body.notes).toBe(manifestPayload.notes);
+    expect(body.pub_date).toBe('2026-12-23T05:30:00Z');
+    expect(body.platforms['darwin-aarch64']).toEqual({
+      signature: 'SIG_MAC_ARM64',
+      url: 'https://auvtv.bbroot.com/api/desktop/download/v1.1.2/AUV-v1.1.2-macOS-AppleSilicon-M1-M4.app.tar.gz',
+    });
+    expect(body.platforms['darwin-x86_64']).toEqual({
+      signature: 'SIG_MAC_INTEL',
+      url: 'https://auvtv.bbroot.com/api/desktop/download/v1.1.2/AUV-v1.1.2-macOS-Intel.app.tar.gz',
+    });
+    expect(body.platforms['windows-x86_64-nsis']).toEqual({
+      signature: 'SIG_WIN_NSIS',
+      url: 'https://auvtv.bbroot.com/api/desktop/download/v1.1.2/AUV-v1.1.2-Windows-64bit-Setup.exe',
+    });
+    // Non-GitHub CDN URL must be preserved verbatim
+    expect(body.platforms['windows-x86_64-msi']).toEqual({
+      signature: 'SIG_WIN_MSI',
+      url: 'https://cdn.example.com/auv/AUV-v1.1.2-Windows-64bit-MSI.msi',
+    });
+  });
+
+  it('fetches latest.json from private repo using GITHUB_RELEASE_TOKEN and strips Authorization on 302 redirect', async () => {
+    const fetchMock = installFetchMock(async (input, init) => {
+      const url = String(input);
+      if (url === 'https://api.github.com/repos/a1245582339/tvbox-web/releases/latest') {
+        expect(getHeader(init, 'Authorization')).toBe('Bearer ghp_test_secret_token');
+        return new Response(
+          JSON.stringify({
+            tag_name: 'v1.1.2',
+            assets: [
+              {
+                id: 777,
+                name: 'latest.json',
+                url: 'https://api.github.com/repos/a1245582339/tvbox-web/releases/assets/777',
+                browser_download_url:
+                  'https://github.com/a1245582339/tvbox-web/releases/download/v1.1.2/latest.json',
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+
+      if (url === 'https://api.github.com/repos/a1245582339/tvbox-web/releases/assets/777') {
+        expect(getHeader(init, 'Authorization')).toBe('Bearer ghp_test_secret_token');
+        expect(getHeader(init, 'Accept')).toBe('application/octet-stream');
+        return new Response(null, {
+          status: 302,
+          headers: {
+            Location: 'https://objects.githubusercontent.com/github-production-release-asset/signed-manifest',
+          },
+        });
+      }
+
+      if (url === 'https://objects.githubusercontent.com/github-production-release-asset/signed-manifest') {
+        // Must NOT leak GitHub Bearer token to cross-origin blob storage
+        expect(getHeader(init, 'Authorization')).toBeNull();
+        return new Response(
+          JSON.stringify({
+            version: '1.1.2',
+            platforms: {
+              'windows-x86_64': {
+                signature: 'SIG_WIN',
+                url: 'https://github.com/a1245582339/tvbox-web/releases/download/v1.1.2/AUV-v1.1.2-Windows-64bit-Setup.exe',
+              },
+            },
+          }),
+          { status: 200 }
+        );
+      }
+
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    const res = await latestOnRequest({
+      request: new Request('https://auvtv.ccwu.cc/api/desktop/latest.json'),
+      env: { GITHUB_RELEASE_TOKEN: 'ghp_test_secret_token' },
+    });
+
+    expect(res.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    const body = await res.json();
+    expect(body.platforms['windows-x86_64'].url).toBe(
+      'https://auvtv.ccwu.cc/api/desktop/download/v1.1.2/AUV-v1.1.2-Windows-64bit-Setup.exe'
+    );
+  });
+
+  it('returns graceful 204 No Content when release has no latest.json asset yet (e.g. v1.1.1)', async () => {
+    installFetchMock(async () =>
+      new Response(
+        JSON.stringify({
+          tag_name: 'v1.1.1',
+          assets: [
+            {
+              name: 'AUV-v1.1.1-macOS-AppleSilicon-M1-M4.dmg',
+              browser_download_url:
+                'https://github.com/a1245582339/tvbox-web/releases/download/v1.1.1/AUV-v1.1.1-macOS-AppleSilicon-M1-M4.dmg',
+            },
+          ],
+        }),
+        { status: 200 }
+      )
+    );
+
+    const res = await latestOnRequest({
+      request: new Request('https://auvtv.bbroot.com/api/desktop/latest.json'),
+      env: {},
+    });
+
+    expect(res.status).toBe(204);
+    expect(res.headers.get('X-Updater-Status')).toBe('no-manifest');
+    expect(res.headers.get('Cache-Control')).toBe('public, max-age=60');
+    expect(await res.text()).toBe('');
+  });
+
+  it('returns graceful 204 No Content when GitHub API returns 404 (private repo without token or no releases)', async () => {
+    installFetchMock(async () => new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 }));
+
+    const res = await latestOnRequest({
+      request: new Request('https://auvbox.bbroot.com/api/desktop/latest.json'),
+      env: {},
+    });
+
+    expect(res.status).toBe(204);
+    expect(res.headers.get('X-Updater-Status')).toBe('no-manifest');
+    expect(res.headers.get('Cache-Control')).toBe('public, max-age=60');
+  });
+
+  it('returns graceful 204 No Content when latest.json is missing version or platforms', async () => {
+    installFetchMock(async (input) => {
+      const url = String(input);
+      if (url.includes('/releases/latest')) {
+        return new Response(
+          JSON.stringify({
+            tag_name: 'v1.1.2',
+            assets: [
+              {
+                name: 'latest.json',
+                browser_download_url: 'https://github.com/a1245582339/tvbox-web/releases/download/v1.1.2/latest.json',
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ version: '1.1.2' }), { status: 200 });
+    });
+
+    const res = await latestOnRequest({
+      request: new Request('https://auvtv.bbroot.com/api/desktop/latest.json'),
+      env: {},
+    });
+
+    expect(res.status).toBe(204);
+    expect(res.headers.get('X-Updater-Status')).toBe('no-manifest');
+  });
+
+  it('preserves non-GitHub URLs directly in rewritePlatformAssetUrl', () => {
+    expect(
+      rewritePlatformAssetUrl('https://r2.auvtv.ccwu.cc/releases/AUV.dmg', 'auvtv.bbroot.com', 'v1.1.2')
+    ).toBe('https://r2.auvtv.ccwu.cc/releases/AUV.dmg');
+    expect(
+      rewritePlatformAssetUrl(
+        'https://github.com/a1245582339/tvbox-web/releases/download/v1.1.2/AUV-v1.1.2-macOS-Intel.app.tar.gz',
+        'auvbox.bbroot.com',
+        'v1.1.2'
+      )
+    ).toBe('https://auvbox.bbroot.com/api/desktop/download/v1.1.2/AUV-v1.1.2-macOS-Intel.app.tar.gz');
+  });
+
+  it('supports HEAD requests and rejects POST with 405', async () => {
+    installFetchMock(async () => new Response(null, { status: 404 }));
+    const headRes = await latestOnRequest({
+      request: new Request('https://auvtv.bbroot.com/api/desktop/latest.json', { method: 'HEAD' }),
+    });
+    expect(headRes.status).toBe(204);
+
+    const postRes = await latestOnRequest({
+      request: new Request('https://auvtv.bbroot.com/api/desktop/latest.json', { method: 'POST' }),
+    });
+    expect(postRes.status).toBe(405);
+  });
+});
+
+describe('Cloudflare Pages Desktop Release Proxy (/api/desktop/download/[tag]/[asset])', () => {
+  it('validates tag and asset patterns strictly', () => {
+    expect(validateReleaseTag('v1.1.2')).toBe('v1.1.2');
+    expect(validateReleaseTag('v2.0.0-beta.1')).toBe('v2.0.0-beta.1');
+    expect(validateReleaseTag('1.1.2')).toBeNull();
+    expect(validateReleaseTag('v1.1')).toBeNull();
+    expect(validateReleaseTag('v1.1.2-..')).toBeNull();
+    expect(validateReleaseTag('../v1.1.2')).toBeNull();
+
+    expect(validateReleaseAsset('AUV-v1.1.2-macOS-AppleSilicon-M1-M4.app.tar.gz')).toBe(
+      'AUV-v1.1.2-macOS-AppleSilicon-M1-M4.app.tar.gz'
+    );
+    expect(validateReleaseAsset('AUV-v1.1.2-macOS-Intel.dmg')).toBe('AUV-v1.1.2-macOS-Intel.dmg');
+    expect(validateReleaseAsset('AUV-v1.1.2-Windows-64bit-Setup.exe')).toBe(
+      'AUV-v1.1.2-Windows-64bit-Setup.exe'
+    );
+    expect(validateReleaseAsset('AUV-v1.1.2-Windows-64bit-MSI.msi')).toBe(
+      'AUV-v1.1.2-Windows-64bit-MSI.msi'
+    );
+    expect(validateReleaseAsset('AUV-v1.1.2-Linux-64bit.AppImage')).toBe(
+      'AUV-v1.1.2-Linux-64bit.AppImage'
+    );
+    expect(validateReleaseAsset('AUV-v1.1.2-Linux-64bit-Ubuntu-Debian.deb')).toBe(
+      'AUV-v1.1.2-Linux-64bit-Ubuntu-Debian.deb'
+    );
+
+    // Rejected filenames
+    expect(validateReleaseAsset('../AUV-v1.1.2.dmg')).toBeNull();
+    expect(validateReleaseAsset('AUV-..evil.dmg')).toBeNull();
+    expect(validateReleaseAsset('AUV-v1.1.2.app.tar.gz.sig')).toBeNull();
+    expect(validateReleaseAsset('AUV-v1.1.2.zip')).toBeNull();
+    expect(validateReleaseAsset('latest.json')).toBeNull();
+    expect(validateReleaseAsset('other-v1.1.2.dmg')).toBeNull();
+  });
+
+  it('streams matching release asset with caching headers and strips token on redirect', async () => {
+    const binaryPayload = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0xaa, 0xbb, 0xcc, 0xdd]);
+    const fetchMock = installFetchMock(async (input, init) => {
+      const url = String(input);
+      if (url === 'https://api.github.com/repos/a1245582339/tvbox-web/releases/tags/v1.1.2') {
+        expect(getHeader(init, 'Authorization')).toBe('Bearer ghp_private_key');
+        return new Response(
+          JSON.stringify({
+            tag_name: 'v1.1.2',
+            assets: [
+              {
+                name: 'AUV-v1.1.2-macOS-AppleSilicon-M1-M4.app.tar.gz',
+                url: 'https://api.github.com/repos/a1245582339/tvbox-web/releases/assets/555',
+                browser_download_url:
+                  'https://github.com/a1245582339/tvbox-web/releases/download/v1.1.2/AUV-v1.1.2-macOS-AppleSilicon-M1-M4.app.tar.gz',
+                content_type: 'application/gzip',
+                size: binaryPayload.byteLength,
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+
+      if (url === 'https://api.github.com/repos/a1245582339/tvbox-web/releases/assets/555') {
+        expect(getHeader(init, 'Accept')).toBe('application/octet-stream');
+        expect(getHeader(init, 'Authorization')).toBe('Bearer ghp_private_key');
+        return new Response(null, {
+          status: 302,
+          headers: {
+            Location: 'https://objects.githubusercontent.com/release-blob/auv-arm64.tar.gz?sig=abc',
+          },
+        });
+      }
+
+      if (url === 'https://objects.githubusercontent.com/release-blob/auv-arm64.tar.gz?sig=abc') {
+        expect(getHeader(init, 'Authorization')).toBeNull();
+        return new Response(binaryPayload, {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/gzip',
+            'Content-Length': String(binaryPayload.byteLength),
+          },
+        });
+      }
+
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    const asset = 'AUV-v1.1.2-macOS-AppleSilicon-M1-M4.app.tar.gz';
+    const res = await downloadOnRequest({
+      request: new Request(`https://auvtv.bbroot.com/api/desktop/download/v1.1.2/${asset}`),
+      params: { tag: 'v1.1.2', asset },
+      env: { GITHUB_RELEASE_TOKEN: 'ghp_private_key' },
+    });
+
+    expect(res.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(res.headers.get('Content-Type')).toBe('application/gzip');
+    expect(res.headers.get('Content-Length')).toBe(String(binaryPayload.byteLength));
+    expect(res.headers.get('Content-Disposition')).toBe(`attachment; filename="${asset}"`);
+    expect(res.headers.get('Cache-Control')).toBe('public, max-age=3600');
+
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    expect(Array.from(bytes)).toEqual(Array.from(binaryPayload));
+  });
+
+  it('returns 400 on invalid tag, path traversal, encoded slashes, or disallowed extension without calling upstream', async () => {
+    const fetchMock = installFetchMock(async () => {
+      throw new Error('Upstream fetch must not be called for invalid input');
+    });
+
+    const invalidCases: Array<{ url: string; params: { tag: string; asset: string } }> = [
+      {
+        url: 'https://auvtv.bbroot.com/api/desktop/download/1.1.2/AUV-v1.1.2-macOS-Intel.dmg',
+        params: { tag: '1.1.2', asset: 'AUV-v1.1.2-macOS-Intel.dmg' },
+      },
+      {
+        url: 'https://auvtv.bbroot.com/api/desktop/download/v1.1.2/..%2Fsecret.dmg',
+        params: { tag: 'v1.1.2', asset: '../secret.dmg' },
+      },
+      {
+        url: 'https://auvtv.bbroot.com/api/desktop/download/v1.1.2/AUV-..traversal.dmg',
+        params: { tag: 'v1.1.2', asset: 'AUV-..traversal.dmg' },
+      },
+      {
+        url: 'https://auvtv.bbroot.com/api/desktop/download/v1.1.2/AUV-v1.1.2-script.sh',
+        params: { tag: 'v1.1.2', asset: 'AUV-v1.1.2-script.sh' },
+      },
+      {
+        url: 'https://auvtv.bbroot.com/api/desktop/download/v1.1.2/latest.json',
+        params: { tag: 'v1.1.2', asset: 'latest.json' },
+      },
+      {
+        url: 'https://auvtv.bbroot.com/api/desktop/download/v1.1.2/AUV-v1.1.2-Windows-64bit-Setup.exe.sig',
+        params: { tag: 'v1.1.2', asset: 'AUV-v1.1.2-Windows-64bit-Setup.exe.sig' },
+      },
+    ];
+
+    for (const testCase of invalidCases) {
+      const res = await downloadOnRequest({
+        request: new Request(testCase.url),
+        params: testCase.params,
+        env: {},
+      });
+      expect(res.status).toBe(400);
+    }
+
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('returns 404 when the requested release tag or asset does not exist', async () => {
+    installFetchMock(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/releases/tags/v9.9.9')) {
+        return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 });
+      }
+      if (url.endsWith('/releases/tags/v1.1.2')) {
+        return new Response(
+          JSON.stringify({
+            tag_name: 'v1.1.2',
+            assets: [
+              {
+                name: 'AUV-v1.1.2-macOS-Intel.dmg',
+                browser_download_url:
+                  'https://github.com/a1245582339/tvbox-web/releases/download/v1.1.2/AUV-v1.1.2-macOS-Intel.dmg',
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    const missingTagRes = await downloadOnRequest({
+      request: new Request(
+        'https://auvtv.bbroot.com/api/desktop/download/v9.9.9/AUV-v9.9.9-macOS-Intel.dmg'
+      ),
+      params: { tag: 'v9.9.9', asset: 'AUV-v9.9.9-macOS-Intel.dmg' },
+    });
+    expect(missingTagRes.status).toBe(404);
+
+    const missingAssetRes = await downloadOnRequest({
+      request: new Request(
+        'https://auvtv.bbroot.com/api/desktop/download/v1.1.2/AUV-v1.1.2-Windows-64bit-Setup.exe'
+      ),
+      params: { tag: 'v1.1.2', asset: 'AUV-v1.1.2-Windows-64bit-Setup.exe' },
+    });
+    expect(missingAssetRes.status).toBe(404);
+  });
+
+  it('supports public repo download via browser_download_url, Range 206 streaming, HEAD, and 405', async () => {
+    const partialChunk = new Uint8Array([1, 2, 3, 4]);
+    installFetchMock(async (input, init) => {
+      const url = String(input);
+      if (url === 'https://api.github.com/repos/a1245582339/auv-releases/releases/tags/v1.1.2') {
+        expect(getHeader(init, 'Authorization')).toBeNull();
+        return new Response(
+          JSON.stringify({
+            tag_name: 'v1.1.2',
+            assets: [
+              {
+                name: 'AUV-v1.1.2-Windows-64bit-Setup.exe',
+                browser_download_url:
+                  'https://github.com/a1245582339/auv-releases/releases/download/v1.1.2/AUV-v1.1.2-Windows-64bit-Setup.exe',
+                size: 1024,
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+
+      if (
+        url ===
+        'https://github.com/a1245582339/auv-releases/releases/download/v1.1.2/AUV-v1.1.2-Windows-64bit-Setup.exe'
+      ) {
+        const range = getHeader(init, 'Range');
+        if (range === 'bytes=0-3') {
+          return new Response(partialChunk, {
+            status: 206,
+            headers: {
+              'Content-Type': 'application/octet-stream',
+              'Content-Length': '4',
+              'Content-Range': 'bytes 0-3/1024',
+              'Accept-Ranges': 'bytes',
+            },
+          });
+        }
+        return new Response(partialChunk, {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/octet-stream',
+            'Content-Length': '1024',
+          },
+        });
+      }
+
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    const asset = 'AUV-v1.1.2-Windows-64bit-Setup.exe';
+    const rangeRes = await downloadOnRequest({
+      request: new Request(`https://auvtv.bbroot.com/api/desktop/download/v1.1.2/${asset}`, {
+        headers: { Range: 'bytes=0-3' },
+      }),
+      params: { tag: 'v1.1.2', asset },
+      env: { DESKTOP_RELEASE_REPO: 'a1245582339/auv-releases' },
+    });
+    expect(rangeRes.status).toBe(206);
+    expect(rangeRes.headers.get('Content-Range')).toBe('bytes 0-3/1024');
+    expect(rangeRes.headers.get('Accept-Ranges')).toBe('bytes');
+    expect(Array.from(new Uint8Array(await rangeRes.arrayBuffer()))).toEqual([1, 2, 3, 4]);
+
+    const headRes = await downloadOnRequest({
+      request: new Request(`https://auvtv.bbroot.com/api/desktop/download/v1.1.2/${asset}`, {
+        method: 'HEAD',
+      }),
+      params: { tag: 'v1.1.2', asset },
+      env: { DESKTOP_RELEASE_REPO: 'a1245582339/auv-releases' },
+    });
+    expect(headRes.status).toBe(200);
+    expect(headRes.headers.get('Content-Length')).toBe('1024');
+    expect((await headRes.arrayBuffer()).byteLength).toBe(0);
+
+    const postRes = await downloadOnRequest({
+      request: new Request(`https://auvtv.bbroot.com/api/desktop/download/v1.1.2/${asset}`, {
+        method: 'POST',
+      }),
+      params: { tag: 'v1.1.2', asset },
+    });
+    expect(postRes.status).toBe(405);
+  });
+});

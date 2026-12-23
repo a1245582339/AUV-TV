@@ -10,6 +10,10 @@ on:
         description: 'Release tag name (e.g. v1.1.2, defaults to v<package.json version>)'
         required: false
         default: ''
+      release_notes:
+        description: 'Optional user-facing Chinese release notes (used in GitHub Release & in-app updater)'
+        required: false
+        default: ''
 
 permissions:
   contents: write
@@ -22,13 +26,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - id: resolve
+        env:
+          INPUT_TAG_NAME: ${{ inputs.tag_name }}
         shell: bash
         run: |
           set -euo pipefail
           if [[ "${{ github.event_name }}" == "push" ]]; then
             TAG="${GITHUB_REF_NAME}"
-          elif [[ -n "${{ inputs.tag_name }}" ]]; then
-            TAG="${{ inputs.tag_name }}"
+          elif [[ -n "${INPUT_TAG_NAME:-}" ]]; then
+            TAG="${INPUT_TAG_NAME}"
           else
             PKG_VER=$(node -p "require('./package.json').version")
             TAG="v${PKG_VER}"
@@ -39,6 +45,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.resolve.outputs.tag_name }}
+          CUSTOM_RELEASE_NOTES: ${{ inputs.release_notes }}
         shell: bash
         run: |
           set -euo pipefail
@@ -82,7 +89,14 @@ jobs:
           - **详细新手图文说明**：https://docs.auvtv.ccwu.cc/download
           EOF
 
-          sed "s|__TAG__|${TAG}|g" "$TEMPLATE_FILE" > "$NOTES_FILE"
+          if [[ -n "${CUSTOM_RELEASE_NOTES:-}" ]]; then
+            {
+              printf '### 本次更新内容\n\n%s\n\n---\n\n' "${CUSTOM_RELEASE_NOTES}"
+              sed "s|__TAG__|${TAG}|g" "$TEMPLATE_FILE"
+            } > "$NOTES_FILE"
+          else
+            sed "s|__TAG__|${TAG}|g" "$TEMPLATE_FILE" > "$NOTES_FILE"
+          fi
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release edit "$TAG" --title "$TITLE" --notes-file "$NOTES_FILE"
@@ -186,17 +200,28 @@ jobs:
             --out-dir src/wasm/pkg
 
       - name: Build Tauri desktop installers
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         shell: bash
         run: |
           set -euo pipefail
-          npx --no-install tauri build --ci ${{ matrix.tauri_args }}
+          if [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
+            echo "TAURI_SIGNING_PRIVATE_KEY is configured: building signed installers and updater artifacts."
+            npx --no-install tauri build --ci ${{ matrix.tauri_args }}
+          else
+            echo "::warning::TAURI_SIGNING_PRIVATE_KEY is not configured; building unsigned installers without updater artifacts."
+            unset TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+            npx --no-install tauri build --ci --config '{"bundle":{"createUpdaterArtifacts":false}}' ${{ matrix.tauri_args }}
+          fi
 
-      - name: Rename installers to clear ASCII filenames and upload to GitHub Release
+      - name: Rename installers and signed updater artifacts, then upload to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare-release.outputs.tag_name }}
           TARGET_ID: ${{ matrix.target_id }}
           BUNDLE_DIR: ${{ matrix.bundle_dir }}
+          SIGNING_ENABLED: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -212,7 +237,7 @@ jobs:
             local dest_name="$3"
             local matches=( "$dir"/$pattern )
             if [[ ${#matches[@]} -eq 0 ]]; then
-              echo "::error::Expected installer not found: ${dir}/${pattern}"
+              echo "::error::Expected release artifact not found: ${dir}/${pattern}"
               ls -la "$dir" || true
               exit 1
             fi
@@ -223,18 +248,65 @@ jobs:
           case "$TARGET_ID" in
             macos-arm64)
               copy_asset "${BUNDLE_DIR}/dmg" "*.dmg" "AUV-${TAG}-macOS-AppleSilicon-M1-M4.dmg"
+              if [[ "${SIGNING_ENABLED}" == "true" ]]; then
+                copy_asset "${BUNDLE_DIR}/macos" "*.app.tar.gz" "AUV-${TAG}-macOS-AppleSilicon-M1-M4.app.tar.gz"
+                copy_asset "${BUNDLE_DIR}/macos" "*.app.tar.gz.sig" "AUV-${TAG}-macOS-AppleSilicon-M1-M4.app.tar.gz.sig"
+              else
+                echo "::warning::Skipping macOS arm64 updater archive/signature because TAURI_SIGNING_PRIVATE_KEY is not set."
+              fi
               ;;
             macos-intel)
               copy_asset "${BUNDLE_DIR}/dmg" "*.dmg" "AUV-${TAG}-macOS-Intel.dmg"
+              if [[ "${SIGNING_ENABLED}" == "true" ]]; then
+                copy_asset "${BUNDLE_DIR}/macos" "*.app.tar.gz" "AUV-${TAG}-macOS-Intel.app.tar.gz"
+                copy_asset "${BUNDLE_DIR}/macos" "*.app.tar.gz.sig" "AUV-${TAG}-macOS-Intel.app.tar.gz.sig"
+              else
+                echo "::warning::Skipping macOS Intel updater archive/signature because TAURI_SIGNING_PRIVATE_KEY is not set."
+              fi
               ;;
             windows-x64)
               setup_matches=( "${BUNDLE_DIR}/nsis"/*-setup.exe )
               if [[ ${#setup_matches[@]} -gt 0 ]]; then
-                copy_asset "${BUNDLE_DIR}/nsis" "*-setup.exe" "AUV-${TAG}-Windows-64bit-Setup.exe"
+                NSIS_SRC="${setup_matches[0]}"
               else
-                copy_asset "${BUNDLE_DIR}/nsis" "*.exe" "AUV-${TAG}-Windows-64bit-Setup.exe"
+                exe_matches=( "${BUNDLE_DIR}/nsis"/*.exe )
+                if [[ ${#exe_matches[@]} -eq 0 ]]; then
+                  echo "::error::Expected installer not found: ${BUNDLE_DIR}/nsis/*.exe"
+                  ls -la "${BUNDLE_DIR}/nsis" || true
+                  exit 1
+                fi
+                NSIS_SRC="${exe_matches[0]}"
               fi
-              copy_asset "${BUNDLE_DIR}/msi" "*.msi" "AUV-${TAG}-Windows-64bit-MSI.msi"
+              cp -f "$NSIS_SRC" "${OUT_DIR}/AUV-${TAG}-Windows-64bit-Setup.exe"
+              echo "Staged ${NSIS_SRC} -> ${OUT_DIR}/AUV-${TAG}-Windows-64bit-Setup.exe"
+
+              msi_matches=( "${BUNDLE_DIR}/msi"/*.msi )
+              if [[ ${#msi_matches[@]} -eq 0 ]]; then
+                echo "::error::Expected installer not found: ${BUNDLE_DIR}/msi/*.msi"
+                ls -la "${BUNDLE_DIR}/msi" || true
+                exit 1
+              fi
+              MSI_SRC="${msi_matches[0]}"
+              cp -f "$MSI_SRC" "${OUT_DIR}/AUV-${TAG}-Windows-64bit-MSI.msi"
+              echo "Staged ${MSI_SRC} -> ${OUT_DIR}/AUV-${TAG}-Windows-64bit-MSI.msi"
+
+              if [[ "${SIGNING_ENABLED}" == "true" ]]; then
+                if [[ -f "${NSIS_SRC}.sig" ]]; then
+                  cp -f "${NSIS_SRC}.sig" "${OUT_DIR}/AUV-${TAG}-Windows-64bit-Setup.exe.sig"
+                  echo "Staged ${NSIS_SRC}.sig -> ${OUT_DIR}/AUV-${TAG}-Windows-64bit-Setup.exe.sig"
+                else
+                  copy_asset "${BUNDLE_DIR}/nsis" "*.exe.sig" "AUV-${TAG}-Windows-64bit-Setup.exe.sig"
+                fi
+
+                if [[ -f "${MSI_SRC}.sig" ]]; then
+                  cp -f "${MSI_SRC}.sig" "${OUT_DIR}/AUV-${TAG}-Windows-64bit-MSI.msi.sig"
+                  echo "Staged ${MSI_SRC}.sig -> ${OUT_DIR}/AUV-${TAG}-Windows-64bit-MSI.msi.sig"
+                else
+                  copy_asset "${BUNDLE_DIR}/msi" "*.msi.sig" "AUV-${TAG}-Windows-64bit-MSI.msi.sig"
+                fi
+              else
+                echo "::warning::Skipping Windows updater signatures because TAURI_SIGNING_PRIVATE_KEY is not set."
+              fi
               ;;
             linux-x64)
               copy_asset "${BUNDLE_DIR}/appimage" "*.AppImage" "AUV-${TAG}-Linux-64bit.AppImage"
@@ -257,4 +329,137 @@ jobs:
           done
 
           echo "::error::Failed to upload release assets after 3 attempts"
+          exit 1
+
+  publish-updater-manifest:
+    needs: [prepare-release, publish-tauri]
+    runs-on: ubuntu-latest
+    name: Publish Tauri Updater Manifest (latest.json)
+    steps:
+      - name: Download .sig files, generate latest.json, and upload to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare-release.outputs.tag_name }}
+          REPO: ${{ github.repository }}
+          CUSTOM_RELEASE_NOTES: ${{ inputs.release_notes }}
+          SIGNING_ENABLED: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          WORK_DIR="$(mktemp -d)"
+          trap 'rm -rf "$WORK_DIR"' EXIT
+
+          echo "Downloading signature files for ${TAG} from ${REPO}..."
+          if ! gh release download "$TAG" --repo "$REPO" --pattern '*.sig' --dir "$WORK_DIR"; then
+            if [[ "${SIGNING_ENABLED}" == "true" ]]; then
+              echo "::error::TAURI_SIGNING_PRIVATE_KEY is enabled but failed to download .sig files from release ${TAG}."
+              exit 1
+            fi
+            echo "::warning::No .sig files found on release ${TAG}; skipping latest.json generation."
+            exit 0
+          fi
+
+          ls -la "$WORK_DIR"
+
+          WORK_DIR="$WORK_DIR" python3 - <<'PY'
+          import datetime
+          import json
+          import os
+          import pathlib
+          import sys
+
+          work_dir = pathlib.Path(os.environ["WORK_DIR"])
+          tag = os.environ["TAG"].strip()
+          repo = os.environ["REPO"].strip()
+          custom_notes = os.environ.get("CUSTOM_RELEASE_NOTES", "").strip()
+          signing_enabled = os.environ.get("SIGNING_ENABLED", "false").lower() == "true"
+
+          version = tag[1:] if tag.startswith("v") else tag
+          if not version:
+              print("::error::Resolved empty semver version from TAG", file=sys.stderr)
+              sys.exit(1)
+
+          pub_date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          if custom_notes:
+              notes = custom_notes
+          else:
+              notes = (
+                  f"地道影视 · AUV v{version} 更新内容：\n"
+                  "- 优化桌面客户端播放性能与连接稳定性\n"
+                  "- 修复已知问题，提升整体使用体验"
+              )
+
+          base_url = f"https://github.com/{repo}/releases/download/{tag}"
+
+          platform_specs = [
+              ("darwin-aarch64", f"AUV-{tag}-macOS-AppleSilicon-M1-M4.app.tar.gz"),
+              ("darwin-x86_64", f"AUV-{tag}-macOS-Intel.app.tar.gz"),
+              ("windows-x86_64-nsis", f"AUV-{tag}-Windows-64bit-Setup.exe"),
+              ("windows-x86_64-msi", f"AUV-{tag}-Windows-64bit-MSI.msi"),
+          ]
+
+          platforms = {}
+          missing = []
+          for platform_key, asset_name in platform_specs:
+              sig_path = work_dir / f"{asset_name}.sig"
+              if not sig_path.is_file():
+                  missing.append(f"{platform_key} ({sig_path.name})")
+                  continue
+              signature = sig_path.read_text(encoding="utf-8").strip()
+              if not signature:
+                  missing.append(f"{platform_key} (empty {sig_path.name})")
+                  continue
+              platforms[platform_key] = {
+                  "signature": signature,
+                  "url": f"{base_url}/{asset_name}",
+              }
+
+          if "windows-x86_64-nsis" in platforms:
+              platforms["windows-x86_64"] = dict(platforms["windows-x86_64-nsis"])
+          elif "windows-x86_64-msi" in platforms:
+              platforms["windows-x86_64"] = dict(platforms["windows-x86_64-msi"])
+
+          if signing_enabled and missing:
+              print(
+                  "::error::Missing required signed updater artifacts for latest.json: "
+                  + ", ".join(missing),
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          if not platforms:
+              print("::warning::No valid platform signatures found; skipping latest.json.")
+              sys.exit(0)
+
+          manifest = {
+              "version": version,
+              "notes": notes,
+              "pub_date": pub_date,
+              "platforms": platforms,
+          }
+
+          manifest_path = work_dir / "latest.json"
+          manifest_path.write_text(
+              json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+              encoding="utf-8",
+          )
+          print(f"Generated latest.json for version {version} ({pub_date}) with platforms: {', '.join(platforms.keys())}")
+          PY
+
+          if [[ ! -f "$WORK_DIR/latest.json" ]]; then
+            echo "latest.json was not generated (signing disabled); nothing to upload."
+            exit 0
+          fi
+
+          for attempt in 1 2 3; do
+            if gh release upload "$TAG" "$WORK_DIR/latest.json" --repo "$REPO" --clobber; then
+              echo "Uploaded latest.json to release ${TAG}."
+              exit 0
+            fi
+            echo "Upload latest.json attempt ${attempt} failed, retrying in 5s..."
+            sleep 5
+          done
+
+          echo "::error::Failed to upload latest.json after 3 attempts"
           exit 1
