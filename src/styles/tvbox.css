@@ -2926,7 +2926,7 @@ body,
   .tv-live-drawer-overlay {
     width: 280px;
     max-width: 74vw;
-    inset: 0 auto 56px 0;
+    inset: 46px auto 56px 0;
   }
 
   .tv-live-stage.has-overlay-drawer .tv-live-osd-top {
