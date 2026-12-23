@@ -158,7 +158,7 @@ jobs:
             pkg-config
 
       - name: Setup JDK 17 (Temurin) for Java spider.jar runtime & minimal jlink JRE
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -299,10 +299,15 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           BUNDLE_DIR: ${{ matrix.bundle_dir }}
+          TARGET_ID: ${{ matrix.target_id }}
+          NO_STRIP: 'true'
         shell: bash
         run: |
           set -euo pipefail
           rm -rf "${BUNDLE_DIR}"
+          if [[ "${TARGET_ID}" == "linux-x64" ]]; then
+            export LD_LIBRARY_PATH="${PWD}/src-tauri/vendor/java-spider/jre/lib:${PWD}/src-tauri/vendor/java-spider/jre/lib/server:${LD_LIBRARY_PATH:-}"
+          fi
           MERGED_CONFIG="src-tauri/vendor/merged.tauri.bundle.json"
           TAURI_EXTRA_CONFIG="${TAURI_EXTRA_CONFIG:-}" TAURI_JAVA_SPIDER_CONFIG="${TAURI_JAVA_SPIDER_CONFIG:-}" MERGED_CONFIG="${MERGED_CONFIG}" node -e '
             const fs = require("fs");
@@ -322,6 +327,9 @@ jobs:
             console.log("Merged Tauri overlay config:", fs.readFileSync(process.env.MERGED_CONFIG, "utf8"));
           '
           EXTRA_CONFIG_ARGS=(--config "${MERGED_CONFIG}")
+          if [[ "${TARGET_ID}" == "linux-x64" ]]; then
+            EXTRA_CONFIG_ARGS+=(--verbose)
+          fi
           if [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
             echo "TAURI_SIGNING_PRIVATE_KEY is configured: building signed installers and updater artifacts."
             npx --no-install tauri build --ci "${EXTRA_CONFIG_ARGS[@]}" ${{ matrix.tauri_args }}

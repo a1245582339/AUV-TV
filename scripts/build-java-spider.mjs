@@ -223,11 +223,14 @@ function buildMinimalJre(jreOutDir) {
     makeWritable(jreOutDir);
   }
 
-  // Remove unnecessary CLI tools from bundled JRE (only java runtime binary is needed)
+  // Remove unnecessary CLI tools from bundled JRE (only java runtime binary + DLLs + subdirs like Windows bin/server are kept)
   const binDir = join(jreOutDir, 'bin');
   if (existsSync(binDir)) {
-    for (const f of readdirSync(binDir)) {
-      if (f !== 'java' && f !== 'java.exe' && !f.endsWith('.dll')) {
+    for (const entry of readdirSync(binDir, { withFileTypes: true })) {
+      if (entry.isDirectory()) continue;
+      const f = entry.name;
+      const lower = f.toLowerCase();
+      if (lower !== 'java' && lower !== 'java.exe' && lower !== 'javaw.exe' && !lower.endsWith('.dll')) {
         rmSync(join(binDir, f), { force: true });
       }
     }
