@@ -69,5 +69,5 @@ chmod +x AUV-*-Linux-64bit.AppImage
 
 装好后不知道怎么填片源？查看 **[新手 3 步上手](/guide/getting-started)**。
 
-<!-- 在 docs/.vitepress/support.ts 中填入 BUY_ME_A_COFFEE_URL 即可一键开启下方支持卡片与顶部导航入口 -->
+<!-- 赞赏支持卡片（通道配置见 docs/.vitepress/support.ts） -->
 <SupportSection />

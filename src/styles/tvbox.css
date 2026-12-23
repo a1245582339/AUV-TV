@@ -3515,19 +3515,19 @@ body,
   color: #f5ebd4;
 }
 
-.tv-coffee-icon-btn {
-  background: linear-gradient(135deg, rgba(242, 226, 192, 0.11) 0%, rgba(147, 112, 55, 0.12) 100%);
-  border-color: rgba(201, 166, 107, 0.36);
-  color: #ebd29d;
-  box-shadow: inset 0 1px 0 rgba(255, 248, 232, 0.12);
+.tv-sponsor-btn {
+  background: linear-gradient(135deg, rgba(242, 226, 192, 0.14) 0%, rgba(147, 112, 55, 0.16) 100%);
+  border-color: rgba(201, 166, 107, 0.42);
+  color: #f3e0b8;
+  box-shadow: inset 0 1px 0 rgba(255, 248, 232, 0.16);
 }
 
-.tv-coffee-icon-btn:hover {
-  background: linear-gradient(135deg, rgba(242, 226, 192, 0.22) 0%, rgba(180, 140, 74, 0.22) 100%);
-  border-color: rgba(239, 224, 190, 0.62);
-  color: #fff3d6;
+.tv-sponsor-btn:hover {
+  background: linear-gradient(135deg, rgba(242, 226, 192, 0.24) 0%, rgba(180, 140, 74, 0.24) 100%);
+  border-color: rgba(239, 224, 190, 0.66);
+  color: #fff4da;
   box-shadow:
-    inset 0 1px 0 rgba(255, 248, 232, 0.22),
+    inset 0 1px 0 rgba(255, 248, 232, 0.24),
     0 2px 12px rgba(201, 166, 107, 0.22);
 }
 
@@ -3652,46 +3652,169 @@ body,
   color: #f5ebd4;
 }
 
-.tv-domains-coffee-link {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 13px;
-  font-weight: 500;
-  color: #f0dbb0;
-  text-decoration: none;
-  padding: 4px 12px;
-  border-radius: 999px;
-  background: linear-gradient(135deg, rgba(242, 226, 192, 0.11) 0%, rgba(147, 112, 55, 0.12) 100%);
-  border: 1px solid rgba(201, 166, 107, 0.34);
-  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+/* Sponsor / 赞赏支持 Modal */
+.tv-sponsor-dialog {
+  width: min(468px, calc(100vw - 28px));
+  max-height: calc(100dvh - 32px);
+  overflow-y: auto;
+  border-color: rgba(201, 166, 107, 0.26);
+  background:
+    radial-gradient(circle at 50% 0%, rgba(201, 166, 107, 0.11), transparent 54%),
+    rgba(11, 11, 14, 0.98);
 }
 
-.tv-domains-coffee-link:hover {
-  background: linear-gradient(135deg, rgba(242, 226, 192, 0.2) 0%, rgba(180, 140, 74, 0.2) 100%);
-  border-color: rgba(239, 224, 190, 0.56);
-  color: #fff3d6;
+.tv-sponsor-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: #f4e5c4;
+}
+
+.tv-sponsor-subtitle {
+  font-size: 13.5px;
+  color: rgba(244, 244, 246, 0.72);
+  line-height: 1.55;
+  margin-top: -6px;
+  margin-bottom: 16px;
+}
+
+.tv-sponsor-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.tv-sponsor-qr-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  padding: 18px 16px 14px;
+  border-radius: 16px;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.04) 0%, rgba(201, 166, 107, 0.05) 100%);
+  border: 1px solid rgba(201, 166, 107, 0.22);
+}
+
+.tv-sponsor-qr-frame {
+  width: 204px;
+  height: 204px;
+  padding: 8px;
+  border-radius: 16px;
+  background: #ffffff;
+  border: 1.5px solid rgba(201, 166, 107, 0.45);
+  box-shadow:
+    0 10px 28px rgba(0, 0, 0, 0.45),
+    0 0 0 4px rgba(201, 166, 107, 0.09);
+}
+
+.tv-sponsor-qr-img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  border-radius: 10px;
+  display: block;
+}
+
+.tv-sponsor-qr-caption {
+  margin-top: 12px;
+  font-size: 14.5px;
+  font-weight: 600;
+  color: #f3e4c3;
+  letter-spacing: 0.2px;
+}
+
+.tv-sponsor-qr-hint {
+  margin-top: 3px;
+  font-size: 12px;
+  color: var(--tv-text-muted);
+}
+
+.tv-sponsor-channels {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tv-sponsor-section-label {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.4px;
+  color: rgba(226, 199, 146, 0.78);
+  padding-left: 2px;
+}
+
+.tv-sponsor-channel-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tv-sponsor-channel-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 13px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(201, 166, 107, 0.18);
+  transition: border-color 0.16s ease, background 0.16s ease;
+}
+
+.tv-sponsor-channel-row:hover {
+  border-color: rgba(201, 166, 107, 0.42);
+  background: rgba(201, 166, 107, 0.08);
+}
+
+.tv-sponsor-channel-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.tv-sponsor-channel-name {
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--tv-text);
+}
+
+.tv-sponsor-channel-meta {
+  font-size: 12px;
+  color: var(--tv-text-muted);
+}
+
+.tv-sponsor-channel-btn {
+  flex-shrink: 0;
 }
 
 @media (max-width: 768px) {
   .tv-topbar {
     flex-wrap: nowrap;
-    gap: 6px;
-    padding: calc(10px + env(safe-area-inset-top)) 12px 8px;
+    gap: 5px;
+    padding: calc(10px + env(safe-area-inset-top)) 10px 8px;
     max-width: 100%;
   }
 
   .tv-topbar-left {
+    gap: 5px;
     min-width: 0;
     flex: 1 1 auto;
   }
 
+  .tv-brand-badge {
+    padding: 3px 4px 3px 0;
+    gap: 5px;
+    font-size: 14.5px;
+  }
+
   .tv-source-capsule {
-    max-width: 112px;
+    max-width: 118px;
     min-width: 0;
     overflow: hidden;
-    padding: 5px 9px;
+    padding: 5px 8px;
     font-size: 12.5px;
+    gap: 4px;
   }
 
   .tv-topbar-right {
@@ -3701,7 +3824,7 @@ body,
 
   .tv-topbar-action-btn {
     height: 30px;
-    padding: 0 9px;
+    padding: 0 8px;
     font-size: 12px;
     gap: 4px;
   }
@@ -3722,23 +3845,33 @@ body,
   }
 }
 
+@media (max-width: 560px) {
+  .tv-sponsor-btn {
+    width: 30px;
+    height: 30px;
+    padding: 0;
+    justify-content: center;
+  }
+
+  .tv-sponsor-btn-label {
+    display: none;
+  }
+}
+
 @media (max-width: 420px) {
   .tv-topbar {
-    gap: 5px;
+    gap: 4px;
     padding: calc(10px + env(safe-area-inset-top)) 10px 8px;
   }
 
   .tv-brand-badge {
-    padding: 3px 4px 3px 0;
-    gap: 5px;
     font-size: 14px;
   }
 
   .tv-source-capsule {
-    max-width: 104px;
+    max-width: 112px;
     padding: 4px 7px;
     font-size: 12px;
-    gap: 4px;
   }
 
   .tv-topbar-right {
@@ -3752,8 +3885,25 @@ body,
     gap: 3px;
   }
 
-  .tv-topbar-icon-btn {
+  .tv-topbar-icon-btn,
+  .tv-sponsor-btn {
     width: 28px;
     height: 28px;
+    padding: 0;
+  }
+
+  .tv-sponsor-qr-frame {
+    width: 190px;
+    height: 190px;
+  }
+
+  .tv-sponsor-channel-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .tv-sponsor-channel-btn {
+    justify-content: center;
   }
 }

@@ -15,7 +15,12 @@ import {
   Tv,
   type LucideIcon,
 } from 'lucide-react';
-import { getBuyMeACoffeeUrl } from '../config/support';
+import {
+  getKoFiUrl,
+  getWechatRewardQr,
+  hasSponsorChannels,
+  type SponsorChannelOverrides,
+} from '../config/support';
 import { useBackdropClose } from '../hooks/useBackdropClose';
 import type { TvBoxSite } from '../types/tvbox';
 import { cleanSiteDisplayName } from '../utils/displayClean';
@@ -64,7 +69,7 @@ interface TopNavBarProps {
   onOpenSourcePicker: () => void;
   onOpenConfigModal: () => void;
   logoUrl?: string;
-  supportUrl?: string;
+  sponsorOverrides?: SponsorChannelOverrides;
 }
 
 const NAV_ITEMS: Array<{ key: TvTab; label: string; Icon: LucideIcon }> = [
@@ -83,14 +88,20 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
   totalSites,
   onOpenSourcePicker,
   onOpenConfigModal,
-  supportUrl,
+  sponsorOverrides,
 }) => {
   const [clock, setClock] = useState('');
   const [domainsModalOpen, setDomainsModalOpen] = useState(false);
+  const [sponsorModalOpen, setSponsorModalOpen] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
   const closeDomainsModal = useCallback(() => setDomainsModalOpen(false), []);
+  const closeSponsorModal = useCallback(() => setSponsorModalOpen(false), []);
   const domainsBackdropProps = useBackdropClose(closeDomainsModal, domainsModalOpen);
-  const coffeeUrl = getBuyMeACoffeeUrl(supportUrl);
+  const sponsorBackdropProps = useBackdropClose(closeSponsorModal, sponsorModalOpen);
+
+  const koFiUrl = getKoFiUrl(sponsorOverrides?.koFiUrl);
+  const wechatQr = getWechatRewardQr(sponsorOverrides?.wechatQr);
+  const showSponsorEntry = hasSponsorChannels(sponsorOverrides);
 
   useEffect(() => {
     const tick = () => {
@@ -105,13 +116,18 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
   }, []);
 
   useEffect(() => {
-    if (!domainsModalOpen) return;
+    if (!domainsModalOpen && !sponsorModalOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setDomainsModalOpen(false);
+      if (e.key !== 'Escape') return;
+      if (sponsorModalOpen) {
+        setSponsorModalOpen(false);
+      } else if (domainsModalOpen) {
+        setDomainsModalOpen(false);
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [domainsModalOpen]);
+  }, [domainsModalOpen, sponsorModalOpen]);
 
   const handleCopyDomain = (url: string) => {
     void navigator.clipboard?.writeText(url).catch(() => {});
@@ -184,12 +200,32 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
             type="button"
             className="tv-topbar-action-btn"
             data-testid="backup-domains-btn"
-            onClick={() => setDomainsModalOpen(true)}
+            onClick={() => {
+              setSponsorModalOpen(false);
+              setDomainsModalOpen(true);
+            }}
             title="查看全部备用域名"
           >
             <Globe size={14} strokeWidth={2} />
             <span>备用域名</span>
           </button>
+
+          {showSponsorEntry && (
+            <button
+              type="button"
+              className="tv-topbar-action-btn tv-sponsor-btn"
+              data-testid="sponsor-btn"
+              onClick={() => {
+                setDomainsModalOpen(false);
+                setSponsorModalOpen(true);
+              }}
+              aria-label="赞赏支持"
+              title="赞赏支持"
+            >
+              <Coffee size={14} strokeWidth={2} />
+              <span className="tv-sponsor-btn-label">赞赏</span>
+            </button>
+          )}
 
           <a
             href={DOCS_SITE_URL}
@@ -202,20 +238,6 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
           >
             <BookOpen size={16} strokeWidth={1.9} />
           </a>
-
-          {coffeeUrl && (
-            <a
-              href={coffeeUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="tv-topbar-icon-btn tv-coffee-icon-btn"
-              data-testid="topbar-coffee-link"
-              aria-label="请喝杯咖啡 / Buy Me a Coffee"
-              title="请喝杯咖啡 / Buy Me a Coffee"
-            >
-              <Coffee size={16} strokeWidth={1.9} />
-            </a>
-          )}
 
           <span className="tv-clock" data-testid="tv-clock">
             {clock}
@@ -310,20 +332,83 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
                   <span>使用文档中心 · docs.auvtv.ccwu.cc</span>
                   <ExternalLink size={12} />
                 </a>
-                {coffeeUrl && (
-                  <a
-                    href={coffeeUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="tv-domains-coffee-link"
-                    data-testid="domains-coffee-link"
-                    aria-label="请喝杯咖啡 / Buy Me a Coffee"
-                    title="请喝杯咖啡 / Buy Me a Coffee"
-                  >
-                    <Coffee size={14} />
-                    <span>请喝杯咖啡</span>
-                    <ExternalLink size={12} />
-                  </a>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {sponsorModalOpen &&
+        showSponsorEntry &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="tv-modal-backdrop"
+            data-testid="sponsor-modal"
+            {...sponsorBackdropProps}
+          >
+            <div
+              className="tv-modal-card tv-sponsor-dialog"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="tv-modal-header">
+                <h2 className="tv-modal-title tv-sponsor-title">
+                  <Coffee size={18} strokeWidth={2} aria-hidden="true" />
+                  <span>赞赏支持</span>
+                </h2>
+                <button
+                  type="button"
+                  className="tv-icon-close-btn"
+                  data-testid="sponsor-close-btn"
+                  onClick={closeSponsorModal}
+                  aria-label="关闭"
+                >
+                  ✕
+                </button>
+              </div>
+
+              <p className="tv-sponsor-subtitle">
+                如果地道影视帮到了你，欢迎请作者喝杯咖啡，支持项目持续维护与更新
+              </p>
+
+              <div className="tv-sponsor-body">
+                {wechatQr && (
+                  <div className="tv-sponsor-qr-card" data-testid="sponsor-wechat-card">
+                    <div className="tv-sponsor-qr-frame">
+                      <img
+                        src={wechatQr}
+                        alt="微信赞赏码"
+                        data-testid="sponsor-wechat-qr"
+                        className="tv-sponsor-qr-img"
+                      />
+                    </div>
+                    <div className="tv-sponsor-qr-caption">微信扫一扫赞赏</div>
+                    <div className="tv-sponsor-qr-hint">手机端可长按保存图片后在微信中识别</div>
+                  </div>
+                )}
+
+                {koFiUrl && (
+                  <div className="tv-sponsor-channels" data-testid="sponsor-online-channels">
+                    <div className="tv-sponsor-section-label">线上赞赏通道</div>
+                    <div className="tv-sponsor-channel-list">
+                      <div className="tv-sponsor-channel-row" data-testid="sponsor-kofi-row">
+                        <div className="tv-sponsor-channel-info">
+                          <span className="tv-sponsor-channel-name">Ko-fi</span>
+                          <span className="tv-sponsor-channel-meta">支持 PayPal / 信用卡</span>
+                        </div>
+                        <a
+                          href={koFiUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="tv-pill-btn is-subtle is-primary tv-sponsor-channel-btn"
+                          data-testid="sponsor-kofi-link"
+                        >
+                          <span>前往 Ko-fi</span>
+                          <ExternalLink size={13} />
+                        </a>
+                      </div>
+                    </div>
+                  </div>
                 )}
               </div>
             </div>

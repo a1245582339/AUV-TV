@@ -160,3 +160,17 @@ npm run test:unit                 # 前端适配器、流式并发基准、网�
 npm run test:e2e                  # Playwright 全栈闭环与实网真源播放验收
 bash scripts/bootstrap_and_verify.sh  # 一键执行全部 7 阶段构建与验收
 ```
+
+---
+
+## ☕ 赞赏支持
+
+如果 **地道影视 · AUV** 帮到了你，欢迎请作者喝杯咖啡，支持项目持续维护与更新：
+
+- **Ko-fi**（支持 PayPal / 信用卡）：[https://ko-fi.com/zhipeng0216](https://ko-fi.com/zhipeng0216)
+
+**微信赞赏码**（微信扫一扫）：
+
+<p>
+  <img src="public/sponsor/wechat-reward.jpg" alt="微信赞赏码" width="220" />
+</p>

@@ -1,14 +1,11 @@
 import { defineConfig, type DefaultTheme } from 'vitepress';
-import { BUY_ME_A_COFFEE_URL } from './support';
-
-const supportUrl = BUY_ME_A_COFFEE_URL.trim();
 
 const nav: DefaultTheme.NavItem[] = [
   { text: '首页', link: '/' },
   { text: '新手指南', link: '/guide/getting-started' },
   { text: '网页版与客户端', link: '/guide/web-vs-desktop' },
   { text: '下载客户端', link: '/download' },
-  ...(supportUrl ? [{ text: '请喝杯咖啡', link: supportUrl }] : []),
+  { text: '赞赏支持', link: '/#sponsor' },
   { text: '打开网页版', link: 'https://auvtv.bbroot.com' },
 ];
 

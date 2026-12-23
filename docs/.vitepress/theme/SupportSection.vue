@@ -1,26 +1,55 @@
 <script setup lang="ts">
 import { computed } from 'vue';
-import { BUY_ME_A_COFFEE_URL } from '../support';
+import {
+  WECHAT_REWARD_QR,
+  getKoFiUrl,
+  hasSponsorChannels,
+} from '../support';
 
-const supportUrl = computed(() => BUY_ME_A_COFFEE_URL.trim());
+const koFiUrl = computed(() => getKoFiUrl());
+const wechatQr = computed(() => WECHAT_REWARD_QR.trim());
+const visible = computed(() => hasSponsorChannels());
 </script>
 
 <template>
-  <section v-if="supportUrl" class="auv-support-card" aria-label="支持与赞助">
-    <div class="auv-support-copy">
-      <p class="auv-support-eyebrow">喜欢 地道影视 · AUV？</p>
+  <section v-if="visible" id="sponsor" class="auv-support-card" aria-label="赞赏支持">
+    <div class="auv-support-main">
+      <p class="auv-support-eyebrow">☕ 赞赏支持</p>
       <h3 class="auv-support-title">请作者喝杯咖啡</h3>
       <p class="auv-support-desc">
-        如果这个免费小工具帮到了你，欢迎请作者喝杯咖啡，支持后续持续维护与优化。
+        如果 <strong>地道影视 · AUV</strong> 帮到了你，欢迎请作者喝杯咖啡，支持项目持续维护与更新。
       </p>
+
+      <div v-if="koFiUrl" class="auv-support-channels">
+        <div class="auv-channel-row">
+          <div class="auv-channel-info">
+            <span class="auv-channel-name">Ko-fi</span>
+            <span class="auv-channel-meta">支持 PayPal / 信用卡</span>
+          </div>
+          <a
+            class="auv-support-btn"
+            :href="koFiUrl"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            前往 Ko-fi
+          </a>
+        </div>
+      </div>
     </div>
-    <a
-      class="auv-support-btn"
-      :href="supportUrl"
-      target="_blank"
-      rel="noopener noreferrer"
-    >
-      ☕ 请喝杯咖啡
-    </a>
+
+    <div v-if="wechatQr" class="auv-support-qr-box">
+      <div class="auv-support-qr-frame">
+        <img
+          :src="wechatQr"
+          alt="微信赞赏码"
+          class="auv-support-qr-img"
+          width="196"
+          height="196"
+          loading="lazy"
+        />
+      </div>
+      <span class="auv-support-qr-caption">微信扫一扫赞赏</span>
+    </div>
   </section>
 </template>

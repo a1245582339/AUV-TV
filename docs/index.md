@@ -54,5 +54,5 @@ features:
 > [!NOTE]
 > **地道影视 · AUV** 只是一个干净的播放器工具，不内置、不提供任何片源或电视直播链接。你需要自己准备合法的点播或直播链接后粘贴使用。
 
-<!-- 在 docs/.vitepress/support.ts 中填入 BUY_ME_A_COFFEE_URL 即可一键开启下方支持卡片与顶部导航入口 -->
+<!-- 赞赏支持卡片（通道配置见 docs/.vitepress/support.ts） -->
 <SupportSection />

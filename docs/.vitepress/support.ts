@@ -1,11 +1,27 @@
 /**
- * Buy Me a Coffee 支持链接配置。
+ * 赞赏支持通道配置（VitePress 文档站）。
  *
- * 将下方的空字符串替换为真实链接（例如 'https://buymeacoffee.com/<your-name>'）后，
- * 即可一键同时开启：
- * 1. 文档站顶部导航栏的「请喝杯咖啡」入口；
- * 2. 首页与客户端下载页底部的「请喝杯咖啡」支持卡片。
- *
- * 留空时默认隐藏，不在页面上展示无效链接。
+ * - KO_FI_URL: Ko-fi 主页链接（支持 PayPal / 信用卡）
+ * - WECHAT_REWARD_QR: 微信赞赏码图片路径（对应 docs/public/sponsor/wechat-reward.jpg）
  */
-export const BUY_ME_A_COFFEE_URL = '';
+export const KO_FI_URL = 'https://ko-fi.com/zhipeng0216';
+export const WECHAT_REWARD_QR = '/sponsor/wechat-reward.jpg';
+
+function normalizeExternalUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.toString() : '';
+  } catch {
+    return '';
+  }
+}
+
+export function getKoFiUrl(): string {
+  return normalizeExternalUrl(KO_FI_URL);
+}
+
+export function hasSponsorChannels(): boolean {
+  return Boolean(WECHAT_REWARD_QR.trim() || getKoFiUrl());
+}

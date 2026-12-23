@@ -6,7 +6,13 @@ import { ConfigModal } from '../../src/components/ConfigModal';
 import { QrLoginModal } from '../../src/components/QrLoginModal';
 import { SourcePickerModal } from '../../src/components/SourcePickerModal';
 import { TopNavBar } from '../../src/components/TopNavBar';
-import { BUY_ME_A_COFFEE_URL, getBuyMeACoffeeUrl } from '../../src/config/support';
+import {
+  getKoFiUrl,
+  getWechatRewardQr,
+  hasSponsorChannels,
+  KO_FI_URL,
+  WECHAT_REWARD_QR,
+} from '../../src/config/support';
 import { useBackdropClose } from '../../src/hooks/useBackdropClose';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -353,7 +359,7 @@ describe('Modal backdrop drag-out protection across app modals', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it('TopNavBar BackupDomainsModal ignores drag-out and closes on direct backdrop click', () => {
+  it('TopNavBar BackupDomainsModal ignores drag-out, keeps footer clean, and closes on direct backdrop click', () => {
     act(() => {
       root.render(
         React.createElement(TopNavBar, {
@@ -376,6 +382,9 @@ describe('Modal backdrop drag-out protection across app modals', () => {
       '[data-testid="backup-domains-modal"]'
     ) as HTMLElement;
     expect(backdrop).not.toBeNull();
+    expect(backdrop.querySelector('.tv-domains-docs-link')).not.toBeNull();
+    expect(backdrop.querySelector('[data-testid="domains-coffee-link"]')).toBeNull();
+
     const dialog = backdrop.querySelector('.tv-domains-dialog') as HTMLElement;
 
     simulateDragOutToBackdrop(dialog, backdrop);
@@ -386,7 +395,7 @@ describe('Modal backdrop drag-out protection across app modals', () => {
   });
 });
 
-describe('Buy Me a Coffee support slot', () => {
+describe('Sponsor / 赞赏支持 modal & config', () => {
   let container: HTMLDivElement;
   let root: Root;
 
@@ -403,17 +412,25 @@ describe('Buy Me a Coffee support slot', () => {
     container.remove();
   });
 
-  it('defaults to empty URL and sanitizes non-http(s) values', () => {
-    expect(BUY_ME_A_COFFEE_URL).toBe('');
-    expect(getBuyMeACoffeeUrl()).toBe('');
-    expect(getBuyMeACoffeeUrl('   ')).toBe('');
-    expect(getBuyMeACoffeeUrl('javascript:alert(1)')).toBe('');
-    expect(getBuyMeACoffeeUrl('  https://buymeacoffee.com/example  ')).toBe(
-      'https://buymeacoffee.com/example'
-    );
+  it('exports default Ko-fi URL, WeChat QR path, and safe helpers', () => {
+    expect(KO_FI_URL).toBe('https://ko-fi.com/zhipeng0216');
+    expect(WECHAT_REWARD_QR).toBe('/sponsor/wechat-reward.jpg');
+
+    expect(getKoFiUrl()).toBe('https://ko-fi.com/zhipeng0216');
+    expect(getKoFiUrl('  https://ko-fi.com/other  ')).toBe('https://ko-fi.com/other');
+    expect(getKoFiUrl('')).toBe('');
+    expect(getKoFiUrl('javascript:alert(1)')).toBe('');
+
+    expect(getWechatRewardQr()).toBe('/sponsor/wechat-reward.jpg');
+    expect(getWechatRewardQr('')).toBe('');
+    expect(getWechatRewardQr('//evil.example/x.jpg')).toBe('');
+    expect(getWechatRewardQr('javascript:alert(1)')).toBe('');
+
+    expect(hasSponsorChannels()).toBe(true);
+    expect(hasSponsorChannels({ koFiUrl: '', wechatQr: '' })).toBe(false);
   });
 
-  it('hides Coffee links in TopNavBar and BackupDomainsModal when URL is empty', () => {
+  it('opens SponsorModal from topbar button, renders WeChat QR and Ko-fi, protects drag-out, and closes on direct backdrop click or Escape', () => {
     act(() => {
       root.render(
         React.createElement(TopNavBar, {
@@ -427,52 +444,52 @@ describe('Buy Me a Coffee support slot', () => {
       );
     });
 
-    expect(container.querySelector('[data-testid="topbar-coffee-link"]')).toBeNull();
+    const sponsorBtn = container.querySelector('[data-testid="sponsor-btn"]') as HTMLElement | null;
+    expect(sponsorBtn).not.toBeNull();
+    expect(sponsorBtn?.textContent).toContain('赞赏');
 
-    const openBtn = container.querySelector('[data-testid="backup-domains-btn"]') as HTMLElement;
     act(() => {
-      dispatchMouseEvent(openBtn, 'click');
+      dispatchMouseEvent(sponsorBtn!, 'click');
     });
 
-    expect(document.body.querySelector('[data-testid="domains-coffee-link"]')).toBeNull();
-  });
+    const backdrop = document.body.querySelector('[data-testid="sponsor-modal"]') as HTMLElement;
+    expect(backdrop).not.toBeNull();
 
-  it('renders Coffee links in TopNavBar and BackupDomainsModal when configured with a valid URL', () => {
-    const sampleUrl = 'https://buymeacoffee.com/example';
-    act(() => {
-      root.render(
-        React.createElement(TopNavBar, {
-          activeTab: 'vod',
-          onSelectTab: vi.fn(),
-          currentSite: null,
-          totalSites: 0,
-          onOpenSourcePicker: vi.fn(),
-          onOpenConfigModal: vi.fn(),
-          supportUrl: sampleUrl,
-        })
-      );
-    });
+    // 1. WeChat reward QR renders cleanly
+    const qrImg = backdrop.querySelector(
+      '[data-testid="sponsor-wechat-qr"]'
+    ) as HTMLImageElement | null;
+    expect(qrImg).not.toBeNull();
+    expect(qrImg?.getAttribute('src')).toBe('/sponsor/wechat-reward.jpg');
+    expect(backdrop.textContent).toContain('微信扫一扫赞赏');
 
-    const topbarCoffee = container.querySelector(
-      '[data-testid="topbar-coffee-link"]'
+    // 2. Ko-fi row renders with exact URL and safe rel/target
+    const kofiLink = backdrop.querySelector(
+      '[data-testid="sponsor-kofi-link"]'
     ) as HTMLAnchorElement | null;
-    expect(topbarCoffee).not.toBeNull();
-    expect(topbarCoffee?.getAttribute('href')).toBe(sampleUrl);
-    expect(topbarCoffee?.getAttribute('target')).toBe('_blank');
-    expect(topbarCoffee?.getAttribute('rel')).toBe('noopener noreferrer');
-    expect(topbarCoffee?.getAttribute('aria-label')).toBe('请喝杯咖啡 / Buy Me a Coffee');
+    expect(kofiLink).not.toBeNull();
+    expect(kofiLink?.getAttribute('href')).toBe('https://ko-fi.com/zhipeng0216');
+    expect(kofiLink?.getAttribute('target')).toBe('_blank');
+    expect(kofiLink?.getAttribute('rel')).toBe('noopener noreferrer');
+    expect(backdrop.textContent).toContain('支持 PayPal / 信用卡');
 
-    const openBtn = container.querySelector('[data-testid="backup-domains-btn"]') as HTMLElement;
+    // Drag-out from dialog content onto backdrop must NOT close
+    const dialog = backdrop.querySelector('.tv-sponsor-dialog') as HTMLElement;
+    simulateDragOutToBackdrop(dialog, backdrop);
+    expect(document.body.querySelector('[data-testid="sponsor-modal"]')).not.toBeNull();
+
+    // Direct backdrop click DOES close
+    simulateDirectBackdropClick(backdrop);
+    expect(document.body.querySelector('[data-testid="sponsor-modal"]')).toBeNull();
+
+    // Reopen and verify Escape closes SponsorModal
     act(() => {
-      dispatchMouseEvent(openBtn, 'click');
+      dispatchMouseEvent(sponsorBtn!, 'click');
     });
-
-    const footerCoffee = document.body.querySelector(
-      '[data-testid="domains-coffee-link"]'
-    ) as HTMLAnchorElement | null;
-    expect(footerCoffee).not.toBeNull();
-    expect(footerCoffee?.getAttribute('href')).toBe(sampleUrl);
-    expect(footerCoffee?.getAttribute('target')).toBe('_blank');
-    expect(footerCoffee?.getAttribute('rel')).toBe('noopener noreferrer');
+    expect(document.body.querySelector('[data-testid="sponsor-modal"]')).not.toBeNull();
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(document.body.querySelector('[data-testid="sponsor-modal"]')).toBeNull();
   });
 });
