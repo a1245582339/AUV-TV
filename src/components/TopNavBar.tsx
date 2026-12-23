@@ -165,20 +165,21 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
 
   return (
     <>
-      <header className="tv-topbar-wrap" data-testid="tv-topbar">
-        <div className="tv-topbar">
-          <div className="tv-topbar-left">
-            <button
-              type="button"
-              className="tv-brand-badge"
-              onClick={() => onSelectTab('vod')}
-              title="返回首页"
-            >
-              <span className="tv-brand-icon">▶</span>
-              <span className="tv-brand-text">
-                地道影视<span className="tv-brand-en">AUV</span>
-              </span>
-            </button>
+      <header className="tv-topbar" data-testid="tv-topbar">
+        <div className="tv-topbar-left">
+          <button
+            type="button"
+            className="tv-brand-badge"
+            onClick={() => onSelectTab('vod')}
+            title="返回首页"
+          >
+            <span className="tv-brand-icon">▶</span>
+            <span className="tv-brand-text">地道影视</span>
+            <span className="tv-brand-sep" aria-hidden="true" />
+            <span className="tv-brand-slogan" data-testid="brand-free-badge">
+              永久免费
+            </span>
+          </button>
 
           <button
             type="button"
@@ -302,10 +303,6 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
           <span className="tv-clock" data-testid="tv-clock">
             {clock}
           </span>
-        </div>
-        </div>
-        <div className="tv-topbar-free-banner" data-testid="brand-free-badge">
-          永久免费
         </div>
       </header>
 

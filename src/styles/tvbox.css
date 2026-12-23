@@ -85,30 +85,6 @@ a:focus-visible {
 }
 
 /* Top Navigation Bar */
-.tv-topbar-wrap {
-  position: relative;
-  z-index: 10;
-  display: flex;
-  flex-direction: column;
-}
-
-.tv-topbar-free-banner {
-  width: 100%;
-  text-align: center;
-  padding: 2px 16px 8px;
-  font-size: 22px;
-  font-weight: 800;
-  letter-spacing: 0.24em;
-  text-indent: 0.24em;
-  line-height: 1.25;
-  background: linear-gradient(180deg, #fff6df 0%, #e8ca8e 58%, #be944e 100%);
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-  filter: drop-shadow(0 2px 10px rgba(201, 166, 107, 0.28));
-  user-select: none;
-}
-
 .tv-topbar {
   position: relative;
   z-index: 10;
@@ -116,7 +92,7 @@ a:focus-visible {
   align-items: center;
   justify-content: space-between;
   gap: 18px;
-  padding: 14px 36px 6px;
+  padding: 16px 36px 10px;
 }
 
 .tv-topbar-left {
@@ -180,6 +156,26 @@ a:focus-visible {
   font-weight: 700;
   letter-spacing: 0.8px;
   line-height: 1.35;
+}
+
+.tv-brand-sep {
+  width: 1px;
+  height: 14px;
+  margin: 0 2px;
+  background: linear-gradient(180deg, transparent, rgba(201, 166, 107, 0.55), transparent);
+  flex-shrink: 0;
+}
+
+.tv-brand-slogan {
+  font-size: 15.5px;
+  font-weight: 700;
+  letter-spacing: 0.9px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  background: linear-gradient(180deg, #fff2d2 0%, #e4c280 62%, #b98f49 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
 }
 
 .tv-source-capsule {
@@ -2666,24 +2662,22 @@ body,
   }
 
   /* Compact Top Header with Safe Area (no backdrop-filter so fixed bottom nav anchors to viewport!) */
-  .tv-topbar-wrap {
+  .tv-topbar {
+    flex-wrap: nowrap;
+    gap: 8px;
+    padding: calc(10px + env(safe-area-inset-top)) 14px 8px;
     background: rgba(8, 8, 10, 0.96);
     border-bottom: 1px solid rgba(255, 255, 255, 0.06);
   }
 
-  .tv-topbar-free-banner {
-    padding: 0 12px 7px;
-    font-size: 17px;
-    letter-spacing: 0.2em;
-    text-indent: 0.2em;
+  .tv-brand-sep {
+    height: 11px;
+    margin: 0 1px;
   }
 
-  .tv-topbar {
-    flex-wrap: nowrap;
-    gap: 8px;
-    padding: calc(10px + env(safe-area-inset-top)) 14px 6px;
-    background: transparent;
-    border-bottom: none;
+  .tv-brand-slogan {
+    font-size: 12.5px;
+    letter-spacing: 0.3px;
   }
 
   .tv-topbar-left {
