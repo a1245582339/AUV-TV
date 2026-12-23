@@ -1,5 +1,15 @@
-import { describe, expect, it } from 'vitest';
-import { applyHostsOverride, isBlockedSsrfHost } from '../../functions/api/proxy';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  applyHostsOverride,
+  isBlockedSsrfHost,
+  onRequest as cfProxyOnRequest,
+} from '../../functions/api/proxy';
+import { NETDISK_CLIENT_ONLY_CODE } from '../../shared/netdiskPolicy';
+import {
+  isDifferentRedirectDomain,
+  loadSubscriptionFromUrl,
+  SUBSCRIPTION_UA_CANDIDATES,
+} from '../../src/engine/configLoader';
 import { readEbmlVint } from '../../src/player/mkvWebCodecsCore';
 import {
   coreNormalizeUrl,
@@ -8,6 +18,7 @@ import {
   coreResolveRelativeUrl,
   coreUnwrapSubscription,
   sanitizeLooseJsonFallback,
+  toError,
 } from '../../src/wasm/coreBridge';
 
 describe('Isomorphic Proxy Security & Hosts Override', () => {
@@ -149,5 +160,185 @@ describe('Matroska / EBML VINT Parser (4K MKV Demuxer Core)', () => {
 
     const segId = new Uint8Array([0x18, 0x53, 0x80, 0x67]);
     expect(readEbmlVint(segId, 0, true)).toEqual({ value: 0x18538067, length: 4 });
+  });
+});
+
+describe('Subscription Redirect Diagnostics, Multi-UA Fallback & Edge Proxy Redirects', () => {
+  const originalFetch = globalThis.fetch;
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  it('normalizes raw Wasm string rejections into Error instances via toError and detects HTML comment/anchor decoys', async () => {
+    const err = toError('上游返回了 HTML 网页而非 TVBox 配置');
+    expect(err).toBeInstanceOf(Error);
+    expect(err.message).toBe('上游返回了 HTML 网页而非 TVBox 配置');
+    expect(toError(null, '加载失败').message).toBe('加载失败');
+
+    await expect(
+      coreUnwrapSubscription(new TextEncoder().encode('<!--STATUS OK--><html><title>Redirect</title></html>'))
+    ).rejects.toThrow(/HTML 网页/);
+    await expect(
+      coreUnwrapSubscription(new TextEncoder().encode("<a href='https://landing.example.org'>Found</a>."))
+    ).rejects.toThrow(/HTML 网页/);
+  });
+
+  it('detects cross-domain redirects while ignoring bare/www host equivalence', () => {
+    expect(
+      isDifferentRedirectDomain('http://www.retired.example.test/tv', 'https://www.landing.example.org/')
+    ).toBe(true);
+    expect(
+      isDifferentRedirectDomain('http://portal.example.test/tv', 'https://www.portal.example.test/tv')
+    ).toBe(false);
+  });
+
+  it('reports actionable cross-domain redirect diagnostics when a retired source redirects to HTML', async () => {
+    const seenUas: string[] = [];
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const hdrs = new Headers(init?.headers);
+      seenUas.push(hdrs.get('X-TVBox-UA') || '');
+      return new Response('<!--STATUS OK--><html><title>Landing</title></html>', {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/html; charset=utf-8',
+          'X-Final-Url': 'https://landing.example.org/',
+        },
+      });
+    }) as typeof fetch;
+
+    await expect(loadSubscriptionFromUrl('http://retired.example.test/tv')).rejects.toThrow(
+      /已重定向至 https:\/\/landing\.example\.org\/ 并返回网页内容/
+    );
+    expect(seenUas).toEqual([...SUBSCRIPTION_UA_CANDIDATES]);
+  });
+
+  it('retries newer okhttp User-Agent when primary okhttp/3.15 receives HTTP 200 HTML decoy and resolves relative URLs against X-Final-Url', async () => {
+    const validCfg = JSON.stringify({
+      spider: './jar/demo.jar;md5;abcdef123456',
+      sites: [{ key: 'demo_vod', name: '示例站点', type: 1, api: './api/vod' }],
+      lives: [{ name: '示例直播', type: 0, url: './live.m3u' }],
+    });
+    const fakeJpgStego = Buffer.concat([
+      Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]),
+      Buffer.from('**', 'utf-8'),
+      Buffer.from(Buffer.from(validCfg, 'utf-8').toString('base64'), 'utf-8'),
+    ]);
+
+    const seenUas: string[] = [];
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const hdrs = new Headers(init?.headers);
+      const ua = hdrs.get('X-TVBox-UA') || '';
+      seenUas.push(ua);
+      if (ua === 'okhttp/3.15') {
+        return new Response('<!DOCTYPE html><html><body>Decoy</body></html>', {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/html',
+            'X-Final-Url': 'https://cdn.example.net/v2/config.bmp',
+          },
+        });
+      }
+      return new Response(fakeJpgStego, {
+        status: 200,
+        headers: {
+          'Content-Type': 'image/x-ms-bmp',
+          'X-Final-Url': 'https://cdn.example.net/v2/config.bmp',
+        },
+      });
+    }) as typeof fetch;
+
+    const loaded = await loadSubscriptionFromUrl('http://short.example.test/tv');
+    expect(seenUas).toEqual(['okhttp/3.15', 'okhttp/4.12.0']);
+    expect(loaded.kind).toBe('single');
+    if (loaded.kind === 'single') {
+      expect(loaded.subscription.sites).toHaveLength(1);
+      expect(loaded.subscription.sites[0].api).toBe('https://cdn.example.net/v2/api/vod');
+      expect(loaded.subscription.spider).toBe('https://cdn.example.net/v2/jar/demo.jar;md5;abcdef123456');
+      expect(loaded.subscription.lives[0].url).toBe('https://cdn.example.net/v2/live.m3u');
+    }
+  });
+
+  it('manually follows redirects in Edge /api/proxy, exposes accurate X-Final-Url, and blocks SSRF/netdisk redirect targets', async () => {
+    const requested: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      requested.push(`${url}|redirect=${init?.redirect}`);
+      if (url === 'http://redirect.example.test/tv') {
+        return new Response(null, {
+          status: 301,
+          headers: { Location: 'https://final.example.org/payload.json' },
+        });
+      }
+      if (url === 'https://final.example.org/payload.json') {
+        return new Response('{"sites":[]}', {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url === 'http://ssrf-bounce.example.test/tv') {
+        return new Response(null, {
+          status: 302,
+          headers: { Location: 'http://127.0.0.1:8080/internal' },
+        });
+      }
+      if (url === 'http://netdisk-bounce.example.test/tv') {
+        return new Response('redirecting', {
+          status: 302,
+          headers: { Location: 'https://drive-pc.quark.cn/1/clouddrive/file/sort' },
+        });
+      }
+      if (url === 'http://ftp-bounce.example.test/tv') {
+        return new Response('redirect to ftp', {
+          status: 302,
+          headers: {
+            Location: 'ftp://files.example.org/item',
+            'Content-Type': 'text/plain',
+          },
+        });
+      }
+      return new Response('not found', { status: 404 });
+    }) as typeof fetch;
+
+    const okRes = await cfProxyOnRequest({
+      request: new Request(
+        'https://auv.example.test/api/proxy?url=http%3A%2F%2Fredirect.example.test%2Ftv'
+      ),
+      env: {},
+    });
+    expect(okRes.status).toBe(200);
+    expect(okRes.headers.get('X-Final-Url')).toBe('https://final.example.org/payload.json');
+    expect(await okRes.text()).toBe('{"sites":[]}');
+    expect(requested).toEqual([
+      'http://redirect.example.test/tv|redirect=manual',
+      'https://final.example.org/payload.json|redirect=manual',
+    ]);
+
+    const ssrfRes = await cfProxyOnRequest({
+      request: new Request(
+        'https://auv.example.test/api/proxy?url=http%3A%2F%2Fssrf-bounce.example.test%2Ftv'
+      ),
+      env: {},
+    });
+    expect(ssrfRes.status).toBe(403);
+    expect(await ssrfRes.text()).toContain('SSRF');
+
+    const netdiskRes = await cfProxyOnRequest({
+      request: new Request(
+        'https://auv.example.test/api/proxy?url=http%3A%2F%2Fnetdisk-bounce.example.test%2Ftv'
+      ),
+      env: {},
+    });
+    expect(netdiskRes.status).toBe(403);
+    expect(await netdiskRes.text()).toContain(NETDISK_CLIENT_ONLY_CODE);
+
+    const ftpRes = await cfProxyOnRequest({
+      request: new Request(
+        'https://auv.example.test/api/proxy?url=http%3A%2F%2Fftp-bounce.example.test%2Ftv'
+      ),
+      env: {},
+    });
+    expect(ftpRes.status).toBe(302);
+    expect(await ftpRes.text()).toBe('redirect to ftp');
   });
 });

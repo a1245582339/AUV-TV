@@ -12,6 +12,7 @@ import {
   stripDisguisedTsHeader,
 } from '../functions/api/proxy';
 import {
+  isNetdiskProxyHost,
   isNetdiskProxyRequest,
   NETDISK_CLIENT_ONLY_CODE,
   NETDISK_CLIENT_ONLY_MESSAGE,
@@ -1545,7 +1546,7 @@ export async function handleProxyRequest(
     let currentUrl = parsedTarget.toString();
     let currentMethod = req.method || 'GET';
     let upstreamRes: Response | null = null;
-    const maxHops = captureCookies ? 6 : 1;
+    const maxHops = 6;
 
     for (let hop = 0; hop < maxHops; hop++) {
       const { connectUrl, originalHostHeader } = applyHostsOverride(currentUrl, hostsRule);
@@ -1561,7 +1562,9 @@ export async function handleProxyRequest(
       if (customOrigin) upstreamHeaders['Origin'] = customOrigin;
       if (cookieJar.size > 0) upstreamHeaders['Cookie'] = serializeCookieJar(cookieJar);
       if (originalHostHeader) upstreamHeaders['Host'] = originalHostHeader;
-      if (range && hop === 0) upstreamHeaders['Range'] = range;
+      if (range && (currentMethod === 'GET' || currentMethod === 'HEAD')) {
+        upstreamHeaders['Range'] = range;
+      }
       if (contentType && currentMethod === 'POST') upstreamHeaders['Content-Type'] = contentType;
       for (const [hk, hv] of Object.entries(parsedExtraHeaders)) {
         if (hk && typeof hv === 'string' && !/^(host|content-length)$/i.test(hk)) {
@@ -1573,7 +1576,7 @@ export async function handleProxyRequest(
         method: currentMethod,
         headers: upstreamHeaders,
         body: currentMethod === 'POST' && bodyBuf ? new Uint8Array(bodyBuf) : undefined,
-        redirect: captureCookies ? 'manual' : 'follow',
+        redirect: 'manual',
         signal: abortController.signal,
       });
 
@@ -1583,14 +1586,50 @@ export async function handleProxyRequest(
       }
 
       if (
-        captureCookies &&
+        hop + 1 < maxHops &&
         [301, 302, 303, 307, 308].includes(upstreamRes.status) &&
         upstreamRes.headers.get('location')
       ) {
-        const nextUrl = new URL(upstreamRes.headers.get('location')!, currentUrl);
-        if (!allowLocalFixture && isBlockedSsrfHost(nextUrl.hostname)) break;
+        let nextUrl: URL;
+        try {
+          nextUrl = new URL(upstreamRes.headers.get('location')!, currentUrl);
+        } catch {
+          break;
+        }
+        if (nextUrl.protocol !== 'http:' && nextUrl.protocol !== 'https:') break;
+        try {
+          void upstreamRes.body?.cancel();
+        } catch {
+          // ignore
+        }
+        if (!allowLocalFixture && isBlockedSsrfHost(nextUrl.hostname)) {
+          clearTimeout(timeout);
+          res.writeHead(403, { ...PROXY_ACCEL_CORS_HEADERS, 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Redirect target blocked by SSRF policy' }));
+          return;
+        }
+        if (enforceNetdiskGuard && isNetdiskProxyHost(nextUrl.toString())) {
+          const access = await resolveNodeProxyNetdiskAccess(req);
+          if (!access.canUseWebNetdisk) {
+            clearTimeout(timeout);
+            res.writeHead(403, {
+              ...PROXY_ACCEL_CORS_HEADERS,
+              'Content-Type': 'application/json; charset=utf-8',
+            });
+            res.end(
+              JSON.stringify({
+                error: NETDISK_CLIENT_ONLY_MESSAGE,
+                code: NETDISK_CLIENT_ONLY_CODE,
+              })
+            );
+            return;
+          }
+        }
         currentUrl = nextUrl.toString();
-        if (upstreamRes.status === 303 || (upstreamRes.status === 302 && currentMethod === 'POST')) {
+        if (
+          upstreamRes.status === 303 ||
+          ((upstreamRes.status === 301 || upstreamRes.status === 302) && currentMethod === 'POST')
+        ) {
           currentMethod = 'GET';
         }
         continue;
@@ -1615,7 +1654,7 @@ export async function handleProxyRequest(
     if (cookieJar.size > 0) {
       outHeaders['X-TVBox-Set-Cookie'] = serializeCookieJar(cookieJar);
     }
-    outHeaders['X-Final-Url'] = upstreamRes.url || currentUrl;
+    outHeaders['X-Final-Url'] = currentUrl;
     outHeaders['X-Upstream-Status'] = String(upstreamRes.status);
     if (isLive) {
       outHeaders['Cache-Control'] = 'no-store';

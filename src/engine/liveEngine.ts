@@ -1,6 +1,6 @@
 import { proxyFetch } from '../transport/proxyClient';
 import type { LiveChannel, LiveGroup, TvBoxLiveSource } from '../types/tvbox';
-import { coreNormalizeUrl, coreParseLive } from '../wasm/coreBridge';
+import { coreNormalizeUrl, coreParseLive, toError } from '../wasm/coreBridge';
 import { loadSubscriptionFromUrl } from './configLoader';
 
 const liveGroupsCache = new Map<string, LiveGroup[]>();
@@ -229,6 +229,7 @@ export async function resolveCustomLiveUrl(rawUrl: string): Promise<{
   }
 
   // Otherwise try unwrapping as a TVBox subscription config and extracting its `lives` array
+  let subscriptionErr: string | null = null;
   try {
     const subRes = await loadSubscriptionFromUrl(clean);
     if (subRes.kind === 'single' && subRes.subscription.lives.length > 0) {
@@ -252,8 +253,15 @@ export async function resolveCustomLiveUrl(rawUrl: string): Promise<{
         }
       }
     }
-  } catch {
-    // Fall through to helpful user error
+  } catch (err) {
+    const msg = toError(err, '').message;
+    if (msg.includes('已重定向至') || msg.includes('请求失败')) {
+      subscriptionErr = msg;
+    }
+  }
+
+  if (subscriptionErr) {
+    throw new Error(subscriptionErr);
   }
 
   throw new Error('该地址未解析出可用的直播频道（支持 M3U / TXT 直播源或含直播的 TVBox 配置）');

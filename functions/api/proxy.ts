@@ -556,7 +556,9 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
       if (customOrigin) upstreamHeaders.set('Origin', customOrigin);
       if (cookieJar.size > 0) upstreamHeaders.set('Cookie', serializeCookieJar(cookieJar));
       if (originalHostHeader) upstreamHeaders.set('Host', originalHostHeader);
-      if (range && hop === 0) upstreamHeaders.set('Range', range);
+      if (range && (currentMethod === 'GET' || currentMethod === 'HEAD')) {
+        upstreamHeaders.set('Range', range);
+      }
       if (contentType && currentMethod === 'POST') upstreamHeaders.set('Content-Type', contentType);
       for (const [hk, hv] of Object.entries(parsedExtraHeaders)) {
         if (hk && typeof hv === 'string' && !/^(host|content-length)$/i.test(hk)) {
@@ -590,7 +592,7 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
           method: currentMethod,
           headers: upstreamHeaders,
           body: currentMethod === 'POST' ? postBody : undefined,
-          redirect: captureCookies || isLive ? 'manual' : 'follow',
+          redirect: 'manual',
         });
       }
 
@@ -600,19 +602,60 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
       }
 
       if (
-        (captureCookies || useRawIpSocket || isLive) &&
+        hop + 1 < maxHops &&
         [301, 302, 303, 307, 308].includes(upstreamRes.status) &&
         upstreamRes.headers.get('location')
       ) {
+        let nextResolved: URL;
+        try {
+          nextResolved = new URL(upstreamRes.headers.get('location')!, currentUrl);
+        } catch {
+          break;
+        }
+        if (nextResolved.protocol !== 'http:' && nextResolved.protocol !== 'https:') {
+          break;
+        }
         try {
           void upstreamRes.body?.cancel();
         } catch {
           // ignore
         }
-        const nextResolved = new URL(upstreamRes.headers.get('location')!, currentUrl);
-        if (isBlockedSsrfHost(nextResolved.hostname)) break;
+        if (isBlockedSsrfHost(nextResolved.hostname)) {
+          return new Response(
+            JSON.stringify({ error: 'Redirect target blocked by SSRF policy' }),
+            {
+              status: 403,
+              headers: { ...PROXY_CORS_HEADERS, 'Content-Type': 'application/json' },
+            }
+          );
+        }
+        if (!initiallyNetdisk && isNetdiskProxyHost(nextResolved.toString())) {
+          const access = await resolveRequestNetdiskAccess(
+            request,
+            context.env?.DB,
+            context.env || {}
+          );
+          if (!access.canUseWebNetdisk) {
+            return new Response(
+              JSON.stringify({
+                error: NETDISK_CLIENT_ONLY_MESSAGE,
+                code: NETDISK_CLIENT_ONLY_CODE,
+              }),
+              {
+                status: 403,
+                headers: {
+                  ...PROXY_CORS_HEADERS,
+                  'Content-Type': 'application/json; charset=utf-8',
+                },
+              }
+            );
+          }
+        }
         currentUrl = nextResolved.toString();
-        if (upstreamRes.status === 303 || (upstreamRes.status === 302 && currentMethod === 'POST')) {
+        if (
+          upstreamRes.status === 303 ||
+          ((upstreamRes.status === 301 || upstreamRes.status === 302) && currentMethod === 'POST')
+        ) {
           currentMethod = 'GET';
         }
         continue;
@@ -625,7 +668,7 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
     }
 
     // Catch open-redirect bypasses landing on a netdisk CDN/API host
-    const finalResolvedUrl = upstreamRes.url || currentUrl;
+    const finalResolvedUrl = currentUrl;
     if (!initiallyNetdisk && isNetdiskProxyHost(finalResolvedUrl)) {
       const access = await resolveRequestNetdiskAccess(request, context.env?.DB, context.env || {});
       if (!access.canUseWebNetdisk) {
@@ -661,7 +704,7 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
     if (cookieJar.size > 0) {
       outHeaders.set('X-TVBox-Set-Cookie', serializeCookieJar(cookieJar));
     }
-    outHeaders.set('X-Final-Url', upstreamRes.url || currentUrl);
+    outHeaders.set('X-Final-Url', finalResolvedUrl);
     outHeaders.set('X-Upstream-Status', String(upstreamRes.status));
 
     if (stripTs && upstreamRes.body && (upstreamRes.status === 200 || upstreamRes.status === 206)) {

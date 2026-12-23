@@ -66,7 +66,7 @@ import type {
   VodItem,
   WatchHistoryItem,
 } from './types/tvbox';
-import { ensureCoreWasm } from './wasm/coreBridge';
+import { ensureCoreWasm, toError } from './wasm/coreBridge';
 
 interface QrLoginRequestState {
   provider: CloudProviderKey;
@@ -272,7 +272,7 @@ export const App: React.FC = () => {
       setConfigModalHint(null);
       navigate({ view: 'vod' });
     } catch (err) {
-      setConfigError(err instanceof Error ? err.message : '加载失败');
+      setConfigError(toError(err, '加载失败').message);
     } finally {
       setConfigLoading(false);
     }
@@ -296,7 +296,7 @@ export const App: React.FC = () => {
         navigate({ view: 'live' }, { fromTab: 'live' });
       }
     } catch (err) {
-      setConfigError(err instanceof Error ? err.message : '直播源解析失败');
+      setConfigError(toError(err, '直播源解析失败').message);
     } finally {
       setConfigLoading(false);
     }
@@ -371,7 +371,7 @@ export const App: React.FC = () => {
       .catch((err) => {
         if (cancelled) return;
         setVodLoading(false);
-        setVodError(err instanceof Error ? err.message : '加载失败');
+        setVodError(toError(err, '加载失败').message);
       });
 
     return () => {
@@ -397,7 +397,7 @@ export const App: React.FC = () => {
       setVodPage(pageData.page);
       setVodPageCount(pageData.pageCount);
     } catch (err) {
-      setVodError(err instanceof Error ? err.message : '加载失败');
+      setVodError(toError(err, '加载失败').message);
     } finally {
       setVodLoading(false);
     }

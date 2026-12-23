@@ -13,6 +13,8 @@ import {
   coreNormalizeUrl,
   coreResolveRelativeUrl,
   coreUnwrapSubscription,
+  toError,
+  type UnwrapOutcome,
 } from '../wasm/coreBridge';
 
 export type LoadedConfigResult =
@@ -75,41 +77,111 @@ export function classifySiteCapability(site: TvBoxSite): SiteCapability {
   return 'bridge';
 }
 
-async function fetchSubscriptionRawBytes(normalizedUrl: string): Promise<Uint8Array> {
-  // Dual-UA strategy matching FongMi TVBox: primary okhttp/3.15, fallback okhttp/4.12.0
-  const uas = ['okhttp/3.15', 'okhttp/4.12.0'];
-  let lastErr = '无法拉取订阅地址';
+export const SUBSCRIPTION_UA_CANDIDATES = [
+  'okhttp/3.15',
+  'okhttp/4.12.0',
+  'okhttp/5.0.0-alpha.14',
+] as const;
 
-  for (const ua of uas) {
+export function isDifferentRedirectDomain(requestedUrl: string, finalUrl: string | null): boolean {
+  if (!finalUrl) return false;
+  try {
+    const reqHost = new URL(requestedUrl).hostname.toLowerCase().replace(/^www\./, '');
+    const finHost = new URL(finalUrl).hostname.toLowerCase().replace(/^www\./, '');
+    return Boolean(reqHost && finHost && reqHost !== finHost);
+  } catch {
+    return false;
+  }
+}
+
+async function fetchAndUnwrapSubscription(normalizedUrl: string): Promise<{
+  unwrapped: UnwrapOutcome;
+  finalUrl: string;
+}> {
+  // Multi-UA strategy matching FongMi TVBox / OK影视:
+  // retry subsequent UAs not only on non-2xx HTTP status, but also when an upstream returns
+  // an HTTP 200 HTML decoy or non-config body for an older okhttp User-Agent.
+  let lastHttpErr: string | null = null;
+  let lastUnwrapErr: string | null = null;
+  let lastWasHtml = false;
+  let lastFinalUrl: string | null = null;
+
+  for (const ua of SUBSCRIPTION_UA_CANDIDATES) {
     try {
       const res = await proxyFetch(normalizedUrl, { ua });
+      const headerFinalUrl = res.headers.get('X-Final-Url') || res.headers.get('x-final-url');
+      if (headerFinalUrl) {
+        lastFinalUrl = headerFinalUrl;
+      }
+
       if (!res.ok) {
-        lastErr = `HTTP ${res.status}`;
+        let detail = `HTTP ${res.status}`;
+        try {
+          const ct = (res.headers.get('content-type') || '').toLowerCase();
+          if (ct.includes('application/json')) {
+            const payload = (await res.json()) as { error?: string };
+            if (payload?.error) detail = `${detail}: ${payload.error}`;
+          }
+        } catch {
+          // ignore body parse failure
+        }
+        lastHttpErr = detail;
         continue;
       }
+
       const buf = new Uint8Array(await res.arrayBuffer());
-      if (buf.length > 0) {
-        return buf;
+      if (buf.length === 0) {
+        lastUnwrapErr = '订阅响应内容为空';
+        continue;
+      }
+
+      try {
+        const unwrapped = await coreUnwrapSubscription(buf);
+        return {
+          unwrapped,
+          finalUrl: headerFinalUrl || normalizedUrl,
+        };
+      } catch (unwrapErr) {
+        const msg = toError(unwrapErr, '订阅配置解析失败').message;
+        lastUnwrapErr = msg;
+        if (/HTML\s*网页/i.test(msg)) {
+          lastWasHtml = true;
+        }
       }
     } catch (err) {
-      lastErr = err instanceof Error ? err.message : String(err);
+      lastHttpErr = toError(err, '网络请求异常').message;
     }
   }
 
-  throw new Error(`订阅地址请求失败 (${lastErr})`);
+  if (lastFinalUrl && isDifferentRedirectDomain(normalizedUrl, lastFinalUrl)) {
+    if (lastWasHtml) {
+      throw new Error(
+        `订阅地址已重定向至 ${lastFinalUrl} 并返回网页内容，原域名可能已停用或更换，请更换最新有效地址`
+      );
+    }
+    throw new Error(
+      `订阅地址已重定向至 ${lastFinalUrl}，且目标内容不是有效的 TVBox 配置（${lastUnwrapErr || lastHttpErr || '解析失败'}）`
+    );
+  }
+
+  if (lastUnwrapErr) {
+    throw new Error(lastUnwrapErr);
+  }
+
+  throw new Error(`订阅地址请求失败 (${lastHttpErr || '无法拉取订阅地址'})`);
 }
 
 /**
  * Real-time subscription loader:
- * 1. Normalizes Chinese IDN Punycode URL via Rust Wasm (`http://www.饭太硬.cc/tv` -> `http://www.xn--sss604efuw.cc/tv`)
- * 2. Fetches raw payload via isomorphic `/api/proxy` with `User-Agent: okhttp/3.15`
+ * 1. Normalizes Chinese IDN Punycode URL via Rust Wasm
+ * 2. Fetches raw payload via isomorphic `/api/proxy` with multi-UA okhttp fallback
  * 3. Unwraps Gzip / Image Steganography (`**`+Base64) / `2423` Hex-AES / loose JSON comments via Rust Wasm
- * 4. Resolves relative `./jar/...`, `./FTY/*.js`, and `./live.txt` paths against the subscription base URL
+ * 4. Resolves relative `./jar/...`, `./FTY/*.js`, and `./live.txt` paths against the final post-redirect URL
  */
 export async function loadSubscriptionFromUrl(rawInputUrl: string): Promise<LoadedConfigResult> {
   const normalizedUrl = await coreNormalizeUrl(rawInputUrl);
-  const rawBytes = await fetchSubscriptionRawBytes(normalizedUrl);
-  const unwrapped = await coreUnwrapSubscription(rawBytes);
+  const { unwrapped, finalUrl } = await fetchAndUnwrapSubscription(normalizedUrl);
+  const effectiveBaseUrl = finalUrl || normalizedUrl;
   const parsed = JSON.parse(unwrapped.clean_json) as Record<string, unknown>;
 
   if (unwrapped.kind === 'multi') {
@@ -119,7 +191,7 @@ export async function loadSubscriptionFromUrl(rawInputUrl: string): Promise<Load
       const u = String(item.url || '').trim();
       const n = String(item.name || u).trim();
       if (u) {
-        const resolved = await coreResolveRelativeUrl(normalizedUrl, u);
+        const resolved = await coreResolveRelativeUrl(effectiveBaseUrl, u);
         repos.push({ name: n, url: resolved });
       }
     }
@@ -144,20 +216,20 @@ export async function loadSubscriptionFromUrl(rawInputUrl: string): Promise<Load
 
     let api = String(s.api ?? '').trim();
     if (api && !api.startsWith('csp_')) {
-      api = await coreResolveRelativeUrl(normalizedUrl, api);
+      api = await coreResolveRelativeUrl(effectiveBaseUrl, api);
     }
 
     let ext = s.ext;
     if (typeof ext === 'string') {
       const trimmedExt = ext.trim();
       if (trimmedExt.startsWith('./') || trimmedExt.startsWith('../')) {
-        ext = await coreResolveRelativeUrl(normalizedUrl, trimmedExt);
+        ext = await coreResolveRelativeUrl(effectiveBaseUrl, trimmedExt);
       }
     }
 
     let jar = typeof s.jar === 'string' ? s.jar.trim() : undefined;
     if (jar) {
-      jar = await coreResolveRelativeUrl(normalizedUrl, jar);
+      jar = await coreResolveRelativeUrl(effectiveBaseUrl, jar);
     }
 
     const rawType = Number(s.type ?? (api.startsWith('csp_') ? 3 : 1));
@@ -187,7 +259,7 @@ export async function loadSubscriptionFromUrl(rawInputUrl: string): Promise<Load
   const lives: TvBoxLiveSource[] = [];
   for (const lv of rawLives) {
     if (typeof lv.url === 'string' && lv.url.trim()) {
-      const resolvedLiveUrl = await coreResolveRelativeUrl(normalizedUrl, lv.url.trim());
+      const resolvedLiveUrl = await coreResolveRelativeUrl(effectiveBaseUrl, lv.url.trim());
       lives.push({
         name: String(lv.name || '电视直播').trim(),
         type: Number(lv.type ?? 0),
@@ -217,7 +289,7 @@ export async function loadSubscriptionFromUrl(rawInputUrl: string): Promise<Load
             }
           }
           if (candidate && !candidate.startsWith('proxy://')) {
-            const resolvedLiveUrl = await coreResolveRelativeUrl(normalizedUrl, candidate);
+            const resolvedLiveUrl = await coreResolveRelativeUrl(effectiveBaseUrl, candidate);
             lives.push({
               name: String(ch.name || lv.group || '电视直播').trim(),
               type: 0,
@@ -232,7 +304,7 @@ export async function loadSubscriptionFromUrl(rawInputUrl: string): Promise<Load
 
   const spider =
     typeof parsed.spider === 'string' && parsed.spider.trim()
-      ? await coreResolveRelativeUrl(normalizedUrl, parsed.spider.trim())
+      ? await coreResolveRelativeUrl(effectiveBaseUrl, parsed.spider.trim())
       : undefined;
 
   const wallpaper =
@@ -242,7 +314,7 @@ export async function loadSubscriptionFromUrl(rawInputUrl: string): Promise<Load
 
   const logo =
     typeof parsed.logo === 'string' && parsed.logo.trim()
-      ? await coreResolveRelativeUrl(normalizedUrl, parsed.logo.trim())
+      ? await coreResolveRelativeUrl(effectiveBaseUrl, parsed.logo.trim())
       : undefined;
 
   const hosts = Array.isArray(parsed.hosts) ? parsed.hosts.map(String).filter(Boolean) : [];

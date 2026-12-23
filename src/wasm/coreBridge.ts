@@ -85,10 +85,24 @@ export function isRustWasmActive(): boolean {
   return wasmMod !== null;
 }
 
+export function toError(err: unknown, fallback = '操作失败'): Error {
+  if (err instanceof Error) return err;
+  if (typeof err === 'string' && err.trim()) return new Error(err.trim());
+  if (err && typeof err === 'object' && 'message' in err) {
+    const msg = String((err as { message?: unknown }).message || '').trim();
+    if (msg) return new Error(msg);
+  }
+  return new Error(fallback);
+}
+
 export async function coreNormalizeUrl(raw: string): Promise<string> {
   const mod = await ensureCoreWasm();
   if (mod) {
-    return mod.wasm_normalize_url(raw);
+    try {
+      return mod.wasm_normalize_url(raw);
+    } catch (err) {
+      throw toError(err, '无效的 URL');
+    }
   }
   const cleaned = raw.trim().replace(/[\u200B-\u200D\uFEFF]/g, '');
   if (!cleaned) throw new Error('URL 不能为空');
@@ -185,11 +199,35 @@ function decodeBase64Flexible(b64: string): Uint8Array | null {
   }
 }
 
+function looksLikeHtmlDocument(text: string): boolean {
+  const lowerHead = text.replace(/^\uFEFF/, '').trimStart().slice(0, 512).toLowerCase();
+  return (
+    /^<(?:!doctype|html|head|body|script|meta|title|a\s|center)/i.test(lowerHead) ||
+    /^<!--[\s\S]*?-->\s*<(?:!doctype|html|head|body|script)/i.test(lowerHead)
+  );
+}
+
+const HTML_DECOY_ERROR_MSG =
+  '上游返回了 HTML 网页而非 TVBox 配置（可能需要 okhttp 请求头或地址已失效）';
+
 export async function coreUnwrapSubscription(rawBytes: Uint8Array): Promise<UnwrapOutcome> {
   const mod = await ensureCoreWasm();
   if (mod) {
-    const jsonStr = mod.wasm_unwrap_subscription(rawBytes);
-    return JSON.parse(jsonStr) as UnwrapOutcome;
+    try {
+      const jsonStr = mod.wasm_unwrap_subscription(rawBytes);
+      return JSON.parse(jsonStr) as UnwrapOutcome;
+    } catch (err) {
+      const errObj = toError(err, '订阅配置解析失败');
+      if (!/HTML\s*网页/i.test(errObj.message) && rawBytes.length > 0) {
+        const preview = new TextDecoder('utf-8', { fatal: false }).decode(
+          rawBytes.subarray(0, Math.min(rawBytes.length, 1024))
+        );
+        if (looksLikeHtmlDocument(preview)) {
+          throw new Error(HTML_DECOY_ERROR_MSG);
+        }
+      }
+      throw errObj;
+    }
   }
 
   if (!rawBytes.length) throw new Error('订阅响应内容为空');
@@ -214,8 +252,8 @@ export async function coreUnwrapSubscription(rawBytes: Uint8Array): Promise<Unwr
   }
 
   let text = new TextDecoder('utf-8').decode(working).replace(/^\uFEFF/, '').trim();
-  if (/^<!doctype|^<html/i.test(text)) {
-    throw new Error('上游返回了 HTML 网页而非 TVBox 配置');
+  if (looksLikeHtmlDocument(text)) {
+    throw new Error(HTML_DECOY_ERROR_MSG);
   }
   if (text.startsWith('**')) {
     const dec = decodeBase64Flexible(text.slice(2));
@@ -242,7 +280,11 @@ export async function corePurifyM3u8(
 ): Promise<PurifiedM3u8> {
   const mod = await ensureCoreWasm();
   if (mod) {
-    return JSON.parse(mod.wasm_purify_m3u8(rawM3u8, baseUrl, JSON.stringify(extraAds))) as PurifiedM3u8;
+    try {
+      return JSON.parse(mod.wasm_purify_m3u8(rawM3u8, baseUrl, JSON.stringify(extraAds))) as PurifiedM3u8;
+    } catch (err) {
+      throw toError(err, 'M3U8 解析失败');
+    }
   }
 
   const isLive = !rawM3u8.includes('#EXT-X-ENDLIST');
@@ -269,7 +311,11 @@ export async function corePurifyM3u8(
 export async function coreParseLive(rawText: string, defaultUa?: string): Promise<LiveGroup[]> {
   const mod = await ensureCoreWasm();
   if (mod) {
-    return JSON.parse(mod.wasm_parse_live(rawText, defaultUa)) as LiveGroup[];
+    try {
+      return JSON.parse(mod.wasm_parse_live(rawText, defaultUa)) as LiveGroup[];
+    } catch (err) {
+      throw toError(err, '直播列表解析失败');
+    }
   }
 
   const groups = new Map<string, LiveGroup>();

@@ -573,6 +573,8 @@ a:focus-visible {
   border: 1px solid rgba(239, 68, 68, 0.35);
   color: #fca5a5;
   font-size: 13px;
+  line-height: 1.5;
+  word-break: break-word;
 }
 
 .tv-sub-section {
