@@ -49,7 +49,7 @@ jobs:
 
           MATRIX_JSON=$(node -e '
             const all = [
-              { platform: "macos-14", target_id: "macos-arm64", tauri_args: "--target aarch64-apple-darwin --bundles app,dmg", rust_target: "aarch64-apple-darwin", bundle_dir: "src-tauri/target/aarch64-apple-darwin/release/bundle", label: "macOS Apple Silicon (M1-M4)" },
+              { platform: "macos-15", target_id: "macos-arm64", tauri_args: "--target aarch64-apple-darwin --bundles app,dmg", rust_target: "aarch64-apple-darwin", bundle_dir: "src-tauri/target/aarch64-apple-darwin/release/bundle", label: "macOS Apple Silicon (M1-M4)" },
               { platform: "macos-15-intel", target_id: "macos-intel", tauri_args: "--target x86_64-apple-darwin --bundles app,dmg", rust_target: "x86_64-apple-darwin", bundle_dir: "src-tauri/target/x86_64-apple-darwin/release/bundle", label: "macOS Intel" },
               { platform: "windows-latest", target_id: "windows-x64", tauri_args: "--bundles nsis,msi", rust_target: "x86_64-pc-windows-msvc", bundle_dir: "src-tauri/target/release/bundle", label: "Windows 64-bit" },
               { platform: "ubuntu-22.04", target_id: "linux-x64", tauri_args: "--bundles appimage,deb", rust_target: "x86_64-unknown-linux-gnu", bundle_dir: "src-tauri/target/release/bundle", label: "Linux 64-bit" },
