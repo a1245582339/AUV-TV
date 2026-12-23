@@ -1,6 +1,6 @@
-# TVBox 本质与跨平台破局原理：Web 与桌面端如何用 Wasm + 同构代理跨越原生环境壁垒
+# AUV-TV（地道影视 · AUV）底层原理：Web 与桌面端如何用 Wasm + 同构代理跨越原生环境壁垒
 
-本文档系统梳理 **TVBox 的底层架构本质**、**传统方案被锁死在单一原生运行环境的根本原因**，以及 **地道影视 · AUV** 如何在浏览器网页端（Cloudflare Pages）与电脑桌面端（Tauri v2：macOS / Windows / Linux）通过 **WebAssembly（Wasm）+ 纯 TS 协议重构 + 三态同构代理 + 双核播放器** 完成跨平台解耦。
+本文档系统梳理 **TVBox 的底层架构本质**、**传统方案被锁死在单一原生运行环境的根本原因**，以及 **AUV-TV（地道影视 · AUV）** 如何在浏览器网页端（Cloudflare Pages）与电脑桌面端（Tauri v2：macOS / Windows / Linux）通过 **WebAssembly（Wasm）+ 纯 TS 协议重构 + 三态同构代理 + 双核播放器** 完成跨平台解耦。
 
 > 关于未知第三方 `spider.jar` 的后续兼容演进计划，请结合参阅 **[未来规划（ROADMAP.md）](./ROADMAP.md)**。
 
@@ -147,3 +147,19 @@ sequenceDiagram
 | 浏览器禁止跨域与禁止改 `Referer/UA/Cookie` | **三态同构流式代理** | `functions/api/proxy.ts`<br>`src-tauri/src/local_proxy.rs` | `X-TVBox-*` 协议头还原 + 多跳 `302 Set-Cookie` 捕获 + `cloudflare:sockets` 裸 IP 直连 |
 | 网盘单连接限速 & 伪装 PNG 图片头 TS 切片 | **多线程流式加速引擎** | `server/proxyCore.ts`<br>`src-tauri/src/local_proxy.rs` | `64KiB` 秒探 + `32x` Range 分片滑窗 + `96x` HLS 预取 + `0x47` 同步字实时剥头 |
 | 浏览器 `<video>` 无法播 MKV 与杜比偏色 | **双核 4K 容灾播放器** | `src/player/DualCorePlayer.tsx`<br>`src/player/mkvWebCodecsCore.ts` | `hls.js` H.264 优选 + 流式 EBML 解复用 + `WebCodecs` 硬解 + `WebGL2` 色调映射 |
+
+---
+
+## 六、开源致谢与协议规范溯源（Clean-Room 实现声明）
+
+在源码与开源许可证边界上，有必要明确区分**「源代码实现」**与**「外部数据协议规范兼容」**：
+
+1. **零源码复制（100% 独立净室实现）**
+   原版 TVBox 生态核心客户端均基于 Java 开发并分别采用 `AGPL-3.0` 或 `GPL-3.0` 许可证；而 **地道影视 · AUV** 从底层的 `crates/tvbox-core`（Rust）、`src-tauri`（Rust Axum 并发流代理）到前端的 `src/`（TypeScript / React 18 / WebCodecs / WebGL2）与 `functions/`（Cloudflare Workers）**全部从零独立设计与编写，未复制、未编译、未链接任何一行原版 TVBox Java 源码或二进制库**。因此本项目代码库保持纯净的 **[MIT License](./LICENSE)** 授权。
+
+2. **数据格式规范与交互理念致谢**
+   本项目作为跨平台兼容空壳播放器，在外部配置文件格式互操作性与交互设计上致敬并参考了以下上游开源项目的公开规范：
+   - **配置 Schema 与脱壳信封格式** — 源自初代官方开源仓库 **[CatVodTVOfficial/TVBoxOSC](https://github.com/CatVodTVOfficial/TVBoxOSC)**（原仓归档备份参见 **[o0HalfLife0o/TVBoxOSC](https://github.com/o0HalfLife0o/TVBoxOSC)**）及其社区演进分支 **[takagen99/Box](https://github.com/takagen99/Box)**、**[q215613905/TVBoxOS](https://github.com/q215613905/TVBoxOS)** 所确立的单仓/多仓 JSON 字段约定、`**` 尾随 Base64 图像隐写、`2423...2324` 十六进制 `AES-128-CBC` 信封及 `#genre#` 直播源格式（本项目于 `crates/tvbox-core` 中以纯 Rust 独立重现）。
+   - **单源隔离交互与多 UA 订阅策略** — 参考了 **[FongMi/TV](https://github.com/FongMi/TV)** 的「首页海报 → 双栏聚合搜索 → 单源独立详情」防串源交互模型与多 `okhttp` User-Agent 订阅探测机制（本项目于 `src/engine/` 与 `src/components/` 中独立实现）。
+   - **跨平台 JS Spider 接口契约** — 兼容 **[catvod/CatVodOpen](https://github.com/catvod/CatVodOpen)** 的 QuickJS 爬虫生命周期方法签名（本项目于 `src/engine/adapters/drpySandbox.ts` 中通过 `quickjs-emscripten` Wasm 线性内存沙箱独立实现）。
+

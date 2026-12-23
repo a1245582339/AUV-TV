@@ -1,3 +1,10 @@
+//! Clean-room Rust implementation of the TVBox subscription unwrapping & JSON sanitization
+//! pipeline, interoperating with the open configuration envelope formats (`**` Base64 image
+//! steganography, `2423...2324` Hex-AES-128-CBC, `$#key#$` inline AES, single/multi-repo JSON)
+//! established by the upstream TVBox open-source ecosystem:
+//! - CatVodTVOfficial/TVBoxOSC (https://github.com/CatVodTVOfficial/TVBoxOSC)
+//! - FongMi/TV (https://github.com/FongMi/TV) & takagen99/Box (https://github.com/takagen99/Box)
+
 use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
 use base64::{
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD},

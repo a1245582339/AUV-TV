@@ -57,9 +57,9 @@ jobs:
           cat <<'EOF' > "$TEMPLATE_FILE"
           ## 地道影视 桌面客户端 __TAG__
 
-          - **正式更名为「地道影视」**：macOS 安装后为 **`地道影视.app`**，Windows 安装后为 **`地道影视`**，全新黑金图标，打开即用、无需注册或登录
-          - **网盘 4K 更流畅**：绑定夸克 / UC / 百度 / 阿里 / 123 云盘后，直接通过本地宽带流畅播放高清大片
-          - **点播与直播全支持**：支持粘贴你自己的点播源和电视直播源随时观看
+          - **全新内置 `libmpv + libplacebo` 真 HDR / 杜比视界内核**（macOS & Windows）：支持 10-bit 硬件解码、MacBook XDR / Windows HDR 屏真高亮度直出、杜比视界自动色彩映射，以及 4K MKV 原盘多音轨（TrueHD/Atmos/DTS）与内封 ASS/PGS 特效字幕切换
+          - **网盘 4K 满速直连**：绑定夸克 / UC / 百度 / 阿里 / 123 云盘后，本机 32 线程并发代理直连原画，且播放页「更多」支持实时切换 HDR/SDR 或传本地代理直链给 IINA / VLC / PotPlayer
+          - **透明黑金浮层 & 兼容回退**：设置页可随时开启/关闭 HDR 硬件直出，或在「播放模式」切回 WebView 兼容模式
 
           ---
 
@@ -114,7 +114,7 @@ jobs:
             rust_target: 'aarch64-apple-darwin'
             bundle_dir: 'src-tauri/target/aarch64-apple-darwin/release/bundle'
             label: 'macOS Apple Silicon (M1-M4)'
-          - platform: macos-latest
+          - platform: macos-15-intel
             target_id: macos-intel
             tauri_args: '--target x86_64-apple-darwin --bundles app,dmg'
             rust_target: 'x86_64-apple-darwin'
@@ -256,6 +256,56 @@ jobs:
             echo "MACOS_ORIGINAL_KEYCHAINS_FILE=${ORIG_KC_FILE}"
           } >> "$GITHUB_ENV"
 
+      - name: Install and stage self-contained macOS libmpv + libplacebo + MoltenVK frameworks
+        if: startsWith(matrix.target_id, 'macos-')
+        shell: bash
+        run: |
+          set -euo pipefail
+          HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew install mpv
+          bash scripts/bundle-macos-libmpv.sh
+          echo "TAURI_EXTRA_CONFIG=src-tauri/vendor/macos/tauri.bundle.json" >> "$GITHUB_ENV"
+
+      - name: Download and stage Windows libmpv-2.dll (libplacebo + D3D11 HDR)
+        if: matrix.target_id == 'windows-x64'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p src-tauri/vendor/windows
+          TMP_DL="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DL"' EXIT
+
+          ASSET_URL="$(gh release view --repo shinchiro/mpv-winbuild-cmake --json assets \
+            --jq '[.assets[] | select(.name | test("^mpv-dev-x86_64-[0-9]+-git-.*\\.7z$"))][0].url')"
+          if [[ -z "${ASSET_URL:-}" || "${ASSET_URL}" == "null" ]]; then
+            ASSET_URL="$(gh release view --repo shinchiro/mpv-winbuild-cmake --json assets \
+              --jq '[.assets[] | select(.name | test("^mpv-dev-x86_64-.*\\.7z$"))][0].url')"
+          fi
+          echo "Downloading Windows libmpv archive: ${ASSET_URL}"
+          curl -fsSL -L "${ASSET_URL}" -o "${TMP_DL}/mpv-dev.7z"
+          7z x "${TMP_DL}/mpv-dev.7z" -o"${TMP_DL}/extract" -y >/dev/null
+
+          DLL_SRC="$(find "${TMP_DL}/extract" -type f -iname 'libmpv-2.dll' | head -n 1)"
+          if [[ -z "${DLL_SRC:-}" ]]; then
+            echo "::error::libmpv-2.dll not found inside downloaded archive"
+            find "${TMP_DL}/extract" -maxdepth 3 || true
+            exit 1
+          fi
+          cp -f "${DLL_SRC}" src-tauri/vendor/windows/libmpv-2.dll
+          ls -lh src-tauri/vendor/windows/libmpv-2.dll
+
+          cat <<'JSON' > src-tauri/vendor/windows/tauri.bundle.json
+          {
+            "bundle": {
+              "resources": {
+                "vendor/windows/libmpv-2.dll": "libmpv-2.dll"
+              }
+            }
+          }
+          JSON
+          echo "TAURI_EXTRA_CONFIG=src-tauri/vendor/windows/tauri.bundle.json" >> "$GITHUB_ENV"
+
       - name: Build Tauri desktop installers
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -265,13 +315,18 @@ jobs:
         run: |
           set -euo pipefail
           rm -rf "${BUNDLE_DIR}"
+          EXTRA_CONFIG_ARGS=()
+          if [[ -n "${TAURI_EXTRA_CONFIG:-}" && -f "${TAURI_EXTRA_CONFIG}" ]]; then
+            EXTRA_CONFIG_ARGS+=(--config "${TAURI_EXTRA_CONFIG}")
+            echo "Applying Tauri bundle overlay: ${TAURI_EXTRA_CONFIG}"
+          fi
           if [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
             echo "TAURI_SIGNING_PRIVATE_KEY is configured: building signed installers and updater artifacts."
-            npx --no-install tauri build --ci ${{ matrix.tauri_args }}
+            npx --no-install tauri build --ci "${EXTRA_CONFIG_ARGS[@]}" ${{ matrix.tauri_args }}
           else
             echo "::warning::TAURI_SIGNING_PRIVATE_KEY is not configured; building unsigned installers without updater artifacts."
             unset TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
-            npx --no-install tauri build --ci --config '{"bundle":{"createUpdaterArtifacts":false}}' ${{ matrix.tauri_args }}
+            npx --no-install tauri build --ci "${EXTRA_CONFIG_ARGS[@]}" --config '{"bundle":{"createUpdaterArtifacts":false}}' ${{ matrix.tauri_args }}
           fi
 
       - name: Verify macOS app bundle metadata and X.509 code signature
@@ -308,6 +363,17 @@ jobs:
               echo "::error::Unexpected CFBundleExecutable=${exec_name} (expected auv-desktop)"
               exit 1
             fi
+            for req_rel in \
+              "Contents/Frameworks/libmpv.2.dylib" \
+              "Contents/Frameworks/libMoltenVK.dylib" \
+              "Contents/Frameworks/libvulkan.1.dylib" \
+              "Contents/Resources/vulkan/icd.d/MoltenVK_icd.json"; do
+              if [[ ! -f "${target_app}/${req_rel}" ]]; then
+                echo "::error::Missing bundled HDR runtime asset in ${target_app}: ${req_rel}"
+                exit 1
+              fi
+            done
+            echo "Verified bundled libmpv + MoltenVK runtime assets in ${target_app}."
 
             codesign --verify --deep --strict --verbose=2 "${target_app}"
             local info
@@ -544,9 +610,9 @@ jobs:
           else:
               notes = (
                   f"地道影视 v{version} 更新内容：\n"
-                  "- 正式更名为「地道影视」（macOS 安装包内为 地道影视.app），焕新黑金图标\n"
-                  "- 优化桌面客户端播放性能与连接稳定性\n"
-                  "- 修复已知问题，提升整体使用体验"
+                  "- 全新内置 libmpv + libplacebo 硬件播放内核（macOS / Windows），支持真 HDR10 / 杜比视界渲染\n"
+                  "- 原生支持 4K MKV 原盘多音轨（TrueHD/Atmos/DTS）与内封 ASS/PGS 特效字幕切换\n"
+                  "- 播放页支持实时切换 HDR/SDR，外部播放器按钮直连本机高速代理"
               )
 
           base_url = f"https://github.com/{repo}/releases/download/{tag}"

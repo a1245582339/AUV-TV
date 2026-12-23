@@ -28,6 +28,7 @@ const KEYS = {
 const DEFAULT_SETTINGS: PlayerSettings = {
   preferredCore: 'auto',
   dvToneMap: true,
+  hdrPassthrough: true,
   skipIntroSec: 0,
   skipOutroSec: 0,
   adFilter: true,

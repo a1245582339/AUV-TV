@@ -42,6 +42,7 @@ import {
 } from '../updater/desktopUpdater';
 import { AppDownloadGateCard } from './AppDownloadGateModal';
 import { DOCS_SITE_URL } from './TopNavBar';
+import { checkNativeMpvAvailability, type MpvAvailability } from '../player/nativeMpvBridge';
 
 interface CloudSettingsViewProps {
   mode: 'cloud' | 'settings';
@@ -109,6 +110,18 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
   const [adminLoginSubmitting, setAdminLoginSubmitting] = useState(false);
   const [adminLoginError, setAdminLoginError] = useState('');
   const [localAutoCheck, setLocalAutoCheck] = useState<boolean>(getAutoCheckUpdates);
+  const [mpvAvailability, setMpvAvailability] = useState<MpvAvailability | null>(null);
+
+  useEffect(() => {
+    if (!webAccess.isDesktopClient) return;
+    let active = true;
+    void checkNativeMpvAvailability().then((res) => {
+      if (active) setMpvAvailability(res);
+    });
+    return () => {
+      active = false;
+    };
+  }, [webAccess.isDesktopClient]);
 
   // Hidden 5-tap trigger on version row to reach /admin backdoor
   const versionTapCountRef = useRef(0);
@@ -975,12 +988,16 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
           <div className="tv-setting-row">
             <div className="tv-setting-info">
               <strong>播放模式</strong>
-              <span>根据视频格式自动匹配最佳播放方式</span>
+              <span>
+                {webAccess.isDesktopClient
+                  ? '自动模式优先使用内置 libmpv + libplacebo 真 HDR 引擎；兼容模式回退 WebView'
+                  : '根据视频格式自动匹配最佳播放方式'}
+              </span>
             </div>
             <div className="tv-row-btns">
               {(
                 [
-                  ['auto', '自动'],
+                  ['auto', webAccess.isDesktopClient ? '自动 (HDR)' : '自动'],
                   ['hls', '兼容'],
                   ['wasm4k', '增强'],
                 ] as Array<[PlayerCoreMode, string]>
@@ -1049,19 +1066,36 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
             </button>
           </div>
 
-          <div className="tv-setting-row">
-            <div className="tv-setting-info">
-              <strong>杜比视界色彩修正</strong>
-              <span>改善非 HDR 屏幕播放杜比视界片源时的偏色</span>
+          {webAccess.isDesktopClient ? (
+            <div className="tv-setting-row" data-testid="settings-hdr-passthrough-row">
+              <div className="tv-setting-info">
+                <strong>HDR / 杜比视界直出</strong>
+                <span>开启后通过 libmpv + libplacebo 在 HDR / XDR 屏点亮真 HDR，关闭则强制映射为 SDR</span>
+              </div>
+              <button
+                type="button"
+                className={`tv-pill-btn is-subtle ${settings.hdrPassthrough !== false ? 'is-active' : ''}`}
+                data-testid="settings-hdr-passthrough-toggle"
+                onClick={() => updateSetting('hdrPassthrough', settings.hdrPassthrough === false)}
+              >
+                {settings.hdrPassthrough !== false ? '开启' : '关闭'}
+              </button>
             </div>
-            <button
-              type="button"
-              className={`tv-pill-btn is-subtle ${settings.dvToneMap ? 'is-active' : ''}`}
-              onClick={() => updateSetting('dvToneMap', !settings.dvToneMap)}
-            >
-              {settings.dvToneMap ? '开启' : '关闭'}
-            </button>
-          </div>
+          ) : (
+            <div className="tv-setting-row">
+              <div className="tv-setting-info">
+                <strong>杜比视界色彩修正</strong>
+                <span>改善非 HDR 屏幕播放杜比视界片源时的偏色</span>
+              </div>
+              <button
+                type="button"
+                className={`tv-pill-btn is-subtle ${settings.dvToneMap ? 'is-active' : ''}`}
+                onClick={() => updateSetting('dvToneMap', !settings.dvToneMap)}
+              >
+                {settings.dvToneMap ? '开启' : '关闭'}
+              </button>
+            </div>
+          )}
         </div>
       </div>
 
@@ -1084,6 +1118,28 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
               >
                 <span className="tv-proxy-status-dot" aria-hidden="true" />
                 {localProxyPort > 0 ? `运行中 · 127.0.0.1:${localProxyPort}` : '初始化中'}
+              </span>
+            </div>
+
+            <div className="tv-setting-row" data-testid="settings-native-mpv-row">
+              <div className="tv-setting-info">
+                <strong>原生 HDR 播放内核</strong>
+                <span>
+                  {mpvAvailability?.available
+                    ? mpvAvailability.backend
+                    : '未检测到本地 libmpv 动态库，当前自动使用内置 WebView 兼容内核'}
+                </span>
+              </div>
+              <span
+                className={`tv-proxy-status-pill ${mpvAvailability?.available ? 'is-running' : ''}`}
+                data-testid="settings-native-mpv-status"
+              >
+                <span className="tv-proxy-status-dot" aria-hidden="true" />
+                {mpvAvailability === null
+                  ? '检测中'
+                  : mpvAvailability.available
+                    ? `libmpv ${mpvAvailability.apiVersion} 已就绪`
+                    : 'WebView 兼容模式'}
               </span>
             </div>
 

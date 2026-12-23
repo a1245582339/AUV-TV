@@ -1,11 +1,11 @@
 [package]
-name = "tvbox-desktop"
-version = "1.2.0"
-description = "AUV Desktop Client (Tauri v2) with Native Localhost Streaming Proxy"
+name = "auv-tv"
+version = "1.3.0"
+description = "AUV-TV Desktop Client (Tauri v2) with Native Localhost Streaming Proxy & libmpv HDR Engine"
 edition = "2021"
 
 [lib]
-name = "tvbox_desktop_lib"
+name = "auv_tv_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
@@ -14,13 +14,39 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 axum = "0.7"
 futures-util = "0.3"
+libloading = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "gzip"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["macos-private-api"] }
 tauri-plugin-opener = "2"
 tauri-plugin-process = "2"
 tauri-plugin-updater = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync"] }
 tvbox-core = { path = "../crates/tvbox-core" }
 url = "2.5"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = [
+  "NSApplication",
+  "NSColor",
+  "NSResponder",
+  "NSScreen",
+  "NSView",
+  "NSWindow",
+] }
+objc2-foundation = { version = "0.3", features = [
+  "NSArray",
+  "NSGeometry",
+  "NSObject",
+  "NSString",
+] }
+objc2-quartz-core = { version = "0.3", features = [
+  "CALayer",
+  "CAMetalLayer",
+  "CAEDRMetadata",
+] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+raw-window-handle = "0.6"

@@ -1006,6 +1006,58 @@ a:focus-visible {
   display: none;
 }
 
+.tv-native-mpv-hit-surface {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  background: transparent;
+}
+
+/* Transparent video overlay mode while desktop native libmpv + libplacebo HDR engine is active */
+html.tv-native-mpv-active,
+html.tv-native-mpv-active body,
+html.tv-native-mpv-active #root,
+html.tv-native-mpv-active .tv-app-shell,
+html.tv-native-mpv-active .tv-player-stage {
+  background: transparent !important;
+  background-image: none !important;
+}
+
+html.tv-native-mpv-active .tv-app-shell > .tv-topbar,
+html.tv-native-mpv-active .tv-app-shell > .tv-main,
+html.tv-native-mpv-active .tv-app-shell > .tv-mobile-bottom-nav {
+  visibility: hidden !important;
+  pointer-events: none !important;
+}
+
+.tv-spec-badge.is-hdr-gold {
+  border-color: rgba(242, 214, 141, 0.78);
+  background: linear-gradient(135deg, rgba(212, 175, 98, 0.34), rgba(140, 98, 25, 0.44));
+  color: #ffefc2;
+  font-weight: 700;
+  box-shadow: 0 0 14px rgba(212, 175, 98, 0.32);
+}
+
+.tv-osd-drawer-stack {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.tv-osd-drawer-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.tv-osd-drawer-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: rgba(244, 241, 234, 0.72);
+  min-width: 34px;
+}
+
 .tv-subtitle-overlay {
   position: absolute;
   bottom: 96px;

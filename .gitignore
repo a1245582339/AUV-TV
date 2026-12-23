@@ -8,6 +8,7 @@ docs/.vitepress/dist/
 crates/tvbox-core/target/
 src-tauri/target/
 src-tauri/gen/
+src-tauri/vendor/
 
 # Local auth database & runtime secrets
 .tvbox-auth.sqlite

@@ -190,6 +190,7 @@ export type PlayerCoreMode = 'auto' | 'hls' | 'wasm4k';
 export interface PlayerSettings {
   preferredCore: PlayerCoreMode;
   dvToneMap: boolean;
+  hdrPassthrough?: boolean;
   skipIntroSec: number;
   skipOutroSec: number;
   adFilter: boolean;

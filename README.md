@@ -2,7 +2,7 @@
 
 <img src="public/icon-512.png" alt="地道影视 AUV" width="76" />
 
-# 地道影视 · AUV
+# 地道影视 · AUV (AUV-TV)
 
 免费开源的 TVBox 网页版与全平台桌面客户端（macOS / Windows / Linux），支持点播源、电视直播与网盘 4K 播放。
 
@@ -71,9 +71,17 @@ npm run test:unit      # 运行单元测试
 
 </details>
 
+## 🙏 开源致谢与协议溯源
+
+**地道影视 · AUV** 全部代码（Rust 核心库、本机高并发代理、TypeScript 解析引擎与双核播放器）均为**从零独立编写的净室实现（Clean-Room Implementation，零原版 Java 源码复制或二进制依赖）**；在外部订阅数据协议与产品交互理念上，兼容并致敬了以下开源先驱项目：
+
+- **[CatVodTVOfficial/TVBoxOSC](https://github.com/CatVodTVOfficial/TVBoxOSC)**（原官仓已归档，社区镜像参见 **[o0HalfLife0o/TVBoxOSC](https://github.com/o0HalfLife0o/TVBoxOSC)** / **[takagen99/Box](https://github.com/takagen99/Box)** / **[q215613905/TVBoxOS](https://github.com/q215613905/TVBoxOS)**）：开创了纯空壳 JSON 订阅配置规范（`sites` / `lives` / `parses` / `ads` / `hosts` / 多仓 `urls` & `storeHouse`）、`#genre#` 直播列表格式以及 `**` 图像隐写与 `2423...2324` Hex-AES 配置信封标准。
+- **[FongMi/TV](https://github.com/FongMi/TV)**：启发了本项目的「首页推荐海报 → 双栏跨站聚合搜索 → 单源严格隔离详情」零串源交互范式与多 `okhttp` User-Agent 订阅拉取兼容策略。
+- **[catvod/CatVodOpen](https://github.com/catvod/CatVodOpen)**：定义了基于 QuickJS 的跨平台 JS Spider 生命周期接口规范（本项目在 `drpySandbox.ts` 中通过独立 Wasm 线性内存沙箱实现了该协议契约）。
+
 ## ⚖️ 开源协议与免责声明
 
-- 本项目基于 **[MIT License](./LICENSE)** 开源，按「现状（AS IS）」提供。
+- 本项目基于 **[MIT License](./LICENSE)** 开源（独立净室实现，不包含任何上游 GPL / AGPL 源码），按「现状（AS IS）」提供。
 - **地道影视 · AUV** 仅为纯空壳播放器软件，不内置、不存储、不托管、不传播任何影视片源、直播地址或网盘资源。
 - 所有点播源、直播链接与网盘内容均由用户自行合法配置，因使用第三方资源产生的法律与版权责任由用户自行承担，详见 **[免责声明 (DISCLAIMER.md)](./DISCLAIMER.md)**。
 

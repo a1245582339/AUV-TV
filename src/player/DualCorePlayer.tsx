@@ -37,6 +37,8 @@ import {
 import {
   buildProxiedUrl,
   fetchProxyThroughputStats,
+  isTauriRuntime,
+  resolveProxyBase,
   toAbsoluteProxyUrl,
 } from '../transport/proxyClient';
 import type {
@@ -48,6 +50,25 @@ import type {
 } from '../types/tvbox';
 import { isMobilePlaybackDevice } from '../utils/deviceEnv';
 import { MkvWebCodecsSession } from './mkvWebCodecsCore';
+import {
+  checkNativeMpvAvailability,
+  formatMpvTrackLabel,
+  getDesktopWindowFullscreen,
+  getNativeMpvState,
+  openNativeMpv,
+  openNativeMpvPlaylist,
+  seekNativeMpv,
+  selectNativeMpvAudioTrack,
+  selectNativeMpvSubTrack,
+  setDesktopWindowFullscreen,
+  setNativeMpvAspectMode,
+  setNativeMpvHdrPassthrough,
+  setNativeMpvMuted,
+  setNativeMpvSpeed,
+  stopNativeMpv,
+  toggleNativeMpvPause,
+  type MpvMediaTrack,
+} from './nativeMpvBridge';
 
 interface DualCorePlayerProps {
   detail: VodDetail;
@@ -161,7 +182,10 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
   const resolvedStreamUrlRef = useRef<string>('');
   const resolvedFormatRef = useRef<'hls' | 'mp4' | 'mkv' | 'flv' | 'magnet'>('hls');
   const playbackTrackedRef = useRef<'none' | 'started' | 'failed'>('none');
-  const activeCoreKindRef = useRef<'hls-js' | 'mpegts' | 'wasm-webcodecs' | 'native'>('native');
+  const activeCoreKindRef = useRef<'hls-js' | 'mpegts' | 'wasm-webcodecs' | 'native' | 'native-mpv'>('native');
+  const mpvLastPersistedAtRef = useRef<number>(0);
+  const mpvAutoNextTriggeredRef = useRef<boolean>(false);
+  const mpvErrorHandledRef = useRef<boolean>(false);
 
   const [lineIdx, setLineIdx] = useState(initialLineIndex);
   const [epIdx, setEpIdx] = useState(initialEpisodeIndex);
@@ -178,17 +202,26 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
   }, [initialEpisodeIndex]);
 
   const [settings, setSettings] = useState(getPlayerSettings);
-  const [activeCore, setActiveCore] = useState<'hls-native' | 'wasm-webcodecs'>('hls-native');
+  const [activeCore, setActiveCore] = useState<'hls-native' | 'wasm-webcodecs' | 'native-mpv'>('hls-native');
 
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [rawPlayUrl, setRawPlayUrl] = useState('');
+  const [externalPlayUrl, setExternalPlayUrl] = useState('');
   const [isPlaying, setIsPlaying] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [resolutionBadge, setResolutionBadge] = useState('');
+  const [mpvHdrBadge, setMpvHdrBadge] = useState<'' | 'HDR' | '杜比视界'>('');
+  const [mpvHdrActive, setMpvHdrActive] = useState(false);
+  const [mpvHdrPassthrough, setMpvHdrPassthrough] = useState<boolean>(
+    () => getPlayerSettings().hdrPassthrough !== false
+  );
+  const [mpvAudioTracks, setMpvAudioTracks] = useState<MpvMediaTrack[]>([]);
+  const [mpvSubTracks, setMpvSubTracks] = useState<MpvMediaTrack[]>([]);
+  const [mpvEngineBadge, setMpvEngineBadge] = useState('');
   const [speedIdx, setSpeedIdx] = useState(1);
   const [ratioIdx, setRatioIdx] = useState(0);
   const [osdVisible, setOsdVisible] = useState(true);
@@ -201,6 +234,9 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
     const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
     window.addEventListener('resize', onResize);
     document.addEventListener('fullscreenchange', onFsChange);
+    if (isTauriRuntime()) {
+      void getDesktopWindowFullscreen().then((fs) => setIsFullscreen(fs));
+    }
     return () => {
       window.removeEventListener('resize', onResize);
       document.removeEventListener('fullscreenchange', onFsChange);
@@ -209,6 +245,14 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
       }
     };
   }, []);
+
+  useEffect(() => {
+    const isNativeMpv = activeCore === 'native-mpv';
+    document.documentElement.classList.toggle('tv-native-mpv-active', isNativeMpv);
+    return () => {
+      document.documentElement.classList.remove('tv-native-mpv-active');
+    };
+  }, [activeCore]);
   const [activeSubPanel, setActiveSubPanel] = useState<
     'none' | 'episodes' | 'lines' | 'more'
   >('none');
@@ -376,6 +420,9 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
       mkvSessionRef.current.destroy();
       mkvSessionRef.current = null;
     }
+    if (activeCoreKindRef.current === 'native-mpv') {
+      void stopNativeMpv();
+    }
     if (activeBlobUrlRef.current) {
       URL.revokeObjectURL(activeBlobUrlRef.current);
       activeBlobUrlRef.current = null;
@@ -494,8 +541,17 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
     setLoading(true);
     setErrorMsg(null);
     setRawPlayUrl('');
+    setExternalPlayUrl('');
     setSubtitleCue('');
     setResolutionBadge('');
+    setMpvHdrBadge('');
+    setMpvHdrActive(false);
+    setMpvAudioTracks([]);
+    setMpvSubTracks([]);
+    setMpvEngineBadge('');
+    mpvAutoNextTriggeredRef.current = false;
+    mpvErrorHandledRef.current = false;
+    mpvLastPersistedAtRef.current = 0;
 
     const run = async () => {
       try {
@@ -511,6 +567,17 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
         resolvedStreamUrlRef.current = resolved.streamUrl;
         resolvedFormatRef.current = resolved.format;
         setRawPlayUrl(resolved.rawUrl);
+        if (
+          isTauriRuntime() &&
+          resolved.streamUrl &&
+          !resolved.streamUrl.startsWith('blob:') &&
+          (resolved.streamUrl.startsWith('http://127.0.0.1:') ||
+            resolved.streamUrl.startsWith('http://localhost:'))
+        ) {
+          setExternalPlayUrl(resolved.streamUrl);
+        } else {
+          setExternalPlayUrl(resolved.rawUrl);
+        }
         if (resolved.resolutionLabel) {
           setResolutionBadge(resolved.resolutionLabel);
         }
@@ -520,6 +587,65 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
           setErrorMsg('该片源为磁力链接，可使用外部播放器打开或切换其他线路');
           reportVodPlayFailed('magnet', 'native');
           return;
+        }
+
+        // Desktop native libmpv + libplacebo HDR engine (unless user explicitly forces WebView compat mode)
+        if (isTauriRuntime() && settings.preferredCore !== 'hls') {
+          const avail = await checkNativeMpvAvailability();
+          if (cancelled) return;
+          if (avail.available) {
+            try {
+              const startSec =
+                pendingSeekSecRef.current > 2
+                  ? pendingSeekSecRef.current
+                  : settings.skipIntroSec > 0
+                    ? settings.skipIntroSec
+                    : 0;
+              pendingSeekSecRef.current = 0;
+              const openOpts = {
+                hdrPassthrough: settings.hdrPassthrough !== false,
+                startSec,
+                speed: SPEED_OPTIONS[speedIdx],
+                aspectMode: RATIO_OPTIONS[ratioIdx].key,
+              };
+
+              if (resolved.streamUrl.startsWith('blob:')) {
+                const playlistRes = await fetch(resolved.streamUrl);
+                const m3u8Text = await playlistRes.text();
+                if (cancelled) return;
+                await openNativeMpvPlaylist(m3u8Text, openOpts);
+              } else {
+                let targetUrl = resolved.streamUrl;
+                if (targetUrl.startsWith('/api/proxy')) {
+                  const proxyBase = await resolveProxyBase(true);
+                  const qs = targetUrl.includes('?') ? targetUrl.slice(targetUrl.indexOf('?')) : '';
+                  targetUrl = `${proxyBase}${qs}`;
+                } else if (
+                  resolved.format === 'flv' &&
+                  !targetUrl.includes('/api/proxy')
+                ) {
+                  targetUrl = toAbsoluteProxyUrl(
+                    buildProxiedUrl(targetUrl, { isMediaStream: true })
+                  );
+                }
+                if (cancelled) return;
+                await openNativeMpv(targetUrl, openOpts);
+              }
+
+              if (cancelled) {
+                void stopNativeMpv();
+                return;
+              }
+              activeCoreKindRef.current = 'native-mpv';
+              setActiveCore('native-mpv');
+              setMpvHdrPassthrough(settings.hdrPassthrough !== false);
+              setMpvEngineBadge('libmpv');
+              return;
+            } catch (mpvErr) {
+              console.warn('[auv-mpv] Falling back to WebView player:', mpvErr);
+              void stopNativeMpv();
+            }
+          }
         }
 
         if (settings.preferredCore === 'wasm4k' && resolved.format === 'mkv' && canvasRef.current) {
@@ -715,6 +841,107 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
   ]);
 
   useEffect(() => {
+    if (activeCore !== 'native-mpv') return;
+    let alive = true;
+    const poll = async () => {
+      const st = await getNativeMpvState();
+      if (!alive || !st || !st.active) return;
+
+      setCurrentTime(st.timePos || 0);
+      if (st.duration > 0) setDuration(st.duration);
+      setIsPlaying(!st.paused && !st.eofReached);
+      setIsMuted(st.muted);
+      setMpvHdrPassthrough(st.hdrPassthrough);
+      setMpvHdrActive(st.hdrActive);
+      setMpvAudioTracks(st.audioTracks || []);
+      setMpvSubTracks(st.subTracks || []);
+
+      if (st.isDolbyVision) {
+        setMpvHdrBadge('杜比视界');
+      } else if (st.isHdrSource) {
+        setMpvHdrBadge('HDR');
+      } else {
+        setMpvHdrBadge('');
+      }
+
+      if (st.hwdecCurrent) {
+        setMpvEngineBadge(`libmpv · ${st.hwdecCurrent}`);
+      } else if (st.currentVo) {
+        setMpvEngineBadge(`libmpv · ${st.currentVo}`);
+      }
+
+      if (st.width > 0) {
+        setResolutionBadge(
+          st.width >= 3600 ? '4K' : st.width >= 1900 ? '1080P' : st.width >= 1200 ? '720P' : `${st.width}×${st.height}`
+        );
+        setLoading(Boolean(st.buffering));
+        reportVodPlayStarted('native-mpv');
+      }
+
+      const now = Date.now();
+      if (!st.paused && st.timePos > 2 && now - mpvLastPersistedAtRef.current >= 10000) {
+        mpvLastPersistedAtRef.current = now;
+        persistProgress(st.timePos, st.duration);
+      }
+
+      // Auto-skip outro or advance next episode on EOF
+      const hitOutro =
+        settings.skipOutroSec > 0 &&
+        st.duration > 60 &&
+        st.timePos > 0 &&
+        st.timePos >= st.duration - settings.skipOutroSec;
+      if ((st.eofReached || hitOutro) && !mpvAutoNextTriggeredRef.current) {
+        mpvAutoNextTriggeredRef.current = true;
+        if (currentLine && safeEpIdx + 1 < currentLine.episodes.length) {
+          pendingSeekSecRef.current = 0;
+          triedOnlineLinesRef.current.clear();
+          const nextEp = safeEpIdx + 1;
+          setEpIdx(nextEp);
+          onRouteSelectionChange?.(safeLineIdx, nextEp);
+        }
+      }
+
+      if (st.lastError && !mpvErrorHandledRef.current) {
+        mpvErrorHandledRef.current = true;
+        if (tryAutoOnlineLineFailover()) {
+          return;
+        }
+        void stopNativeMpv();
+        activeCoreKindRef.current = 'native';
+        setActiveCore('hls-native');
+        setLoading(false);
+        setErrorMsg(
+          isCurrentNetdiskLine
+            ? `${st.lastError}，请点击重试、使用外部播放器（IINA/VLC/PotPlayer）或切换线路`
+            : `${st.lastError}，请重试或切换线路`
+        );
+        reportVodPlayFailed(st.lastError, 'native-mpv');
+      }
+    };
+
+    const timer = window.setInterval(() => {
+      void poll();
+    }, 300);
+    void poll();
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [
+    activeCore,
+    currentLine,
+    isCurrentNetdiskLine,
+    onRouteSelectionChange,
+    persistProgress,
+    reportVodPlayFailed,
+    reportVodPlayStarted,
+    safeEpIdx,
+    safeLineIdx,
+    settings.skipOutroSec,
+    tryAutoOnlineLineFailover,
+  ]);
+
+  useEffect(() => {
     const timer = window.setInterval(() => {
       const v = videoRef.current;
       if (v && !v.paused && v.currentTime > 2) {
@@ -725,6 +952,11 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
   }, [persistProgress]);
 
   const toggleFullscreen = () => {
+    if (isTauriRuntime() && activeCore === 'native-mpv') {
+      const target = !isFullscreen;
+      void setDesktopWindowFullscreen(target).then((actual) => setIsFullscreen(actual));
+      return;
+    }
     const el = stageRef.current;
     if (!el) return;
     if (document.fullscreenElement) {
@@ -746,11 +978,19 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
       const tag = document.activeElement?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA') return;
       const v = videoRef.current;
-      if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && v) {
-        e.preventDefault();
-        revealOsd();
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
         const delta = e.key === 'ArrowRight' ? 10 : -10;
-        v.currentTime = Math.max(0, Math.min(v.duration || 0, v.currentTime + delta));
+        if (activeCore === 'native-mpv') {
+          e.preventDefault();
+          revealOsd();
+          const target = Math.max(0, Math.min(duration || 0, currentTime + delta));
+          setCurrentTime(target);
+          void seekNativeMpv(target);
+        } else if (v) {
+          e.preventDefault();
+          revealOsd();
+          v.currentTime = Math.max(0, Math.min(v.duration || 0, v.currentTime + delta));
+        }
       } else if (e.key === ' ' && tag !== 'BUTTON') {
         e.preventDefault();
         revealOsd();
@@ -762,6 +1002,11 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
   });
 
   const togglePlay = () => {
+    if (activeCore === 'native-mpv') {
+      setIsPlaying((prev) => !prev);
+      void toggleNativeMpvPause();
+      return;
+    }
     if (activeCore === 'wasm-webcodecs' && mkvSessionRef.current) {
       mkvSessionRef.current.paused = !mkvSessionRef.current.paused;
       setIsPlaying(!mkvSessionRef.current.paused);
@@ -837,13 +1082,30 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
   const cycleSpeed = () => {
     const nextIdx = (speedIdx + 1) % SPEED_OPTIONS.length;
     setSpeedIdx(nextIdx);
+    if (activeCore === 'native-mpv') {
+      void setNativeMpvSpeed(SPEED_OPTIONS[nextIdx]);
+      return;
+    }
     if (videoRef.current) {
       videoRef.current.playbackRate = SPEED_OPTIONS[nextIdx];
     }
   };
 
   const cycleRatio = () => {
-    setRatioIdx((ratioIdx + 1) % RATIO_OPTIONS.length);
+    const nextIdx = (ratioIdx + 1) % RATIO_OPTIONS.length;
+    setRatioIdx(nextIdx);
+    if (activeCore === 'native-mpv') {
+      void setNativeMpvAspectMode(RATIO_OPTIONS[nextIdx].key);
+    }
+  };
+
+  const toggleHdrPassthrough = () => {
+    const next = !mpvHdrPassthrough;
+    setMpvHdrPassthrough(next);
+    const updated = { ...settings, hdrPassthrough: next };
+    setSettings(updated);
+    savePlayerSettings(updated);
+    void setNativeMpvHdrPassthrough(next);
   };
 
   const markIntroAtCurrent = () => {
@@ -854,6 +1116,12 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
   };
 
   const toggleMute = () => {
+    if (activeCore === 'native-mpv') {
+      const next = !isMuted;
+      setIsMuted(next);
+      void setNativeMpvMuted(next);
+      return;
+    }
     const v = videoRef.current;
     if (!v) return;
     v.muted = !v.muted;
@@ -900,8 +1168,13 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
   };
 
   const handleExit = () => {
-    if (videoRef.current && videoRef.current.currentTime > 2) {
-      persistProgress(videoRef.current.currentTime, videoRef.current.duration);
+    const livePos = activeCore === 'native-mpv' ? currentTime : videoRef.current?.currentTime || 0;
+    const liveDur = activeCore === 'native-mpv' ? duration : videoRef.current?.duration || 0;
+    if (livePos > 2) {
+      persistProgress(livePos, liveDur);
+    }
+    if (activeCore === 'native-mpv' && isFullscreen && isTauriRuntime()) {
+      void setDesktopWindowFullscreen(false);
     }
     cleanupEnginesAndFlushBuffer();
     onClose();
@@ -940,7 +1213,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
         ref={videoRef}
         data-testid="tv-video-element"
         data-ph-no-capture="true"
-        className={`tv-video-surface ph-no-capture ${activeCore === 'wasm-webcodecs' ? 'is-hidden' : ''}`}
+        className={`tv-video-surface ph-no-capture ${activeCore !== 'hls-native' ? 'is-hidden' : ''}`}
         style={{ objectFit: RATIO_OPTIONS[ratioIdx].key }}
         preload="auto"
         playsInline
@@ -1120,6 +1393,14 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
         onClick={handleVideoSurfaceClick}
       />
 
+      {activeCore === 'native-mpv' && (
+        <div
+          className="tv-native-mpv-hit-surface"
+          data-testid="tv-native-mpv-surface"
+          onClick={handleVideoSurfaceClick}
+        />
+      )}
+
       {subtitleCue && <div className="tv-subtitle-overlay">{subtitleCue}</div>}
 
       {loading && !displayErrorMsg && (
@@ -1214,6 +1495,26 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
                 </span>
               )}
               {resolutionBadge && <span className="tv-spec-badge">{resolutionBadge}</span>}
+              {mpvHdrBadge && (
+                <span
+                  className={`tv-spec-badge ${mpvHdrActive ? 'is-hdr-gold' : ''}`}
+                  data-testid="player-hdr-badge"
+                  title={
+                    mpvHdrActive
+                      ? 'libmpv + libplacebo 硬件真 HDR 直出已点亮'
+                      : mpvHdrPassthrough
+                        ? '已识别 HDR/杜比片源（当前屏幕自动色调映射）'
+                        : '已手动切换至 SDR 对比模式'
+                  }
+                >
+                  {mpvHdrActive ? `✦ ${mpvHdrBadge}` : mpvHdrBadge}
+                </span>
+              )}
+              {mpvEngineBadge && (
+                <span className="tv-spec-badge" data-testid="player-engine-badge">
+                  {mpvEngineBadge}
+                </span>
+              )}
               {speedLabel && (
                 <span className="tv-spec-badge" data-testid="player-speed-badge">
                   {speedLabel}
@@ -1235,7 +1536,11 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
                 onChange={(e) => {
                   const target = Number(e.target.value);
                   setCurrentTime(target);
-                  if (videoRef.current) videoRef.current.currentTime = target;
+                  if (activeCore === 'native-mpv') {
+                    void seekNativeMpv(target);
+                  } else if (videoRef.current) {
+                    videoRef.current.currentTime = target;
+                  }
                 }}
               />
               <span className="tv-time-text">{formatDurationClock(duration)}</span>
@@ -1382,36 +1687,87 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
             )}
 
             {activeSubPanel === 'more' && (
-              <div className="tv-osd-drawer">
-                <button type="button" className="tv-pill-btn" onClick={markIntroAtCurrent}>
-                  {settings.skipIntroSec > 0
-                    ? `片头已设 ${settings.skipIntroSec}秒（点击重设）`
-                    : '将当前位置设为片头'}
-                </button>
-                {rawPlayUrl && (
-                  <>
-                    <a
-                      className="tv-pill-btn"
-                      href={`iina://weblink?url=${encodeURIComponent(rawPlayUrl)}`}
-                    >
-                      IINA 播放
-                    </a>
-                    <a className="tv-pill-btn" href={`vlc://${rawPlayUrl}`}>
-                      VLC 播放
-                    </a>
-                    <a className="tv-pill-btn" href={`potplayer://${rawPlayUrl}`}>
-                      PotPlayer 播放
-                    </a>
+              <div className="tv-osd-drawer tv-osd-drawer-stack">
+                <div className="tv-osd-drawer-row">
+                  {activeCore === 'native-mpv' && (
                     <button
                       type="button"
-                      className="tv-pill-btn"
-                      onClick={() => {
-                        void navigator.clipboard?.writeText(rawPlayUrl);
-                      }}
+                      className={`tv-pill-btn ${mpvHdrPassthrough ? 'is-active' : ''}`}
+                      data-testid="player-hdr-passthrough-btn"
+                      onClick={toggleHdrPassthrough}
                     >
-                      复制流地址
+                      {mpvHdrPassthrough ? 'HDR 直出：开启' : 'HDR 直出：关闭（强制 SDR）'}
                     </button>
-                  </>
+                  )}
+                  <button type="button" className="tv-pill-btn" onClick={markIntroAtCurrent}>
+                    {settings.skipIntroSec > 0
+                      ? `片头已设 ${settings.skipIntroSec}秒（点击重设）`
+                      : '将当前位置设为片头'}
+                  </button>
+                  {(externalPlayUrl || rawPlayUrl) && (
+                    <>
+                      <a
+                        className="tv-pill-btn"
+                        href={`iina://weblink?url=${encodeURIComponent(externalPlayUrl || rawPlayUrl)}`}
+                      >
+                        IINA 播放
+                      </a>
+                      <a className="tv-pill-btn" href={`vlc://${externalPlayUrl || rawPlayUrl}`}>
+                        VLC 播放
+                      </a>
+                      <a className="tv-pill-btn" href={`potplayer://${externalPlayUrl || rawPlayUrl}`}>
+                        PotPlayer 播放
+                      </a>
+                      <button
+                        type="button"
+                        className="tv-pill-btn"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(externalPlayUrl || rawPlayUrl);
+                        }}
+                      >
+                        复制流地址
+                      </button>
+                    </>
+                  )}
+                </div>
+
+                {activeCore === 'native-mpv' && mpvAudioTracks.length > 1 && (
+                  <div className="tv-osd-drawer-row" data-testid="player-audio-tracks">
+                    <span className="tv-osd-drawer-label">音轨</span>
+                    {mpvAudioTracks.map((trk) => (
+                      <button
+                        key={`aid-${trk.id}`}
+                        type="button"
+                        className={`tv-pill-btn ${trk.selected ? 'is-active' : ''}`}
+                        onClick={() => void selectNativeMpvAudioTrack(trk.id)}
+                      >
+                        {formatMpvTrackLabel(trk, '音轨')}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {activeCore === 'native-mpv' && mpvSubTracks.length > 0 && (
+                  <div className="tv-osd-drawer-row" data-testid="player-sub-tracks">
+                    <span className="tv-osd-drawer-label">字幕</span>
+                    <button
+                      type="button"
+                      className={`tv-pill-btn ${mpvSubTracks.every((t) => !t.selected) ? 'is-active' : ''}`}
+                      onClick={() => void selectNativeMpvSubTrack(0)}
+                    >
+                      关闭字幕
+                    </button>
+                    {mpvSubTracks.map((trk) => (
+                      <button
+                        key={`sid-${trk.id}`}
+                        type="button"
+                        className={`tv-pill-btn ${trk.selected ? 'is-active' : ''}`}
+                        onClick={() => void selectNativeMpvSubTrack(trk.id)}
+                      >
+                        {formatMpvTrackLabel(trk, '字幕')}
+                      </button>
+                    ))}
+                  </div>
                 )}
               </div>
             )}
