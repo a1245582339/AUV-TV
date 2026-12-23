@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { trackEvent } from '../analytics/posthog';
 import { isTauriRuntime } from '../transport/proxyClient';
 
 export const UPDATE_STORAGE_KEYS = {
@@ -672,6 +673,7 @@ export function useDesktopUpdater(
 
         if (!update) {
           replaceUpdateHandle(null);
+          trackEvent('desktop_update_checked', { manual, outcome: 'up_to_date' });
           setState((prev) => ({
             ...prev,
             phase: manual ? 'up-to-date' : 'idle',
@@ -694,6 +696,7 @@ export function useDesktopUpdater(
 
         if (!manual && skippedVer && nextVersion === skippedVer) {
           if (update.close) void update.close().catch(() => {});
+          trackEvent('desktop_update_checked', { manual, outcome: 'skipped' });
           setState((prev) => ({
             ...prev,
             phase: 'idle',
@@ -705,6 +708,7 @@ export function useDesktopUpdater(
         }
 
         replaceUpdateHandle(update);
+        trackEvent('desktop_update_checked', { manual, outcome: 'available' });
 
         const availableInfo: AvailableUpdateInfo = {
           version: nextVersion,
@@ -731,6 +735,7 @@ export function useDesktopUpdater(
         }
       } catch (err) {
         if (!mountedRef.current || opSeqRef.current !== seq) return;
+        trackEvent('desktop_update_checked', { manual, outcome: 'error' });
         if (!manual) {
           // Silent background check error — zero modal/toast interruption
           setState((prev) => ({
@@ -776,6 +781,9 @@ export function useDesktopUpdater(
     }
 
     const seq = ++opSeqRef.current;
+    trackEvent('desktop_update_install_started', {
+      target_version: normalizeVersion(handle.version),
+    });
     const isWin = detectWindowsFallback(stateRef.current.desktopEnv);
     let downloadedBytes = 0;
     let totalBytes: number | null = null;
@@ -962,6 +970,7 @@ export function useDesktopUpdater(
   }, []);
 
   const openDownloadPage = useCallback(async () => {
+    trackEvent('desktop_download_clicked', { placement: 'update_error_modal' });
     await transportRef.current.openExternalUrl(DESKTOP_DOWNLOAD_PAGE_URL);
   }, []);
 

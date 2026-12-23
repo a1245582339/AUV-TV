@@ -29,6 +29,7 @@
     "hls.js": "^1.5.18",
     "lucide-react": "^0.469.0",
     "mpegts.js": "^1.8.0",
+    "posthog-js": "^1.467.8",
     "qrcode": "^1.5.4",
     "quickjs-emscripten": "^0.31.0",
     "react": "^18.3.1",

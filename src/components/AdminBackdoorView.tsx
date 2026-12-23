@@ -184,7 +184,11 @@ export const AdminBackdoorView: React.FC<AdminBackdoorViewProps> = ({
 
   if (webAccess.isDesktopClient) {
     return (
-      <section className="tv-settings-stage" data-testid="admin-backdoor-view">
+      <section
+        className="tv-settings-stage ph-no-capture"
+        data-ph-no-capture="true"
+        data-testid="admin-backdoor-view"
+      >
         <div className="tv-settings-card">
           <div className="tv-section-topbar">
             <h2>桌面端本地模式</h2>
@@ -199,7 +203,11 @@ export const AdminBackdoorView: React.FC<AdminBackdoorViewProps> = ({
   }
 
   return (
-    <section className="tv-settings-stage" data-testid="admin-backdoor-view">
+    <section
+      className="tv-settings-stage ph-no-capture"
+      data-ph-no-capture="true"
+      data-testid="admin-backdoor-view"
+    >
       <div className="tv-detail-nav-row">
         <button
           type="button"

@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import mpegts from 'mpegts.js';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { classifyAnalyticsErrorKind, trackEvent } from '../analytics/posthog';
 import { loadLiveSourceGroups, pickBestInitialGroupIndex } from '../engine/liveEngine';
 import { getLastLiveChannel, setLastLiveChannel } from '../storage/localStore';
 import { buildProxiedUrl, proxyFetch, toAbsoluteProxyUrl } from '../transport/proxyClient';
@@ -241,6 +242,8 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
   // Auto-bootstrap tries next channel/source silently on first open so user always lands on live video
   const autoBootstrapRef = useRef<boolean>(true);
   const autoFailoverCountRef = useRef<number>(0);
+  const probedStreamKindRef = useRef<string>('unknown');
+  const livePlaybackTrackedRef = useRef<'none' | 'played' | 'failed'>('none');
 
   const [isMobilePlayback, setIsMobilePlayback] = useState<boolean>(() => isMobilePlaybackDevice());
   const [sourceIdx, setSourceIdx] = useState<number>(() => {
@@ -584,6 +587,8 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
     let cancelled = false;
     const ac = new AbortController();
     destroyLivePlayers();
+    probedStreamKindRef.current = 'unknown';
+    livePlaybackTrackedRef.current = 'none';
     setLoadingStream(true);
     setStreamError(null);
     setResolutionBadge('');
@@ -624,6 +629,13 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
 
       setLoadingStream(false);
       setStreamError(msg);
+      if (livePlaybackTrackedRef.current !== 'failed') {
+        livePlaybackTrackedRef.current = 'failed';
+        trackEvent('live_channel_failed', {
+          stream_kind: probedStreamKindRef.current,
+          error_kind: classifyAnalyticsErrorKind(msg),
+        });
+      }
     };
 
     // Guard against silent hanging streams during auto-bootstrap
@@ -641,6 +653,7 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
       try {
         const probed = await probeLiveStreamFormat(activeLine.url, ua, referer, ac.signal);
         if (cancelled) return;
+        probedStreamKindRef.current = probed.format;
 
         if ((probed.format === 'flv' || probed.format === 'mpegts') && mpegts.isSupported()) {
           const proxiedLive = toAbsoluteProxyUrl(
@@ -847,7 +860,8 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
       data-fullscreen={effectiveFullscreen ? 'true' : 'false'}
     >
       <div
-        className="tv-live-video-wrap"
+        className="tv-live-video-wrap ph-no-capture"
+        data-ph-no-capture="true"
         onMouseMove={!isMobilePlayback ? revealOsd : undefined}
         onDoubleClick={(e) => {
           if (isMobilePlayback) return;
@@ -861,7 +875,8 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
         <video
           ref={videoRef}
           data-testid="live-video-element"
-          className="tv-live-video"
+          data-ph-no-capture="true"
+          className="tv-live-video ph-no-capture"
           style={{ objectFit: RATIO_OPTIONS[ratioIdx].key }}
           playsInline
           onClick={handleVideoSurfaceClick}
@@ -889,6 +904,12 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
             setIsPlaying(true);
             setLoadingStream(false);
             setStreamError(null);
+            if (livePlaybackTrackedRef.current === 'none') {
+              livePlaybackTrackedRef.current = 'played';
+              trackEvent('live_channel_played', {
+                stream_kind: probedStreamKindRef.current,
+              });
+            }
             if (activeSource && activeGroup && currentChannel) {
               setLastLiveChannel({
                 sourceUrl: activeSource.url,
@@ -905,6 +926,13 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
             if (!hlsRef.current && !mpegtsRef.current) {
               setLoadingStream(false);
               setStreamError('当前频道无法解码播放，请切换其他频道');
+              if (livePlaybackTrackedRef.current !== 'failed') {
+                livePlaybackTrackedRef.current = 'failed';
+                trackEvent('live_channel_failed', {
+                  stream_kind: probedStreamKindRef.current,
+                  error_kind: 'media_error',
+                });
+              }
             }
           }}
         />

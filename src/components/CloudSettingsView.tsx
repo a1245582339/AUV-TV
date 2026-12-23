@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { BookOpen, Download, FolderOpen, RefreshCw, ShieldCheck, Sparkles } from 'lucide-react';
+import { trackEvent } from '../analytics/posthog';
 import {
   bootstrapWebAdmin,
   signInWebAccount,
@@ -463,7 +464,7 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
     if (!webAccess.canUseWebNetdisk) {
       return (
         <section className="tv-settings-stage" data-testid="cloud-drive-view">
-          <AppDownloadGateCard webAccess={webAccess} />
+          <AppDownloadGateCard webAccess={webAccess} placement="cloud_gate" />
         </section>
       );
     }
@@ -565,7 +566,7 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
             ))}
           </div>
 
-          <div className="tv-cloud-share-box">
+          <div className="tv-cloud-share-box ph-no-capture" data-ph-no-capture="true">
             <h3>分享链接播放</h3>
             <form className="tv-config-form" onSubmit={handleParseShareLink}>
               <input
@@ -587,7 +588,11 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
           </div>
 
           {hasBrowsableDrive && (
-            <div className="tv-my-drive-browser" data-testid="quark-drive-browser">
+            <div
+              className="tv-my-drive-browser ph-no-capture"
+              data-ph-no-capture="true"
+              data-testid="quark-drive-browser"
+            >
               <div className="tv-row-btns" style={{ marginBottom: 10 }}>
                 {hasQuark && (
                   <button
@@ -679,7 +684,7 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
             </div>
           )}
 
-          <details className="tv-manual-creds-details">
+          <details className="tv-manual-creds-details ph-no-capture" data-ph-no-capture="true">
             <summary>高级凭证与自建服务</summary>
             <form className="tv-form-grid" onSubmit={handleSaveManualCreds}>
               <label className="tv-field">
@@ -791,7 +796,11 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
         </div>
 
         <div className="tv-settings-rows">
-          <div className="tv-setting-row" data-testid="settings-vod-source-row">
+          <div
+            className="tv-setting-row ph-no-capture"
+            data-ph-no-capture="true"
+            data-testid="settings-vod-source-row"
+          >
             <div className="tv-setting-info">
               <strong>点播源</strong>
               <span>{subscription ? subscription.sourceUrl : '未配置（首页展示豆瓣热播）'}</span>
@@ -817,7 +826,11 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
             </div>
           </div>
 
-          <div className="tv-setting-row" data-testid="settings-live-source-row">
+          <div
+            className="tv-setting-row ph-no-capture"
+            data-ph-no-capture="true"
+            data-testid="settings-live-source-row"
+          >
             <div className="tv-setting-info">
               <strong>直播源</strong>
               <span>
@@ -853,7 +866,7 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
             </div>
           </div>
 
-          <div className="tv-setting-row">
+          <div className="tv-setting-row ph-no-capture" data-ph-no-capture="true">
             <div className="tv-setting-info">
               <strong>自定义代理节点</strong>
               <span>
@@ -1093,7 +1106,10 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
                   type="button"
                   className="tv-pill-btn is-subtle tv-icon-label-btn"
                   data-testid="desktop-docs-btn"
-                  onClick={() => handleOpenExternal(DOCS_SITE_URL)}
+                  onClick={() => {
+                    trackEvent('docs_link_clicked', { placement: 'desktop_settings' });
+                    handleOpenExternal(DOCS_SITE_URL);
+                  }}
                 >
                   <BookOpen size={13} aria-hidden="true" />
                   <span>使用文档</span>
@@ -1149,6 +1165,7 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
                 rel="noopener noreferrer"
                 className="tv-pill-btn is-subtle is-primary tv-icon-label-btn"
                 data-testid="settings-desktop-download-link"
+                onClick={() => trackEvent('desktop_download_clicked', { placement: 'settings' })}
               >
                 <Download size={13} aria-hidden="true" />
                 <span>下载客户端</span>
@@ -1176,7 +1193,8 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
 
       {!webAccess.isDesktopClient && (
         <div
-          className="tv-settings-card tv-settings-section-gap tv-settings-admin-card"
+          className="tv-settings-card tv-settings-section-gap tv-settings-admin-card ph-no-capture"
+          data-ph-no-capture="true"
           data-testid="settings-admin-section"
         >
           <div className="tv-section-topbar">

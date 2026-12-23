@@ -1,5 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  classifyAnalyticsErrorKind,
+  initPostHog,
+  trackEvent,
+} from './analytics/posthog';
+import {
   isWebNetdiskAllowed,
   refreshWebAccessStatus,
   signOutWebAccount,
@@ -68,7 +73,7 @@ import type {
   WatchHistoryItem,
 } from './types/tvbox';
 import { ensureCoreWasm, toError } from './wasm/coreBridge';
-import { useDesktopUpdater } from './updater/desktopUpdater';
+import { getBuildAppVersion, useDesktopUpdater } from './updater/desktopUpdater';
 
 interface QrLoginRequestState {
   provider: CloudProviderKey;
@@ -119,6 +124,19 @@ export const App: React.FC = () => {
   const [appGateContext, setAppGateContext] = useState<{ open: boolean; label?: string }>({
     open: false,
   });
+
+  useEffect(() => {
+    let appVersion = '';
+    try {
+      appVersion = typeof __APP_VERSION__ === 'string' ? __APP_VERSION__.trim() : '';
+    } catch {
+      appVersion = '';
+    }
+    initPostHog({
+      isDesktopClient: webAccess.isDesktopClient,
+      appVersion: appVersion || getBuildAppVersion(),
+    });
+  }, [webAccess.isDesktopClient]);
 
   // Never auto-open ConfigModal on cold start — show Douban trending home immediately
   const [configModalOpen, setConfigModalOpen] = useState<boolean>(false);
@@ -246,13 +264,14 @@ export const App: React.FC = () => {
       if (cached) {
         applySubscription(cached);
       } else {
-        void handleLoadConfigUrl(savedUrl);
+        void handleLoadConfigUrl(savedUrl, { track: false });
       }
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const handleLoadConfigUrl = async (rawUrl: string) => {
+  const handleLoadConfigUrl = async (rawUrl: string, options: { track?: boolean } = {}) => {
+    const shouldTrack = options.track !== false;
     setConfigLoading(true);
     setConfigError(null);
     setMultiRepos(null);
@@ -273,8 +292,20 @@ export const App: React.FC = () => {
       applySubscription(sub);
       setConfigModalOpen(false);
       setConfigModalHint(null);
+      if (shouldTrack) {
+        trackEvent('vod_source_configured', {
+          status: 'success',
+          site_count: sub.sites.length,
+        });
+      }
       navigate({ view: 'vod' });
     } catch (err) {
+      if (shouldTrack) {
+        trackEvent('vod_source_configured', {
+          status: 'error',
+          error_kind: classifyAnalyticsErrorKind(err),
+        });
+      }
       setConfigError(toError(err, '加载失败').message);
     } finally {
       setConfigLoading(false);
@@ -295,10 +326,19 @@ export const App: React.FC = () => {
       setSavedLiveUrls(upsertSavedLiveUrl(clean));
       setConfigModalOpen(false);
       setConfigModalHint(null);
+      trackEvent('live_source_configured', {
+        status: 'success',
+        mode: 'custom',
+      });
       if (route.view !== 'live') {
         navigate({ view: 'live' }, { fromTab: 'live' });
       }
     } catch (err) {
+      trackEvent('live_source_configured', {
+        status: 'error',
+        mode: 'custom',
+        error_kind: classifyAnalyticsErrorKind(err),
+      });
       setConfigError(toError(err, '直播源解析失败').message);
     } finally {
       setConfigLoading(false);
@@ -309,6 +349,10 @@ export const App: React.FC = () => {
     setActiveLiveUrl('');
     setActiveLiveUrlState('');
     setCustomLiveSources(null);
+    trackEvent('live_source_configured', {
+      status: 'success',
+      mode: 'cleared',
+    });
   };
 
   // Use resolved custom live sources when configured; otherwise follow VOD subscription's lives.
@@ -645,6 +689,9 @@ export const App: React.FC = () => {
       <TopNavBar
         activeTab={activeTab}
         onSelectTab={(tab) => {
+          if (tab !== route.view) {
+            trackEvent('tab_switched', { tab });
+          }
           navigate({ view: tab }, { fromTab: tab });
         }}
         currentSite={currentSite}
@@ -675,7 +722,10 @@ export const App: React.FC = () => {
             onSelectVod={handleSelectHomePoster}
             onOpenConfig={() => openVodConfigModal()}
             onOpenLiveConfig={() => openLiveConfigModal()}
-            onOpenCloudConfig={() => navigate({ view: 'cloud' }, { fromTab: 'cloud' })}
+            onOpenCloudConfig={() => {
+              trackEvent('tab_switched', { tab: 'cloud' });
+              navigate({ view: 'cloud' }, { fromTab: 'cloud' });
+            }}
             onOpenQrLogin={(provider) => openOnDemandQrLogin(provider)}
           />
         )}
@@ -691,6 +741,7 @@ export const App: React.FC = () => {
         {route.view === 'search' && (
           <SearchView
             sites={subscription?.sites || []}
+            hasSubscription={Boolean(subscription)}
             initialQuery={route.searchQuery || ''}
             canGoBack={route.tab === 'vod'}
             canUseNetdisk={webAccess.canUseWebNetdisk}

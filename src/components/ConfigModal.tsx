@@ -70,7 +70,11 @@ export const ConfigModal: React.FC<ConfigModalProps> = ({
 
         {hintText && <p className="tv-config-hint">{hintText}</p>}
 
-        <form className="tv-config-form" onSubmit={handleSubmit}>
+        <form
+          className="tv-config-form ph-no-capture"
+          data-ph-no-capture="true"
+          onSubmit={handleSubmit}
+        >
           <input
             type="text"
             className="tv-text-input"
@@ -137,7 +141,7 @@ export const ConfigModal: React.FC<ConfigModalProps> = ({
         {savedSubs.length > 0 && (
           <div className="tv-sub-section">
             <div className="tv-sub-label">最近使用</div>
-            <div className="tv-saved-list">
+            <div className="tv-saved-list ph-no-capture" data-ph-no-capture="true">
               {savedSubs.map((sub) => (
                 <div key={sub.url} className="tv-saved-row">
                   <button

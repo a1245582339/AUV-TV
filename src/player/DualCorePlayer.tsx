@@ -16,6 +16,7 @@ import {
   VolumeX,
 } from 'lucide-react';
 import mpegts from 'mpegts.js';
+import { classifyAnalyticsErrorKind, trackEvent } from '../analytics/posthog';
 import {
   isWebNetdiskClientOnlyError,
   stripWebNetdiskClientOnlyTag,
@@ -189,6 +190,8 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
   const triedOnlineLinesRef = useRef<Set<number>>(new Set());
   const resolvedStreamUrlRef = useRef<string>('');
   const resolvedFormatRef = useRef<'hls' | 'mp4' | 'mkv' | 'flv' | 'magnet'>('hls');
+  const playbackTrackedRef = useRef<'none' | 'started' | 'failed'>('none');
+  const activeCoreKindRef = useRef<'hls-js' | 'mpegts' | 'wasm-webcodecs' | 'native'>('native');
 
   const [lineIdx, setLineIdx] = useState(initialLineIndex);
   const [epIdx, setEpIdx] = useState(initialEpisodeIndex);
@@ -265,6 +268,37 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
       : Math.max(0, (currentLine?.episodes.length || 1) - 1);
   const currentEpisode = currentLine?.episodes[safeEpIdx];
   const effectiveEpisodeUrl = rescueOverrideUrl || currentEpisode?.url || '';
+
+  const getVodSourceKind = useCallback((): string => {
+    const cloudProvider = currentLine?.cloudProvider || currentEpisode?.netdiskType;
+    if (cloudProvider) return `netdisk:${cloudProvider}`;
+    return resolvedFormatRef.current || 'online';
+  }, [currentEpisode?.netdiskType, currentLine?.cloudProvider]);
+
+  const reportVodPlayStarted = useCallback(
+    (coreOverride?: string) => {
+      if (playbackTrackedRef.current !== 'none') return;
+      playbackTrackedRef.current = 'started';
+      trackEvent('vod_play_started', {
+        source_kind: getVodSourceKind(),
+        core_mode: coreOverride || activeCoreKindRef.current,
+      });
+    },
+    [getVodSourceKind]
+  );
+
+  const reportVodPlayFailed = useCallback(
+    (errOrMsg: unknown, coreOverride?: string) => {
+      if (playbackTrackedRef.current === 'failed') return;
+      playbackTrackedRef.current = 'failed';
+      trackEvent('vod_play_failed', {
+        source_kind: getVodSourceKind(),
+        core_mode: coreOverride || activeCoreKindRef.current,
+        error_kind: classifyAnalyticsErrorKind(errOrMsg),
+      });
+    },
+    [getVodSourceKind]
+  );
 
   const tryAutoCloudHlsRescue = useCallback(
     (reasonMsg?: string): boolean => {
@@ -464,6 +498,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
     (targetStreamUrl: string) => {
       if (!canvasRef.current) return false;
       mkvFallbackTriedRef.current = true;
+      activeCoreKindRef.current = 'wasm-webcodecs';
       setActiveCore('wasm-webcodecs');
       const proxiedMkv =
         targetStreamUrl.startsWith('/api/proxy') || targetStreamUrl.includes('/api/proxy?')
@@ -478,6 +513,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
             setResolutionBadge(w >= 3600 ? '4K' : w >= 1900 ? '1080P' : `${w}×${h}`);
             setLoading(false);
             setIsPlaying(true);
+            reportVodPlayStarted('wasm-webcodecs');
           },
           onTimeUpdate: (sec) => setCurrentTime(sec),
           onSubtitleText: (txt) => setSubtitleCue(txt),
@@ -488,6 +524,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
             }
             setLoading(false);
             setErrorMsg(msg);
+            reportVodPlayFailed(msg, 'wasm-webcodecs');
           },
         },
         settings.dvToneMap
@@ -496,7 +533,13 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
       void session.start();
       return true;
     },
-    [recordClientStreamBytes, settings.dvToneMap, tryAutoCloudHlsRescue]
+    [
+      recordClientStreamBytes,
+      reportVodPlayFailed,
+      reportVodPlayStarted,
+      settings.dvToneMap,
+      tryAutoCloudHlsRescue,
+    ]
   );
 
   useEffect(() => {
@@ -507,6 +550,8 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
     mkvFallbackTriedRef.current = false;
     resolvedStreamUrlRef.current = '';
     resolvedFormatRef.current = 'hls';
+    playbackTrackedRef.current = 'none';
+    activeCoreKindRef.current = 'native';
     setLoading(true);
     setErrorMsg(null);
     setRawPlayUrl('');
@@ -534,6 +579,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
         if (resolved.format === 'magnet') {
           setLoading(false);
           setErrorMsg('该片源为磁力链接，可使用外部播放器打开或切换其他线路');
+          reportVodPlayFailed('magnet', 'native');
           return;
         }
 
@@ -547,6 +593,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
         if (!video) return;
 
         if (resolved.format === 'flv' && mpegts.isSupported()) {
+          activeCoreKindRef.current = 'mpegts';
           const proxiedFlv = toAbsoluteProxyUrl(
             buildProxiedUrl(resolved.streamUrl, { isMediaStream: true })
           );
@@ -563,6 +610,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
         }
 
         if (resolved.format === 'hls' && Hls.isSupported()) {
+          activeCoreKindRef.current = 'hls-js';
           let retriedWithProxy = false;
           let triedMediaRecovery = false;
           const isPreRewrittenBlob = resolved.streamUrl.startsWith('blob:');
@@ -637,6 +685,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
               }
               setLoading(false);
               setErrorMsg('视频加载失败，请切换其他线路重试');
+              reportVodPlayFailed('network_error', 'hls-js');
             });
           };
 
@@ -664,6 +713,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
           }
           setLoading(false);
           setErrorMsg(msg);
+          reportVodPlayFailed(err);
         }
       }
     };
@@ -882,7 +932,8 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
   return (
     <div
       ref={stageRef}
-      className="tv-player-stage"
+      className="tv-player-stage ph-no-capture"
+      data-ph-no-capture="true"
       data-testid="tv-player-stage"
       data-active-line={currentLine?.name || ''}
       data-active-stream-url={rawPlayUrl}
@@ -899,7 +950,8 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
       <video
         ref={videoRef}
         data-testid="tv-video-element"
-        className={`tv-video-surface ${activeCore === 'wasm-webcodecs' ? 'is-hidden' : ''}`}
+        data-ph-no-capture="true"
+        className={`tv-video-surface ph-no-capture ${activeCore === 'wasm-webcodecs' ? 'is-hidden' : ''}`}
         style={{ objectFit: RATIO_OPTIONS[ratioIdx].key }}
         preload="auto"
         playsInline
@@ -970,7 +1022,10 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
         }}
         onPause={() => setIsPlaying(false)}
         onWaiting={() => setLoading(true)}
-        onPlaying={() => setLoading(false)}
+        onPlaying={() => {
+          setLoading(false);
+          reportVodPlayStarted();
+        }}
         onTimeUpdate={(e) => {
           const v = e.currentTarget;
           setCurrentTime(v.currentTime);
@@ -1013,6 +1068,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
           if (!hlsRef.current && !mpegtsRef.current && activeCore === 'hls-native') {
             setLoading(false);
             setErrorMsg('无法播放该视频流，请尝试切换其他线路');
+            reportVodPlayFailed('decode_error');
           }
         }}
       />
@@ -1020,7 +1076,8 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
       <canvas
         ref={canvasRef}
         data-testid="tv-wasm-canvas"
-        className={`tv-video-surface ${activeCore === 'wasm-webcodecs' ? '' : 'is-hidden'}`}
+        data-ph-no-capture="true"
+        className={`tv-video-surface ph-no-capture ${activeCore === 'wasm-webcodecs' ? '' : 'is-hidden'}`}
         onClick={handleVideoSurfaceClick}
       />
 

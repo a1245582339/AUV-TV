@@ -15,6 +15,7 @@ import {
   Tv,
   type LucideIcon,
 } from 'lucide-react';
+import { trackEvent } from '../analytics/posthog';
 import {
   getKoFiUrl,
   getWechatRewardQr,
@@ -229,6 +230,7 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
               onClick={() => {
                 setSponsorModalOpen(false);
                 setDomainsModalOpen(true);
+                trackEvent('backup_domains_opened');
               }}
               title="查看全部备用域名"
             >
@@ -245,6 +247,7 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
               onClick={() => {
                 setDomainsModalOpen(false);
                 setSponsorModalOpen(true);
+                trackEvent('sponsor_modal_opened');
               }}
               aria-label="赞赏支持"
               title="赞赏支持"
@@ -262,7 +265,10 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
             data-testid="topbar-docs-link"
             aria-label="使用文档"
             title="使用文档 (docs.auvtv.ccwu.cc)"
-            onClick={handleExternalClick(DOCS_SITE_URL)}
+            onClick={(e) => {
+              trackEvent('docs_link_clicked', { placement: 'topbar' });
+              handleExternalClick(DOCS_SITE_URL)(e);
+            }}
           >
             <BookOpen size={16} strokeWidth={1.9} />
           </a>
@@ -340,6 +346,9 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
                           target="_blank"
                           rel="noopener noreferrer"
                           className={`tv-pill-btn is-subtle ${isCurrent ? '' : 'is-primary'}`}
+                          onClick={() =>
+                            trackEvent('backup_domain_clicked', { target_host: item.host })
+                          }
                         >
                           <ExternalLink size={13} />
                           <span>访问</span>
@@ -356,6 +365,9 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
                   target="_blank"
                   rel="noopener noreferrer"
                   className="tv-domains-docs-link"
+                  onClick={() =>
+                    trackEvent('docs_link_clicked', { placement: 'backup_domains_modal' })
+                  }
                 >
                   <BookOpen size={14} />
                   <span>使用文档中心 · docs.auvtv.ccwu.cc</span>
@@ -435,7 +447,10 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
                           rel="noopener noreferrer"
                           className="tv-pill-btn is-subtle is-primary tv-sponsor-channel-btn"
                           data-testid="sponsor-kofi-link"
-                          onClick={handleExternalClick(koFiUrl)}
+                          onClick={(e) => {
+                            trackEvent('sponsor_kofi_clicked');
+                            handleExternalClick(koFiUrl)(e);
+                          }}
                         >
                           <span>前往 Ko-fi</span>
                           <ExternalLink size={13} />

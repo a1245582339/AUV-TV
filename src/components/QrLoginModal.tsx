@@ -190,14 +190,16 @@ export const QrLoginModal: React.FC<QrLoginModalProps> = ({
 
   return (
     <div
-      className="tv-modal-backdrop"
+      className="tv-modal-backdrop ph-no-capture"
+      data-ph-no-capture="true"
       data-testid="qr-login-modal"
       data-provider={provider}
       {...backdropProps}
       onDoubleClick={(e) => e.stopPropagation()}
     >
       <div
-        className="tv-modal-card tv-qr-dialog"
+        className="tv-modal-card tv-qr-dialog ph-no-capture"
+        data-ph-no-capture="true"
         onClick={(e) => e.stopPropagation()}
         onDoubleClick={(e) => e.stopPropagation()}
       >

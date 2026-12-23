@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { trackEvent } from '../analytics/posthog';
 import { filterAndRankVodItems } from '../engine/searchRelevance';
 import { aggregateSearchAcrossSites } from '../engine/spiderRouter';
 import { addSearchKeyword, clearSearchHistory, getSearchHistory } from '../storage/localStore';
@@ -8,6 +9,7 @@ import { PosterCard } from './PosterCard';
 
 interface SearchViewProps {
   sites: TvBoxSite[];
+  hasSubscription?: boolean;
   initialQuery?: string;
   canGoBack?: boolean;
   canUseNetdisk?: boolean;
@@ -31,6 +33,7 @@ let lastSearchSnapshot: {
 
 export const SearchView: React.FC<SearchViewProps> = ({
   sites,
+  hasSubscription,
   initialQuery = '',
   canGoBack = false,
   canUseNetdisk = true,
@@ -72,6 +75,11 @@ export const SearchView: React.FC<SearchViewProps> = ({
   ) => {
     const clean = kw.trim();
     if (!clean) return;
+
+    trackEvent('search_submitted', {
+      has_subscription: hasSubscription ?? sites.length > 0,
+      query_length: clean.length,
+    });
 
     abortRef.current?.abort();
     const ac = new AbortController();

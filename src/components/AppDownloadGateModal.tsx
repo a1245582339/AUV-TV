@@ -1,17 +1,20 @@
 import React from 'react';
 import { Download } from 'lucide-react';
+import { trackEvent } from '../analytics/posthog';
 import type { WebAccessState } from '../auth/webAccess';
 import { useBackdropClose } from '../hooks/useBackdropClose';
 
 interface AppDownloadGateProps {
   webAccess: WebAccessState;
   contextLabel?: string;
+  placement?: string;
   onClose?: () => void;
 }
 
 export const AppDownloadGateCard: React.FC<AppDownloadGateProps> = ({
   webAccess,
   contextLabel,
+  placement = 'app_download_gate',
   onClose,
 }) => {
   const downloadUrl = webAccess.appDownloadUrl.trim();
@@ -44,6 +47,7 @@ export const AppDownloadGateCard: React.FC<AppDownloadGateProps> = ({
             rel="noopener noreferrer"
             className="tv-pill-btn is-primary tv-gate-download-btn"
             data-testid="app-download-link"
+            onClick={() => trackEvent('desktop_download_clicked', { placement })}
           >
             <Download size={16} /> 下载桌面客户端 App
           </a>
@@ -88,7 +92,10 @@ export const AppDownloadGateModal: React.FC<AppDownloadGateProps> = (props) => {
             </button>
           )}
         </div>
-        <AppDownloadGateCard {...props} />
+        <AppDownloadGateCard
+          {...props}
+          placement={props.placement || 'app_download_gate_modal'}
+        />
       </div>
     </div>
   );

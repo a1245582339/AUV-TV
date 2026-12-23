@@ -5,10 +5,15 @@ import {
   getKoFiUrl,
   hasSponsorChannels,
 } from '../support';
+import { trackDocsEvent } from './posthogDocs';
 
 const koFiUrl = computed(() => getKoFiUrl());
 const wechatQr = computed(() => WECHAT_REWARD_QR.trim());
 const visible = computed(() => hasSponsorChannels());
+
+function handleKoFiClick(): void {
+  trackDocsEvent('docs_sponsor_kofi_clicked');
+}
 </script>
 
 <template>
@@ -31,6 +36,7 @@ const visible = computed(() => hasSponsorChannels());
             :href="koFiUrl"
             target="_blank"
             rel="noopener noreferrer"
+            @click="handleKoFiClick"
           >
             前往 Ko-fi
           </a>
