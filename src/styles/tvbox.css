@@ -1,14 +1,14 @@
 :root {
   color-scheme: dark;
-  --tv-bg-deep: #090c12;
-  --tv-bg-panel: rgba(18, 23, 34, 0.86);
-  --tv-bg-card: rgba(26, 32, 46, 0.78);
-  --tv-bg-pill: rgba(255, 255, 255, 0.075);
-  --tv-border: rgba(255, 255, 255, 0.11);
-  --tv-accent: #38bdf8;
-  --tv-accent-soft: rgba(56, 189, 248, 0.18);
-  --tv-text: #f3f5f9;
-  --tv-text-muted: #94a0b8;
+  --tv-bg-deep: #070708;
+  --tv-bg-panel: rgba(17, 15, 13, 0.9);
+  --tv-bg-card: rgba(24, 21, 17, 0.84);
+  --tv-bg-pill: rgba(245, 224, 163, 0.065);
+  --tv-border: rgba(226, 185, 75, 0.16);
+  --tv-accent: #e2b94b;
+  --tv-accent-soft: rgba(226, 185, 75, 0.17);
+  --tv-text: #f6f2e9;
+  --tv-text-muted: #9f9686;
   --tv-radius-pill: 999px;
   --tv-radius-card: 14px;
 }
@@ -59,9 +59,9 @@ a:focus-visible {
   display: flex;
   flex-direction: column;
   background:
-    radial-gradient(circle at 14% 10%, rgba(37, 84, 158, 0.24), transparent 44%),
-    radial-gradient(circle at 86% 84%, rgba(19, 108, 126, 0.16), transparent 46%),
-    linear-gradient(180deg, #0b0f17 0%, #07090f 100%);
+    radial-gradient(circle at 14% 10%, rgba(212, 175, 55, 0.15), transparent 44%),
+    radial-gradient(circle at 86% 84%, rgba(161, 118, 36, 0.11), transparent 46%),
+    linear-gradient(180deg, #0c0b09 0%, #050506 100%);
 }
 
 .tv-wallpaper-layer {
@@ -125,9 +125,10 @@ a:focus-visible {
   width: 24px;
   height: 24px;
   border-radius: 7px;
-  background: linear-gradient(135deg, #38bdf8, #2563eb);
-  color: #fff;
+  background: linear-gradient(135deg, #f5d87a 0%, #b5831d 100%);
+  color: #140f04;
   font-size: 11px;
+  box-shadow: 0 2px 10px rgba(226, 185, 75, 0.28);
 }
 
 .tv-source-capsule {
@@ -153,7 +154,7 @@ a:focus-visible {
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: #38bdf8;
+  background: #e2b94b;
   flex-shrink: 0;
 }
 
@@ -194,8 +195,9 @@ a:focus-visible {
 }
 
 .tv-nav-pill.is-active {
-  background: rgba(255, 255, 255, 0.16);
-  color: #ffffff;
+  background: linear-gradient(135deg, rgba(226, 185, 75, 0.24), rgba(181, 131, 29, 0.14));
+  border: 1px solid rgba(226, 185, 75, 0.34);
+  color: #fdf2d0;
   font-weight: 600;
 }
 
@@ -240,7 +242,7 @@ a:focus-visible {
 
 .tv-cat-pill.is-active {
   background: var(--tv-accent-soft);
-  border-color: rgba(56, 189, 248, 0.45);
+  border-color: rgba(226, 185, 75, 0.45);
   color: #ffffff;
   font-weight: 600;
 }
@@ -271,7 +273,7 @@ a:focus-visible {
   aspect-ratio: 2 / 3;
   border-radius: var(--tv-radius-card);
   overflow: hidden;
-  background: rgba(24, 30, 44, 0.92);
+  background: rgba(23, 20, 16, 0.92);
   border: 1.5px solid rgba(255, 255, 255, 0.07);
   transition: border-color 0.16s ease, box-shadow 0.16s ease;
 }
@@ -293,7 +295,7 @@ a:focus-visible {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: linear-gradient(145deg, #192233, #0f141f);
+  background: linear-gradient(145deg, #1c1914, #12110e);
   color: rgba(255, 255, 255, 0.42);
   font-size: 26px;
   font-weight: 700;
@@ -305,7 +307,7 @@ a:focus-visible {
 }
 
 .tv-poster-card:hover .tv-poster-frame {
-  border-color: rgba(56, 189, 248, 0.65);
+  border-color: rgba(226, 185, 75, 0.65);
   box-shadow: 0 14px 32px rgba(0, 0, 0, 0.6);
 }
 
@@ -316,7 +318,7 @@ a:focus-visible {
   max-width: 82%;
   padding: 2px 8px;
   border-radius: 6px;
-  background: rgba(9, 13, 22, 0.76);
+  background: rgba(9, 9, 8, 0.76);
   backdrop-filter: blur(8px);
   color: #fbbf24;
   font-size: 12px;
@@ -330,7 +332,7 @@ a:focus-visible {
   position: absolute;
   inset: auto 0 0 0;
   padding: 22px 10px 8px;
-  background: linear-gradient(180deg, transparent 0%, rgba(5, 8, 13, 0.9) 100%);
+  background: linear-gradient(180deg, transparent 0%, rgba(7, 6, 5, 0.9) 100%);
   font-size: 12px;
   color: rgba(255, 255, 255, 0.88);
   overflow: hidden;
@@ -373,21 +375,22 @@ a:focus-visible {
 }
 
 .tv-pill-btn.is-primary {
-  background: #38bdf8;
-  border-color: #38bdf8;
-  color: #06101a;
+  background: linear-gradient(135deg, #efd072 0%, #c89828 100%);
+  border-color: rgba(245, 216, 122, 0.65);
+  color: #140f04;
   font-weight: 600;
 }
 
 .tv-pill-btn.is-primary:hover:not(:disabled) {
-  background: #7dd3fc;
-  border-color: #7dd3fc;
-  color: #06101a;
+  background: linear-gradient(135deg, #f6dc88 0%, #d9a936 100%);
+  border-color: #f6dc88;
+  color: #140f04;
+  box-shadow: 0 4px 16px rgba(226, 185, 75, 0.28);
 }
 
 .tv-pill-btn.is-active {
   background: var(--tv-accent-soft);
-  border-color: rgba(56, 189, 248, 0.55);
+  border-color: rgba(226, 185, 75, 0.55);
   color: #ffffff;
 }
 
@@ -451,7 +454,7 @@ a:focus-visible {
 }
 
 .tv-text-input:focus {
-  border-color: rgba(56, 189, 248, 0.7);
+  border-color: rgba(226, 185, 75, 0.7);
   background: rgba(255, 255, 255, 0.1);
 }
 
@@ -466,7 +469,7 @@ a:focus-visible {
   position: fixed;
   inset: 0;
   z-index: 60;
-  background: rgba(4, 7, 12, 0.76);
+  background: rgba(5, 5, 4, 0.76);
   backdrop-filter: blur(16px);
   display: flex;
   align-items: center;
@@ -479,7 +482,7 @@ a:focus-visible {
   max-height: 86vh;
   display: flex;
   flex-direction: column;
-  background: rgba(18, 23, 34, 0.97);
+  background: rgba(17, 15, 13, 0.97);
   border: 1px solid rgba(255, 255, 255, 0.13);
   border-radius: 20px;
   padding: 22px 26px;
@@ -632,7 +635,7 @@ a:focus-visible {
 
 .tv-source-tile.is-selected {
   background: var(--tv-accent-soft);
-  border-color: rgba(56, 189, 248, 0.55);
+  border-color: rgba(226, 185, 75, 0.55);
 }
 
 .tv-source-tile:hover {
@@ -773,7 +776,7 @@ a:focus-visible {
 .tv-source-panel {
   padding: 20px 24px 24px;
   border-radius: 18px;
-  background: rgba(18, 23, 34, 0.7);
+  background: rgba(17, 15, 13, 0.7);
   border: 1px solid var(--tv-border);
 }
 
@@ -800,8 +803,8 @@ a:focus-visible {
   width: 13px;
   height: 13px;
   border-radius: 50%;
-  border: 2px solid rgba(56, 189, 248, 0.25);
-  border-top-color: #38bdf8;
+  border: 2px solid rgba(226, 185, 75, 0.25);
+  border-top-color: #e2b94b;
   animation: tv-spin 0.75s linear infinite;
 }
 
@@ -838,7 +841,7 @@ a:focus-visible {
 
 .tv-source-tab.is-active {
   background: var(--tv-accent-soft);
-  border-color: rgba(56, 189, 248, 0.55);
+  border-color: rgba(226, 185, 75, 0.55);
   color: #fff;
   font-weight: 600;
 }
@@ -918,7 +921,7 @@ a:focus-visible {
 
 .tv-ep-chip.is-active {
   background: var(--tv-accent-soft);
-  border-color: #38bdf8;
+  border-color: #e2b94b;
   color: #fff;
 }
 
@@ -941,7 +944,7 @@ a:focus-visible {
 }
 
 .tv-ep-chip.is-active .tv-ep-sub-tag {
-  color: #bae6fd;
+  color: #fae4a2;
 }
 
 /* Fullscreen Player & OSD */
@@ -989,7 +992,7 @@ a:focus-visible {
   gap: 14px;
   padding: 22px 28px;
   border-radius: 16px;
-  background: rgba(12, 16, 24, 0.86);
+  background: rgba(13, 12, 10, 0.86);
   border: 1px solid rgba(255, 255, 255, 0.12);
   backdrop-filter: blur(14px);
   max-width: 480px;
@@ -1000,7 +1003,7 @@ a:focus-visible {
   font-size: 13px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
-  color: #7dd3fc;
+  color: #f3d478;
   letter-spacing: 0.2px;
 }
 
@@ -1061,8 +1064,8 @@ a:focus-visible {
 }
 
 .tv-spec-badge.is-accent {
-  background: rgba(56, 189, 248, 0.22);
-  color: #7dd3fc;
+  background: rgba(226, 185, 75, 0.22);
+  color: #f3d478;
 }
 
 .tv-osd-bottom {
@@ -1088,7 +1091,7 @@ a:focus-visible {
 
 .tv-seek-slider {
   flex: 1;
-  accent-color: #38bdf8;
+  accent-color: #e2b94b;
   height: 5px;
   cursor: pointer;
 }
@@ -1198,7 +1201,7 @@ a:focus-visible {
   font-variant-numeric: tabular-nums;
   font-size: 14px;
   font-weight: 700;
-  color: #38bdf8;
+  color: #e2b94b;
   letter-spacing: 0.4px;
 }
 
@@ -1250,9 +1253,9 @@ a:focus-visible {
   max-width: 82vw;
   background: linear-gradient(
     90deg,
-    rgba(6, 9, 15, 0.86) 0%,
-    rgba(6, 9, 15, 0.72) 78%,
-    rgba(6, 9, 15, 0.18) 100%
+    rgba(8, 7, 6, 0.86) 0%,
+    rgba(8, 7, 6, 0.72) 78%,
+    rgba(8, 7, 6, 0.18) 100%
   );
   backdrop-filter: blur(12px);
   border-right: 1px solid rgba(255, 255, 255, 0.08);
@@ -1277,7 +1280,7 @@ a:focus-visible {
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.08);
   border: 1px solid rgba(255, 255, 255, 0.12);
-  color: #f1f5f9;
+  color: #f6f2e9;
   font-size: 13px;
   font-weight: 600;
   cursor: pointer;
@@ -1305,7 +1308,7 @@ a:focus-visible {
   gap: 3px;
   padding: 6px;
   border-radius: 12px;
-  background: rgba(12, 17, 27, 0.96);
+  background: rgba(13, 12, 10, 0.96);
   border: 1px solid rgba(255, 255, 255, 0.14);
   box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
 }
@@ -1360,14 +1363,14 @@ a:focus-visible {
 }
 
 .tv-live-group-item.is-active {
-  background: rgba(52, 211, 153, 0.14);
-  color: #4ade80;
+  background: rgba(226, 185, 75, 0.16);
+  color: #f5d87a;
   font-weight: 600;
 }
 
 .tv-live-ch-item.is-active {
-  background: rgba(56, 189, 248, 0.16);
-  color: #38bdf8;
+  background: linear-gradient(90deg, rgba(226, 185, 75, 0.22), rgba(226, 185, 75, 0.08));
+  color: #fdf2d0;
   font-weight: 600;
 }
 
@@ -1380,7 +1383,7 @@ a:focus-visible {
 }
 
 .tv-live-ch-item.is-active .tv-live-ch-idx {
-  color: #38bdf8;
+  color: #e2b94b;
 }
 
 .tv-live-item:hover {
@@ -1508,7 +1511,7 @@ a:focus-visible {
 
 .tv-link-btn {
   font-size: 13px;
-  color: #38bdf8;
+  color: #e2b94b;
 }
 
 /* Settings & Cloud Panels */
@@ -1665,7 +1668,7 @@ a:focus-visible {
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: #64748b;
+  background: #7e7668;
 }
 
 .tv-status-dot.is-ok {
@@ -1693,8 +1696,8 @@ a:focus-visible {
 .tv-my-drive-browser {
   padding: 16px 18px;
   border-radius: 14px;
-  background: rgba(12, 16, 26, 0.7);
-  border: 1px solid rgba(56, 189, 248, 0.22);
+  background: rgba(13, 12, 10, 0.7);
+  border: 1px solid rgba(226, 185, 75, 0.22);
   margin-bottom: 18px;
 }
 
@@ -1738,7 +1741,7 @@ a:focus-visible {
 }
 
 .tv-drive-file-row:hover:not(:disabled) {
-  background: rgba(56, 189, 248, 0.14);
+  background: rgba(226, 185, 75, 0.14);
 }
 
 .tv-drive-file-row:disabled {
@@ -1836,7 +1839,7 @@ a:focus-visible {
 .tv-qr-scanned-mask {
   position: absolute;
   inset: 0;
-  background: rgba(9, 13, 22, 0.88);
+  background: rgba(9, 9, 8, 0.88);
   color: #ffffff;
   display: flex;
   flex-direction: column;
@@ -1930,7 +1933,7 @@ a:focus-visible {
   height: 30px;
   border-radius: 50%;
   border: 2.5px solid rgba(255, 255, 255, 0.16);
-  border-top-color: #38bdf8;
+  border-top-color: #e2b94b;
   animation: tv-spin 0.75s linear infinite;
 }
 
@@ -2014,7 +2017,7 @@ a:focus-visible {
 
 .tv-search-site-item.is-active {
   background: var(--tv-accent-soft);
-  border-color: rgba(56, 189, 248, 0.48);
+  border-color: rgba(226, 185, 75, 0.48);
   color: #ffffff;
   font-weight: 600;
 }
@@ -2036,7 +2039,7 @@ a:focus-visible {
 }
 
 .tv-search-site-item.is-active .tv-search-site-count {
-  background: rgba(56, 189, 248, 0.32);
+  background: rgba(226, 185, 75, 0.32);
   color: #fff;
 }
 
@@ -2048,8 +2051,8 @@ a:focus-visible {
   padding: 3px 11px;
   border-radius: var(--tv-radius-pill);
   background: var(--tv-accent-soft);
-  border: 1px solid rgba(56, 189, 248, 0.42);
-  color: #7dd3fc;
+  border: 1px solid rgba(226, 185, 75, 0.42);
+  color: #f3d478;
   font-size: 13px;
   font-weight: 600;
 }
@@ -2100,14 +2103,14 @@ a:focus-visible {
 }
 
 .tv-auth-pill:hover {
-  background: rgba(56, 189, 248, 0.18);
-  border-color: rgba(56, 189, 248, 0.45);
+  background: rgba(226, 185, 75, 0.18);
+  border-color: rgba(226, 185, 75, 0.45);
 }
 
 .tv-auth-pill.is-admin {
-  background: rgba(56, 189, 248, 0.16);
-  border-color: rgba(56, 189, 248, 0.4);
-  color: #bae6fd;
+  background: rgba(226, 185, 75, 0.16);
+  border-color: rgba(226, 185, 75, 0.4);
+  color: #fae4a2;
 }
 
 .tv-auth-dot {
@@ -2151,9 +2154,9 @@ a:focus-visible {
   margin-left: auto;
   padding: 4px 12px;
   border-radius: var(--tv-radius-pill);
-  background: rgba(56, 189, 248, 0.14);
-  border: 1px solid rgba(56, 189, 248, 0.34);
-  color: #7dd3fc;
+  background: rgba(226, 185, 75, 0.14);
+  border: 1px solid rgba(226, 185, 75, 0.34);
+  color: #f3d478;
   font-size: 12px;
   font-weight: 500;
   white-space: nowrap;
@@ -2161,7 +2164,7 @@ a:focus-visible {
 }
 
 .tv-search-client-tip:hover {
-  background: rgba(56, 189, 248, 0.24);
+  background: rgba(226, 185, 75, 0.24);
 }
 
 /* App Download Gate Card & Modal */
@@ -2180,9 +2183,9 @@ a:focus-visible {
   padding: 28px 30px;
   border-radius: 18px;
   background:
-    radial-gradient(circle at top right, rgba(56, 189, 248, 0.14), transparent 55%),
-    rgba(20, 26, 39, 0.9);
-  border: 1px solid rgba(56, 189, 248, 0.24);
+    radial-gradient(circle at top right, rgba(226, 185, 75, 0.14), transparent 55%),
+    rgba(19, 17, 14, 0.9);
+  border: 1px solid rgba(226, 185, 75, 0.24);
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -2193,16 +2196,16 @@ a:focus-visible {
   margin: 0;
   padding: 18px 20px;
   border: 1px solid rgba(255, 255, 255, 0.08);
-  background: rgba(15, 20, 30, 0.65);
+  background: rgba(15, 14, 11, 0.65);
 }
 
 .tv-app-gate-badge {
   align-self: flex-start;
   padding: 4px 11px;
   border-radius: var(--tv-radius-pill);
-  background: rgba(56, 189, 248, 0.16);
-  border: 1px solid rgba(56, 189, 248, 0.36);
-  color: #7dd3fc;
+  background: rgba(226, 185, 75, 0.16);
+  border: 1px solid rgba(226, 185, 75, 0.36);
+  color: #f3d478;
   font-size: 12px;
   font-weight: 600;
   letter-spacing: 0.3px;
@@ -2218,7 +2221,7 @@ a:focus-visible {
 .tv-app-gate-desc {
   font-size: 14px;
   line-height: 1.65;
-  color: #cbd5e1;
+  color: #ddd5c5;
 }
 
 .tv-app-gate-subnote {
@@ -2238,7 +2241,7 @@ a:focus-visible {
   border-radius: 8px;
   background: rgba(255, 255, 255, 0.06);
   border: 1px solid rgba(255, 255, 255, 0.1);
-  color: #e2e8f0;
+  color: #ede6d8;
   font-size: 12px;
 }
 
@@ -2279,7 +2282,7 @@ a:focus-visible {
 }
 
 .tv-gate-download-placeholder code {
-  color: #7dd3fc;
+  color: #f3d478;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
@@ -2366,7 +2369,7 @@ a:focus-visible {
 
 .tv-select-input {
   appearance: auto;
-  background-color: rgba(15, 20, 32, 0.9);
+  background-color: rgba(15, 14, 11, 0.9);
   color: var(--tv-text);
 }
 
@@ -2384,7 +2387,7 @@ a:focus-visible {
   align-items: center;
   gap: 8px;
   font-size: 13px;
-  color: #cbd5e1;
+  color: #ddd5c5;
   cursor: pointer;
 }
 
@@ -2436,12 +2439,12 @@ a:focus-visible {
   font-size: 11px;
   font-weight: 600;
   background: rgba(255, 255, 255, 0.08);
-  color: #cbd5e1;
+  color: #ddd5c5;
 }
 
 .tv-role-chip.is-admin {
-  background: rgba(56, 189, 248, 0.18);
-  color: #7dd3fc;
+  background: rgba(226, 185, 75, 0.18);
+  color: #f3d478;
 }
 
 .tv-role-chip.is-banned {
@@ -2546,7 +2549,7 @@ body,
     flex-wrap: nowrap;
     gap: 8px;
     padding: calc(10px + env(safe-area-inset-top)) 14px 8px;
-    background: rgba(9, 12, 18, 0.96);
+    background: rgba(9, 9, 8, 0.96);
     border-bottom: 1px solid rgba(255, 255, 255, 0.06);
   }
 
@@ -2613,7 +2616,7 @@ body,
     border-radius: 0;
     border: none;
     border-top: 1px solid rgba(255, 255, 255, 0.1);
-    background: rgba(10, 14, 22, 0.94);
+    background: rgba(11, 10, 8, 0.94);
     backdrop-filter: blur(22px);
     box-shadow: 0 -8px 24px rgba(0, 0, 0, 0.45);
   }
@@ -2637,8 +2640,8 @@ body,
   }
 
   .tv-nav-pill.is-active {
-    background: rgba(56, 189, 248, 0.14);
-    color: #38bdf8;
+    background: rgba(226, 185, 75, 0.14);
+    color: #e2b94b;
     font-weight: 600;
   }
 
@@ -2920,7 +2923,7 @@ body,
     flex: 1;
     min-height: 0;
     border-top: 1px solid var(--tv-border);
-    background: rgba(12, 16, 25, 0.96);
+    background: rgba(13, 12, 10, 0.96);
   }
 
   .tv-live-drawer-overlay {
@@ -3308,8 +3311,8 @@ body,
   margin-bottom: 14px;
   border-radius: 14px;
   background:
-    linear-gradient(90deg, rgba(56, 189, 248, 0.14) 0%, rgba(30, 41, 59, 0.72) 100%);
-  border: 1px solid rgba(56, 189, 248, 0.28);
+    linear-gradient(90deg, rgba(226, 185, 75, 0.14) 0%, rgba(28, 24, 18, 0.72) 100%);
+  border: 1px solid rgba(226, 185, 75, 0.28);
 }
 
 .tv-onboarding-text {
@@ -3322,7 +3325,7 @@ body,
 
 .tv-onboarding-text strong {
   font-size: 14px;
-  color: #e0f2fe;
+  color: #fdf2d0;
 }
 
 .tv-onboarding-text span {
@@ -3339,7 +3342,7 @@ body,
 
 .tv-config-hint {
   font-size: 13px;
-  color: #7dd3fc;
+  color: #f3d478;
   margin-bottom: 12px;
   line-height: 1.5;
 }
