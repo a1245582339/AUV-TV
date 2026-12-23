@@ -57,9 +57,9 @@ jobs:
           cat <<'EOF' > "$TEMPLATE_FILE"
           ## 地道影视 桌面客户端 __TAG__
 
-          - **全新内置 `libmpv + libplacebo` 真 HDR / 杜比视界内核**（macOS & Windows）：支持 10-bit 硬件解码、MacBook XDR / Windows HDR 屏真高亮度直出、杜比视界自动色彩映射，以及 4K MKV 原盘多音轨（TrueHD/Atmos/DTS）与内封 ASS/PGS 特效字幕切换
+          - **内置 `libmpv + libplacebo` 真 HDR / 杜比视界内核**（macOS Apple Silicon & Windows）：支持 10-bit 硬件解码、MacBook XDR / Windows HDR 屏真高亮度直出、杜比视界自动色彩映射，以及 4K MKV 原盘多音轨（TrueHD/Atmos/DTS）与内封 ASS/PGS 特效字幕切换
+          - **网盘播放体验与线路容错修复**：修复全屏播放页点击「登录夸克网盘」弹窗被播放器遮挡的问题，扫码后自动继续播放；延长网盘搜源超时并支持副标题拆词兜底，找回 4K 网盘线路；遇到代理节点地区受限的在线线路时自动尝试本机直连并给出清晰提示
           - **网盘 4K 满速直连**：绑定夸克 / UC / 百度 / 阿里 / 123 云盘后，本机 32 线程并发代理直连原画，且播放页「更多」支持实时切换 HDR/SDR 或传本地代理直链给 IINA / VLC / PotPlayer
-          - **透明黑金浮层 & 兼容回退**：设置页可随时开启/关闭 HDR 硬件直出，或在「播放模式」切回 WebView 兼容模式
 
           ---
 
@@ -257,7 +257,7 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Install and stage self-contained macOS libmpv + libplacebo + MoltenVK frameworks
-        if: startsWith(matrix.target_id, 'macos-')
+        if: matrix.target_id == 'macos-arm64'
         shell: bash
         run: |
           set -euo pipefail
@@ -333,6 +333,7 @@ jobs:
         if: startsWith(matrix.target_id, 'macos-')
         env:
           BUNDLE_DIR: ${{ matrix.bundle_dir }}
+          TARGET_ID: ${{ matrix.target_id }}
         shell: bash
         run: |
           set -euo pipefail
@@ -363,17 +364,19 @@ jobs:
               echo "::error::Unexpected CFBundleExecutable=${exec_name} (expected auv-desktop)"
               exit 1
             fi
-            for req_rel in \
-              "Contents/Frameworks/libmpv.2.dylib" \
-              "Contents/Frameworks/libMoltenVK.dylib" \
-              "Contents/Frameworks/libvulkan.1.dylib" \
-              "Contents/Resources/vulkan/icd.d/MoltenVK_icd.json"; do
-              if [[ ! -f "${target_app}/${req_rel}" ]]; then
-                echo "::error::Missing bundled HDR runtime asset in ${target_app}: ${req_rel}"
-                exit 1
-              fi
-            done
-            echo "Verified bundled libmpv + MoltenVK runtime assets in ${target_app}."
+            if [[ "${TARGET_ID}" == "macos-arm64" ]]; then
+              for req_rel in \
+                "Contents/Frameworks/libmpv.2.dylib" \
+                "Contents/Frameworks/libMoltenVK.dylib" \
+                "Contents/Frameworks/libvulkan.1.dylib" \
+                "Contents/Resources/vulkan/icd.d/MoltenVK_icd.json"; do
+                if [[ ! -f "${target_app}/${req_rel}" ]]; then
+                  echo "::error::Missing bundled HDR runtime asset in ${target_app}: ${req_rel}"
+                  exit 1
+                fi
+              done
+              echo "Verified bundled libmpv + MoltenVK runtime assets in ${target_app}."
+            fi
 
             codesign --verify --deep --strict --verbose=2 "${target_app}"
             local info

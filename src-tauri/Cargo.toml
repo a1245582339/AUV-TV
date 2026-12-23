@@ -1,6 +1,6 @@
 [package]
 name = "auv-tv"
-version = "1.3.0"
+version = "1.3.1"
 description = "AUV-TV Desktop Client (Tauri v2) with Native Localhost Streaming Proxy & libmpv HDR Engine"
 edition = "2021"
 
