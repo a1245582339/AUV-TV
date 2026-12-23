@@ -182,6 +182,7 @@ a:focus-visible {
 }
 
 .tv-source-name {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -190,6 +191,7 @@ a:focus-visible {
 .tv-source-caret {
   opacity: 0.65;
   font-size: 12px;
+  flex-shrink: 0;
 }
 
 .tv-nav-pills {
@@ -3511,6 +3513,22 @@ body,
   color: #f5ebd4;
 }
 
+.tv-coffee-icon-btn {
+  background: linear-gradient(135deg, rgba(242, 226, 192, 0.11) 0%, rgba(147, 112, 55, 0.12) 100%);
+  border-color: rgba(201, 166, 107, 0.36);
+  color: #ebd29d;
+  box-shadow: inset 0 1px 0 rgba(255, 248, 232, 0.12);
+}
+
+.tv-coffee-icon-btn:hover {
+  background: linear-gradient(135deg, rgba(242, 226, 192, 0.22) 0%, rgba(180, 140, 74, 0.22) 100%);
+  border-color: rgba(239, 224, 190, 0.62);
+  color: #fff3d6;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 248, 232, 0.22),
+    0 2px 12px rgba(201, 166, 107, 0.22);
+}
+
 /* Backup Domains Modal */
 .tv-domains-dialog {
   width: min(520px, calc(100vw - 28px));
@@ -3609,7 +3627,10 @@ body,
   padding-top: 12px;
   border-top: 1px solid rgba(201, 166, 107, 0.14);
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   justify-content: center;
+  gap: 8px 12px;
 }
 
 .tv-domains-docs-link {
@@ -3629,16 +3650,51 @@ body,
   color: #f5ebd4;
 }
 
+.tv-domains-coffee-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 500;
+  color: #f0dbb0;
+  text-decoration: none;
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: linear-gradient(135deg, rgba(242, 226, 192, 0.11) 0%, rgba(147, 112, 55, 0.12) 100%);
+  border: 1px solid rgba(201, 166, 107, 0.34);
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.tv-domains-coffee-link:hover {
+  background: linear-gradient(135deg, rgba(242, 226, 192, 0.2) 0%, rgba(180, 140, 74, 0.2) 100%);
+  border-color: rgba(239, 224, 190, 0.56);
+  color: #fff3d6;
+}
+
 @media (max-width: 768px) {
   .tv-topbar {
+    flex-wrap: nowrap;
     gap: 6px;
     padding: calc(10px + env(safe-area-inset-top)) 12px 8px;
+    max-width: 100%;
+  }
+
+  .tv-topbar-left {
+    min-width: 0;
+    flex: 1 1 auto;
   }
 
   .tv-source-capsule {
     max-width: 112px;
+    min-width: 0;
+    overflow: hidden;
     padding: 5px 9px;
     font-size: 12.5px;
+  }
+
+  .tv-topbar-right {
+    gap: 5px;
+    flex-shrink: 0;
   }
 
   .tv-topbar-action-btn {
@@ -3661,5 +3717,41 @@ body,
 
   .tv-domain-actions {
     justify-content: flex-end;
+  }
+}
+
+@media (max-width: 420px) {
+  .tv-topbar {
+    gap: 5px;
+    padding: calc(10px + env(safe-area-inset-top)) 10px 8px;
+  }
+
+  .tv-brand-badge {
+    padding: 3px 4px 3px 0;
+    gap: 5px;
+    font-size: 14px;
+  }
+
+  .tv-source-capsule {
+    max-width: 104px;
+    padding: 4px 7px;
+    font-size: 12px;
+    gap: 4px;
+  }
+
+  .tv-topbar-right {
+    gap: 4px;
+  }
+
+  .tv-topbar-action-btn {
+    height: 28px;
+    padding: 0 7px;
+    font-size: 11.5px;
+    gap: 3px;
+  }
+
+  .tv-topbar-icon-btn {
+    width: 28px;
+    height: 28px;
   }
 }

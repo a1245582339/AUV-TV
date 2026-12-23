@@ -1,36 +1,40 @@
-import { defineConfig } from 'vitepress';
+import { defineConfig, type DefaultTheme } from 'vitepress';
+import { BUY_ME_A_COFFEE_URL } from './support';
+
+const supportUrl = BUY_ME_A_COFFEE_URL.trim();
+
+const nav: DefaultTheme.NavItem[] = [
+  { text: '首页', link: '/' },
+  { text: '新手指南', link: '/guide/getting-started' },
+  { text: '网页版与客户端', link: '/guide/web-vs-desktop' },
+  { text: '下载客户端', link: '/download' },
+  ...(supportUrl ? [{ text: '请喝杯咖啡', link: supportUrl }] : []),
+  { text: '打开网页版', link: 'https://auvtv.bbroot.com' },
+];
 
 export default defineConfig({
   lang: 'zh-CN',
-  title: '地道影视 · AUV 文档中心',
-  description: '地道影视 (AUV) — Web (Cloudflare Pages) + Tauri v2 桌面端双端同构空壳影视播放器使用与部署指南',
+  title: '地道影视 · AUV 使用指南',
+  description: '地道影视 · AUV 新手使用指南：打开即看、添加片源与直播、备用网址与桌面客户端下载。',
   appearance: 'dark',
   lastUpdated: true,
   cleanUrls: true,
+  head: [
+    ['link', { rel: 'icon', type: 'image/svg+xml', href: '/favicon.svg' }],
+    ['link', { rel: 'icon', href: '/favicon.ico', sizes: 'any' }],
+    ['meta', { name: 'theme-color', content: '#070709' }],
+  ],
   themeConfig: {
+    logo: '/logo.svg',
     siteTitle: '地道影视 · AUV',
-    nav: [
-      { text: '首页', link: '/' },
-      { text: '使用指南', link: '/guide/getting-started' },
-      { text: '下载客户端', link: '/download' },
-      { text: '部署与管理', link: '/deploy' },
-      { text: '架构说明', link: '/architecture' },
-      { text: '打开网页版', link: 'https://tvbox-web-87r.pages.dev' },
-    ],
+    nav,
     sidebar: [
       {
-        text: '上手指南',
+        text: '使用指南',
         items: [
-          { text: '快速开始与使用方式', link: '/guide/getting-started' },
-          { text: '网页版与桌面客户端区别', link: '/guide/web-vs-desktop' },
-          { text: '桌面客户端下载与安装', link: '/download' },
-        ],
-      },
-      {
-        text: '运维与进阶',
-        items: [
-          { text: 'Cloudflare 部署与管理员后台', link: '/deploy' },
-          { text: '双端同构技术架构', link: '/architecture' },
+          { text: '新手 3 步上手', link: '/guide/getting-started' },
+          { text: '网页版和客户端怎么选', link: '/guide/web-vs-desktop' },
+          { text: '下载与安装桌面客户端', link: '/download' },
         ],
       },
     ],
@@ -38,11 +42,11 @@ export default defineConfig({
       provider: 'local',
       options: {
         translations: {
-          button: { buttonText: '搜索文档', buttonAriaLabel: '搜索文档' },
+          button: { buttonText: '搜索指南', buttonAriaLabel: '搜索指南' },
           modal: {
-            noResultsText: '未找到相关内容',
-            resetButtonTitle: '清除查询条件',
-            footer: { selectText: '选择', navigateText: '切换' },
+            noResultsText: '没有找到相关内容',
+            resetButtonTitle: '清空搜索',
+            footer: { selectText: '打开', navigateText: '切换' },
           },
         },
       },
@@ -56,11 +60,11 @@ export default defineConfig({
       next: '下一页',
     },
     lastUpdated: {
-      text: '最后更新于',
+      text: '更新于',
     },
     footer: {
-      message: '纯空壳实时订阅播放器，不内置、不托管、不分发任何第三方片源地址。',
-      copyright: '地道影视 · AUV (Web + Desktop)',
+      message: '仅提供干净的播放器工具，不内置、不提供任何片源或直播链接。',
+      copyright: '地道影视 · AUV',
     },
   },
 });

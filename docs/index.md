@@ -3,41 +3,56 @@ layout: home
 
 hero:
   name: 地道影视 · AUV
-  text: 双端同构空壳影视播放器
-  tagline: 一套代码同时运行于 Cloudflare Pages 网页版与 Tauri v2 桌面端，内置 Rust 核心解析引擎、双核 4K 播放器与本机高速流式代理。
+  text: 打开即看，简单好用的影视播放器
+  tagline: 贴上你准备好的点播或直播链接就能马上看电影、追剧、看电视；装上电脑客户端，看网盘 4K 超清大片更顺滑。
   actions:
     - theme: brand
-      text: 快速开始
+      text: 3 分钟新手指南
       link: /guide/getting-started
     - theme: alt
-      text: 下载桌面客户端 App
+      text: 下载电脑客户端
       link: /download
     - theme: alt
       text: 打开在线网页版
-      link: https://tvbox-web-87r.pages.dev
+      link: https://auvtv.bbroot.com
 
 features:
-  - icon: 📦
-    title: 纯空壳实时挂载
-    details: 不内置任何第三方片源或订阅地址。输入你自己维护的标准 TVBox JSON 订阅链接后，全部在本地浏览器或客户端内存实时脱壳挂载。
-  - icon: 💻
-    title: 桌面客户端本机代理 · 无限满速
-    details: Tauri v2 客户端在用户本机直接运行 Rust 并发加速代理（127.0.0.1），无需账号登录、不经过 Cloudflare，无限制畅享夸克 / UC / 百度 / 阿里 / 123 云盘 4K 原画。
-  - icon: 🛡️
-    title: 网页端管理员权限管控
-    details: 网页版集成 Better Auth + Cloudflare D1 认证体系，常规在线点播与直播对公众开放，网页端网盘功能仅对管理员与指定授权账号开放，杜绝云端额度滥用。
   - icon: 🎬
-    title: 双核自适应 4K 播放器
-    details: 支持 HLS / MSE / MPEG-TS、广告片段自动净洗、流指纹去重真切线，以及面向 4K MKV 的 WebCodecs 硬件解码、杜比视界色彩映射与外部播放器唤起。
+    title: 打开网址就能看
+    details: 不用装插件，也不用折腾复杂设置。打开网页贴上你的点播链接，就能直接搜电影、追热播剧。
+  - icon: 📺
+    title: 点播与电视直播分开配
+    details: 电影电视剧和电视直播可以分开设置链接，想看什么频道随时切换，家里老人也能轻松上手。
+  - icon: 💻
+    title: 电脑客户端看网盘 4K 更流畅
+    details: 装上电脑客户端后不用登录网站账号，扫码绑定自己的网盘就能直接看 4K 高清资源，不卡顿。
+  - icon: 🌐
+    title: 多个备用网址不怕失联
+    details: 主用网址打不开时，随时换用备用网址继续看。你的片源记录和观看进度都保存在自己的设备里。
 ---
 
-## 推荐选择方式
+## 我该用网页版还是电脑客户端？
 
-| 使用场景 | 推荐端 | 说明 |
+| 你想怎么看 | 推荐方式 | 为什么 |
 | :--- | :--- | :--- |
-| 日常看在线点播、电视直播、免安装即开即用 | **在线网页版** | 打开浏览器填入你的订阅配置即可观看，数据保存在本地浏览器 |
-| 看网盘 4K 原盘 / 蓝光大文件 / 个人云盘直连 | **桌面客户端 App** | 运行本机 Rust 并发代理，**无需登录网页账号**，不限流量、跑满本地带宽 |
-| 管理员 / 团队指定成员在网页端使用网盘 | **网页版 + 授权账号登录** | 管理员在「设置 → 管理员后台」创建指定账号后即可在网页端解锁 |
+| 平时看在线电影、电视剧、电视直播，不想装软件 | **[打开在线网页版](https://auvtv.bbroot.com)** | 手机、平板、电脑浏览器打开就能用 |
+| 看网盘里的 4K 超清大片、蓝光大文件 | **[下载电脑客户端](/download)** | 不用登录网站账号，直接走你家的宽带加载，更清晰更流畅 |
+
+不知道怎么选？查看 [网页版和客户端怎么选](/guide/web-vs-desktop)。
+
+## 收藏好这些访问网址（防失联）
+
+平时优先使用主用网址；如果某天打不开或加载慢，直接换下面任意一个备用网址即可：
+
+| 线路 | 网址 | 说明 |
+| :--- | :--- | :--- |
+| **主用网址** | [https://auvtv.bbroot.com](https://auvtv.bbroot.com) | 推荐，日常优先打开这个 |
+| **备用网址 1** | [https://auvbox.bbroot.com](https://auvbox.bbroot.com) | 主网址打不开时首选备用 |
+| **备用网址 2** | [https://auvtv.ccwu.cc](https://auvtv.ccwu.cc) | 独立备用网址 |
+| **备用网址 3** | [https://tvbox-web-87r.pages.dev](https://tvbox-web-87r.pages.dev) | 长期备用地址 |
 
 > [!NOTE]
-> 本文档仅介绍播放器的操作方式、客户端安装与自部署流程，不提供、不收录、不展示任何第三方影视接口或订阅源地址。
+> **地道影视 · AUV** 只是一个干净的播放器工具，不内置、不提供任何片源或电视直播链接。你需要自己准备合法的点播或直播链接后粘贴使用。
+
+<!-- 在 docs/.vitepress/support.ts 中填入 BUY_ME_A_COFFEE_URL 即可一键开启下方支持卡片与顶部导航入口 -->
+<SupportSection />

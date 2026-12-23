@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { useBackdropClose } from '../hooks/useBackdropClose';
 import type { TvBoxSite } from '../types/tvbox';
 import { cleanSiteDisplayName } from '../utils/displayClean';
 
@@ -52,8 +53,10 @@ export const SourcePickerModal: React.FC<SourcePickerModalProps> = ({
     return '';
   };
 
+  const backdropProps = useBackdropClose(onClose);
+
   return (
-    <div className="tv-modal-backdrop" data-testid="source-picker-modal" onClick={onClose}>
+    <div className="tv-modal-backdrop" data-testid="source-picker-modal" {...backdropProps}>
       <div className="tv-modal-card tv-source-dialog" onClick={(e) => e.stopPropagation()}>
         <div className="tv-modal-header">
           <div className="tv-header-row">

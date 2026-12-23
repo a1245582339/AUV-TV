@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release tag name (e.g. v1.1.0, defaults to v<package.json version>)'
+        description: 'Release tag name (e.g. v1.1.2, defaults to v<package.json version>)'
         required: false
         default: ''
 
@@ -24,6 +24,7 @@ jobs:
       - id: resolve
         shell: bash
         run: |
+          set -euo pipefail
           if [[ "${{ github.event_name }}" == "push" ]]; then
             TAG="${GITHUB_REF_NAME}"
           elif [[ -n "${{ inputs.tag_name }}" ]]; then
@@ -33,31 +34,60 @@ jobs:
             TAG="v${PKG_VER}"
           fi
           echo "tag_name=${TAG}" >> "$GITHUB_OUTPUT"
-      - name: Ensure GitHub Release exists before parallel matrix uploads
+
+      - name: Create or update GitHub Release with beginner-friendly notes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.resolve.outputs.tag_name }}
         shell: bash
         run: |
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" \
-              --title "地道影视 · AUV Desktop ${TAG}" \
-              --notes "$(cat <<EOF
-          ## 地道影视（AUV）桌面客户端 ${TAG}
+          set -euo pipefail
+          TITLE="地道影视 AUV 桌面客户端 ${TAG}"
+          TEMPLATE_FILE="$(mktemp)"
+          NOTES_FILE="$(mktemp)"
+          trap 'rm -f "$TEMPLATE_FILE" "$NOTES_FILE"' EXIT
 
-          - 内置本机 Rust 高速流式代理（\`127.0.0.1\`），**无需登录网页账号**，无任何云端配额限制
-          - 支持夸克 / UC / 百度 / 阿里 / 123 云盘满速 4K 原画播放（32 并发 Range + 96 并发 HLS 预取）
-          - 内置 Rust 核心订阅解析器与双核自适应播放器
+          cat <<'EOF' > "$TEMPLATE_FILE"
+          ## 地道影视 · AUV 桌面客户端 __TAG__
 
-          ### 安装包说明
-          - **macOS (Apple Silicon / M 系列)**：\`AUV_*_aarch64.dmg\`
-          - **macOS (Intel)**：\`AUV_*_x64.dmg\`
-          - **Windows (64位)**：\`AUV_*_x64-setup.exe\` / \`AUV_*_x64_en-US.msi\`
-          - **Linux (64位)**：\`AUV_*.AppImage\` / \`AUV_*.deb\`
+          - **打开即用**：无需注册或登录网站账号
+          - **网盘 4K 更流畅**：绑定夸克 / UC / 百度 / 阿里 / 123 云盘后，直接通过本地宽带流畅播放高清大片
+          - **点播与直播全支持**：支持粘贴你自己的点播源和电视直播源随时观看
 
-          > macOS 首次打开未公证应用如提示「已损坏」或「无法验证开发者」，在终端执行：\`xattr -cr /Applications/AUV.app\`
+          ---
+
+          ### 10 秒看懂该下载哪个文件
+
+          | 你的电脑 | 请下载这个文件 | 说明 |
+          | :--- | :--- | :--- |
+          | **Windows 电脑**（Win 10 / 11，推荐） | `AUV-__TAG__-Windows-64bit-Setup.exe` | 大多数 Windows 用户直接选这个，双击安装 |
+          | **Windows 电脑**（备用安装包） | `AUV-__TAG__-Windows-64bit-MSI.msi` | `.exe` 装不上时换用这个 |
+          | **苹果 Mac（新款 M1 / M2 / M3 / M4 芯片）** | `AUV-__TAG__-macOS-AppleSilicon-M1-M4.dmg` | 2020 年底及之后的新款 Mac |
+          | **苹果 Mac（老款 Intel 芯片）** | `AUV-__TAG__-macOS-Intel.dmg` | 2020 年及之前的老款 Mac |
+          | **Linux 电脑（通用免安装版）** | `AUV-__TAG__-Linux-64bit.AppImage` | 赋予可执行权限后直接运行 |
+          | **Linux 电脑（Ubuntu / Debian）** | `AUV-__TAG__-Linux-64bit-Ubuntu-Debian.deb` | Ubuntu / Debian 系统安装包 |
+
+          > **怎么看苹果 Mac 是哪种芯片？**
+          > 点屏幕左上角 **🍎 苹果图标 → 关于本机**：看到 `Apple M1 / M2 / M3 / M4` 下 `macOS-AppleSilicon-M1-M4.dmg`，看到 `Intel` 下 `macOS-Intel.dmg`。
+
+          ---
+
+          ### 首次安装小贴士
+
+          - **Windows 提示「Windows 已保护你的电脑」**：点击 **「更多信息」→「仍要运行」** 即可完成安装。
+          - **苹果 Mac 提示「已损坏」或「无法验证开发者」**：先把 `AUV` 拖进「应用程序」文件夹，再打开「终端」复制运行一次下面这行命令即可：
+            ```bash
+            xattr -cr /Applications/AUV.app
+            ```
+          - **详细新手图文说明**：https://docs.auvtv.ccwu.cc/download
           EOF
-          )"
+
+          sed "s|__TAG__|${TAG}|g" "$TEMPLATE_FILE" > "$NOTES_FILE"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$TITLE" --notes-file "$NOTES_FILE"
+          else
+            gh release create "$TAG" --target "${GITHUB_SHA}" --title "$TITLE" --notes-file "$NOTES_FILE"
           fi
 
   publish-tauri:
@@ -67,21 +97,29 @@ jobs:
       matrix:
         include:
           - platform: macos-latest
-            args: '--target aarch64-apple-darwin'
+            target_id: macos-arm64
+            tauri_args: '--target aarch64-apple-darwin --bundles app,dmg'
             rust_target: 'aarch64-apple-darwin'
-            label: 'macOS Apple Silicon'
+            bundle_dir: 'src-tauri/target/aarch64-apple-darwin/release/bundle'
+            label: 'macOS Apple Silicon (M1-M4)'
           - platform: macos-latest
-            args: '--target x86_64-apple-darwin'
+            target_id: macos-intel
+            tauri_args: '--target x86_64-apple-darwin --bundles app,dmg'
             rust_target: 'x86_64-apple-darwin'
+            bundle_dir: 'src-tauri/target/x86_64-apple-darwin/release/bundle'
             label: 'macOS Intel'
           - platform: windows-latest
-            args: ''
+            target_id: windows-x64
+            tauri_args: '--bundles nsis,msi'
             rust_target: 'x86_64-pc-windows-msvc'
-            label: 'Windows x64'
+            bundle_dir: 'src-tauri/target/release/bundle'
+            label: 'Windows 64-bit'
           - platform: ubuntu-22.04
-            args: ''
+            target_id: linux-x64
+            tauri_args: '--bundles appimage,deb'
             rust_target: 'x86_64-unknown-linux-gnu'
-            label: 'Linux x64'
+            bundle_dir: 'src-tauri/target/release/bundle'
+            label: 'Linux 64-bit'
 
     runs-on: ${{ matrix.platform }}
     name: Build ${{ matrix.label }}
@@ -122,6 +160,7 @@ jobs:
       - name: Install wasm-bindgen-cli (matching Cargo.lock)
         shell: bash
         run: |
+          set -euo pipefail
           WBG_VER=$(grep -A2 'name = "wasm-bindgen"' crates/tvbox-core/Cargo.lock | grep '^version' | head -n1 | cut -d'"' -f2)
           WBG_VER="${WBG_VER:-0.2.100}"
           echo "Using wasm-bindgen-cli v${WBG_VER}"
@@ -135,6 +174,7 @@ jobs:
       - name: Build Rust Wasm core
         shell: bash
         run: |
+          set -euo pipefail
           cargo build \
             --manifest-path crates/tvbox-core/Cargo.toml \
             --target wasm32-unknown-unknown \
@@ -145,30 +185,76 @@ jobs:
             --target web \
             --out-dir src/wasm/pkg
 
-      - name: Build and upload Tauri desktop installers to GitHub Release
-        uses: tauri-apps/tauri-action@v0
+      - name: Build Tauri desktop installers
+        shell: bash
+        run: |
+          set -euo pipefail
+          npx --no-install tauri build --ci ${{ matrix.tauri_args }}
+
+      - name: Rename installers to clear ASCII filenames and upload to GitHub Release
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tagName: ${{ needs.prepare-release.outputs.tag_name }}
-          releaseName: '地道影视 · AUV Desktop ${{ needs.prepare-release.outputs.tag_name }}'
-          releaseBody: |
-            ## 地道影视（AUV）桌面客户端 ${{ needs.prepare-release.outputs.tag_name }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare-release.outputs.tag_name }}
+          TARGET_ID: ${{ matrix.target_id }}
+          BUNDLE_DIR: ${{ matrix.bundle_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
 
-            - 内置本机 Rust 高速流式代理（`127.0.0.1`），**无需登录网页账号**，无任何云端配额限制
-            - 支持夸克 / UC / 百度 / 阿里 / 123 云盘满速 4K 原画播放（32 并发 Range + 96 并发 HLS 预取）
-            - 内置 Rust 核心订阅解析器与双核自适应播放器
+          OUT_DIR="release-assets"
+          rm -rf "$OUT_DIR"
+          mkdir -p "$OUT_DIR"
 
-            ### 安装包说明
-            - **macOS (Apple Silicon / M 系列)**：`AUV_*_aarch64.dmg`
-            - **macOS (Intel)**：`AUV_*_x64.dmg`
-            - **Windows (64位)**：`AUV_*_x64-setup.exe` / `AUV_*_x64_en-US.msi`
-            - **Linux (64位)**：`AUV_*.AppImage` / `AUV_*.deb`
+          copy_asset() {
+            local dir="$1"
+            local pattern="$2"
+            local dest_name="$3"
+            local matches=( "$dir"/$pattern )
+            if [[ ${#matches[@]} -eq 0 ]]; then
+              echo "::error::Expected installer not found: ${dir}/${pattern}"
+              ls -la "$dir" || true
+              exit 1
+            fi
+            cp -f "${matches[0]}" "${OUT_DIR}/${dest_name}"
+            echo "Staged ${matches[0]} -> ${OUT_DIR}/${dest_name}"
+          }
 
-            > macOS 首次打开未公证应用如提示「已损坏」或「无法验证开发者」，在终端执行：
-            > ```bash
-            > xattr -cr /Applications/AUV.app
-            > ```
-          releaseDraft: false
-          prerelease: false
-          args: ${{ matrix.args }}
+          case "$TARGET_ID" in
+            macos-arm64)
+              copy_asset "${BUNDLE_DIR}/dmg" "*.dmg" "AUV-${TAG}-macOS-AppleSilicon-M1-M4.dmg"
+              ;;
+            macos-intel)
+              copy_asset "${BUNDLE_DIR}/dmg" "*.dmg" "AUV-${TAG}-macOS-Intel.dmg"
+              ;;
+            windows-x64)
+              setup_matches=( "${BUNDLE_DIR}/nsis"/*-setup.exe )
+              if [[ ${#setup_matches[@]} -gt 0 ]]; then
+                copy_asset "${BUNDLE_DIR}/nsis" "*-setup.exe" "AUV-${TAG}-Windows-64bit-Setup.exe"
+              else
+                copy_asset "${BUNDLE_DIR}/nsis" "*.exe" "AUV-${TAG}-Windows-64bit-Setup.exe"
+              fi
+              copy_asset "${BUNDLE_DIR}/msi" "*.msi" "AUV-${TAG}-Windows-64bit-MSI.msi"
+              ;;
+            linux-x64)
+              copy_asset "${BUNDLE_DIR}/appimage" "*.AppImage" "AUV-${TAG}-Linux-64bit.AppImage"
+              copy_asset "${BUNDLE_DIR}/deb" "*.deb" "AUV-${TAG}-Linux-64bit-Ubuntu-Debian.deb"
+              ;;
+            *)
+              echo "::error::Unknown target_id: ${TARGET_ID}"
+              exit 1
+              ;;
+          esac
+
+          ls -lh "$OUT_DIR"
+
+          for attempt in 1 2 3; do
+            if gh release upload "$TAG" "${OUT_DIR}"/* --clobber; then
+              exit 0
+            fi
+            echo "Upload attempt ${attempt} failed, retrying in 5s..."
+            sleep 5
+          done
+
+          echo "::error::Failed to upload release assets after 3 attempts"
+          exit 1

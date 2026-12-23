@@ -1,6 +1,7 @@
 import React from 'react';
 import { Download } from 'lucide-react';
 import type { WebAccessState } from '../auth/webAccess';
+import { useBackdropClose } from '../hooks/useBackdropClose';
 
 interface AppDownloadGateProps {
   webAccess: WebAccessState;
@@ -65,11 +66,13 @@ export const AppDownloadGateCard: React.FC<AppDownloadGateProps> = ({
 };
 
 export const AppDownloadGateModal: React.FC<AppDownloadGateProps> = (props) => {
+  const backdropProps = useBackdropClose(props.onClose);
+
   return (
     <div
       className="tv-modal-backdrop"
       data-testid="app-download-gate-modal"
-      onClick={props.onClose}
+      {...backdropProps}
     >
       <div className="tv-modal-card tv-gate-dialog" onClick={(e) => e.stopPropagation()}>
         <div className="tv-modal-header tv-gate-modal-head">

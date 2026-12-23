@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { useBackdropClose } from '../hooks/useBackdropClose';
 import type { MultiRepoEntry, SavedSubRecord } from '../types/tvbox';
 
 interface ConfigModalProps {
@@ -37,6 +38,7 @@ export const ConfigModal: React.FC<ConfigModalProps> = ({
   }, [initialUrl, mode]);
 
   const isLiveMode = mode === 'live';
+  const backdropProps = useBackdropClose(onClose, canClose);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -49,9 +51,7 @@ export const ConfigModal: React.FC<ConfigModalProps> = ({
       className="tv-modal-backdrop"
       data-testid="config-modal"
       data-config-mode={mode}
-      onClick={() => {
-        if (canClose) onClose();
-      }}
+      {...backdropProps}
     >
       <div className="tv-modal-card tv-config-dialog" onClick={(e) => e.stopPropagation()}>
         <div className="tv-modal-header">

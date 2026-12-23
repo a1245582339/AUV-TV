@@ -6,6 +6,7 @@ import {
   type QrLoginSession,
   startCloudQrSession,
 } from '../engine/cloudQrAuth';
+import { useBackdropClose } from '../hooks/useBackdropClose';
 import { saveCloudCredentials } from '../storage/localStore';
 import type { CloudProviderKey } from '../types/tvbox';
 
@@ -185,13 +186,14 @@ export const QrLoginModal: React.FC<QrLoginModalProps> = ({
   };
 
   const activeMeta = CLOUD_PROVIDER_META[provider];
+  const backdropProps = useBackdropClose(onClose);
 
   return (
     <div
       className="tv-modal-backdrop"
       data-testid="qr-login-modal"
       data-provider={provider}
-      onClick={onClose}
+      {...backdropProps}
       onDoubleClick={(e) => e.stopPropagation()}
     >
       <div

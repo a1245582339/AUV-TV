@@ -1,9 +1,10 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   BookOpen,
   Check,
   Cloud,
+  Coffee,
   Copy,
   ExternalLink,
   Globe,
@@ -14,6 +15,8 @@ import {
   Tv,
   type LucideIcon,
 } from 'lucide-react';
+import { getBuyMeACoffeeUrl } from '../config/support';
+import { useBackdropClose } from '../hooks/useBackdropClose';
 import type { TvBoxSite } from '../types/tvbox';
 import { cleanSiteDisplayName } from '../utils/displayClean';
 
@@ -61,6 +64,7 @@ interface TopNavBarProps {
   onOpenSourcePicker: () => void;
   onOpenConfigModal: () => void;
   logoUrl?: string;
+  supportUrl?: string;
 }
 
 const NAV_ITEMS: Array<{ key: TvTab; label: string; Icon: LucideIcon }> = [
@@ -79,10 +83,14 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
   totalSites,
   onOpenSourcePicker,
   onOpenConfigModal,
+  supportUrl,
 }) => {
   const [clock, setClock] = useState('');
   const [domainsModalOpen, setDomainsModalOpen] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
+  const closeDomainsModal = useCallback(() => setDomainsModalOpen(false), []);
+  const domainsBackdropProps = useBackdropClose(closeDomainsModal, domainsModalOpen);
+  const coffeeUrl = getBuyMeACoffeeUrl(supportUrl);
 
   useEffect(() => {
     const tick = () => {
@@ -195,6 +203,20 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
             <BookOpen size={16} strokeWidth={1.9} />
           </a>
 
+          {coffeeUrl && (
+            <a
+              href={coffeeUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="tv-topbar-icon-btn tv-coffee-icon-btn"
+              data-testid="topbar-coffee-link"
+              aria-label="请喝杯咖啡 / Buy Me a Coffee"
+              title="请喝杯咖啡 / Buy Me a Coffee"
+            >
+              <Coffee size={16} strokeWidth={1.9} />
+            </a>
+          )}
+
           <span className="tv-clock" data-testid="tv-clock">
             {clock}
           </span>
@@ -207,7 +229,7 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
           <div
             className="tv-modal-backdrop"
             data-testid="backup-domains-modal"
-            onClick={() => setDomainsModalOpen(false)}
+            {...domainsBackdropProps}
           >
             <div
               className="tv-modal-card tv-domains-dialog"
@@ -288,6 +310,21 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
                   <span>使用文档中心 · docs.auvtv.ccwu.cc</span>
                   <ExternalLink size={12} />
                 </a>
+                {coffeeUrl && (
+                  <a
+                    href={coffeeUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="tv-domains-coffee-link"
+                    data-testid="domains-coffee-link"
+                    aria-label="请喝杯咖啡 / Buy Me a Coffee"
+                    title="请喝杯咖啡 / Buy Me a Coffee"
+                  >
+                    <Coffee size={14} />
+                    <span>请喝杯咖啡</span>
+                    <ExternalLink size={12} />
+                  </a>
+                )}
               </div>
             </div>
           </div>,
