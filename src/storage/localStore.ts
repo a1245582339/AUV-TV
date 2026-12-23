@@ -3,6 +3,7 @@ import type {
   CloudProviderKey,
   PlayerSettings,
   SavedSubRecord,
+  TvBoxLiveSource,
   TvBoxSubscription,
   VodDetail,
   WatchHistoryItem,
@@ -13,6 +14,8 @@ const KEYS = {
   SAVED_SUBS: 'tvbox.saved_subs.v1',
   ACTIVE_LIVE_URL: 'tvbox.active_live_url.v1',
   SAVED_LIVE_URLS: 'tvbox.saved_live_urls.v1',
+  CACHED_LIVE_SOURCES_PREFIX: 'tvbox.live_sources_cache.v1::',
+  LAST_LIVE_CHANNEL: 'tvbox.last_live_channel.v1',
   CACHED_SUB_PREFIX: 'tvbox.sub_cache.v1::',
   ACTIVE_SITE_KEY: 'tvbox.active_site.v1',
   HISTORY: 'tvbox.watch_history.v1',
@@ -158,10 +161,39 @@ export function upsertSavedLiveUrl(url: string, name?: string): SavedSubRecord[]
 export function removeSavedLiveUrl(url: string): SavedSubRecord[] {
   const next = getSavedLiveUrls().filter((s) => s.url !== url);
   writeJson(KEYS.SAVED_LIVE_URLS, next);
+  localStorage.removeItem(KEYS.CACHED_LIVE_SOURCES_PREFIX + url);
   if (getActiveLiveUrl() === url) {
     setActiveLiveUrl('');
   }
   return next;
+}
+
+export function getCachedCustomLiveSources(url: string): TvBoxLiveSource[] | null {
+  if (!url) return null;
+  return readJson<TvBoxLiveSource[] | null>(KEYS.CACHED_LIVE_SOURCES_PREFIX + url.trim(), null);
+}
+
+export function cacheCustomLiveSources(url: string, sources: TvBoxLiveSource[]): void {
+  if (!url) return;
+  writeJson(KEYS.CACHED_LIVE_SOURCES_PREFIX + url.trim(), sources);
+}
+
+export interface LastLiveChannelRecord {
+  sourceUrl: string;
+  groupName: string;
+  channelName: string;
+}
+
+export function getLastLiveChannel(): LastLiveChannelRecord | null {
+  return readJson<LastLiveChannelRecord | null>(KEYS.LAST_LIVE_CHANNEL, null);
+}
+
+export function setLastLiveChannel(rec: LastLiveChannelRecord | null): void {
+  if (!rec) {
+    localStorage.removeItem(KEYS.LAST_LIVE_CHANNEL);
+    return;
+  }
+  writeJson(KEYS.LAST_LIVE_CHANNEL, rec);
 }
 
 export function cacheSubscriptionPayload(rawUrl: string, sub: TvBoxSubscription): void {

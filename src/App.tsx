@@ -20,6 +20,7 @@ import { TopNavBar, type TvTab } from './components/TopNavBar';
 import { registerSubscriptionVodSites } from './engine/adapters/cspVodAdapter';
 import { registerSubscriptionNetdiskSites } from './engine/adapters/netdiskAdapter';
 import { loadSubscriptionFromUrl } from './engine/configLoader';
+import { orderLiveSourcesForDefault, resolveCustomLiveUrl } from './engine/liveEngine';
 import {
   fetchSiteCategory,
   fetchSiteDetail,
@@ -28,12 +29,14 @@ import {
 import { DualCorePlayer } from './player/DualCorePlayer';
 import { useAppRouter } from './router/appRouter';
 import {
+  cacheCustomLiveSources,
   cacheSubscriptionPayload,
   clearWatchHistory,
   findWatchHistory,
   getActiveLiveUrl,
   getActiveSiteKey,
   getActiveSubUrl,
+  getCachedCustomLiveSources,
   getCachedSubscriptionPayload,
   getSavedLiveUrls,
   getSavedSubscriptions,
@@ -103,6 +106,9 @@ export const App: React.FC = () => {
   const [subscription, setSubscription] = useState<TvBoxSubscription | null>(null);
   const [savedSubs, setSavedSubs] = useState<SavedSubRecord[]>(getSavedSubscriptions);
   const [activeLiveUrl, setActiveLiveUrlState] = useState<string>(getActiveLiveUrl);
+  const [customLiveSources, setCustomLiveSources] = useState<TvBoxLiveSource[] | null>(() =>
+    getCachedCustomLiveSources(getActiveLiveUrl())
+  );
   const [savedLiveUrls, setSavedLiveUrls] = useState<SavedSubRecord[]>(getSavedLiveUrls);
   const [multiRepos, setMultiRepos] = useState<MultiRepoEntry[] | null>(null);
 
@@ -213,6 +219,21 @@ export const App: React.FC = () => {
   useEffect(() => {
     void refreshWebAccessStatus();
     void Promise.all([resolveProxyBase(), ensureCoreWasm()]).then(() => {
+      const savedLive = getActiveLiveUrl();
+      if (savedLive && !getCachedCustomLiveSources(savedLive)) {
+        void resolveCustomLiveUrl(savedLive)
+          .then(({ sources }) => {
+            cacheCustomLiveSources(savedLive, sources);
+            setCustomLiveSources(sources);
+          })
+          .catch(() => {
+            // Invalid legacy live URL (e.g. broken URL) -> clear so it doesn't pollute live sources
+            setActiveLiveUrl('');
+            setActiveLiveUrlState('');
+            setCustomLiveSources(null);
+          });
+      }
+
       const savedUrl = getActiveSubUrl();
       if (!savedUrl) {
         setCurrentSite(DEFAULT_DOUBAN_HOME_SITE);
@@ -257,53 +278,52 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleSaveLiveUrl = (rawUrl: string) => {
+  const handleSaveLiveUrl = async (rawUrl: string) => {
     const clean = rawUrl.trim();
     if (!clean) return;
-    setActiveLiveUrl(clean);
-    setActiveLiveUrlState(clean);
-    setSavedLiveUrls(upsertSavedLiveUrl(clean));
-    setConfigModalOpen(false);
-    setConfigModalHint(null);
+    setConfigLoading(true);
     setConfigError(null);
-    if (route.view !== 'live') {
-      navigate({ view: 'live' }, { fromTab: 'live' });
+    try {
+      const { sources } = await resolveCustomLiveUrl(clean);
+      cacheCustomLiveSources(clean, sources);
+      setCustomLiveSources(sources);
+      setActiveLiveUrl(clean);
+      setActiveLiveUrlState(clean);
+      setSavedLiveUrls(upsertSavedLiveUrl(clean));
+      setConfigModalOpen(false);
+      setConfigModalHint(null);
+      if (route.view !== 'live') {
+        navigate({ view: 'live' }, { fromTab: 'live' });
+      }
+    } catch (err) {
+      setConfigError(err instanceof Error ? err.message : '直播源解析失败');
+    } finally {
+      setConfigLoading(false);
     }
   };
 
   const handleClearCustomLiveUrl = () => {
     setActiveLiveUrl('');
     setActiveLiveUrlState('');
+    setCustomLiveSources(null);
   };
 
-  // Merge standalone Live source URL (first priority) with subscription lives cleanly
+  // Use resolved custom live sources when configured; otherwise follow VOD subscription's lives.
+  // Never fabricate a broken "自定义 · tv" entry when a TVBox JSON config URL is entered!
   const effectiveLiveSources = useMemo<TvBoxLiveSource[]>(() => {
-    const list: TvBoxLiveSource[] = [];
+    const rawList =
+      activeLiveUrl.trim() && customLiveSources && customLiveSources.length > 0
+        ? customLiveSources
+        : subscription?.lives || [];
+    const deduped: TvBoxLiveSource[] = [];
     const seen = new Set<string>();
-    const customClean = activeLiveUrl.trim();
-    if (customClean) {
-      let label = '自定义直播源';
-      try {
-        const u = new URL(customClean.includes('://') ? customClean : `https://${customClean}`);
-        const tail = u.pathname.split('/').filter(Boolean).pop();
-        label = tail ? `自定义 · ${tail}` : `自定义 · ${u.hostname}`;
-      } catch {
-        // keep default label
-      }
-      list.push({
-        name: label,
-        type: 0,
-        url: customClean,
-      });
-      seen.add(customClean);
-    }
-    for (const lv of subscription?.lives || []) {
+    for (const lv of rawList) {
       if (!lv.url || seen.has(lv.url)) continue;
       seen.add(lv.url);
-      list.push(lv);
+      deduped.push(lv);
     }
-    return list;
-  }, [activeLiveUrl, subscription?.lives]);
+    return orderLiveSourcesForDefault(deduped);
+  }, [activeLiveUrl, customLiveSources, subscription?.lives]);
 
   useEffect(() => {
     if (!currentSite) return;
@@ -880,7 +900,7 @@ export const App: React.FC = () => {
           canClose={true}
           onSubmitUrl={(url) => {
             if (configModalMode === 'live') {
-              handleSaveLiveUrl(url);
+              void handleSaveLiveUrl(url);
             } else {
               void handleLoadConfigUrl(url);
             }
@@ -888,7 +908,10 @@ export const App: React.FC = () => {
           onDeleteSaved={(url) => {
             if (configModalMode === 'live') {
               setSavedLiveUrls(removeSavedLiveUrl(url));
-              if (activeLiveUrl === url) setActiveLiveUrlState('');
+              if (activeLiveUrl === url) {
+                setActiveLiveUrlState('');
+                setCustomLiveSources(null);
+              }
             } else {
               setSavedSubs(removeSavedSubscription(url));
             }

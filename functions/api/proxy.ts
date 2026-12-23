@@ -30,6 +30,256 @@ export const PROXY_CORS_HEADERS: Record<string, string> = {
     'Content-Length, Content-Range, Accept-Ranges, Content-Type, X-Final-Url, X-Upstream-Status, X-TVBox-Set-Cookie, X-TVBox-Accel',
 };
 
+export function isRawIpv4Host(hostname: string): boolean {
+  const h = hostname.trim().replace(/^\[|\]$/g, '');
+  return /^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h);
+}
+
+export function findHttpHeaderBoundary(buf: Uint8Array): number {
+  for (let i = 0; i <= buf.length - 4; i++) {
+    if (buf[i] === 0x0d && buf[i + 1] === 0x0a && buf[i + 2] === 0x0d && buf[i + 3] === 0x0a) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+export function parseRawHttpResponseHead(headBytes: Uint8Array): {
+  status: number;
+  headers: Headers;
+} {
+  const text = new TextDecoder('latin1').decode(headBytes);
+  const lines = text.split('\r\n');
+  const statusLine = lines[0] || '';
+  const m = statusLine.match(/^HTTP\/\d\.\d\s+(\d{3})/i);
+  const status = m ? Number(m[1]) : 502;
+  const headers = new Headers();
+  for (let i = 1; i < lines.length; i++) {
+    const line = lines[i];
+    const colon = line.indexOf(':');
+    if (colon <= 0) continue;
+    const key = line.slice(0, colon).trim();
+    const val = line.slice(colon + 1).trim();
+    if (key) headers.append(key, val);
+  }
+  return { status, headers };
+}
+
+function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
+  if (a.length === 0) return b;
+  if (b.length === 0) return a;
+  const out = new Uint8Array(a.length + b.length);
+  out.set(a, 0);
+  out.set(b, a.length);
+  return out;
+}
+
+export function createChunkedDecodedStream(
+  initialBody: Uint8Array,
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  onClose?: () => void
+): ReadableStream<Uint8Array> {
+  let buf = initialBody;
+  let state: 'size' | 'data' | 'crlf' | 'done' = 'size';
+  let remaining = 0;
+
+  const findCrlf = (arr: Uint8Array): number => {
+    for (let i = 0; i < arr.length - 1; i++) {
+      if (arr[i] === 0x0d && arr[i + 1] === 0x0a) return i;
+    }
+    return -1;
+  };
+
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      while (state !== 'done') {
+        if (state === 'size') {
+          const idx = findCrlf(buf);
+          if (idx >= 0) {
+            const line = new TextDecoder('latin1').decode(buf.subarray(0, idx)).trim();
+            const sizeHex = line.split(';')[0].trim();
+            const parsed = parseInt(sizeHex, 16);
+            buf = buf.subarray(idx + 2);
+            if (!Number.isFinite(parsed) || parsed <= 0) {
+              state = 'done';
+              controller.close();
+              onClose?.();
+              return;
+            }
+            remaining = parsed;
+            state = 'data';
+            continue;
+          }
+        } else if (state === 'data') {
+          if (buf.length > 0) {
+            const take = Math.min(buf.length, remaining);
+            controller.enqueue(buf.slice(0, take));
+            buf = buf.subarray(take);
+            remaining -= take;
+            if (remaining === 0) {
+              state = 'crlf';
+            }
+            return;
+          }
+        } else if (state === 'crlf') {
+          if (buf.length >= 2) {
+            buf = buf.subarray(2);
+            state = 'size';
+            continue;
+          }
+        }
+
+        const { value, done } = await reader.read();
+        if (value && value.length > 0) {
+          buf = concatBytes(buf, value);
+        }
+        if (done) {
+          state = 'done';
+          controller.close();
+          onClose?.();
+          return;
+        }
+      }
+    },
+    cancel() {
+      state = 'done';
+      void reader.cancel().catch(() => {});
+      onClose?.();
+    },
+  });
+}
+
+/**
+ * Cloudflare Workers `fetch()` forbids connecting to raw IPv4 addresses (`error code: 1003`).
+ * Many IPTV live playlists (e.g. `101.35.240.114:88/live.php`, Wangsu CDN child IP streams)
+ * use public IPv4 endpoints directly. This helper relays public IPv4 HTTP/1.1 requests over
+ * `cloudflare:sockets` (`connect()`), preserving full streaming & multi-hop redirects.
+ */
+async function fetchViaCloudflareSocket(
+  targetUrl: string,
+  method: string,
+  headers: Headers,
+  body?: ArrayBuffer
+): Promise<Response | null> {
+  let connectFn: typeof import('cloudflare:sockets').connect | null = null;
+  try {
+    const modSpec = 'cloudflare:sockets';
+    const mod = (await import(/* @vite-ignore */ modSpec)) as typeof import('cloudflare:sockets');
+    connectFn = mod.connect;
+  } catch {
+    return null;
+  }
+  if (typeof connectFn !== 'function') return null;
+
+  const parsed = new URL(targetUrl);
+  const isHttps = parsed.protocol === 'https:';
+  const port = parsed.port ? Number(parsed.port) : isHttps ? 443 : 80;
+  const socket = connectFn(
+    { hostname: parsed.hostname, port },
+    isHttps ? { secureTransport: 'on' } : undefined
+  );
+
+  const closeSocket = () => {
+    try {
+      void socket.close();
+    } catch {
+      // ignore
+    }
+  };
+
+  try {
+    const reqPath = `${parsed.pathname || '/'}${parsed.search || ''}`;
+    const headerLines: string[] = [`${method} ${reqPath} HTTP/1.1`];
+    const hasHost = headers.has('host');
+    if (!hasHost) {
+      headerLines.push(`Host: ${parsed.host}`);
+    }
+    headers.forEach((value, key) => {
+      const lower = key.toLowerCase();
+      if (lower === 'connection' || lower === 'accept-encoding' || lower === 'content-length') {
+        return;
+      }
+      headerLines.push(`${key}: ${value}`);
+    });
+    headerLines.push('Accept-Encoding: identity');
+    headerLines.push('Connection: close');
+    if (body && body.byteLength > 0 && method === 'POST') {
+      headerLines.push(`Content-Length: ${body.byteLength}`);
+    }
+    headerLines.push('', '');
+
+    const writer = socket.writable.getWriter();
+    await writer.write(new TextEncoder().encode(headerLines.join('\r\n')));
+    if (body && body.byteLength > 0 && method === 'POST') {
+      await writer.write(new Uint8Array(body));
+    }
+    writer.releaseLock();
+
+    const reader = socket.readable.getReader();
+    let headBuf: Uint8Array = new Uint8Array(0);
+    let boundary = -1;
+    while (boundary < 0) {
+      const { value, done } = await reader.read();
+      if (value && value.length > 0) {
+        headBuf = concatBytes(headBuf, value);
+        boundary = findHttpHeaderBoundary(headBuf);
+        if (headBuf.length > 65536 && boundary < 0) {
+          throw new Error('Upstream raw-IP HTTP header too large');
+        }
+      }
+      if (done) break;
+    }
+
+    if (boundary < 0) {
+      closeSocket();
+      throw new Error('Incomplete HTTP response from raw-IP upstream');
+    }
+
+    const { status, headers: resHeaders } = parseRawHttpResponseHead(headBuf.subarray(0, boundary));
+    const initialBody = headBuf.subarray(boundary + 4);
+    const isRedirect = [301, 302, 303, 307, 308].includes(status) && resHeaders.has('location');
+    const isHeadOrEmpty = method === 'HEAD' || status === 204 || status === 304 || isRedirect;
+
+    if (isHeadOrEmpty) {
+      void reader.cancel().catch(() => {});
+      closeSocket();
+      return new Response(null, { status, headers: resHeaders });
+    }
+
+    const transferEnc = (resHeaders.get('transfer-encoding') || '').toLowerCase();
+    const responseHeaders = new Headers(resHeaders);
+    responseHeaders.delete('transfer-encoding');
+    responseHeaders.delete('connection');
+
+    const bodyStream = transferEnc.includes('chunked')
+      ? createChunkedDecodedStream(initialBody, reader, closeSocket)
+      : new ReadableStream<Uint8Array>({
+          start(controller) {
+            if (initialBody.length > 0) controller.enqueue(initialBody);
+          },
+          async pull(controller) {
+            const { value, done } = await reader.read();
+            if (value && value.length > 0) {
+              controller.enqueue(value);
+            }
+            if (done) {
+              controller.close();
+              closeSocket();
+            }
+          },
+          cancel() {
+            void reader.cancel().catch(() => {});
+            closeSocket();
+          },
+        });
+
+    return new Response(bodyStream, { status, headers: responseHeaders });
+  } catch (err) {
+    closeSocket();
+    throw err;
+  }
+}
+
 export function isBlockedSsrfHost(hostname: string): boolean {
   const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
   if (!h) return true;
@@ -293,7 +543,7 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
     let currentUrl = parsedTarget.toString();
     let currentMethod = request.method;
     let upstreamRes: Response | null = null;
-    const maxHops = captureCookies ? 6 : 1;
+    const maxHops = 6;
 
     for (let hop = 0; hop < maxHops; hop++) {
       const { connectUrl, originalHostHeader } = applyHostsOverride(currentUrl, hostsRule);
@@ -314,12 +564,35 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
         }
       }
 
-      upstreamRes = await fetch(connectUrl, {
-        method: currentMethod,
-        headers: upstreamHeaders,
-        body: currentMethod === 'POST' ? postBody : undefined,
-        redirect: captureCookies ? 'manual' : 'follow',
-      });
+      const connectParsed = new URL(connectUrl);
+      const useRawIpSocket =
+        isRawIpv4Host(connectParsed.hostname) && !isBlockedSsrfHost(connectParsed.hostname);
+
+      if (useRawIpSocket) {
+        const sockRes = await fetchViaCloudflareSocket(
+          connectUrl,
+          currentMethod,
+          upstreamHeaders,
+          currentMethod === 'POST' ? postBody : undefined
+        );
+        if (sockRes) {
+          upstreamRes = sockRes;
+        } else {
+          upstreamRes = await fetch(connectUrl, {
+            method: currentMethod,
+            headers: upstreamHeaders,
+            body: currentMethod === 'POST' ? postBody : undefined,
+            redirect: 'manual',
+          });
+        }
+      } else {
+        upstreamRes = await fetch(connectUrl, {
+          method: currentMethod,
+          headers: upstreamHeaders,
+          body: currentMethod === 'POST' ? postBody : undefined,
+          redirect: captureCookies || isLive ? 'manual' : 'follow',
+        });
+      }
 
       const hopSetCookies = readResponseSetCookies(upstreamRes.headers);
       if (hopSetCookies.length > 0) {
@@ -327,10 +600,15 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
       }
 
       if (
-        captureCookies &&
+        (captureCookies || useRawIpSocket || isLive) &&
         [301, 302, 303, 307, 308].includes(upstreamRes.status) &&
         upstreamRes.headers.get('location')
       ) {
+        try {
+          void upstreamRes.body?.cancel();
+        } catch {
+          // ignore
+        }
         const nextResolved = new URL(upstreamRes.headers.get('location')!, currentUrl);
         if (isBlockedSsrfHost(nextResolved.hostname)) break;
         currentUrl = nextResolved.toString();

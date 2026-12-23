@@ -79,7 +79,7 @@ export const ConfigModal: React.FC<ConfigModalProps> = ({
             onChange={(e) => setUrlInput(e.target.value)}
             placeholder={
               isLiveMode
-                ? '输入直播源地址（支持 M3U / TXT 格式）'
+                ? '输入直播源地址（支持 M3U / TXT 或含直播的 TVBox 配置）'
                 : '输入点播订阅地址（支持 TVBox JSON 单仓 / 多仓）'
             }
             autoFocus
