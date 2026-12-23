@@ -263,6 +263,18 @@ export function clearNetdiskPerfCaches(): void {
   aliSessionCache.clear();
   lastPuusFlushedAt.quark = 0;
   lastPuusFlushedAt.uc = 0;
+  if (typeof sessionStorage !== 'undefined') {
+    try {
+      for (let i = sessionStorage.length - 1; i >= 0; i--) {
+        const k = sessionStorage.key(i);
+        if (k && k.startsWith(PANSOU_SESSION_STORAGE_PREFIX)) {
+          sessionStorage.removeItem(k);
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
 }
 
 const SEARCH_PATH_TEMPLATES = [
@@ -4719,6 +4731,45 @@ interface RawPanSouShareHit {
   source?: string;
 }
 
+const PANSOU_SESSION_STORAGE_PREFIX = 'tvbox.pansou_cache.v1::';
+const PANSOU_SESSION_TTL_MS = 10 * 60 * 1000;
+
+function readPanSouSessionCache(cacheKey: string): RawPanSouShareHit[] | null {
+  if (typeof sessionStorage === 'undefined') return null;
+  try {
+    const raw = sessionStorage.getItem(PANSOU_SESSION_STORAGE_PREFIX + cacheKey);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { expiresAt?: number; hits?: RawPanSouShareHit[] };
+    if (
+      typeof parsed.expiresAt === 'number' &&
+      parsed.expiresAt > Date.now() &&
+      Array.isArray(parsed.hits) &&
+      parsed.hits.length > 0
+    ) {
+      return parsed.hits;
+    }
+    sessionStorage.removeItem(PANSOU_SESSION_STORAGE_PREFIX + cacheKey);
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+function writePanSouSessionCache(cacheKey: string, hits: RawPanSouShareHit[]): void {
+  if (typeof sessionStorage === 'undefined' || hits.length === 0) return;
+  try {
+    sessionStorage.setItem(
+      PANSOU_SESSION_STORAGE_PREFIX + cacheKey,
+      JSON.stringify({
+        expiresAt: Date.now() + PANSOU_SESSION_TTL_MS,
+        hits: hits.slice(0, 160),
+      })
+    );
+  } catch {
+    // ignore quota errors
+  }
+}
+
 async function fetchPanSouSharesByCloud(
   keyword: string,
   parentSignal?: AbortSignal,
@@ -4732,6 +4783,14 @@ async function fetchPanSouSharesByCloud(
   const cached = panSouShareCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
     return cached.hits;
+  }
+  const sessionCached = readPanSouSessionCache(cacheKey);
+  if (sessionCached) {
+    panSouShareCache.set(cacheKey, {
+      expiresAt: Date.now() + SEARCH_RESULT_CACHE_TTL_MS,
+      hits: sessionCached,
+    });
+    return sessionCached;
   }
   const existingInFlight = panSouInFlight.get(cacheKey);
   if (existingInFlight) {
@@ -4933,6 +4992,7 @@ async function fetchPanSouSharesByCloud(
       expiresAt: Date.now() + SEARCH_RESULT_CACHE_TTL_MS,
       hits: out,
     });
+    writePanSouSessionCache(cacheKey, out);
   }
   return out;
   };

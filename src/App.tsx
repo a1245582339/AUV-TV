@@ -517,9 +517,21 @@ export const App: React.FC = () => {
       return;
     }
 
-    if (!subscription) return;
+    const isSelfContainedNetdiskId =
+      vodId.startsWith('ndshare::') ||
+      vodId.startsWith('ndmulti::') ||
+      vodId.startsWith('ndhtml::');
 
-    const targetSite = subscription.sites.find((s) => s.key === siteKey);
+    let targetSite = subscription?.sites.find((s) => s.key === siteKey);
+    if (!targetSite && isSelfContainedNetdiskId) {
+      targetSite = {
+        key: siteKey,
+        name: siteKey,
+        type: 3,
+        api: 'csp_PanSou',
+        capability: 'netdisk',
+      };
+    }
     if (!targetSite) return;
 
     if (targetSite.capability === 'netdisk') {
