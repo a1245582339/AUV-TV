@@ -25,6 +25,7 @@ import { SourcePickerModal } from './components/SourcePickerModal';
 import { TopNavBar, type TvTab } from './components/TopNavBar';
 import { UpdateModal } from './components/UpdateModal';
 import { registerSubscriptionVodSites } from './engine/adapters/cspVodAdapter';
+import { setActiveSubscriptionSpider } from './engine/javaSpiderBridge';
 import {
   buildStrictNetdiskShareVodId,
   isAggregatePanSite,
@@ -236,6 +237,7 @@ export const App: React.FC = () => {
     (sub: TvBoxSubscription, preferredSiteKey?: string) => {
       setSubscription(sub);
       setActiveSubscriptionHosts(sub.hosts);
+      setActiveSubscriptionSpider(sub.spider);
       registerSubscriptionNetdiskSites(sub.sites);
       registerSubscriptionVodSites(sub.sites);
       const nextSite = pickDefaultSite(sub.sites, preferredSiteKey || getActiveSiteKey());

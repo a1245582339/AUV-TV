@@ -1,13 +1,7 @@
+import { isTauriRuntime } from '../transport/proxyClient';
 import type { LiveGroup } from '../types/tvbox';
-import initWasm, {
-  wasm_aes128_cbc_decrypt,
-  wasm_normalize_url,
-  wasm_parse_live,
-  wasm_purify_m3u8,
-  wasm_resolve_relative_url,
-  wasm_unwrap_subscription,
-} from './pkg/tvbox_core.js';
-import wasmBinaryUrl from './pkg/tvbox_core_bg.wasm?url';
+
+export type CoreEngineMode = 'native-rust' | 'wasm' | 'js-fallback';
 
 export interface UnwrapOutcome {
   kind: 'single' | 'multi';
@@ -34,6 +28,7 @@ interface WasmCoreExports {
 declare global {
   interface Window {
     __TVBOX_WASM_ACTIVE__?: boolean;
+    __TVBOX_CORE_ENGINE__?: CoreEngineMode;
   }
 }
 
@@ -46,33 +41,57 @@ function isJsdomTestEnv(): boolean {
   return ua.toLowerCase().includes('jsdom');
 }
 
+async function invokeNativeCore<T>(cmd: string, args: Record<string, unknown>): Promise<T> {
+  const { invoke } = await import('@tauri-apps/api/core');
+  return invoke<T>(cmd, args);
+}
+
 /**
- * Loads the compiled `crates/tvbox-core` WebAssembly binary bundled via Vite (`src/wasm/pkg/`).
- * Works seamlessly in `vite dev` (`npm run dev`), `vite build`, Cloudflare Pages, and Tauri v2.
+ * Heterogeneous core initialization:
+ * - Desktop (Tauri v2): bypasses WebAssembly completely and routes directly to native compiled
+ *   Rust `crates/tvbox-core` via Tauri IPC commands.
+ * - Web (Cloudflare Pages / browser): dynamically loads and instantiates `tvbox_core_bg.wasm`.
  */
 export async function ensureCoreWasm(): Promise<WasmCoreExports | null> {
+  if (isTauriRuntime()) {
+    if (typeof window !== 'undefined') {
+      window.__TVBOX_WASM_ACTIVE__ = false;
+      window.__TVBOX_CORE_ENGINE__ = 'native-rust';
+    }
+    return null;
+  }
+
   if (wasmMod) return wasmMod;
   if (wasmInitPromise) return wasmInitPromise;
 
   wasmInitPromise = (async () => {
     try {
       if (isJsdomTestEnv()) {
+        if (typeof window !== 'undefined') {
+          window.__TVBOX_CORE_ENGINE__ = 'js-fallback';
+        }
         return null;
       }
-      await initWasm({ module_or_path: wasmBinaryUrl });
+      const [wasmPkg, wasmUrlMod] = await Promise.all([
+        import('./pkg/tvbox_core.js'),
+        import('./pkg/tvbox_core_bg.wasm?url'),
+      ]);
+      await wasmPkg.default({ module_or_path: wasmUrlMod.default });
       wasmMod = {
-        wasm_normalize_url,
-        wasm_resolve_relative_url,
-        wasm_unwrap_subscription,
-        wasm_purify_m3u8,
-        wasm_parse_live,
-        wasm_aes128_cbc_decrypt,
+        wasm_normalize_url: wasmPkg.wasm_normalize_url,
+        wasm_resolve_relative_url: wasmPkg.wasm_resolve_relative_url,
+        wasm_unwrap_subscription: wasmPkg.wasm_unwrap_subscription,
+        wasm_purify_m3u8: wasmPkg.wasm_purify_m3u8,
+        wasm_parse_live: wasmPkg.wasm_parse_live,
+        wasm_aes128_cbc_decrypt: wasmPkg.wasm_aes128_cbc_decrypt,
       };
       window.__TVBOX_WASM_ACTIVE__ = true;
+      window.__TVBOX_CORE_ENGINE__ = 'wasm';
       return wasmMod;
     } catch {
       if (typeof window !== 'undefined') {
         window.__TVBOX_WASM_ACTIVE__ = false;
+        window.__TVBOX_CORE_ENGINE__ = 'js-fallback';
       }
       return null;
     }
@@ -81,8 +100,18 @@ export async function ensureCoreWasm(): Promise<WasmCoreExports | null> {
   return wasmInitPromise;
 }
 
+export function getCoreEngineMode(): CoreEngineMode {
+  if (isTauriRuntime()) return 'native-rust';
+  if (wasmMod !== null) return 'wasm';
+  return 'js-fallback';
+}
+
 export function isRustWasmActive(): boolean {
-  return wasmMod !== null;
+  return !isTauriRuntime() && wasmMod !== null;
+}
+
+export function isNativeRustCoreActive(): boolean {
+  return isTauriRuntime();
 }
 
 export function toError(err: unknown, fallback = '操作失败'): Error {
@@ -96,6 +125,13 @@ export function toError(err: unknown, fallback = '操作失败'): Error {
 }
 
 export async function coreNormalizeUrl(raw: string): Promise<string> {
+  if (isTauriRuntime()) {
+    try {
+      return await invokeNativeCore<string>('core_normalize_url', { raw });
+    } catch (err) {
+      throw toError(err, '无效的 URL');
+    }
+  }
   const mod = await ensureCoreWasm();
   if (mod) {
     try {
@@ -111,6 +147,9 @@ export async function coreNormalizeUrl(raw: string): Promise<string> {
 }
 
 export async function coreResolveRelativeUrl(baseUrl: string, target: string): Promise<string> {
+  if (isTauriRuntime()) {
+    return invokeNativeCore<string>('core_resolve_relative_url', { baseUrl, target });
+  }
   const mod = await ensureCoreWasm();
   if (mod) {
     return mod.wasm_resolve_relative_url(baseUrl, target);
@@ -210,23 +249,38 @@ function looksLikeHtmlDocument(text: string): boolean {
 const HTML_DECOY_ERROR_MSG =
   '上游返回了 HTML 网页而非 TVBox 配置（可能需要 okhttp 请求头或地址已失效）';
 
+function enrichUnwrapError(err: unknown, rawBytes: Uint8Array): Error {
+  const errObj = toError(err, '订阅配置解析失败');
+  if (!/HTML\s*网页/i.test(errObj.message) && rawBytes.length > 0) {
+    const preview = new TextDecoder('utf-8', { fatal: false }).decode(
+      rawBytes.subarray(0, Math.min(rawBytes.length, 1024))
+    );
+    if (looksLikeHtmlDocument(preview)) {
+      return new Error(HTML_DECOY_ERROR_MSG);
+    }
+  }
+  return errObj;
+}
+
 export async function coreUnwrapSubscription(rawBytes: Uint8Array): Promise<UnwrapOutcome> {
+  if (isTauriRuntime()) {
+    try {
+      const jsonStr = await invokeNativeCore<string>('core_unwrap_subscription', {
+        rawBytes: Array.from(rawBytes),
+      });
+      return JSON.parse(jsonStr) as UnwrapOutcome;
+    } catch (err) {
+      throw enrichUnwrapError(err, rawBytes);
+    }
+  }
+
   const mod = await ensureCoreWasm();
   if (mod) {
     try {
       const jsonStr = mod.wasm_unwrap_subscription(rawBytes);
       return JSON.parse(jsonStr) as UnwrapOutcome;
     } catch (err) {
-      const errObj = toError(err, '订阅配置解析失败');
-      if (!/HTML\s*网页/i.test(errObj.message) && rawBytes.length > 0) {
-        const preview = new TextDecoder('utf-8', { fatal: false }).decode(
-          rawBytes.subarray(0, Math.min(rawBytes.length, 1024))
-        );
-        if (looksLikeHtmlDocument(preview)) {
-          throw new Error(HTML_DECOY_ERROR_MSG);
-        }
-      }
-      throw errObj;
+      throw enrichUnwrapError(err, rawBytes);
     }
   }
 
@@ -278,6 +332,19 @@ export async function corePurifyM3u8(
   baseUrl: string,
   extraAds: string[] = []
 ): Promise<PurifiedM3u8> {
+  if (isTauriRuntime()) {
+    try {
+      const jsonStr = await invokeNativeCore<string>('core_purify_m3u8', {
+        rawM3u8,
+        baseUrl,
+        extraAds,
+      });
+      return JSON.parse(jsonStr) as PurifiedM3u8;
+    } catch (err) {
+      throw toError(err, 'M3U8 解析失败');
+    }
+  }
+
   const mod = await ensureCoreWasm();
   if (mod) {
     try {
@@ -309,6 +376,18 @@ export async function corePurifyM3u8(
 }
 
 export async function coreParseLive(rawText: string, defaultUa?: string): Promise<LiveGroup[]> {
+  if (isTauriRuntime()) {
+    try {
+      const jsonStr = await invokeNativeCore<string>('core_parse_live', {
+        rawText,
+        defaultUa: defaultUa ?? null,
+      });
+      return JSON.parse(jsonStr) as LiveGroup[];
+    } catch (err) {
+      throw toError(err, '直播列表解析失败');
+    }
+  }
+
   const mod = await ensureCoreWasm();
   if (mod) {
     try {
@@ -376,4 +455,27 @@ export async function coreParseLive(rawText: string, defaultUa?: string): Promis
     }
   }
   return Array.from(groups.values());
+}
+
+export async function coreAes128CbcDecrypt(
+  cipherB64: string,
+  key: string,
+  iv: string
+): Promise<string> {
+  if (isTauriRuntime()) {
+    try {
+      return await invokeNativeCore<string>('core_aes128_cbc_decrypt', { cipherB64, key, iv });
+    } catch (err) {
+      throw toError(err, 'AES 解密失败');
+    }
+  }
+  const mod = await ensureCoreWasm();
+  if (mod) {
+    try {
+      return mod.wasm_aes128_cbc_decrypt(cipherB64, key, iv);
+    } catch (err) {
+      throw toError(err, 'AES 解密失败');
+    }
+  }
+  throw new Error('当前环境不支持 AES-128-CBC 解密');
 }

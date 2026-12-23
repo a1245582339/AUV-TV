@@ -42,6 +42,7 @@ import {
 } from '../updater/desktopUpdater';
 import { AppDownloadGateCard } from './AppDownloadGateModal';
 import { DOCS_SITE_URL } from './TopNavBar';
+import { getJavaSpiderStatus, type JavaSpiderStatus } from '../engine/javaSpiderBridge';
 import { checkNativeMpvAvailability, type MpvAvailability } from '../player/nativeMpvBridge';
 
 interface CloudSettingsViewProps {
@@ -111,12 +112,16 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
   const [adminLoginError, setAdminLoginError] = useState('');
   const [localAutoCheck, setLocalAutoCheck] = useState<boolean>(getAutoCheckUpdates);
   const [mpvAvailability, setMpvAvailability] = useState<MpvAvailability | null>(null);
+  const [javaSpiderStatus, setJavaSpiderStatus] = useState<JavaSpiderStatus | null>(null);
 
   useEffect(() => {
     if (!webAccess.isDesktopClient) return;
     let active = true;
     void checkNativeMpvAvailability().then((res) => {
       if (active) setMpvAvailability(res);
+    });
+    void getJavaSpiderStatus().then((res) => {
+      if (active) setJavaSpiderStatus(res);
     });
     return () => {
       active = false;
@@ -1140,6 +1145,32 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
                   : mpvAvailability.available
                     ? `libmpv ${mpvAvailability.apiVersion} 已就绪`
                     : 'WebView 兼容模式'}
+              </span>
+            </div>
+
+            <div className="tv-setting-row" data-testid="settings-native-engine-row">
+              <div className="tv-setting-info">
+                <strong>原生解析与 Java 爬虫内核</strong>
+                <span>
+                  {javaSpiderStatus?.running
+                    ? `原生 Rust 核心（免 Wasm）· Java spider.jar 引擎运行中（127.0.0.1:${javaSpiderStatus.port}）`
+                    : javaSpiderStatus?.available
+                      ? `原生 Rust 核心（免 Wasm）· TVBox spider.jar 运行时已就绪（${javaSpiderStatus.bundledJre ? '内置精简 JRE 17' : '系统 Java 运行时'}）`
+                      : '原生 Rust 核心（免 Wasm）· 未检测到 Java 运行时，自动使用 TypeScript 适配内核'}
+                </span>
+              </div>
+              <span
+                className={`tv-proxy-status-pill ${javaSpiderStatus?.available ? 'is-running' : ''}`}
+                data-testid="settings-native-engine-status"
+              >
+                <span className="tv-proxy-status-dot" aria-hidden="true" />
+                {javaSpiderStatus === null
+                  ? '检测中'
+                  : javaSpiderStatus.running
+                    ? `Java 运行中 · :${javaSpiderStatus.port}`
+                    : javaSpiderStatus.available
+                      ? 'Rust + Java 就绪'
+                      : 'Rust 原生核心'}
               </span>
             </div>
 

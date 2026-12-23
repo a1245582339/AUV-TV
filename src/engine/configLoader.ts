@@ -1,6 +1,7 @@
 import { proxyFetch, setActiveSubscriptionHosts } from '../transport/proxyClient';
 import { registerSubscriptionVodSites } from './adapters/cspVodAdapter';
 import { registerSubscriptionNetdiskSites } from './adapters/netdiskAdapter';
+import { setActiveSubscriptionSpider } from './javaSpiderBridge';
 import type {
   MultiRepoEntry,
   SiteCapability,
@@ -323,6 +324,7 @@ export async function loadSubscriptionFromUrl(rawInputUrl: string): Promise<Load
   const parses = Array.isArray(parsed.parses) ? (parsed.parses as TvBoxParseItem[]) : [];
 
   setActiveSubscriptionHosts(hosts);
+  setActiveSubscriptionSpider(spider);
   registerSubscriptionNetdiskSites(sites);
   registerSubscriptionVodSites(sites);
 

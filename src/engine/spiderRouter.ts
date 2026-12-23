@@ -56,6 +56,13 @@ import {
   resolveUcPlayPlayback,
   rewriteHlsManifestWithProxy,
 } from './adapters/netdiskAdapter';
+import {
+  javaSpiderCategory,
+  javaSpiderDetail,
+  javaSpiderHome,
+  javaSpiderSearch,
+  resolveJavaSpiderPlay,
+} from './javaSpiderBridge';
 import { filterAndRankVodItems, scoreVodRelevance } from './searchRelevance';
 
 const BROWSER_HLS_UA =
@@ -160,8 +167,11 @@ export async function fetchSiteHome(site: TvBoxSite): Promise<HomeCategoryPayloa
         throw makeWebNetdiskClientOnlyError();
       }
       return netdiskHome(site);
-    case 'csp_vod':
+    case 'csp_vod': {
+      const javaHome = await javaSpiderHome(site);
+      if (javaHome) return javaHome;
       return cspVodHome(site);
+    }
     case 'config':
       return {
         categories: [{ type_id: 'cloud', type_name: '网盘账号' }],
@@ -195,8 +205,11 @@ export async function fetchSiteCategory(
         throw makeWebNetdiskClientOnlyError();
       }
       return netdiskCategory(site, tid, pg);
-    case 'csp_vod':
+    case 'csp_vod': {
+      const javaCat = await javaSpiderCategory(site, tid, pg);
+      if (javaCat) return javaCat;
       return cspVodCategory(site, tid, pg);
+    }
     default:
       return { list: [], page: 1, pageCount: 1 };
   }
@@ -228,9 +241,11 @@ export async function fetchSiteDetail(
       }
       detail = await netdiskDetail(site, vodId, signal);
       break;
-    case 'csp_vod':
-      detail = await cspVodDetail(site, vodId);
+    case 'csp_vod': {
+      const javaDetail = await javaSpiderDetail(site, vodId);
+      detail = javaDetail || (await cspVodDetail(site, vodId));
       break;
+    }
     default:
       detail = null;
   }
@@ -266,9 +281,11 @@ export async function searchSingleSite(
       }
       rawHits = await netdiskSearch(site, keyword, signal);
       break;
-    case 'csp_vod':
-      rawHits = await cspVodSearch(site, keyword, signal);
+    case 'csp_vod': {
+      const javaHits = await javaSpiderSearch(site, keyword);
+      rawHits = javaHits && javaHits.length > 0 ? javaHits : await cspVodSearch(site, keyword, signal);
       break;
+    }
     default:
       rawHits = [];
   }
@@ -565,9 +582,39 @@ interface HlsHeaderProfile {
   ua: string;
   origin?: string;
   referer?: string;
+  cookie?: string;
+  extraHeaders?: Record<string, string>;
 }
 
-function buildHlsHeaderProfiles(targetUrl: string): HlsHeaderProfile[] {
+function buildHeaderProfileFromRecord(headers: Record<string, string>): HlsHeaderProfile | null {
+  const entries = Object.entries(headers);
+  if (entries.length === 0) return null;
+  let ua = BROWSER_HLS_UA;
+  let referer: string | undefined;
+  let origin: string | undefined;
+  let cookie: string | undefined;
+  const extraHeaders: Record<string, string> = {};
+  for (const [k, v] of entries) {
+    const low = k.toLowerCase();
+    if (low === 'user-agent') ua = v;
+    else if (low === 'referer') referer = v;
+    else if (low === 'origin') origin = v;
+    else if (low === 'cookie') cookie = v;
+    else extraHeaders[k] = v;
+  }
+  return {
+    ua,
+    referer,
+    origin,
+    cookie,
+    extraHeaders: Object.keys(extraHeaders).length > 0 ? extraHeaders : undefined,
+  };
+}
+
+function buildHlsHeaderProfiles(
+  targetUrl: string,
+  preferredProfile?: HlsHeaderProfile | null
+): HlsHeaderProfile[] {
   let targetOrigin = '';
   try {
     const parsed = new URL(targetUrl);
@@ -578,7 +625,11 @@ function buildHlsHeaderProfiles(targetUrl: string): HlsHeaderProfile[] {
     targetOrigin = '';
   }
 
-  const profiles: HlsHeaderProfile[] = [{ ua: BROWSER_HLS_UA }];
+  const profiles: HlsHeaderProfile[] = [];
+  if (preferredProfile) {
+    profiles.push(preferredProfile);
+  }
+  profiles.push({ ua: BROWSER_HLS_UA });
   if (targetOrigin && !targetOrigin.includes('127.0.0.1') && !targetOrigin.includes('localhost')) {
     profiles.push({
       ua: BROWSER_HLS_UA,
@@ -633,7 +684,23 @@ export async function resolveEpisodePlayback(
   episode: VodEpisode,
   subscription?: TvBoxSubscription | null
 ): Promise<ResolvedPlaybackTarget> {
-  const raw = episode.url.trim();
+  let raw = episode.url.trim();
+  let preferredProfile: HlsHeaderProfile | null = episode.headers
+    ? buildHeaderProfileFromRecord(episode.headers)
+    : null;
+
+  if (raw.startsWith('javaspider:')) {
+    const resolved = await resolveJavaSpiderPlay(raw);
+    if (!resolved || !resolved.url) {
+      throw new Error('Java 爬虫未返回有效播放地址，请切换其他线路重试');
+    }
+    raw = resolved.url.trim();
+    const spiderProfile = buildHeaderProfileFromRecord(resolved.headers);
+    if (spiderProfile) {
+      preferredProfile = spiderProfile;
+    }
+  }
+
   const upstreamHost = extractStreamHostname(raw);
 
   if (raw.startsWith('magnet:') || raw.endsWith('.torrent')) {
@@ -724,7 +791,13 @@ export async function resolveEpisodePlayback(
   const lower = raw.toLowerCase();
   if (/\.mkv(\?|#|$)/i.test(lower)) {
     return {
-      streamUrl: buildProxiedUrl(raw, { ua: BROWSER_HLS_UA, isMediaStream: true }),
+      streamUrl: buildProxiedUrl(raw, {
+        ua: preferredProfile?.ua || BROWSER_HLS_UA,
+        referer: preferredProfile?.referer,
+        origin: preferredProfile?.origin,
+        cookie: preferredProfile?.cookie,
+        isMediaStream: true,
+      }),
       rawUrl: raw,
       upstreamHost,
       format: 'mkv',
@@ -735,7 +808,13 @@ export async function resolveEpisodePlayback(
   }
   if (/\.mp4(\?|#|$)/i.test(lower)) {
     return {
-      streamUrl: buildProxiedUrl(raw, { ua: BROWSER_HLS_UA, isMediaStream: true }),
+      streamUrl: buildProxiedUrl(raw, {
+        ua: preferredProfile?.ua || BROWSER_HLS_UA,
+        referer: preferredProfile?.referer,
+        origin: preferredProfile?.origin,
+        cookie: preferredProfile?.cookie,
+        isMediaStream: true,
+      }),
       rawUrl: raw,
       upstreamHost,
       format: 'mp4',
@@ -746,11 +825,14 @@ export async function resolveEpisodePlayback(
   let currentUrl = raw;
   let currentText = '';
   let finalHost = upstreamHost;
-  let winningProfile: HlsHeaderProfile = { ua: BROWSER_HLS_UA };
+  let winningProfile: HlsHeaderProfile = preferredProfile || { ua: BROWSER_HLS_UA };
   let sawGeoBlock403 = false;
 
   for (let depth = 0; depth < 5; depth++) {
-    const candidateProfiles = buildHlsHeaderProfiles(currentUrl);
+    const candidateProfiles = buildHlsHeaderProfiles(
+      currentUrl,
+      depth === 0 ? preferredProfile : null
+    );
     // Try last winning profile style first on child hops so Referer-requiring CDNs stay consistent
     if (depth > 0 && winningProfile.referer) {
       const withRefIdx = candidateProfiles.findIndex((p) => Boolean(p.referer));
@@ -773,6 +855,8 @@ export async function resolveEpisodePlayback(
         ua: profile.ua,
         origin: profile.origin,
         referer: profile.referer,
+        cookie: profile.cookie,
+        extraHeaders: profile.extraHeaders,
         signal: sig,
       }).catch(() => null);
       if (!res) continue;
@@ -796,6 +880,7 @@ export async function resolveEpisodePlayback(
             ua: profile.ua,
             origin: profile.origin,
             referer: profile.referer,
+            cookie: profile.cookie,
             isMediaStream: true,
           }),
           rawUrl: raw,
@@ -849,6 +934,7 @@ export async function resolveEpisodePlayback(
       ua: winningProfile.ua,
       origin: winningProfile.origin,
       referer: winningProfile.referer,
+      cookie: winningProfile.cookie,
       stripTs: true,
       enablePrefetchPlan: true,
     });

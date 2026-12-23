@@ -20,7 +20,7 @@ export interface CategoryPagePayload {
   pageCount: number;
 }
 
-const VIRTUAL_STREAM_PREFIX_RE = /^(?:nd:|bili:|quark:|quark-direct:|quark-share:)/i;
+const VIRTUAL_STREAM_PREFIX_RE = /^(?:nd:|bili:|quark:|quark-direct:|quark-share:|javaspider:)/i;
 
 export function isDirectPlayableStreamUrl(rawUrl: string): boolean {
   const lower = rawUrl.trim().toLowerCase();
@@ -55,6 +55,9 @@ export function extractStreamHostname(rawUrl: string): string | undefined {
   }
   if (lower.startsWith('bili:')) {
     return '哔哩直连';
+  }
+  if (lower.startsWith('javaspider:')) {
+    return 'Java 爬虫直连';
   }
   try {
     return new URL(rawUrl.trim()).hostname.toLowerCase();

@@ -57,9 +57,9 @@ jobs:
           cat <<'EOF' > "$TEMPLATE_FILE"
           ## 地道影视 桌面客户端 __TAG__
 
+          - **桌面端与网页端正式异构升级（免 Wasm + 原生 Java 爬虫引擎）**：桌面端彻底移除 Wasm 依赖，核心订阅解密与 M3U8/直播解析直连原生编译 Rust `tvbox-core`；新增内置 Java 17 精简运行时与 `dex2jar` 引擎，可直接执行 TVBox `spider.jar` 中的 Java 爬虫（如瓜子、爱看、App99、荐片、新6V 等），对 Android `.so` 加壳源自动秒切兼容适配层
           - **内置 `libmpv + libplacebo` 真 HDR / 杜比视界内核**（macOS Apple Silicon & Windows）：支持 10-bit 硬件解码、MacBook XDR / Windows HDR 屏真高亮度直出、杜比视界自动色彩映射，以及 4K MKV 原盘多音轨（TrueHD/Atmos/DTS）与内封 ASS/PGS 特效字幕切换
-          - **网盘播放体验与线路容错修复**：修复全屏播放页点击「登录夸克网盘」弹窗被播放器遮挡的问题，扫码后自动继续播放；延长网盘搜源超时并支持副标题拆词兜底，找回 4K 网盘线路；遇到代理节点地区受限的在线线路时自动尝试本机直连并给出清晰提示
-          - **网盘 4K 满速直连**：绑定夸克 / UC / 百度 / 阿里 / 123 云盘后，本机 32 线程并发代理直连原画，且播放页「更多」支持实时切换 HDR/SDR 或传本地代理直链给 IINA / VLC / PotPlayer
+          - **聚合盘三级钻取与网盘满速直连**：对齐 OK 影视「聚合盘 → 网盘分类 → 资源列表 → 单条详情」三级体验，绑定夸克 / UC / 百度 / 阿里 / 123 云盘后本机 32 线程并发直连原画不降级
 
           ---
 
@@ -157,10 +157,16 @@ jobs:
             libssl-dev \
             pkg-config
 
-      - name: Setup Rust toolchain (host + wasm32 + target)
+      - name: Setup JDK 17 (Temurin) for Java spider.jar runtime & minimal jlink JRE
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Rust toolchain (host + target)
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: wasm32-unknown-unknown,${{ matrix.rust_target }}
+          targets: ${{ matrix.rust_target }}
 
       - name: Cache Rust artifacts
         uses: swatinem/rust-cache@v2
@@ -169,33 +175,8 @@ jobs:
             crates/tvbox-core -> target
             src-tauri -> target
 
-      - name: Install wasm-bindgen-cli (matching Cargo.lock)
-        shell: bash
-        run: |
-          set -euo pipefail
-          WBG_VER=$(grep -A2 'name = "wasm-bindgen"' crates/tvbox-core/Cargo.lock | grep '^version' | head -n1 | cut -d'"' -f2)
-          WBG_VER="${WBG_VER:-0.2.100}"
-          echo "Using wasm-bindgen-cli v${WBG_VER}"
-          if ! command -v wasm-bindgen >/dev/null 2>&1 || [[ "$(wasm-bindgen --version | awk '{print $2}')" != "${WBG_VER}" ]]; then
-            cargo install --locked --version "${WBG_VER}" wasm-bindgen-cli
-          fi
-
       - name: Install frontend dependencies
         run: npm ci
-
-      - name: Build Rust Wasm core
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo build \
-            --manifest-path crates/tvbox-core/Cargo.toml \
-            --target wasm32-unknown-unknown \
-            --release
-          mkdir -p src/wasm/pkg
-          wasm-bindgen \
-            crates/tvbox-core/target/wasm32-unknown-unknown/release/tvbox_core.wasm \
-            --target web \
-            --out-dir src/wasm/pkg
 
       - name: Import macOS self-signed code-signing certificate into temporary keychain
         if: startsWith(matrix.target_id, 'macos-')
@@ -306,6 +287,13 @@ jobs:
           JSON
           echo "TAURI_EXTRA_CONFIG=src-tauri/vendor/windows/tauri.bundle.json" >> "$GITHUB_ENV"
 
+      - name: Build and stage Java spider.jar runtime + minimal custom JRE
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/build-java-spider.mjs
+          echo "TAURI_JAVA_SPIDER_CONFIG=src-tauri/vendor/java-spider/tauri.bundle.json" >> "$GITHUB_ENV"
+
       - name: Build Tauri desktop installers
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -315,18 +303,32 @@ jobs:
         run: |
           set -euo pipefail
           rm -rf "${BUNDLE_DIR}"
-          EXTRA_CONFIG_ARGS=()
-          if [[ -n "${TAURI_EXTRA_CONFIG:-}" && -f "${TAURI_EXTRA_CONFIG}" ]]; then
-            EXTRA_CONFIG_ARGS+=(--config "${TAURI_EXTRA_CONFIG}")
-            echo "Applying Tauri bundle overlay: ${TAURI_EXTRA_CONFIG}"
-          fi
+          MERGED_CONFIG="src-tauri/vendor/merged.tauri.bundle.json"
+          TAURI_EXTRA_CONFIG="${TAURI_EXTRA_CONFIG:-}" TAURI_JAVA_SPIDER_CONFIG="${TAURI_JAVA_SPIDER_CONFIG:-}" MERGED_CONFIG="${MERGED_CONFIG}" node -e '
+            const fs = require("fs");
+            const files = [process.env.TAURI_EXTRA_CONFIG, process.env.TAURI_JAVA_SPIDER_CONFIG].filter((f) => f && fs.existsSync(f));
+            const merged = { bundle: {} };
+            for (const f of files) {
+              const cfg = JSON.parse(fs.readFileSync(f, "utf8"));
+              if (cfg.bundle?.macOS) {
+                merged.bundle.macOS = { ...(merged.bundle.macOS || {}), ...cfg.bundle.macOS };
+              }
+              if (cfg.bundle?.resources) {
+                merged.bundle.resources = { ...(merged.bundle.resources || {}), ...cfg.bundle.resources };
+              }
+            }
+            fs.mkdirSync("src-tauri/vendor", { recursive: true });
+            fs.writeFileSync(process.env.MERGED_CONFIG, JSON.stringify(merged, null, 2) + "\n");
+            console.log("Merged Tauri overlay config:", fs.readFileSync(process.env.MERGED_CONFIG, "utf8"));
+          '
+          EXTRA_CONFIG_ARGS=(--config "${MERGED_CONFIG}")
           if [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
             echo "TAURI_SIGNING_PRIVATE_KEY is configured: building signed installers and updater artifacts."
-            npx --no-install tauri build --ci ${EXTRA_CONFIG_ARGS[@]+"${EXTRA_CONFIG_ARGS[@]}"} ${{ matrix.tauri_args }}
+            npx --no-install tauri build --ci "${EXTRA_CONFIG_ARGS[@]}" ${{ matrix.tauri_args }}
           else
             echo "::warning::TAURI_SIGNING_PRIVATE_KEY is not configured; building unsigned installers without updater artifacts."
             unset TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
-            npx --no-install tauri build --ci ${EXTRA_CONFIG_ARGS[@]+"${EXTRA_CONFIG_ARGS[@]}"} --config '{"bundle":{"createUpdaterArtifacts":false}}' ${{ matrix.tauri_args }}
+            npx --no-install tauri build --ci "${EXTRA_CONFIG_ARGS[@]}" --config '{"bundle":{"createUpdaterArtifacts":false}}' ${{ matrix.tauri_args }}
           fi
 
       - name: Verify macOS app bundle metadata and X.509 code signature
@@ -377,6 +379,16 @@ jobs:
               done
               echo "Verified bundled libmpv + MoltenVK runtime assets in ${target_app}."
             fi
+
+            for req_java in \
+              "Contents/Resources/java-spider/auv-spider-runtime.jar" \
+              "Contents/Resources/java-spider/jre/bin/java"; do
+              if [[ ! -f "${target_app}/${req_java}" ]]; then
+                echo "::error::Missing bundled Java spider runtime asset in ${target_app}: ${req_java}"
+                exit 1
+              fi
+            done
+            echo "Verified bundled Java spider.jar runtime + minimal JRE in ${target_app}."
 
             codesign --verify --deep --strict --verbose=2 "${target_app}"
             local info
@@ -613,9 +625,9 @@ jobs:
           else:
               notes = (
                   f"地道影视 v{version} 更新内容：\n"
-                  "- 全新内置 libmpv + libplacebo 硬件播放内核（macOS / Windows），支持真 HDR10 / 杜比视界渲染\n"
-                  "- 原生支持 4K MKV 原盘多音轨（TrueHD/Atmos/DTS）与内封 ASS/PGS 特效字幕切换\n"
-                  "- 播放页支持实时切换 HDR/SDR，外部播放器按钮直连本机高速代理"
+                  "- 桌面端全面升级原生异构架构：移除 Wasm，直连原生 Rust 核心，并内置 Java 17 精简运行时执行 TVBox spider.jar 爬虫\n"
+                  "- 聚合盘对齐 OK 影视三级钻取（网盘分类 → 资源列表 → 单条详情），支持 4K/HDR/全集筛选\n"
+                  "- 内置 libmpv + libplacebo 硬件播放内核（macOS / Windows），支持真 HDR10 / 杜比视界与多音轨字幕切换"
               )
 
           base_url = f"https://github.com/{repo}/releases/download/{tag}"

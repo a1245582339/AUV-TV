@@ -1,7 +1,9 @@
+pub mod java_spider;
 pub mod local_proxy;
 pub mod mpv_ffi;
 pub mod mpv_player;
 
+use java_spider::{JavaSpiderInvokeRequest, JavaSpiderState, JavaSpiderStatus};
 use mpv_player::{MpvAvailability, MpvPlaybackState, MpvState};
 use serde::Serialize;
 use std::sync::{
@@ -60,8 +62,44 @@ fn get_local_proxy_port(state: tauri::State<'_, LocalProxyState>) -> u16 {
 
 #[tauri::command]
 fn native_unwrap_subscription(raw_bytes: Vec<u8>) -> Result<String, String> {
+    core_unwrap_subscription(raw_bytes)
+}
+
+#[tauri::command]
+fn core_normalize_url(raw: String) -> Result<String, String> {
+    tvbox_core::url_norm::normalize_url(&raw)
+}
+
+#[tauri::command]
+fn core_resolve_relative_url(base_url: String, target: String) -> String {
+    tvbox_core::url_norm::resolve_relative_tvbox_url(&base_url, &target)
+}
+
+#[tauri::command]
+fn core_unwrap_subscription(raw_bytes: Vec<u8>) -> Result<String, String> {
     let outcome = tvbox_core::unwrap::unwrap_subscription_bytes(&raw_bytes)?;
     serde_json::to_string(&outcome).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn core_purify_m3u8(
+    raw_m3u8: String,
+    base_url: String,
+    extra_ads: Vec<String>,
+) -> Result<String, String> {
+    let purified = tvbox_core::m3u8::purify_hls_manifest(&raw_m3u8, &base_url, &extra_ads);
+    serde_json::to_string(&purified).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn core_parse_live(raw_text: String, default_ua: Option<String>) -> Result<String, String> {
+    let groups = tvbox_core::live::parse_live_content(&raw_text, default_ua.as_deref());
+    serde_json::to_string(&groups).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn core_aes128_cbc_decrypt(cipher_b64: String, key: String, iv: String) -> Result<String, String> {
+    tvbox_core::unwrap::aes128_cbc_decrypt_base64(&cipher_b64, &key, &iv)
 }
 
 #[tauri::command]
@@ -258,6 +296,25 @@ async fn mpv_get_state(
     Ok(state.get_state(&app))
 }
 
+// --- Native Desktop Java spider.jar Sidecar commands ---
+
+#[tauri::command]
+async fn java_spider_status(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, JavaSpiderState>,
+) -> Result<JavaSpiderStatus, String> {
+    Ok(state.status(&app))
+}
+
+#[tauri::command]
+async fn java_spider_invoke(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, JavaSpiderState>,
+    req: JavaSpiderInvokeRequest,
+) -> Result<String, String> {
+    state.invoke(&app, req).await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -266,6 +323,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(LocalProxyState::default())
         .manage(MpvState::default())
+        .manage(JavaSpiderState::default())
         .setup(|app| {
             let proxy_state = app.state::<LocalProxyState>().inner().clone();
             tauri::async_runtime::spawn(async move {
@@ -292,6 +350,8 @@ pub fn run() {
                     WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed => {
                         let st = app_handle_evt.state::<MpvState>();
                         st.shutdown_cleanly(&app_handle_evt);
+                        let jst = app_handle_evt.state::<JavaSpiderState>();
+                        jst.shutdown_cleanly();
                     }
                     _ => {}
                 });
@@ -302,6 +362,12 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_local_proxy_port,
             native_unwrap_subscription,
+            core_normalize_url,
+            core_resolve_relative_url,
+            core_unwrap_subscription,
+            core_purify_m3u8,
+            core_parse_live,
+            core_aes128_cbc_decrypt,
             get_desktop_env_info,
             open_app_data_dir,
             focus_main_window,
@@ -321,7 +387,9 @@ pub fn run() {
             mpv_set_hdr_passthrough,
             mpv_select_audio_track,
             mpv_select_sub_track,
-            mpv_get_state
+            mpv_get_state,
+            java_spider_status,
+            java_spider_invoke
         ])
         .run(tauri::generate_context!())
         .expect("error while running AUV desktop application");

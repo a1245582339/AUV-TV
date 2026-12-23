@@ -614,7 +614,7 @@ function isUrlAllowedForPrivacyGate(rawUrl, relPath) {
 
   if (
     (host === 'github.com' || host === 'www.github.com') &&
-    /^\/a1245582339\/(?:AUV-TV|tvbox-web)(\/|$)/i.test(pathname)
+    /^\/a1245582339\/AUV-TV(\/|$)/i.test(pathname)
   ) {
     return true;
   }

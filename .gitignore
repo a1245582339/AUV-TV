@@ -9,6 +9,9 @@ crates/tvbox-core/target/
 src-tauri/target/
 src-tauri/gen/
 src-tauri/vendor/
+java-spider-runtime/.deps/
+java-spider-runtime/build/
+java-spider-runtime/dist/
 
 # Local auth database & runtime secrets
 .tvbox-auth.sqlite
