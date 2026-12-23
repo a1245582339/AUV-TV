@@ -85,6 +85,30 @@ a:focus-visible {
 }
 
 /* Top Navigation Bar */
+.tv-topbar-wrap {
+  position: relative;
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+}
+
+.tv-topbar-free-banner {
+  width: 100%;
+  text-align: center;
+  padding: 10px 16px 0;
+  font-size: 22px;
+  font-weight: 800;
+  letter-spacing: 0.24em;
+  text-indent: 0.24em;
+  line-height: 1.25;
+  background: linear-gradient(180deg, #fff6df 0%, #e8ca8e 58%, #be944e 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  filter: drop-shadow(0 2px 10px rgba(201, 166, 107, 0.28));
+  user-select: none;
+}
+
 .tv-topbar {
   position: relative;
   z-index: 10;
@@ -92,7 +116,7 @@ a:focus-visible {
   align-items: center;
   justify-content: space-between;
   gap: 18px;
-  padding: 16px 36px 10px;
+  padding: 8px 36px 10px;
 }
 
 .tv-topbar-left {
@@ -156,23 +180,6 @@ a:focus-visible {
   font-weight: 700;
   letter-spacing: 0.8px;
   line-height: 1.35;
-}
-
-.tv-brand-free-pill {
-  display: inline-flex;
-  align-items: center;
-  padding: 1.5px 7px;
-  border-radius: 999px;
-  background: linear-gradient(135deg, rgba(240, 219, 174, 0.2), rgba(201, 166, 107, 0.12));
-  border: 1px solid rgba(201, 166, 107, 0.45);
-  color: #f3dfb4;
-  font-size: 10.5px;
-  font-weight: 700;
-  letter-spacing: 0.4px;
-  line-height: 1.35;
-  white-space: nowrap;
-  flex-shrink: 0;
-  box-shadow: inset 0 1px 0 rgba(255, 248, 228, 0.18);
 }
 
 .tv-source-capsule {
@@ -2659,12 +2666,24 @@ body,
   }
 
   /* Compact Top Header with Safe Area (no backdrop-filter so fixed bottom nav anchors to viewport!) */
+  .tv-topbar-wrap {
+    background: rgba(8, 8, 10, 0.96);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  }
+
+  .tv-topbar-free-banner {
+    padding: calc(8px + env(safe-area-inset-top)) 12px 0;
+    font-size: 18px;
+    letter-spacing: 0.2em;
+    text-indent: 0.2em;
+  }
+
   .tv-topbar {
     flex-wrap: nowrap;
     gap: 8px;
-    padding: calc(10px + env(safe-area-inset-top)) 14px 8px;
-    background: rgba(8, 8, 10, 0.96);
-    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    padding: 6px 14px 8px;
+    background: transparent;
+    border-bottom: none;
   }
 
   .tv-topbar-left {
@@ -3528,12 +3547,6 @@ body,
 @media (max-width: 520px) {
   .tv-brand-en {
     display: none;
-  }
-
-  .tv-brand-free-pill {
-    padding: 1px 5px;
-    font-size: 9.5px;
-    letter-spacing: 0.2px;
   }
 }
 
