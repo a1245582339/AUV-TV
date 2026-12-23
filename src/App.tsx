@@ -11,6 +11,7 @@ import {
   useWebAccess,
 } from './auth/webAccess';
 import { AdminBackdoorView } from './components/AdminBackdoorView';
+import { AggregatePanView } from './components/AggregatePanView';
 import { AppDownloadGateModal } from './components/AppDownloadGateModal';
 import { CloudSettingsView } from './components/CloudSettingsView';
 import { ConfigModal } from './components/ConfigModal';
@@ -24,7 +25,12 @@ import { SourcePickerModal } from './components/SourcePickerModal';
 import { TopNavBar, type TvTab } from './components/TopNavBar';
 import { UpdateModal } from './components/UpdateModal';
 import { registerSubscriptionVodSites } from './engine/adapters/cspVodAdapter';
-import { registerSubscriptionNetdiskSites } from './engine/adapters/netdiskAdapter';
+import {
+  buildStrictNetdiskShareVodId,
+  isAggregatePanSite,
+  parseAggregatePanFolderId,
+  registerSubscriptionNetdiskSites,
+} from './engine/adapters/netdiskAdapter';
 import { loadSubscriptionFromUrl } from './engine/configLoader';
 import { orderLiveSourcesForDefault, resolveCustomLiveUrl } from './engine/liveEngine';
 import {
@@ -165,6 +171,7 @@ export const App: React.FC = () => {
   const [detailReloadNonce, setDetailReloadNonce] = useState(0);
   const directDetailCacheRef = useRef<Map<string, VodDetail>>(new Map());
   const loadedDetailKeyRef = useRef<string>('');
+  const visitedPanDrivesRef = useRef<Set<string>>(new Set());
 
   const [historyList, setHistoryList] = useState<WatchHistoryItem[]>(getWatchHistory);
 
@@ -486,6 +493,17 @@ export const App: React.FC = () => {
       return;
     }
 
+    if (vodId.startsWith('ndpan::')) {
+      const panKw = parseAggregatePanFolderId(vodId) || route.titleHint || '';
+      if (panKw) {
+        navigate(
+          { view: 'pan', siteKey, searchQuery: panKw, titleHint: panKw },
+          { replace: true, fromTab: route.tab }
+        );
+        return;
+      }
+    }
+
     const compoundKey = `${siteKey}::${vodId}`;
     if (loadedDetailKeyRef.current === compoundKey && activeDetail) {
       return;
@@ -575,11 +593,49 @@ export const App: React.FC = () => {
     webAccess.loaded,
   ]);
 
+  const openAggregatePanFolder = useCallback(
+    (siteKey: string, keyword: string, fromTab: TvTab, titleHint?: string, picHint?: string) => {
+      const cleanKw = cleanTitleForAggregateSearch(keyword) || keyword.trim();
+      if (!cleanKw) return;
+      if (!webAccess.canUseWebNetdisk && !webAccess.isDesktopClient) {
+        openAppDownloadGate(cleanKw);
+        return;
+      }
+      visitedPanDrivesRef.current.add(`${siteKey}::${cleanKw}`);
+      navigate(
+        {
+          view: 'pan',
+          siteKey,
+          searchQuery: cleanKw,
+          titleHint: titleHint || cleanKw,
+          picHint,
+        },
+        { fromTab }
+      );
+    },
+    [navigate, openAppDownloadGate, webAccess.canUseWebNetdisk, webAccess.isDesktopClient]
+  );
+
   const handleSelectHomePoster = (item: VodItem) => {
     const cleanKw = cleanTitleForAggregateSearch(item.vod_name);
     if (!cleanKw) return;
     if (!subscription) {
       openVodConfigModal(`配置点播源后即可全站搜索并播放「${cleanKw}」`);
+      return;
+    }
+    if (
+      item.vod_id.startsWith('ndpan::') ||
+      item.vod_tag === 'folder' ||
+      isAggregatePanSite(currentSite)
+    ) {
+      const panKw = parseAggregatePanFolderId(item.vod_id) || cleanKw;
+      openAggregatePanFolder(
+        item.siteKey || currentSite?.key || 'pan',
+        panKw,
+        'vod',
+        item.vod_name,
+        item.vod_pic
+      );
       return;
     }
     navigate(
@@ -597,9 +653,17 @@ export const App: React.FC = () => {
       return;
     }
     const sourceTab: TvTab =
-      route.view === 'detail' || route.view === 'play' || route.view === 'admin'
+      route.view === 'pan' ||
+      route.view === 'detail' ||
+      route.view === 'play' ||
+      route.view === 'admin'
         ? route.tab
         : (route.view as TvTab);
+    if (item.vod_id.startsWith('ndpan::') || item.vod_tag === 'folder') {
+      const panKw = parseAggregatePanFolderId(item.vod_id) || item.vod_name;
+      openAggregatePanFolder(item.siteKey, panKw, sourceTab, item.vod_name, item.vod_pic);
+      return;
+    }
     navigate(
       {
         view: 'detail',
@@ -646,6 +710,24 @@ export const App: React.FC = () => {
         goBack('vod');
       } else if (route.view === 'detail') {
         goBack(route.tab || 'search');
+      } else if (route.view === 'pan') {
+        if (route.panProvider && route.siteKey && route.searchQuery) {
+          const panKey = `${route.siteKey}::${route.searchQuery}`;
+          if (
+            visitedPanDrivesRef.current.has(panKey) &&
+            typeof window.history.state?.__tvboxIdx === 'number' &&
+            window.history.state.__tvboxIdx > 0
+          ) {
+            goBack(route.tab || 'search');
+          } else {
+            navigate(
+              { view: 'pan', siteKey: route.siteKey, searchQuery: route.searchQuery },
+              { replace: true, fromTab: route.tab }
+            );
+          }
+        } else {
+          goBack(route.tab || 'search');
+        }
       } else if (route.view === 'admin') {
         navigate({ view: 'settings' }, { fromTab: 'settings' });
       }
@@ -658,6 +740,9 @@ export const App: React.FC = () => {
     goBack,
     navigate,
     qrLoginReq,
+    route.panProvider,
+    route.searchQuery,
+    route.siteKey,
     route.tab,
     route.view,
     sourcePickerOpen,
@@ -728,6 +813,10 @@ export const App: React.FC = () => {
             onSelectCategory={(id) => void handleSelectCategory(id)}
             onLoadMore={() => void handleLoadMore()}
             onSelectVod={handleSelectHomePoster}
+            onSearchAggregatePan={(kw) => {
+              if (!currentSite) return;
+              openAggregatePanFolder(currentSite.key, kw, 'vod');
+            }}
             onOpenConfig={() => openVodConfigModal()}
             onOpenLiveConfig={() => openLiveConfigModal()}
             onOpenCloudConfig={() => {
@@ -813,6 +902,86 @@ export const App: React.FC = () => {
             webAccess={webAccess}
             onSignOut={() => void handleWebSignOut()}
             onBackToSettings={() => navigate({ view: 'settings' }, { fromTab: 'settings' })}
+          />
+        )}
+
+        {route.view === 'pan' && route.siteKey && route.searchQuery && (
+          <AggregatePanView
+            siteKey={route.siteKey}
+            siteName={
+              subscription?.sites.find((s) => s.key === route.siteKey)?.name ||
+              (currentSite?.key === route.siteKey ? currentSite.name : route.siteKey)
+            }
+            keyword={route.searchQuery}
+            activeProvider={route.panProvider}
+            canUseNetdisk={webAccess.canUseWebNetdisk}
+            webAccess={webAccess}
+            onSelectDrive={(provider) => {
+              visitedPanDrivesRef.current.add(`${route.siteKey}::${route.searchQuery}`);
+              navigate(
+                {
+                  view: 'pan',
+                  siteKey: route.siteKey,
+                  searchQuery: route.searchQuery,
+                  panProvider: provider,
+                  titleHint: route.searchQuery,
+                },
+                { fromTab: route.tab }
+              );
+            }}
+            onSelectResource={(item) => {
+              const strictShareId = buildStrictNetdiskShareVodId({
+                title: item.title,
+                url: item.url,
+                provider: item.provider,
+              });
+              navigate(
+                {
+                  view: 'detail',
+                  siteKey: route.siteKey,
+                  vodId: strictShareId,
+                  titleHint: item.title,
+                  picHint: item.pic,
+                },
+                { fromTab: route.tab }
+              );
+            }}
+            onBackToDrives={() => {
+              const panKey = `${route.siteKey}::${route.searchQuery}`;
+              if (
+                visitedPanDrivesRef.current.has(panKey) &&
+                typeof window.history.state?.__tvboxIdx === 'number' &&
+                window.history.state.__tvboxIdx > 0
+              ) {
+                goBack(route.tab || 'search');
+              } else {
+                navigate(
+                  {
+                    view: 'pan',
+                    siteKey: route.siteKey,
+                    searchQuery: route.searchQuery,
+                    titleHint: route.searchQuery,
+                  },
+                  { replace: true, fromTab: route.tab }
+                );
+              }
+            }}
+            onBackExit={() => goBack(route.tab || 'search')}
+            onSearchKeyword={(nextKw) => {
+              const cleanNext = nextKw.trim();
+              if (!cleanNext) return;
+              visitedPanDrivesRef.current.add(`${route.siteKey}::${cleanNext}`);
+              navigate(
+                {
+                  view: 'pan',
+                  siteKey: route.siteKey,
+                  searchQuery: cleanNext,
+                  titleHint: cleanNext,
+                },
+                { replace: true, fromTab: route.tab }
+              );
+            }}
+            onOpenQrLogin={(provider) => openOnDemandQrLogin(provider)}
           />
         )}
 

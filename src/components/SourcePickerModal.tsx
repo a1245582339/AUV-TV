@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { isAggregatePanSite } from '../engine/adapters/netdiskAdapter';
 import { useBackdropClose } from '../hooks/useBackdropClose';
 import type { TvBoxSite } from '../types/tvbox';
 import { cleanSiteDisplayName } from '../utils/displayClean';
@@ -48,7 +49,10 @@ export const SourcePickerModal: React.FC<SourcePickerModalProps> = ({
 
   const badgeLabel = (s: TvBoxSite): string => {
     if (s.api.includes('DouDou')) return '榜单';
-    if (s.capability === 'netdisk') return canUseNetdisk ? '网盘' : '客户端';
+    if (s.capability === 'netdisk') {
+      if (!canUseNetdisk) return '客户端';
+      return isAggregatePanSite(s) ? '聚合盘' : '网盘';
+    }
     if (s.api.includes('Bili')) return '合集';
     return '';
   };

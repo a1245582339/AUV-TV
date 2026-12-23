@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { Folder } from 'lucide-react';
 import { formatPosterUrl } from '../transport/proxyClient';
 import type { SiteStyle, VodItem } from '../types/tvbox';
 import { cleanSiteDisplayName } from '../utils/displayClean';
@@ -21,6 +22,7 @@ export const PosterCard: React.FC<PosterCardProps> = ({
   const [imgFailed, setImgFailed] = useState(false);
   const style = item.style || siteStyle;
   const isRect = style?.type === 'rect';
+  const isFolder = item.vod_tag === 'folder' || item.vod_id.startsWith('ndpan::');
   const posterSrc = !imgFailed && item.vod_pic ? formatPosterUrl(item.vod_pic) : '';
 
   return (
@@ -44,6 +46,12 @@ export const PosterCard: React.FC<PosterCardProps> = ({
           <div className="tv-poster-placeholder">
             <span>{item.vod_name.slice(0, 2)}</span>
           </div>
+        )}
+
+        {isFolder && (
+          <span className="tv-poster-folder-badge" data-testid="vod-folder-badge">
+            <Folder size={11} /> 多盘
+          </span>
         )}
 
         {(showSiteBadge || item.vod_score) && (

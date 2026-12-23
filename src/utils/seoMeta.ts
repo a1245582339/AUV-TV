@@ -18,6 +18,7 @@ const VIEW_TITLES: Record<AppRouteView, string> = {
   cloud: `个人网盘 — ${SITE_BRAND_NAME}`,
   settings: `设置与数据源 — ${SITE_BRAND_NAME}`,
   admin: `管理控制台 — ${SITE_BRAND_NAME}`,
+  pan: `聚合盘资源 — ${SITE_BRAND_NAME}`,
   detail: `影片详情 — ${SITE_BRAND_NAME}`,
   play: `视频播放 — ${SITE_BRAND_NAME}`,
 };
@@ -30,6 +31,13 @@ export function resolveDocumentTitle(
     const query = (options.searchQuery || '').trim();
     if (query) {
       return `搜索「${query}」— ${SITE_BRAND_NAME}`;
+    }
+  }
+
+  if (view === 'pan') {
+    const query = (options.searchQuery || options.detailTitle || '').trim();
+    if (query) {
+      return `聚合盘「${query}」— ${SITE_BRAND_NAME}`;
     }
   }
 

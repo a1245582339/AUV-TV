@@ -54,10 +54,10 @@ export function classifySiteCapability(site: TvBoxSite): SiteCapability {
   if (
     !isNativeCms &&
     !isSportsDuoduo &&
-    (/(?:wogg|muou|labi|duoduo|zhizhen|mihdr|ouge|erxiao|huban|shandian|huajuan|panwebshare|pansou|ypanso|bpanso|kkss|uuss|seedhub|yiso|xzso|s_zps|mipan|qupanso|kkpan|aipan|123pan|alist)/i.test(
+    (/(?:wogg|muou|labi|duoduo|zhizhen|mihdr|ouge|erxiao|huban|shandian|huajuan|panwebshare|panwebsearch|pansearch|pansou|ypanso|bpanso|kkss|uuss|seedhub|yiso|xzso|s_zps|mipan|qupanso|kkpan|aipan|123pan|alist|juhepan|jhpan)/i.test(
       apiLower
     ) ||
-      /玩偶|木偶|蜡笔|多多|至臻|欧哥|讴歌|二小|虎斑|花卷|盘搜|易搜|四盘|盘她|盘他|优汐|夸父|嘟嘟|阿狸|觅盘|趣盘|网盘|云盘/.test(
+      /玩偶|木偶|蜡笔|多多|至臻|欧哥|讴歌|二小|虎斑|花卷|聚合盘|聚合网盘|全盘|盘搜|易搜|四盘|盘她|盘他|优汐|夸父|嘟嘟|阿狸|觅盘|趣盘|网盘|云盘/.test(
         combinedLower
       ))
   ) {

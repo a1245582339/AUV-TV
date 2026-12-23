@@ -1,7 +1,9 @@
-import React from 'react';
-import { Tv, Link2 } from 'lucide-react';
+import React, { useState } from 'react';
+import { FolderSearch, Tv, Link2 } from 'lucide-react';
 import type { WebAccessState } from '../auth/webAccess';
+import { isAggregatePanSite } from '../engine/adapters/netdiskAdapter';
 import type { CloudProviderKey, TvBoxSite, VodCategory, VodItem } from '../types/tvbox';
+import { cleanSiteDisplayName } from '../utils/displayClean';
 import { AppDownloadGateCard } from './AppDownloadGateModal';
 import { PosterCard } from './PosterCard';
 
@@ -19,6 +21,7 @@ interface HomeVodViewProps {
   onSelectCategory: (catId: string) => void;
   onLoadMore: () => void;
   onSelectVod: (item: VodItem) => void;
+  onSearchAggregatePan?: (keyword: string) => void;
   onOpenConfig: () => void;
   onOpenLiveConfig: () => void;
   onOpenCloudConfig: () => void;
@@ -39,10 +42,13 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
   onSelectCategory,
   onLoadMore,
   onSelectVod,
+  onSearchAggregatePan,
   onOpenConfig,
   onOpenLiveConfig,
   onOpenCloudConfig,
 }) => {
+  const [panSearchInput, setPanSearchInput] = useState('');
+  const isAggPan = isAggregatePanSite(site);
   if (!site) {
     return (
       <section className="tv-empty-stage" data-testid="empty-shell-welcome">
@@ -113,6 +119,39 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
             </button>
           </div>
         </div>
+      )}
+
+      {isAggPan && onSearchAggregatePan && (
+        <form
+          className="tv-pan-home-search-banner"
+          data-testid="pan-home-search-bar"
+          onSubmit={(e) => {
+            e.preventDefault();
+            const kw = panSearchInput.trim();
+            if (kw) onSearchAggregatePan(kw);
+          }}
+        >
+          <div className="tv-pan-home-search-info">
+            <FolderSearch size={18} />
+            <div>
+              <strong>{cleanSiteDisplayName(site.name, { compact: true })} · 多网盘聚合检索</strong>
+              <span>点开任意影片或直接输入片名，按「网盘列表 → 资源列表 → 播放详情」逐级筛选</span>
+            </div>
+          </div>
+          <div className="tv-pan-home-search-form">
+            <input
+              type="text"
+              className="tv-text-input"
+              data-testid="pan-home-search-input"
+              placeholder="输入片名检索夸克 / UC / 百度 / 阿里 / 123…"
+              value={panSearchInput}
+              onChange={(e) => setPanSearchInput(e.target.value)}
+            />
+            <button type="submit" className="tv-pill-btn is-primary">
+              多盘检索
+            </button>
+          </div>
+        </form>
       )}
 
       <div className="tv-category-strip" role="tablist" aria-label="影视分类">

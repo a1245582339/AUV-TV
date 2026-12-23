@@ -327,6 +327,13 @@ export const DetailModalView: React.FC<DetailModalViewProps> = ({
                 );
               })}
             </div>
+          ) : detail.vod_id.startsWith('ndshare::') ? (
+            <div className="tv-empty-inline tv-empty-share-notice" data-testid="detail-share-empty">
+              <span>该网盘分享链接可能已失效或不含可播放视频文件，请返回选择其他资源</span>
+              <button type="button" className="tv-pill-btn is-primary is-subtle" onClick={onBack}>
+                ← 返回资源列表
+              </button>
+            </div>
           ) : (
             <div className="tv-empty-inline">未找到可用播放源</div>
           )}

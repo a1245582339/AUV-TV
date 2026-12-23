@@ -81,6 +81,7 @@ export interface VodItem {
   vod_remarks?: string;
   vod_year?: string;
   vod_score?: string;
+  vod_tag?: 'folder' | string;
   siteKey: string;
   siteName: string;
   style?: SiteStyle;
@@ -88,6 +89,23 @@ export interface VodItem {
 }
 
 export type NetdiskCloudType = 'quark' | 'uc' | 'baidu' | 'ali' | 'pan123';
+
+export interface AggregatePanResourceItem {
+  provider: NetdiskCloudType;
+  title: string;
+  url: string;
+  datetime?: string;
+  pic?: string;
+  passcode?: string;
+  source?: string;
+}
+
+export interface AggregatePanDriveGroup {
+  provider: NetdiskCloudType;
+  brandName: string;
+  alias: string;
+  items: AggregatePanResourceItem[];
+}
 
 export interface VodEpisode {
   name: string;

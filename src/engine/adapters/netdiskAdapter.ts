@@ -16,6 +16,8 @@ function proxyFetch(targetUrl: string, opts: ProxyFetchOptions = {}): Promise<Re
   return transportProxyFetch(targetUrl, { ...opts, netdisk: true });
 }
 import type {
+  AggregatePanDriveGroup,
+  AggregatePanResourceItem,
   CloudProviderKey,
   NetdiskCloudType,
   TvBoxSite,
@@ -38,6 +40,7 @@ import {
   cspVodHome,
   cspVodSearch,
 } from './cspVodAdapter';
+import { doubanCategory, doubanHome } from './doubanAdapter';
 import type { CategoryPagePayload, HomeCategoryPayload } from './maccmsAdapter';
 
 const QUARK_DRIVE_BASE = 'https://drive-pc.quark.cn/1/clouddrive/';
@@ -4165,12 +4168,59 @@ function detectClusterKeyForSiteLabel(labelLower: string): string | null {
   return null;
 }
 
+const AGGREGATE_PAN_SITE_RE =
+  /pansou|pansearch|panwebsearch|panwebshare|s_zps|zpan|jpan|jhpan|juhepan|yiso|xzso|mipan|qupanso|seedhub|聚合盘|聚合网盘|盘搜|易搜|四盘|聚剧|觅盘|趣盘|全盘/i;
+
+export function isAggregatePanSite(
+  site: Pick<TvBoxSite, 'key' | 'name' | 'api'> | null | undefined
+): boolean {
+  if (!site) return false;
+  const label = `${site.key || ''} ${site.name || ''} ${site.api || ''}`;
+  return AGGREGATE_PAN_SITE_RE.test(label);
+}
+
+export function buildAggregatePanFolderId(keyword: string): string {
+  return `ndpan::${encodeURIComponent(keyword.trim())}`;
+}
+
+export function parseAggregatePanFolderId(vodId: string): string | null {
+  if (!vodId || !vodId.startsWith('ndpan::')) return null;
+  try {
+    const decoded = decodeURIComponent(vodId.slice('ndpan::'.length)).trim();
+    return decoded || null;
+  } catch {
+    return vodId.slice('ndpan::'.length).trim() || null;
+  }
+}
+
+export function buildStrictNetdiskShareVodId(item: {
+  title: string;
+  url: string;
+  provider: NetdiskCloudType;
+}): string {
+  const payload = {
+    title: cleanAggregateResourceTitle(item.title).slice(0, 96) || item.title.slice(0, 96),
+    url: item.url,
+    provider: item.provider,
+    strict: true,
+  };
+  return `ndshare::${encodeURIComponent(JSON.stringify(payload))}`;
+}
+
+export function cleanAggregateResourceTitle(rawTitle: string): string {
+  const cleaned = cleanText(rawTitle)
+    .replace(/^[\p{Extended_Pictographic}\uFE0F\u200D\s]+/gu, '')
+    .replace(/^(?:【标题】|标题|资源名称|名称|片名|剧名)\s*[:：]\s*/i, '')
+    .trim();
+  return cleaned || cleanText(rawTitle);
+}
+
 export function registerSubscriptionNetdiskSites(sites: TvBoxSite[]): void {
   const discoveredPanSou: string[] = [];
   for (const site of sites || []) {
     if (site.type === 0 || site.type === 1 || site.type === 4) continue;
     const label = `${site.key} ${site.name} ${site.api}`.toLowerCase();
-    const isPanSou = /pansou|s_zps|yiso|xzso|盘搜|易搜|四盘|觅盘|趣盘/i.test(label);
+    const isPanSou = isAggregatePanSite(site);
     const isNetdisk =
       isPanSou ||
       site.capability === 'netdisk' ||
@@ -4663,6 +4713,8 @@ interface RawPanSouShareHit {
   url: string;
   datetime: string;
   pic?: string;
+  passcode?: string;
+  source?: string;
 }
 
 async function fetchPanSouSharesByCloud(
@@ -4795,7 +4847,8 @@ async function fetchPanSouSharesByCloud(
               if (!rawShareUrl) continue;
               rawShareUrl = rawShareUrl
                 .replace(/pan\.qoark\.cn/gi, 'pan.quark.cn')
-                .replace(/#\/list\/share[^\s?]*/i, '');
+                .replace(/#\/list\/share[^\s?]*/i, '')
+                .replace(/\?提取码(?:%EF%BC%9A|:|：)[^&\s]*/i, '');
               const pwd = String(entry.password || entry.pwd || '').trim();
               if (pwd && !/[?&](?:pwd|passcode|password)=/i.test(rawShareUrl)) {
                 rawShareUrl += (rawShareUrl.includes('?') ? '&' : '?') + `pwd=${pwd}`;
@@ -4810,6 +4863,7 @@ async function fetchPanSouSharesByCloud(
 
               const imgs = Array.isArray(entry.images) ? entry.images : [];
               const pic = typeof imgs[0] === 'string' ? imgs[0].trim() : undefined;
+              const source = typeof entry.source === 'string' ? entry.source.trim() : undefined;
 
               seenUrls.add(dedupeKey);
               out.push({
@@ -4818,6 +4872,8 @@ async function fetchPanSouSharesByCloud(
                 url: rawShareUrl,
                 datetime: String(entry.datetime || ''),
                 pic,
+                passcode: pwd || undefined,
+                source,
               });
             }
           }
@@ -4836,6 +4892,10 @@ async function fetchPanSouSharesByCloud(
               if (!mapped) continue;
               let rawShareUrl = String(lk.url || '').trim();
               if (!rawShareUrl) continue;
+              rawShareUrl = rawShareUrl
+                .replace(/pan\.qoark\.cn/gi, 'pan.quark.cn')
+                .replace(/#\/list\/share[^\s?]*/i, '')
+                .replace(/\?提取码(?:%EF%BC%9A|:|：)[^&\s]*/i, '');
               const pwd = String(lk.password || lk.pwd || '').trim();
               if (pwd && !/[?&](?:pwd|passcode|password)=/i.test(rawShareUrl)) {
                 rawShareUrl += (rawShareUrl.includes('?') ? '&' : '?') + `pwd=${pwd}`;
@@ -4848,6 +4908,7 @@ async function fetchPanSouSharesByCloud(
                 title: rTitle,
                 url: rawShareUrl,
                 datetime: String(lk.datetime || rItem.datetime || ''),
+                passcode: pwd || undefined,
               });
             }
           }
@@ -5370,7 +5431,121 @@ export async function buildMultiCloudPlayLines(
   return [...resolvedCloudLines, ...magnetLines];
 }
 
+function scoreAggregateResourceRank(item: AggregatePanResourceItem, keyword: string): number {
+  let score = scoreVodRelevance({ vod_name: item.title }, keyword);
+  if (/4k|2160[pP]|uhd/i.test(item.title)) score += 12;
+  if (/杜比|dovi|dolby|hdr\d*\+?|臻彩/i.test(item.title)) score += 6;
+  if (/高码|蓝光|原盘|remux|60帧|60fps/i.test(item.title)) score += 4;
+  if (/全\s*\d+\s*集|全集|完结|全[一二三四两\d]+季/i.test(item.title)) score += 3;
+  return score;
+}
+
+export function groupHitsIntoAggregatePanDrives(
+  hits: RawPanSouShareHit[],
+  keyword: string
+): AggregatePanDriveGroup[] {
+  const byProvider = new Map<NetdiskCloudType, AggregatePanResourceItem[]>();
+  const seenPerProvider = new Map<NetdiskCloudType, Set<string>>();
+
+  for (const hit of hits) {
+    const cleanUrl = hit.url.trim();
+    if (!cleanUrl) continue;
+    let seen = seenPerProvider.get(hit.provider);
+    if (!seen) {
+      seen = new Set();
+      seenPerProvider.set(hit.provider, seen);
+    }
+    const dedupeKey = cleanUrl.split('#')[0];
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+
+    const list = byProvider.get(hit.provider) || [];
+    list.push({
+      provider: hit.provider,
+      title: cleanAggregateResourceTitle(hit.title),
+      url: cleanUrl,
+      datetime: hit.datetime || undefined,
+      pic: hit.pic || undefined,
+      passcode: hit.passcode || undefined,
+      source: hit.source || undefined,
+    });
+    byProvider.set(hit.provider, list);
+  }
+
+  const groups: AggregatePanDriveGroup[] = [];
+  for (const provider of NETDISK_PRIORITY_ORDER) {
+    const items = byProvider.get(provider);
+    if (!items || items.length === 0) continue;
+    items.sort((a, b) => {
+      const rankDiff = scoreAggregateResourceRank(b, keyword) - scoreAggregateResourceRank(a, keyword);
+      if (rankDiff !== 0) return rankDiff;
+      return String(b.datetime || '').localeCompare(String(a.datetime || ''));
+    });
+    const meta = CLOUD_PROVIDER_META[provider];
+    groups.push({
+      provider,
+      brandName: meta.brandName,
+      alias: meta.alias,
+      items,
+    });
+  }
+  return groups;
+}
+
+export async function fetchAggregatePanDriveGroups(
+  keyword: string,
+  signal?: AbortSignal
+): Promise<AggregatePanDriveGroup[]> {
+  const kw = keyword.trim();
+  if (!kw) return [];
+  const hits = await fetchPanSouSharesByCloud(kw, signal, { allowAllSeasons: true });
+  return groupHitsIntoAggregatePanDrives(hits, kw);
+}
+
+function buildAggregatePanFolderSearchItems(
+  hits: RawPanSouShareHit[],
+  site: TvBoxSite,
+  keyword: string
+): VodItem[] {
+  const groups = groupHitsIntoAggregatePanDrives(hits, keyword);
+  if (groups.length === 0) return [];
+  const totalCount = groups.reduce((acc, g) => acc + g.items.length, 0);
+  const firstPic = groups.flatMap((g) => g.items).find((it) => it.pic)?.pic || '';
+  const summaryNames = groups
+    .slice(0, 3)
+    .map((g) => `${g.alias}${g.items.length}`)
+    .join(' · ');
+
+  return [
+    {
+      vod_id: buildAggregatePanFolderId(keyword),
+      vod_name: keyword.trim(),
+      vod_pic: firstPic,
+      vod_remarks: `${groups.length}个网盘 · ${totalCount}条资源${summaryNames ? ` (${summaryNames})` : ''}`,
+      vod_tag: 'folder',
+      siteKey: site.key,
+      siteName: site.name,
+      style: site.style,
+    },
+  ];
+}
+
 export async function netdiskHome(site: TvBoxSite): Promise<HomeCategoryPayload> {
+  if (isAggregatePanSite(site)) {
+    const douban = await doubanHome(site);
+    return {
+      categories: douban.categories,
+      recommend: douban.recommend.map((item) => ({
+        ...item,
+        vod_id: buildAggregatePanFolderId(item.vod_name),
+        vod_tag: 'folder',
+        vod_remarks: item.vod_remarks ? `${item.vod_remarks} · 多盘` : '多盘聚合',
+        siteKey: site.key,
+        siteName: site.name,
+      })),
+    };
+  }
+
   const portal = await fetchPortalHtmlWithRacing(site, '/');
   if (portal) {
     const parsedCats = parseNavCategoriesFromHtml(portal.html);
@@ -5401,6 +5576,21 @@ export async function netdiskCategory(
   tid: string,
   pg = 1
 ): Promise<CategoryPagePayload> {
+  if (isAggregatePanSite(site)) {
+    const page = await doubanCategory(site, tid, pg);
+    return {
+      ...page,
+      list: page.list.map((item) => ({
+        ...item,
+        vod_id: buildAggregatePanFolderId(item.vod_name),
+        vod_tag: 'folder',
+        vod_remarks: item.vod_remarks ? `${item.vod_remarks} · 多盘` : '多盘聚合',
+        siteKey: site.key,
+        siteName: site.name,
+      })),
+    };
+  }
+
   if (tid.includes('@@')) {
     return cspVodCategory(site, tid, pg);
   }
@@ -5532,19 +5722,21 @@ export async function netdiskDetail(
       title: string;
       url: string;
       provider: NetdiskCloudType;
+      pic?: string;
+      strict?: boolean;
     };
     const playLines = await buildMultiCloudPlayLines(
       [{ provider: raw.provider, label: CLOUD_PROVIDER_META[raw.provider].alias, url: raw.url }],
       site,
       raw.title,
-      true,
+      !raw.strict,
       undefined,
       signal
     );
     return {
       vod_id: vodId,
       vod_name: raw.title,
-      vod_pic: '',
+      vod_pic: raw.pic || '',
       siteKey: site.key,
       siteName: site.name,
       playLines,
@@ -5639,9 +5831,17 @@ export async function netdiskSearch(
   const kw = keyword.trim();
   if (!kw) return [];
 
-  const isPanSouOnly = /pansou|s_zps|盘搜|易搜|四盘|yiso|kkss|uuss|觅盘|趣盘/i.test(
-    `${site.key} ${site.name} ${site.api}`
-  );
+  const isAggPan = isAggregatePanSite(site);
+  const isPanSouOnly =
+    isAggPan ||
+    /pansou|s_zps|盘搜|易搜|四盘|yiso|kkss|uuss|觅盘|趣盘/i.test(
+      `${site.key} ${site.name} ${site.api}`
+    );
+
+  if (isAggPan) {
+    const hits = await fetchPanSouSharesByCloud(kw, signal, { allowAllSeasons: true });
+    return buildAggregatePanFolderSearchItems(hits, site, kw);
+  }
 
   const panSouPromise = fetchPanSouSharesByCloud(kw, signal, { allowAllSeasons: true }).then(
     (hits) => groupPanSouSharesIntoVodItems(hits, site, kw)

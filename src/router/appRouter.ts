@@ -1,13 +1,15 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { TvTab } from '../components/TopNavBar';
+import type { NetdiskCloudType } from '../types/tvbox';
 
-export type AppRouteView = TvTab | 'detail' | 'play' | 'admin';
+export type AppRouteView = TvTab | 'pan' | 'detail' | 'play' | 'admin';
 
 export interface AppRoute {
   view: AppRouteView;
   tab: TvTab;
   siteKey?: string;
   vodId?: string;
+  panProvider?: NetdiskCloudType;
   titleHint?: string;
   picHint?: string;
   searchQuery?: string;
@@ -15,6 +17,14 @@ export interface AppRoute {
   episodeIndex: number;
   resumeSec: number;
 }
+
+const VALID_PAN_PROVIDERS = new Set<NetdiskCloudType>([
+  'quark',
+  'uc',
+  'baidu',
+  'ali',
+  'pan123',
+]);
 
 const VALID_TABS = new Set<TvTab>([
   'vod',
@@ -37,6 +47,26 @@ export function parseLocationToRoute(pathname: string, search: string, stateObj?
     return {
       view: 'admin',
       tab: 'settings',
+      lineIndex: 0,
+      episodeIndex: 0,
+      resumeSec: 0,
+    };
+  }
+
+  if (parts[0] === 'pan' && parts[1] && parts[2]) {
+    const maybeProv = parts[3] ? decodeURIComponent(parts[3]) : '';
+    const kw = decodeURIComponent(parts[2]);
+    return {
+      view: 'pan',
+      tab: prevTab,
+      siteKey: decodeURIComponent(parts[1]),
+      searchQuery: kw,
+      panProvider: VALID_PAN_PROVIDERS.has(maybeProv as NetdiskCloudType)
+        ? (maybeProv as NetdiskCloudType)
+        : undefined,
+      titleHint:
+        params.get('title') || (typeof st.titleHint === 'string' ? st.titleHint : kw),
+      picHint: typeof st.picHint === 'string' ? st.picHint : undefined,
       lineIndex: 0,
       episodeIndex: 0,
       resumeSec: 0,
@@ -85,6 +115,11 @@ export function parseLocationToRoute(pathname: string, search: string, stateObj?
 }
 
 export function buildUrlForRoute(route: Partial<AppRoute> & { view: AppRouteView }): string {
+  if (route.view === 'pan' && route.siteKey && route.searchQuery) {
+    const base = `/pan/${encodeURIComponent(route.siteKey)}/${encodeURIComponent(route.searchQuery)}`;
+    return route.panProvider ? `${base}/${encodeURIComponent(route.panProvider)}` : base;
+  }
+
   if (route.view === 'detail' && route.siteKey && route.vodId) {
     const qs = new URLSearchParams();
     if (route.titleHint) qs.set('title', route.titleHint);
@@ -114,7 +149,7 @@ export function buildUrlForRoute(route: Partial<AppRoute> & { view: AppRouteView
     return '/admin';
   }
 
-  if (route.view === 'vod' || route.view === 'detail' || route.view === 'play') {
+  if (route.view === 'vod' || route.view === 'pan' || route.view === 'detail' || route.view === 'play') {
     return '/';
   }
 
