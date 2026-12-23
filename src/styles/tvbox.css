@@ -5094,8 +5094,12 @@ body,
   font-size: 14.5px;
   font-weight: 600;
   color: #fff;
-  line-height: 1.38;
+  line-height: 1.4;
   word-break: break-word;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 .tv-pan-resource-tags {

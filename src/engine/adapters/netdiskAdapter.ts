@@ -4211,6 +4211,8 @@ export function cleanAggregateResourceTitle(rawTitle: string): string {
   const cleaned = cleanText(rawTitle)
     .replace(/^[\p{Extended_Pictographic}\uFE0F\u200D\s]+/gu, '')
     .replace(/^(?:【标题】|标题|资源名称|名称|片名|剧名)\s*[:：]\s*/i, '')
+    .replace(/\s*(?:剧情简介|简介|描述|链接|地址|大小|标签|分类|频道|群组|声明)\s*[:：][\s\S]*$/i, '')
+    .replace(/\s*(?:夸克|百度|阿里|UC|优汐|123)\s*[:：]\s*$/i, '')
     .trim();
   return cleaned || cleanText(rawTitle);
 }
