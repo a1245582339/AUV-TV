@@ -557,6 +557,19 @@ function readTextIfExists(filePath) {
   return fs.readFileSync(filePath, 'utf8');
 }
 
+const MANGLED_CJK_AUTOLINK_REGEX =
+  /\bhref=(["'])(https?:\/\/[^"']*(?:%E[0-9A-F]|%EF%BC)[^"']*)\1/gi;
+
+function findMangledCjkAutolinks(html) {
+  const matches = [];
+  MANGLED_CJK_AUTOLINK_REGEX.lastIndex = 0;
+  let m;
+  while ((m = MANGLED_CJK_AUTOLINK_REGEX.exec(html)) !== null) {
+    matches.push(m[2]);
+  }
+  return matches;
+}
+
 // ---------------------------------------------------------------------------
 // Privacy Gate (Local)
 // ---------------------------------------------------------------------------
@@ -1057,6 +1070,28 @@ function auditLocalDocs(reporter) {
     dupDescs.length > 0
       ? `duplicate descriptions in: ${dupDescs.map(([, fs]) => `[${fs.join(', ')}]`).join('; ')}`
       : `expected ${DOCS_PAGES.length} descriptions, found ${seenDescs.size}`,
+  );
+
+  // Regression guard: zero mangled CJK autolinks across every built HTML file in docs/.vitepress/dist/
+  const allDocsHtmlFiles = collectFilesRecursive(
+    docsDist,
+    (f) => path.extname(f).toLowerCase() === '.html',
+  ).sort();
+  const mangledAutolinks = [];
+  for (const htmlFile of allDocsHtmlFiles) {
+    const rel = path.relative(docsDist, htmlFile).replace(/\\/g, '/');
+    const html = readTextIfExists(htmlFile) || '';
+    for (const href of findMangledCjkAutolinks(html)) {
+      mangledAutolinks.push(`${rel}: ${href.slice(0, 120)}`);
+    }
+  }
+  reporter.check(
+    allDocsHtmlFiles.length > 0 && mangledAutolinks.length === 0,
+    'docs zero mangled CJK autolinks across all built HTML files',
+    `scanned ${allDocsHtmlFiles.length} HTML files cleanly`,
+    allDocsHtmlFiles.length === 0
+      ? 'no HTML files found in docs/.vitepress/dist/'
+      : `found ${mangledAutolinks.length} mangled href(s): ${mangledAutolinks.slice(0, 5).join(' | ')}`,
   );
 
   // 404.html check
@@ -1633,6 +1668,14 @@ async function auditLiveDocs(reporter, timeoutMs) {
       `Live docs ${url} JSON-LD @graph`,
       `${ld.nodes.length} entities${isFaq ? `, ${faqInfo.count} FAQ(s)` : ''}`,
       `errors=${ld.errors.length}, graph=${ld.hasGraph}, Org=${hasOrg}, WebSite=${hasWebSite}, Breadcrumb=${hasBreadcrumb}, App=${hasApp}, FAQ=${faqInfo.count}`,
+    );
+
+    const mangledLiveHrefs = findMangledCjkAutolinks(html);
+    reporter.check(
+      mangledLiveHrefs.length === 0,
+      `Live docs ${url} zero mangled CJK autolinks`,
+      'clean',
+      `found ${mangledLiveHrefs.length} mangled href(s): ${mangledLiveHrefs.slice(0, 3).map((h) => h.slice(0, 120)).join(' | ')}`,
     );
   }
 

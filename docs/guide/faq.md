@@ -16,7 +16,7 @@ description: 地道影视 · AUV 14 个高频常见问题与实用解答：与 T
 
 ## Mac 和 Windows 电脑怎么用 TVBox？
 
-在苹果 Mac 或 Windows 电脑上使用 TVBox 源有两种方式：一是直接用浏览器打开地道影视 · AUV 主用网址（https://auvtv.bbroot.com），粘贴你自己的点播源或直播源就能立即播放，完全不用装软件；二是前往下载页安装对应的 Mac（支持 Apple Silicon M1–M4 与 Intel 芯片）或 Windows 64 位桌面客户端，适合经常在电脑上看高画质电影以及绑定网盘看 4K 大片的用户。
+在苹果 Mac 或 Windows 电脑上使用 TVBox 源有两种方式：一是直接用浏览器打开地道影视 · AUV 主用网址（[https://auvtv.bbroot.com](https://auvtv.bbroot.com)），粘贴你自己的点播源或直播源就能立即播放，完全不用装软件；二是前往下载页安装对应的 Mac（支持 Apple Silicon M1–M4 与 Intel 芯片）或 Windows 64 位桌面客户端，适合经常在电脑上看高画质电影以及绑定网盘看 4K 大片的用户。
 
 ## 网页版支持手机和平板打开吗？
 
@@ -24,7 +24,7 @@ description: 地道影视 · AUV 14 个高频常见问题与实用解答：与 T
 
 ## 点播源和电视直播源怎么分开配置？
 
-在地道影视 · AUV 中，点播和直播可以独立填写、互不影响。添加点播源请打开「设置」→「数据源配置」→ 点击「点播源」右侧的「配置」，粘贴你自己的 JSON 点播接口链接（例如格式为 https://example.com/your-source.json）；添加独立电视直播请点击「直播源」右侧的「配置」（或直接在「直播」页右上角点击配置按钮），粘贴你的 M3U 或 TXT 直播链接（例如格式为 https://example.com/your-live.m3u）。如果你的点播源里本来就自带直播频道，直接点顶部「直播」也能自动识别播放。
+在地道影视 · AUV 中，点播和直播可以独立填写、互不影响。添加点播源请打开「设置」→「数据源配置」→ 点击「点播源」右侧的「配置」，粘贴你自己的 JSON 点播接口链接（例如格式为 `https://example.com/your-source.json`）；添加独立电视直播请点击「直播源」右侧的「配置」（或直接在「直播」页右上角点击配置按钮），粘贴你的 M3U 或 TXT 直播链接（例如格式为 `https://example.com/your-live.m3u`）。如果你的点播源里本来就自带直播频道，直接点顶部「直播」也能自动识别播放。
 
 ## 以前收藏的旧源地址提示重定向或加载失效怎么办？
 
@@ -44,7 +44,7 @@ Windows 10 和 Windows 11 的 SmartScreen 筛选器会对首次运行的开源�
 
 ## 主用网址打不开时，怎么切换到备用域名？
 
-如果日常使用的主用网址 https://auvtv.bbroot.com 暂时打不开或加载变慢，可以随时切换以下任意官方备用网址继续观看：备用网址 1 为 https://auvbox.bbroot.com，备用网址 2 为 https://auvtv.ccwu.cc，备用网址 3 为 https://tvbox-web-87r.pages.dev。在网页版右上角点击「备用域名」按钮，也可以一键查看和复制所有线路，建议提前全部加入浏览器收藏夹。
+如果日常使用的主用网址 [https://auvtv.bbroot.com](https://auvtv.bbroot.com) 暂时打不开或加载变慢，可以随时切换以下任意官方备用网址继续观看：备用网址 1 为 [https://auvbox.bbroot.com](https://auvbox.bbroot.com)，备用网址 2 为 [https://auvtv.ccwu.cc](https://auvtv.ccwu.cc)，备用网址 3 为 [https://tvbox-web-87r.pages.dev](https://tvbox-web-87r.pages.dev)。在网页版右上角点击「备用域名」按钮，也可以一键查看和复制所有线路，建议提前全部加入浏览器收藏夹。
 
 <figure class="auv-shot-figure">
   <img class="auv-shot" src="/screenshots/backup-domains.png" alt="地道影视 · AUV 备用域名弹窗截图，展示主用与三条备用网址的一键复制与访问按钮" width="1440" height="900" decoding="async" />
@@ -53,7 +53,7 @@ Windows 10 和 Windows 11 的 SmartScreen 筛选器会对首次运行的开源�
 
 ## 地道影视 · AUV 是否免费？里面有没有广告？
 
-地道影视 · AUV 网页版与全平台电脑桌面客户端均完全免费，并遵循 MIT License 在 GitHub（https://github.com/a1245582339/tvbox-web）公开开源，没有任何强制付费会员、开屏广告或播放弹窗广告，也不需要注册账号即可观看在线点播与电视直播。如果你觉得这款工具好用，欢迎在页面底部的赞赏支持卡片里自愿请作者喝杯咖啡，支持项目长期更新维护。
+地道影视 · AUV 网页版与全平台电脑桌面客户端均完全免费，并遵循 MIT License 在 GitHub（[https://github.com/a1245582339/tvbox-web](https://github.com/a1245582339/tvbox-web)）公开开源，没有任何强制付费会员、开屏广告或播放弹窗广告，也不需要注册账号即可观看在线点播与电视直播。如果你觉得这款工具好用，欢迎在页面底部的赞赏支持卡片里自愿请作者喝杯咖啡，支持项目长期更新维护。
 
 ## 电脑客户端支持自动检查更新吗？
 
