@@ -133,6 +133,27 @@ a:focus-visible {
     0 2px 12px rgba(201, 166, 107, 0.28);
 }
 
+.tv-brand-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.tv-brand-en {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: rgba(201, 166, 107, 0.15);
+  border: 1px solid rgba(201, 166, 107, 0.34);
+  color: #e5c98f;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.8px;
+  line-height: 1.35;
+}
+
 .tv-source-capsule {
   display: inline-flex;
   align-items: center;
@@ -3427,8 +3448,218 @@ body,
   }
 }
 
+@media (max-width: 520px) {
+  .tv-brand-en {
+    display: none;
+  }
+}
+
 @media (max-width: 480px) {
   .tv-hide-xs {
     display: none;
+  }
+}
+
+/* Topbar Right Actions: Backup Domains Button & Docs Icon */
+.tv-topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.tv-topbar-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 13px;
+  border-radius: var(--tv-radius-pill);
+  background: rgba(235, 218, 184, 0.06);
+  border: 1px solid rgba(201, 166, 107, 0.28);
+  color: #e2c792;
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: all 0.16s ease;
+}
+
+.tv-topbar-action-btn:hover {
+  background: rgba(201, 166, 107, 0.16);
+  border-color: rgba(239, 224, 190, 0.5);
+  color: #f5ebd4;
+}
+
+.tv-topbar-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: var(--tv-radius-pill);
+  background: rgba(235, 218, 184, 0.06);
+  border: 1px solid rgba(201, 166, 107, 0.24);
+  color: #e2c792;
+  text-decoration: none;
+  flex-shrink: 0;
+  transition: all 0.16s ease;
+}
+
+.tv-topbar-icon-btn:hover {
+  background: rgba(201, 166, 107, 0.16);
+  border-color: rgba(239, 224, 190, 0.5);
+  color: #f5ebd4;
+}
+
+/* Backup Domains Modal */
+.tv-domains-dialog {
+  width: min(520px, calc(100vw - 28px));
+}
+
+.tv-domains-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: #f3e4c3;
+}
+
+.tv-domains-subtitle {
+  font-size: 13px;
+  color: var(--tv-text-muted);
+  margin-bottom: 14px;
+  line-height: 1.5;
+}
+
+.tv-domains-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tv-domain-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(201, 166, 107, 0.16);
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.tv-domain-row:hover {
+  border-color: rgba(201, 166, 107, 0.36);
+  background: rgba(201, 166, 107, 0.06);
+}
+
+.tv-domain-row.is-current {
+  border-color: rgba(201, 166, 107, 0.45);
+  background: rgba(201, 166, 107, 0.1);
+}
+
+.tv-domain-info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.tv-domain-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tv-domain-host {
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--tv-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tv-domain-current-badge {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: linear-gradient(135deg, rgba(240, 224, 190, 0.22), rgba(143, 107, 50, 0.22));
+  border: 1px solid rgba(201, 166, 107, 0.45);
+  color: #f3e4c3;
+  font-size: 11px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.tv-domain-meta {
+  font-size: 12px;
+  color: var(--tv-text-muted);
+}
+
+.tv-domain-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.tv-domains-footer {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(201, 166, 107, 0.14);
+  display: flex;
+  justify-content: center;
+}
+
+.tv-domains-docs-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: #e2c792;
+  text-decoration: none;
+  padding: 4px 10px;
+  border-radius: 999px;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.tv-domains-docs-link:hover {
+  background: rgba(201, 166, 107, 0.12);
+  color: #f5ebd4;
+}
+
+@media (max-width: 768px) {
+  .tv-topbar {
+    gap: 6px;
+    padding: calc(10px + env(safe-area-inset-top)) 12px 8px;
+  }
+
+  .tv-source-capsule {
+    max-width: 112px;
+    padding: 5px 9px;
+    font-size: 12.5px;
+  }
+
+  .tv-topbar-action-btn {
+    height: 30px;
+    padding: 0 9px;
+    font-size: 12px;
+    gap: 4px;
+  }
+
+  .tv-topbar-icon-btn {
+    width: 30px;
+    height: 30px;
+  }
+
+  .tv-domain-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .tv-domain-actions {
+    justify-content: flex-end;
   }
 }

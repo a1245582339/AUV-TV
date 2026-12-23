@@ -2,7 +2,7 @@
 layout: home
 
 hero:
-  name: TVBox
+  name: 地道影视 · AUV
   text: 双端同构空壳影视播放器
   tagline: 一套代码同时运行于 Cloudflare Pages 网页版与 Tauri v2 桌面端，内置 Rust 核心解析引擎、双核 4K 播放器与本机高速流式代理。
   actions:

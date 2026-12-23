@@ -2,13 +2,13 @@ import { defineConfig } from 'vitepress';
 
 export default defineConfig({
   lang: 'zh-CN',
-  title: 'TVBox 文档中心',
-  description: 'Web (Cloudflare Pages) + Tauri v2 桌面端双端同构空壳影视播放器使用与部署指南',
+  title: '地道影视 · AUV 文档中心',
+  description: '地道影视 (AUV) — Web (Cloudflare Pages) + Tauri v2 桌面端双端同构空壳影视播放器使用与部署指南',
   appearance: 'dark',
   lastUpdated: true,
   cleanUrls: true,
   themeConfig: {
-    siteTitle: 'TVBox Docs',
+    siteTitle: '地道影视 · AUV',
     nav: [
       { text: '首页', link: '/' },
       { text: '使用指南', link: '/guide/getting-started' },
@@ -60,7 +60,7 @@ export default defineConfig({
     },
     footer: {
       message: '纯空壳实时订阅播放器，不内置、不托管、不分发任何第三方片源地址。',
-      copyright: 'TVBox Web + Desktop',
+      copyright: '地道影视 · AUV (Web + Desktop)',
     },
   },
 });

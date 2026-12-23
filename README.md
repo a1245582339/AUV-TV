@@ -1,6 +1,6 @@
-# TVBox Web + Tauri v2 双端同构空壳播放器
+# 地道影视 · AUV（Web + Tauri v2 双端同构空壳播放器）
 
-基于 **Rust 跨端核心库 (`tvbox-core` -> Wasm / Native) + 三态同构流式加速代理 (`/api/proxy`) + 影视仓/OK影视 (`FongMi`) 标准交互模型 + 双核自适应 4K 容灾播放器** 的纯空壳实时订阅播放器。同一套代码既可零成本部署至 **Cloudflare Pages**，也可直接编译为 **Tauri v2** 跨平台原生桌面客户端（macOS / Windows / Linux）。
+**地道影视（AUV）** 是基于 **Rust 跨端核心库 (`tvbox-core` -> Wasm / Native) + 三态同构流式加速代理 (`/api/proxy`) + 影视仓/OK影视 (`FongMi`) 标准交互模型 + 双核自适应 4K 容灾播放器** 的纯空壳实时订阅播放器。同一套代码既可零成本部署至 **Cloudflare Pages**，也可直接编译为 **Tauri v2** 跨平台原生桌面客户端（`AUV`，支持 macOS / Windows / Linux）。
 
 > 完整架构设计与时序图请参阅 **[`docs/architecture.md`](./docs/architecture.md)**，部署与管理后台指南请参阅 **[`docs/deploy.md`](./docs/deploy.md)**（可通过 `npm run docs:dev` 本地启动 VitePress 文档中心）。
 

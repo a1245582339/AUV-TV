@@ -889,7 +889,11 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
           >
             <div className="tv-setting-info">
               <strong>版本信息</strong>
-              <span>{webAccess.isDesktopClient ? 'TVBox 桌面客户端 v1.1.1' : 'TVBox 网页版 v1.1.1'}</span>
+              <span>
+                {webAccess.isDesktopClient
+                  ? '地道影视 · AUV 桌面客户端 v1.1.1'
+                  : '地道影视 · AUV 网页版 v1.1.1'}
+              </span>
             </div>
             <span className="tv-version-tag">v1.1.1</span>
           </div>

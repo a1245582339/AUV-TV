@@ -31,5 +31,5 @@ pub fn run() {
             native_unwrap_subscription
         ])
         .run(tauri::generate_context!())
-        .expect("error while running TVBox desktop application");
+        .expect("error while running AUV desktop application");
 }

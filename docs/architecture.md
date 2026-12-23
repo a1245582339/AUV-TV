@@ -1,6 +1,6 @@
-# TVBox Web + Tauri v2 全栈双端同构技术架构
+# 地道影视（AUV）Web + Tauri v2 全栈双端同构技术架构
 
-本项目采用 **「Rust 跨端核心库 (`tvbox-core`) + 三态同构流式加速代理 (`/api/proxy`) + 影视仓/OK影视 (`FongMi`) 标准交互引擎 + 双核自适应 4K 容灾播放器」** 的同构架构。同一套前端与核心协议代码可同时部署于 **Cloudflare Pages 边缘无服务器架构** 与 **Tauri v2 跨平台原生桌面客户端（macOS / Windows / Linux）**。
+**地道影视（AUV）** 采用 **「Rust 跨端核心库 (`tvbox-core`) + 三态同构流式加速代理 (`/api/proxy`) + 影视仓/OK影视 (`FongMi`) 标准交互引擎 + 双核自适应 4K 容灾播放器」** 的同构架构。同一套前端与核心协议代码可同时部署于 **Cloudflare Pages 边缘无服务器架构** 与 **Tauri v2 跨平台原生桌面客户端（macOS / Windows / Linux）**。
 
 ---
 
