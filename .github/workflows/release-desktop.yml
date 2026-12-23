@@ -322,11 +322,11 @@ jobs:
           fi
           if [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
             echo "TAURI_SIGNING_PRIVATE_KEY is configured: building signed installers and updater artifacts."
-            npx --no-install tauri build --ci "${EXTRA_CONFIG_ARGS[@]}" ${{ matrix.tauri_args }}
+            npx --no-install tauri build --ci ${EXTRA_CONFIG_ARGS[@]+"${EXTRA_CONFIG_ARGS[@]}"} ${{ matrix.tauri_args }}
           else
             echo "::warning::TAURI_SIGNING_PRIVATE_KEY is not configured; building unsigned installers without updater artifacts."
             unset TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
-            npx --no-install tauri build --ci "${EXTRA_CONFIG_ARGS[@]}" --config '{"bundle":{"createUpdaterArtifacts":false}}' ${{ matrix.tauri_args }}
+            npx --no-install tauri build --ci ${EXTRA_CONFIG_ARGS[@]+"${EXTRA_CONFIG_ARGS[@]}"} --config '{"bundle":{"createUpdaterArtifacts":false}}' ${{ matrix.tauri_args }}
           fi
 
       - name: Verify macOS app bundle metadata and X.509 code signature

@@ -176,6 +176,9 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
             <span className="tv-brand-icon">▶</span>
             <span className="tv-brand-text">
               地道影视<span className="tv-brand-en">AUV</span>
+              <span className="tv-brand-free-pill" data-testid="brand-free-badge">
+                永久免费
+              </span>
             </span>
           </button>
 
