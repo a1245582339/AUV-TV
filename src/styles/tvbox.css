@@ -500,11 +500,11 @@ a:focus-visible {
   font-size: 13px;
 }
 
-/* Modals */
+/* Modals — must sit above fullscreen player stage (z-index: 80) */
 .tv-modal-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 60;
+  z-index: 120;
   background: rgba(5, 5, 7, 0.76);
   backdrop-filter: blur(16px);
   display: flex;
@@ -1087,6 +1087,13 @@ html.tv-native-mpv-active .tv-app-shell > .tv-mobile-bottom-nav {
   backdrop-filter: blur(14px);
   max-width: 480px;
   text-align: center;
+}
+
+.tv-player-error-hint {
+  margin: -4px 0 2px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: rgba(255, 255, 255, 0.62);
 }
 
 .tv-speed-readout {
@@ -4309,7 +4316,7 @@ body,
 
 /* Sparkle / RetroWin-Parity Update Modal */
 .tv-update-backdrop {
-  z-index: 95;
+  z-index: 140;
 }
 
 .tv-update-dialog {

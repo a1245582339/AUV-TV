@@ -4685,12 +4685,26 @@ async function fetchPanSouSharesByCloud(
   }
 
   const runPanSouQuery = async (): Promise<RawPanSouShareHit[]> => {
-  const matchesHitTitle = (candidateTitle: string): boolean => {
+  const colonBase = spec.coreKw.split(/[:：]/)[0]?.trim() || '';
+  const colonBaseSpec =
+    colonBase && colonBase !== spec.coreKw && colonBase.replace(/\s+/g, '').length >= 4
+      ? parseRescueQuerySpec(colonBase)
+      : null;
+
+  const matchesHitTitle = (candidateTitle: string, fallbackSpec?: RescueQuerySpec | null): boolean => {
     if (!candidateTitle || isNonVideoShareTitle(candidateTitle)) return false;
     if (allowAllSeasons) {
-      return scoreVodRelevance({ vod_name: candidateTitle }, spec.coreKw) >= 72;
+      if (scoreVodRelevance({ vod_name: candidateTitle }, spec.coreKw) >= 72) return true;
+      return Boolean(
+        fallbackSpec && scoreVodRelevance({ vod_name: candidateTitle }, fallbackSpec.coreKw) >= 85
+      );
     }
-    return matchesRescueSeriesTitle(candidateTitle, spec);
+    if (matchesRescueSeriesTitle(candidateTitle, spec)) return true;
+    return Boolean(
+      fallbackSpec &&
+        scoreVodRelevance({ vod_name: candidateTitle }, fallbackSpec.coreKw) >= 85 &&
+        matchesRescueSeriesTitle(candidateTitle, fallbackSpec)
+    );
   };
 
   const endpoints = dynamicPanSouBases
@@ -4708,135 +4722,148 @@ async function fetchPanSouSharesByCloud(
     { panKeys: ['123', '123pan', 'pan123'], provider: 'pan123' },
   ];
 
-  await Promise.all(
-    endpoints.map(async (base) => {
-      try {
-        // Prefer GET /api/search?kw=...&res=merge&src=all first (most reliable across PanSou edge gateways)
-        const getUrl = new URL('/api/search', base);
-        getUrl.searchParams.set('kw', spec.coreKw);
-        getUrl.searchParams.set('res', 'merge');
-        getUrl.searchParams.set('src', 'all');
-        let res = await proxyFetch(getUrl.toString(), {
-          ua: BROWSER_HTML_UA,
-          signal: createTimeoutSignal(parentSignal, 5500),
-        }).catch(() => null);
-
-        if (!res || !res.ok) {
-          const postEndpoint = new URL('/api/search', base).toString();
-          res = await proxyFetch(postEndpoint, {
-            method: 'POST',
+  const queryEndpoints = async (
+    queryKw: string,
+    getTimeoutMs: number,
+    postTimeoutMs: number,
+    fallbackSpec?: RescueQuerySpec | null
+  ): Promise<void> => {
+    await Promise.all(
+      endpoints.map(async (base) => {
+        try {
+          // Prefer GET /api/search?kw=...&res=merge&src=all first (most reliable across PanSou edge gateways)
+          // Cold PanSou aggregate queries frequently take 5.5–8s, so allow >=10s before giving up.
+          const getUrl = new URL('/api/search', base);
+          getUrl.searchParams.set('kw', queryKw);
+          getUrl.searchParams.set('res', 'merge');
+          getUrl.searchParams.set('src', 'all');
+          let res = await proxyFetch(getUrl.toString(), {
             ua: BROWSER_HTML_UA,
-            contentType: 'application/json',
-            body: JSON.stringify({
-              kw: spec.coreKw,
-              res: 'merge',
-              src: 'all',
-            }),
-            signal: createTimeoutSignal(parentSignal, 5500),
+            signal: createTimeoutSignal(parentSignal, getTimeoutMs),
           }).catch(() => null);
-        }
-        if (!res || !res.ok) {
-          if (res && (res.status >= 500 || res.status === 404 || res.status === 403)) {
-            markOriginFailed(base, 30_000);
+
+          if (!res || !res.ok) {
+            const postEndpoint = new URL('/api/search', base).toString();
+            res = await proxyFetch(postEndpoint, {
+              method: 'POST',
+              ua: BROWSER_HTML_UA,
+              contentType: 'application/json',
+              body: JSON.stringify({
+                kw: queryKw,
+                res: 'merge',
+                src: 'all',
+              }),
+              signal: createTimeoutSignal(parentSignal, postTimeoutMs),
+            }).catch(() => null);
           }
-          return;
-        }
-        const rawText = await res.text().catch(() => '');
-        if (!rawText.trim().startsWith('{')) {
-          markOriginFailed(base, 30_000);
-          return;
-        }
-        const data = JSON.parse(rawText) as {
-          data?: {
+          if (!res || !res.ok) {
+            if (res && (res.status >= 500 || res.status === 404 || res.status === 403)) {
+              markOriginFailed(base, 30_000);
+            }
+            return;
+          }
+          const rawText = await res.text().catch(() => '');
+          if (!rawText.trim().startsWith('{')) {
+            markOriginFailed(base, 30_000);
+            return;
+          }
+          const data = JSON.parse(rawText) as {
+            data?: {
+              merged_by_type?: Record<string, Array<Record<string, unknown>>>;
+              results?: Array<Record<string, unknown>>;
+            };
             merged_by_type?: Record<string, Array<Record<string, unknown>>>;
             results?: Array<Record<string, unknown>>;
           };
-          merged_by_type?: Record<string, Array<Record<string, unknown>>>;
-          results?: Array<Record<string, unknown>>;
-        };
-        const byType = data.data?.merged_by_type || data.merged_by_type || {};
+          const byType = data.data?.merged_by_type || data.merged_by_type || {};
 
-        for (const { panKeys, provider } of typeMap) {
-          const mergedEntries: Array<Record<string, unknown>> = [];
-          for (const k of panKeys) {
-            if (Array.isArray(byType[k])) {
-              mergedEntries.push(...byType[k]);
+          for (const { panKeys, provider } of typeMap) {
+            const mergedEntries: Array<Record<string, unknown>> = [];
+            for (const k of panKeys) {
+              if (Array.isArray(byType[k])) {
+                mergedEntries.push(...byType[k]);
+              }
             }
-          }
-          mergedEntries.sort((a, b) => {
-            const ta = String(a.datetime || a.updated_at || a.time || '');
-            const tb = String(b.datetime || b.updated_at || b.time || '');
-            return tb.localeCompare(ta);
-          });
-
-          for (const entry of mergedEntries) {
-            let rawShareUrl = String(entry.url || entry.share_url || '').trim();
-            if (!rawShareUrl) continue;
-            rawShareUrl = rawShareUrl
-              .replace(/pan\.qoark\.cn/gi, 'pan.quark.cn')
-              .replace(/#\/list\/share[^\s?]*/i, '');
-            const pwd = String(entry.password || entry.pwd || '').trim();
-            if (pwd && !/[?&](?:pwd|passcode|password)=/i.test(rawShareUrl)) {
-              rawShareUrl += (rawShareUrl.includes('?') ? '&' : '?') + `pwd=${pwd}`;
-            }
-            const dedupeKey = `${provider}|${rawShareUrl.split('#')[0]}`;
-            if (seenUrls.has(dedupeKey)) continue;
-
-            const title = cleanText(
-              String(entry.note || entry.title || entry.name || spec.coreKw)
-            );
-            if (!matchesHitTitle(title)) continue;
-
-            const imgs = Array.isArray(entry.images) ? entry.images : [];
-            const pic = typeof imgs[0] === 'string' ? imgs[0].trim() : undefined;
-
-            seenUrls.add(dedupeKey);
-            out.push({
-              provider,
-              title,
-              url: rawShareUrl,
-              datetime: String(entry.datetime || ''),
-              pic,
+            mergedEntries.sort((a, b) => {
+              const ta = String(a.datetime || a.updated_at || a.time || '');
+              const tb = String(b.datetime || b.updated_at || b.time || '');
+              return tb.localeCompare(ta);
             });
-          }
-        }
 
-        // Fallback if a PanSou instance returned `results[].links` instead of `merged_by_type`
-        const rawResults = data.data?.results || data.results || [];
-        for (const rItem of rawResults) {
-          const rTitle = cleanText(String(rItem.title || rItem.content || spec.coreKw));
-          if (!matchesHitTitle(rTitle)) continue;
-          const links = Array.isArray(rItem.links)
-            ? (rItem.links as Array<Record<string, unknown>>)
-            : [];
-          for (const lk of links) {
-            const lkType = String(lk.type || '').toLowerCase();
-            const mapped = typeMap.find((m) => m.panKeys.includes(lkType));
-            if (!mapped) continue;
-            let rawShareUrl = String(lk.url || '').trim();
-            if (!rawShareUrl) continue;
-            const pwd = String(lk.password || lk.pwd || '').trim();
-            if (pwd && !/[?&](?:pwd|passcode|password)=/i.test(rawShareUrl)) {
-              rawShareUrl += (rawShareUrl.includes('?') ? '&' : '?') + `pwd=${pwd}`;
+            for (const entry of mergedEntries) {
+              let rawShareUrl = String(entry.url || entry.share_url || '').trim();
+              if (!rawShareUrl) continue;
+              rawShareUrl = rawShareUrl
+                .replace(/pan\.qoark\.cn/gi, 'pan.quark.cn')
+                .replace(/#\/list\/share[^\s?]*/i, '');
+              const pwd = String(entry.password || entry.pwd || '').trim();
+              if (pwd && !/[?&](?:pwd|passcode|password)=/i.test(rawShareUrl)) {
+                rawShareUrl += (rawShareUrl.includes('?') ? '&' : '?') + `pwd=${pwd}`;
+              }
+              const dedupeKey = `${provider}|${rawShareUrl.split('#')[0]}`;
+              if (seenUrls.has(dedupeKey)) continue;
+
+              const title = cleanText(
+                String(entry.note || entry.title || entry.name || queryKw)
+              );
+              if (!matchesHitTitle(title, fallbackSpec)) continue;
+
+              const imgs = Array.isArray(entry.images) ? entry.images : [];
+              const pic = typeof imgs[0] === 'string' ? imgs[0].trim() : undefined;
+
+              seenUrls.add(dedupeKey);
+              out.push({
+                provider,
+                title,
+                url: rawShareUrl,
+                datetime: String(entry.datetime || ''),
+                pic,
+              });
             }
-            const dedupeKey = `${mapped.provider}|${rawShareUrl.split('#')[0]}`;
-            if (seenUrls.has(dedupeKey)) continue;
-            seenUrls.add(dedupeKey);
-            out.push({
-              provider: mapped.provider,
-              title: rTitle,
-              url: rawShareUrl,
-              datetime: String(lk.datetime || rItem.datetime || ''),
-            });
+          }
+
+          // Fallback if a PanSou instance returned `results[].links` instead of `merged_by_type`
+          const rawResults = data.data?.results || data.results || [];
+          for (const rItem of rawResults) {
+            const rTitle = cleanText(String(rItem.title || rItem.content || queryKw));
+            if (!matchesHitTitle(rTitle, fallbackSpec)) continue;
+            const links = Array.isArray(rItem.links)
+              ? (rItem.links as Array<Record<string, unknown>>)
+              : [];
+            for (const lk of links) {
+              const lkType = String(lk.type || '').toLowerCase();
+              const mapped = typeMap.find((m) => m.panKeys.includes(lkType));
+              if (!mapped) continue;
+              let rawShareUrl = String(lk.url || '').trim();
+              if (!rawShareUrl) continue;
+              const pwd = String(lk.password || lk.pwd || '').trim();
+              if (pwd && !/[?&](?:pwd|passcode|password)=/i.test(rawShareUrl)) {
+                rawShareUrl += (rawShareUrl.includes('?') ? '&' : '?') + `pwd=${pwd}`;
+              }
+              const dedupeKey = `${mapped.provider}|${rawShareUrl.split('#')[0]}`;
+              if (seenUrls.has(dedupeKey)) continue;
+              seenUrls.add(dedupeKey);
+              out.push({
+                provider: mapped.provider,
+                title: rTitle,
+                url: rawShareUrl,
+                datetime: String(lk.datetime || rItem.datetime || ''),
+              });
+            }
+          }
+        } catch {
+          if (!parentSignal?.aborted) {
+            markOriginFailed(base, 30_000);
           }
         }
-      } catch {
-        if (!parentSignal?.aborted) {
-          markOriginFailed(base, 30_000);
-        }
-      }
-    })
-  );
+      })
+    );
+  };
+
+  await queryEndpoints(spec.coreKw, 10_500, 8_500);
+  if (out.length === 0 && colonBaseSpec && !parentSignal?.aborted) {
+    await queryEndpoints(colonBaseSpec.coreKw, 9_000, 7_500, colonBaseSpec);
+  }
 
   if (!parentSignal?.aborted && out.length > 0) {
     panSouShareCache.set(cacheKey, {
@@ -5599,7 +5626,8 @@ export async function netdiskDetail(
   );
   return {
     ...baseDetail,
-    playLines: cloudLines.length > 0 ? cloudLines : baseDetail.playLines,
+    playLines:
+      cloudLines.length > 0 ? [...cloudLines, ...baseDetail.playLines] : baseDetail.playLines,
   };
 }
 

@@ -598,6 +598,35 @@ export interface ResolvedPlaybackTarget {
   resolutionLabel?: string;
   manifestText?: string;
   removedAdSegments?: number;
+  skipProxyRetry?: boolean;
+  geoBlockedOnProxy?: boolean;
+}
+
+const GEO_BLOCKED_PLAYBACK_ERROR =
+  '该线路限制当前地区 IP 访问（如开启了代理请关闭或切换直连），请切换其他线路重试';
+
+function rewriteHlsManifestToDirectAbsolute(manifestText: string, manifestUrl: string): string {
+  const resolveAbs = (rawUri: string): string => {
+    const clean = rawUri.trim();
+    if (!clean || clean.startsWith('data:') || clean.startsWith('blob:')) return clean;
+    try {
+      return new URL(clean, manifestUrl).toString();
+    } catch {
+      return clean;
+    }
+  };
+
+  return manifestText
+    .split(/\r?\n/)
+    .map((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return line;
+      if (trimmed.startsWith('#')) {
+        return line.replace(/URI="([^"]+)"/g, (_m, uri: string) => `URI="${resolveAbs(uri)}"`);
+      }
+      return resolveAbs(trimmed);
+    })
+    .join('\n');
 }
 
 export async function resolveEpisodePlayback(
@@ -718,6 +747,7 @@ export async function resolveEpisodePlayback(
   let currentText = '';
   let finalHost = upstreamHost;
   let winningProfile: HlsHeaderProfile = { ua: BROWSER_HLS_UA };
+  let sawGeoBlock403 = false;
 
   for (let depth = 0; depth < 5; depth++) {
     const candidateProfiles = buildHlsHeaderProfiles(currentUrl);
@@ -745,7 +775,17 @@ export async function resolveEpisodePlayback(
         referer: profile.referer,
         signal: sig,
       }).catch(() => null);
-      if (!res || !res.ok) continue;
+      if (!res) continue;
+      if (!res.ok) {
+        if (res.status === 403) {
+          const errSnippet = await res.text().catch(() => '');
+          if (/region has been denied|当前区域禁止访问|geo|country/i.test(errSnippet)) {
+            sawGeoBlock403 = true;
+            break;
+          }
+        }
+        continue;
+      }
 
       const hopFinalUrl = res.headers.get('X-Final-Url') || currentUrl;
       finalHost = extractStreamHostname(hopFinalUrl) || finalHost;
@@ -828,6 +868,87 @@ export async function resolveEpisodePlayback(
       manifestText: proxiedManifest,
       removedAdSegments: settings.adFilter ? purified.removed_segments : 0,
     };
+  }
+
+  if (!currentText.includes('#EXTM3U') && sawGeoBlock403) {
+    // Upstream CDN geo-blocked Cloudflare edge proxy (HTTP 403). Try direct browser fetch
+    // so mainland China users (without overseas VPN) can play directly from their own IP.
+    if (typeof fetch === 'function') {
+      let directUrl = currentUrl;
+      let directText = '';
+      let directGeoBlocked = false;
+      for (let hop = 0; hop < 3; hop++) {
+        try {
+          const directRes = await fetch(directUrl, {
+            signal: createTimeoutSignal(undefined, 7000),
+          });
+          if (directRes.status === 403) {
+            directGeoBlocked = true;
+            break;
+          }
+          if (!directRes.ok) break;
+          const text = await directRes.text().catch(() => '');
+          if (!text.includes('#EXTM3U')) break;
+          const resolvedDirectUrl = directRes.url || directUrl;
+          const variant = pickBestHlsVariantUrl(text, resolvedDirectUrl);
+          if (variant && variant !== resolvedDirectUrl) {
+            directUrl = variant;
+            continue;
+          }
+          directUrl = resolvedDirectUrl;
+          directText = text;
+          break;
+        } catch {
+          break;
+        }
+      }
+
+      if (directText.includes('#EXTM3U')) {
+        const adRules = settings.adFilter ? subscription?.ads || [] : [];
+        const purified = await corePurifyM3u8(directText, directUrl, adRules).catch(() => ({
+          manifest: directText,
+          removed_segments: 0,
+        }));
+        const directManifest = rewriteHlsManifestToDirectAbsolute(purified.manifest, directUrl);
+        const blobUrl =
+          typeof URL.createObjectURL === 'function'
+            ? URL.createObjectURL(
+                new Blob([directManifest], {
+                  type: 'application/vnd.apple.mpegurl',
+                })
+              )
+            : `data:application/vnd.apple.mpegurl;charset=utf-8,${encodeURIComponent(directManifest)}`;
+        return {
+          streamUrl: blobUrl,
+          rawUrl: directUrl,
+          upstreamHost: extractStreamHostname(directUrl) || finalHost,
+          format: 'hls',
+          manifestText: directManifest,
+          removedAdSegments: settings.adFilter ? purified.removed_segments : 0,
+          skipProxyRetry: true,
+          geoBlockedOnProxy: true,
+        };
+      }
+
+      if (directGeoBlocked) {
+        markStreamHostFailed(finalHost || upstreamHost || raw);
+        throw new Error(GEO_BLOCKED_PLAYBACK_ERROR);
+      }
+    }
+
+    if (/\.m3u8(\?|#|$)/i.test(currentUrl)) {
+      return {
+        streamUrl: currentUrl,
+        rawUrl: currentUrl,
+        upstreamHost: finalHost,
+        format: 'hls',
+        skipProxyRetry: true,
+        geoBlockedOnProxy: true,
+      };
+    }
+
+    markStreamHostFailed(finalHost || upstreamHost || raw);
+    throw new Error(GEO_BLOCKED_PLAYBACK_ERROR);
   }
 
   markStreamHostFailed(finalHost || upstreamHost || raw);

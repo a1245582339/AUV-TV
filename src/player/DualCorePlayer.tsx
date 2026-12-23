@@ -181,6 +181,8 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
   const triedOnlineLinesRef = useRef<Set<number>>(new Set());
   const resolvedStreamUrlRef = useRef<string>('');
   const resolvedFormatRef = useRef<'hls' | 'mp4' | 'mkv' | 'flv' | 'magnet'>('hls');
+  const resolvedSkipProxyRef = useRef<boolean>(false);
+  const resolvedGeoBlockedRef = useRef<boolean>(false);
   const playbackTrackedRef = useRef<'none' | 'started' | 'failed'>('none');
   const activeCoreKindRef = useRef<'hls-js' | 'mpegts' | 'wasm-webcodecs' | 'native' | 'native-mpv'>('native');
   const mpvLastPersistedAtRef = useRef<number>(0);
@@ -536,6 +538,8 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
     mkvFallbackTriedRef.current = false;
     resolvedStreamUrlRef.current = '';
     resolvedFormatRef.current = 'hls';
+    resolvedSkipProxyRef.current = false;
+    resolvedGeoBlockedRef.current = false;
     playbackTrackedRef.current = 'none';
     activeCoreKindRef.current = 'native';
     setLoading(true);
@@ -566,6 +570,8 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
         }
         resolvedStreamUrlRef.current = resolved.streamUrl;
         resolvedFormatRef.current = resolved.format;
+        resolvedSkipProxyRef.current = Boolean(resolved.skipProxyRetry);
+        resolvedGeoBlockedRef.current = Boolean(resolved.geoBlockedOnProxy);
         setRawPlayUrl(resolved.rawUrl);
         if (
           isTauriRuntime() &&
@@ -739,6 +745,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
               if (
                 !isPreRewrittenBlob &&
                 !retriedWithProxy &&
+                !resolved.skipProxyRetry &&
                 data.type === Hls.ErrorTypes.NETWORK_ERROR
               ) {
                 retriedWithProxy = true;
@@ -754,7 +761,9 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
               setErrorMsg(
                 isCurrentNetdiskLine
                   ? '网盘视频流加载失败，请点击重试、使用外部播放器或手动切换线路'
-                  : '视频加载失败，请重试或切换其他线路'
+                  : resolved.geoBlockedOnProxy
+                    ? '该线路限制当前地区 IP 访问（如开启了代理请关闭或切换直连），请切换其他线路重试'
+                    : '视频加载失败，请重试或切换其他线路'
               );
               reportVodPlayFailed('network_error', 'hls-js');
             });
@@ -1167,6 +1176,30 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
     togglePlay();
   };
 
+  const targetQrProvider: CloudProviderKey =
+    currentLine?.cloudProvider || currentEpisode?.netdiskType || 'quark';
+
+  useEffect(() => {
+    const syncCloudCreds = () => {
+      if (isCloudAuthRequiredError(errorMsg) && hasCloudCredential(targetQrProvider)) {
+        setErrorMsg(null);
+        setLoading(true);
+        setManualRetryNonce((n) => n + 1);
+      }
+    };
+    const onStorage = (e: StorageEvent) => {
+      if (!e.key || e.key === 'tvbox.cloud_creds.v1') {
+        syncCloudCreds();
+      }
+    };
+    window.addEventListener('tvbox-cloud-creds-updated', syncCloudCreds);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener('tvbox-cloud-creds-updated', syncCloudCreds);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, [errorMsg, targetQrProvider]);
+
   const handleExit = () => {
     const livePos = activeCore === 'native-mpv' ? currentTime : videoRef.current?.currentTime || 0;
     const liveDur = activeCore === 'native-mpv' ? duration : videoRef.current?.duration || 0;
@@ -1180,8 +1213,6 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
     onClose();
   };
 
-  const targetQrProvider: CloudProviderKey =
-    currentLine?.cloudProvider || currentEpisode?.netdiskType || 'quark';
   const needsDesktopApp = isWebNetdiskClientOnlyError(errorMsg);
   const needsCloudQr = !needsDesktopApp && isCloudAuthRequiredError(errorMsg);
   const displayErrorMsg = errorMsg
@@ -1344,6 +1375,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
           }
           if (
             !mp4ProxyRetriedRef.current &&
+            !resolvedSkipProxyRef.current &&
             rawPlayUrl &&
             !v.src.includes('/api/proxy') &&
             !v.src.startsWith('blob:')
@@ -1378,7 +1410,9 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
             setErrorMsg(
               isCurrentNetdiskLine
                 ? '当前原画视频播放失败（可能编码不兼容或直链失效），请点击重试、使用外部播放器（IINA/VLC/PotPlayer）或手动切换线路'
-                : '无法播放该视频流，请点击重试或切换其他线路'
+                : resolvedGeoBlockedRef.current
+                  ? '该线路限制当前地区 IP 访问（如开启了代理请关闭或切换直连），请切换其他线路重试'
+                  : '无法播放该视频流，请点击重试或切换其他线路'
             );
             reportVodPlayFailed('decode_error');
           }
@@ -1413,6 +1447,11 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
       {displayErrorMsg && (
         <div className="tv-player-error-card" data-testid="player-error-card">
           <p>{displayErrorMsg}</p>
+          {needsCloudQr && !isTauriRuntime() && /请先登录/.test(displayErrorMsg) && (
+            <p className="tv-player-error-hint">
+              网盘登录态按当前访问域名独立保存在本机浏览器，首次切换到该域名时需重新扫码一次
+            </p>
+          )}
           <div className="tv-error-actions">
             {needsDesktopApp && onOpenAppDownloadGate && (
               <button
