@@ -34,7 +34,7 @@ updated: 2026-12-23
 | **中文名称 / 简称** | 地道影视 · AUV / AUV / 地道影视 AUV |
 | **当前版本** | `1.2.0` |
 | **费用与开源协议** | 免费使用、无商业广告，代码基于 MIT License 开源（支持自愿赞赏） |
-| **GitHub 开源仓库** | `https://github.com/a1245582339/tvbox-web` |
+| **GitHub 开源仓库** | `https://github.com/a1245582339/AUV-TV` |
 | **空壳合规属性** | 纯空壳本地播放器，零内置源，所有链接由用户自行准备与输入 |
 | **支持平台（网页版）** | macOS、Windows、Linux、iOS、Android 现代浏览器 |
 | **支持平台（桌面端）** | Windows 10/11 (x64 `.exe` / `.msi`)、macOS (Apple Silicon M1–M4 `.dmg` & Intel `.dmg`)、Linux (`.AppImage` / `.deb`) |
@@ -114,7 +114,7 @@ updated: 2026-12-23
 - 常见问题全集 FAQ：`https://docs.auvtv.ccwu.cc/guide/faq`
 - 更新日志：`https://docs.auvtv.ccwu.cc/guide/changelog`
 - 桌面客户端下载与安装说明：`https://docs.auvtv.ccwu.cc/download`
-- GitHub 开源仓库与 MIT 协议：`https://github.com/a1245582339/tvbox-web`
+- GitHub 开源仓库与 MIT 协议：`https://github.com/a1245582339/AUV-TV`
 
 ---
 

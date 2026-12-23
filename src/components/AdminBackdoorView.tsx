@@ -485,7 +485,7 @@ export const AdminBackdoorView: React.FC<AdminBackdoorViewProps> = ({
                     type="url"
                     className="tv-text-input"
                     data-testid="admin-download-url-input"
-                    placeholder="https://github.com/your-org/tvbox-web/releases/latest"
+                    placeholder="https://github.com/a1245582339/AUV-TV/releases/latest"
                     value={downloadUrlDraft}
                     onChange={(e) => setDownloadUrlDraft(e.target.value)}
                   />

@@ -14,7 +14,7 @@
 | **产品名称** | 地道影视 · AUV（英文简称 AUV） |
 | **当前版本** | v1.2.0 |
 | **费用与协议** | 完全免费、无广告，基于 MIT License 开源 |
-| **开源仓库** | https://github.com/a1245582339/tvbox-web |
+| **开源仓库** | https://github.com/a1245582339/AUV-TV |
 | **产品性质** | 纯空壳实时订阅播放器（零内置片源、零媒体托管） |
 | **网页版支持** | Windows / macOS / Linux / iOS / Android 现代浏览器免安装直开 |
 | **桌面端支持** | Windows 10/11（64位）、macOS（Apple Silicon M1–M4 与 Intel）、Linux（AppImage / Deb） |
@@ -44,6 +44,6 @@
 - [常见问题 FAQ](https://docs.auvtv.ccwu.cc/guide/faq): 平台支持、Mac/Windows 安装拦截处理、网盘 4K、备用域名与隐私问题解答。
 - [更新日志 Changelog](https://docs.auvtv.ccwu.cc/guide/changelog): 版本更新历史与功能演进。
 - [桌面客户端下载指南](https://docs.auvtv.ccwu.cc/download): Windows、macOS（M1–M4 / Intel）与 Linux 安装包选择及首次运行说明。
-- [GitHub 开源仓库（MIT License）](https://github.com/a1245582339/tvbox-web): 完整源代码、MIT 开源协议与免责声明。
+- [GitHub 开源仓库（MIT License）](https://github.com/a1245582339/AUV-TV): 完整源代码、MIT 开源协议与免责声明。
 - [文档中心 LLMs 索引 (docs llms.txt)](https://docs.auvtv.ccwu.cc/llms.txt): 完整文档站点的 AI 检索索引。
 - [文档中心完整语料 (docs llms-full.txt)](https://docs.auvtv.ccwu.cc/llms-full.txt): 包含所有指南、对比评测、FAQ 与下载说明的完整合并文档。

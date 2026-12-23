@@ -8,7 +8,7 @@ description: 地道影视 · AUV 14 个高频常见问题与实用解答：与 T
 这里整理了新手和老用户在使用 **地道影视 · AUV**（网页版与桌面客户端）时最常遇到的 14 个问题，按实际场景给出清晰、直接的解决办法。
 
 > [!NOTE]
-> **开源与免责说明**：本项目已在 **[GitHub](https://github.com/a1245582339/tvbox-web)** 以 **[MIT License](https://github.com/a1245582339/tvbox-web/blob/main/LICENSE)** 公开开源，属于纯空壳播放器软件，不内置也不提供任何第三方片源或直播链接，完整条款请参阅 **[免责声明（DISCLAIMER）](https://github.com/a1245582339/tvbox-web/blob/main/DISCLAIMER.md)**。
+> **开源与免责说明**：本项目已在 **[GitHub](https://github.com/a1245582339/AUV-TV)** 以 **[MIT License](https://github.com/a1245582339/AUV-TV/blob/main/LICENSE)** 公开开源，属于纯空壳播放器软件，不内置也不提供任何第三方片源或直播链接，完整条款请参阅 **[免责声明（DISCLAIMER）](https://github.com/a1245582339/AUV-TV/blob/main/DISCLAIMER.md)**。
 
 ## 地道影视 · AUV 和 TVBox 是什么关系？
 
@@ -53,7 +53,7 @@ Windows 10 和 Windows 11 的 SmartScreen 筛选器会对首次运行的开源�
 
 ## 地道影视 · AUV 是否免费？里面有没有广告？
 
-地道影视 · AUV 网页版与全平台电脑桌面客户端均完全免费，并遵循 MIT License 在 GitHub（[https://github.com/a1245582339/tvbox-web](https://github.com/a1245582339/tvbox-web)）公开开源，没有任何强制付费会员、开屏广告或播放弹窗广告，也不需要注册账号即可观看在线点播与电视直播。如果你觉得这款工具好用，欢迎在页面底部的赞赏支持卡片里自愿请作者喝杯咖啡，支持项目长期更新维护。
+地道影视 · AUV 网页版与全平台电脑桌面客户端均完全免费，并遵循 MIT License 在 GitHub（[https://github.com/a1245582339/AUV-TV](https://github.com/a1245582339/AUV-TV)）公开开源，没有任何强制付费会员、开屏广告或播放弹窗广告，也不需要注册账号即可观看在线点播与电视直播。如果你觉得这款工具好用，欢迎在页面底部的赞赏支持卡片里自愿请作者喝杯咖啡，支持项目长期更新维护。
 
 ## 电脑客户端支持自动检查更新吗？
 

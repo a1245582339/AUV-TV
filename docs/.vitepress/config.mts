@@ -30,7 +30,7 @@ export default defineConfig({
     siteTitle: '地道影视 · AUV',
     nav,
     socialLinks: [
-      { icon: 'github', link: 'https://github.com/a1245582339/tvbox-web' },
+      { icon: 'github', link: 'https://github.com/a1245582339/AUV-TV' },
     ],
     sidebar: [
       {

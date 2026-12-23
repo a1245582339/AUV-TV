@@ -105,7 +105,7 @@ describe('Cloudflare Pages Desktop Updater Feed (/api/desktop/latest.json)', () 
   it('fetches latest.json from private repo using GITHUB_RELEASE_TOKEN and strips Authorization on 302 redirect', async () => {
     const fetchMock = installFetchMock(async (input, init) => {
       const url = String(input);
-      if (url === 'https://api.github.com/repos/a1245582339/tvbox-web/releases/latest') {
+      if (url === 'https://api.github.com/repos/a1245582339/AUV-TV/releases/latest') {
         expect(getHeader(init, 'Authorization')).toBe('Bearer ghp_test_secret_token');
         return new Response(
           JSON.stringify({
@@ -114,9 +114,9 @@ describe('Cloudflare Pages Desktop Updater Feed (/api/desktop/latest.json)', () 
               {
                 id: 777,
                 name: 'latest.json',
-                url: 'https://api.github.com/repos/a1245582339/tvbox-web/releases/assets/777',
+                url: 'https://api.github.com/repos/a1245582339/AUV-TV/releases/assets/777',
                 browser_download_url:
-                  'https://github.com/a1245582339/tvbox-web/releases/download/v1.1.2/latest.json',
+                  'https://github.com/a1245582339/AUV-TV/releases/download/v1.1.2/latest.json',
               },
             ],
           }),
@@ -124,7 +124,7 @@ describe('Cloudflare Pages Desktop Updater Feed (/api/desktop/latest.json)', () 
         );
       }
 
-      if (url === 'https://api.github.com/repos/a1245582339/tvbox-web/releases/assets/777') {
+      if (url === 'https://api.github.com/repos/a1245582339/AUV-TV/releases/assets/777') {
         expect(getHeader(init, 'Authorization')).toBe('Bearer ghp_test_secret_token');
         expect(getHeader(init, 'Accept')).toBe('application/octet-stream');
         return new Response(null, {
@@ -144,7 +144,7 @@ describe('Cloudflare Pages Desktop Updater Feed (/api/desktop/latest.json)', () 
             platforms: {
               'windows-x86_64': {
                 signature: 'SIG_WIN',
-                url: 'https://github.com/a1245582339/tvbox-web/releases/download/v1.1.2/AUV-v1.1.2-Windows-64bit-Setup.exe',
+                url: 'https://github.com/a1245582339/AUV-TV/releases/download/v1.1.2/AUV-v1.1.2-Windows-64bit-Setup.exe',
               },
             },
           }),
@@ -177,7 +177,7 @@ describe('Cloudflare Pages Desktop Updater Feed (/api/desktop/latest.json)', () 
             {
               name: 'AUV-v1.1.1-macOS-AppleSilicon-M1-M4.dmg',
               browser_download_url:
-                'https://github.com/a1245582339/tvbox-web/releases/download/v1.1.1/AUV-v1.1.1-macOS-AppleSilicon-M1-M4.dmg',
+                'https://github.com/a1245582339/AUV-TV/releases/download/v1.1.1/AUV-v1.1.1-macOS-AppleSilicon-M1-M4.dmg',
             },
           ],
         }),
@@ -227,7 +227,7 @@ describe('Cloudflare Pages Desktop Updater Feed (/api/desktop/latest.json)', () 
     ).toBe('https://r2.auvtv.ccwu.cc/releases/AUV.dmg');
     expect(
       rewritePlatformAssetUrl(
-        'https://github.com/a1245582339/tvbox-web/releases/download/v1.1.2/AUV-v1.1.2-macOS-Intel.app.tar.gz',
+        'https://github.com/a1245582339/AUV-TV/releases/download/v1.1.2/AUV-v1.1.2-macOS-Intel.app.tar.gz',
         'auvbox.bbroot.com',
         'v1.1.2'
       )
@@ -287,7 +287,7 @@ describe('Cloudflare Pages Desktop Release Proxy (/api/desktop/download/[tag]/[a
     const binaryPayload = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0xaa, 0xbb, 0xcc, 0xdd]);
     const fetchMock = installFetchMock(async (input, init) => {
       const url = String(input);
-      if (url === 'https://api.github.com/repos/a1245582339/tvbox-web/releases/tags/v1.1.2') {
+      if (url === 'https://api.github.com/repos/a1245582339/AUV-TV/releases/tags/v1.1.2') {
         expect(getHeader(init, 'Authorization')).toBe('Bearer ghp_private_key');
         return new Response(
           JSON.stringify({
@@ -295,9 +295,9 @@ describe('Cloudflare Pages Desktop Release Proxy (/api/desktop/download/[tag]/[a
             assets: [
               {
                 name: 'AUV-v1.1.2-macOS-AppleSilicon-M1-M4.app.tar.gz',
-                url: 'https://api.github.com/repos/a1245582339/tvbox-web/releases/assets/555',
+                url: 'https://api.github.com/repos/a1245582339/AUV-TV/releases/assets/555',
                 browser_download_url:
-                  'https://github.com/a1245582339/tvbox-web/releases/download/v1.1.2/AUV-v1.1.2-macOS-AppleSilicon-M1-M4.app.tar.gz',
+                  'https://github.com/a1245582339/AUV-TV/releases/download/v1.1.2/AUV-v1.1.2-macOS-AppleSilicon-M1-M4.app.tar.gz',
                 content_type: 'application/gzip',
                 size: binaryPayload.byteLength,
               },
@@ -307,7 +307,7 @@ describe('Cloudflare Pages Desktop Release Proxy (/api/desktop/download/[tag]/[a
         );
       }
 
-      if (url === 'https://api.github.com/repos/a1245582339/tvbox-web/releases/assets/555') {
+      if (url === 'https://api.github.com/repos/a1245582339/AUV-TV/releases/assets/555') {
         expect(getHeader(init, 'Accept')).toBe('application/octet-stream');
         expect(getHeader(init, 'Authorization')).toBe('Bearer ghp_private_key');
         return new Response(null, {
@@ -408,7 +408,7 @@ describe('Cloudflare Pages Desktop Release Proxy (/api/desktop/download/[tag]/[a
               {
                 name: 'AUV-v1.1.2-macOS-Intel.dmg',
                 browser_download_url:
-                  'https://github.com/a1245582339/tvbox-web/releases/download/v1.1.2/AUV-v1.1.2-macOS-Intel.dmg',
+                  'https://github.com/a1245582339/AUV-TV/releases/download/v1.1.2/AUV-v1.1.2-macOS-Intel.dmg',
               },
             ],
           }),

@@ -11,12 +11,12 @@ description: 地道影视 · AUV 桌面客户端官方下载与安装指南，�
 
 ## 第 1 步：打开官方下载页面
 
-- **[前往下载最新版本 (Latest)](https://github.com/a1245582339/tvbox-web/releases/latest)**
-- **[查看全部历史版本](https://github.com/a1245582339/tvbox-web/releases)**
-- **[访问 GitHub 开源仓库](https://github.com/a1245582339/tvbox-web)**
+- **[前往下载最新版本 (Latest)](https://github.com/a1245582339/AUV-TV/releases/latest)**
+- **[查看全部历史版本](https://github.com/a1245582339/AUV-TV/releases)**
+- **[访问 GitHub 开源仓库](https://github.com/a1245582339/AUV-TV)**
 
 > [!TIP]
-> 本项目已在 GitHub 公开开源（[MIT License](https://github.com/a1245582339/tvbox-web/blob/main/LICENSE)），所有桌面安装包均公开托管在 GitHub Releases 页面，**无需登录账号即可直接免费下载**。如果偶尔打开较慢，刷新重试即可；安装完成后，后续版本支持在应用内 **「设置」** 页面自动检查更新。
+> 本项目已在 GitHub 公开开源（[MIT License](https://github.com/a1245582339/AUV-TV/blob/main/LICENSE)），所有桌面安装包均公开托管在 GitHub Releases 页面，**无需登录账号即可直接免费下载**。如果偶尔打开较慢，刷新重试即可；安装完成后，后续版本支持在应用内 **「设置」** 页面自动检查更新。
 
 <figure class="auv-shot-figure">
   <img class="auv-shot" src="/screenshots/desktop-settings-update.png" alt="地道影视 · AUV 桌面客户端设置界面预览，展示数据源配置、自动检查更新开关与立即检查更新按钮" width="1440" height="900" decoding="async" />
@@ -80,7 +80,7 @@ chmod +x AUV-*-Linux-64bit.AppImage
 - 想了解近期新版本更新了什么？查看 **[更新日志](/guide/changelog)**。
 
 > [!NOTE]
-> **开源协议与免责声明**：地道影视 · AUV 基于 **[MIT License](https://github.com/a1245582339/tvbox-web/blob/main/LICENSE)** 在 **[GitHub](https://github.com/a1245582339/tvbox-web)** 公开开源，仅提供纯空壳播放器工具，不内置、不托管、不分发任何片源或直播链接，详见 **[免责声明（DISCLAIMER）](https://github.com/a1245582339/tvbox-web/blob/main/DISCLAIMER.md)**。
+> **开源协议与免责声明**：地道影视 · AUV 基于 **[MIT License](https://github.com/a1245582339/AUV-TV/blob/main/LICENSE)** 在 **[GitHub](https://github.com/a1245582339/AUV-TV)** 公开开源，仅提供纯空壳播放器工具，不内置、不托管、不分发任何片源或直播链接，详见 **[免责声明（DISCLAIMER）](https://github.com/a1245582339/AUV-TV/blob/main/DISCLAIMER.md)**。
 
 <!-- 赞赏支持卡片（通道配置见 docs/.vitepress/support.ts） -->
 <SupportSection />

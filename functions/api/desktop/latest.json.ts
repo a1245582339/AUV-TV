@@ -48,7 +48,7 @@ export interface TauriUpdaterManifest {
   [key: string]: unknown;
 }
 
-export const DEFAULT_DESKTOP_RELEASE_REPO = 'a1245582339/tvbox-web';
+export const DEFAULT_DESKTOP_RELEASE_REPO = 'a1245582339/AUV-TV';
 const UPDATER_USER_AGENT = 'AUV-Desktop-Updater';
 const GITHUB_API_VERSION = '2022-11-28';
 const REPO_SLUG_REGEX = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;

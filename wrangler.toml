@@ -15,4 +15,4 @@ database_id = "b6ebe170-ce6b-476e-9bf9-2596ab2d0f80"
 migrations_dir = "migrations"
 
 [vars]
-APP_DOWNLOAD_URL = "https://github.com/a1245582339/tvbox-web/releases/latest"
+APP_DOWNLOAD_URL = "https://github.com/a1245582339/AUV-TV/releases/latest"

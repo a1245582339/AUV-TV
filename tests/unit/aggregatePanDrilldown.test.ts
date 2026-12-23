@@ -84,7 +84,7 @@ const DESKTOP_WEB_ACCESS: WebAccessState = {
   isAdmin: false,
   canUseWebNetdisk: true,
   user: null,
-  appDownloadUrl: 'https://github.com/a1245582339/tvbox-web/releases/latest',
+  appDownloadUrl: 'https://github.com/a1245582339/AUV-TV/releases/latest',
 };
 
 describe('OK影视-aligned 3-level 聚合盘 (网盘列表 -> 资源列表 -> 播放详情)', () => {

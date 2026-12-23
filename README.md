@@ -7,7 +7,7 @@
 免费开源的 TVBox 网页版与全平台桌面客户端（macOS / Windows / Linux），支持点播源、电视直播与网盘 4K 播放。
 
 [![在线网页版](https://img.shields.io/badge/%E5%9C%A8%E7%BA%BF%E7%BD%91%E9%A1%B5%E7%89%88-auvtv.bbroot.com-c9a66b?style=flat-square)](https://auvtv.bbroot.com)
-[![下载客户端](https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD%E5%AE%A2%E6%88%B7%E7%AB%AF-Releases-d4b47c?style=flat-square&logo=github)](https://github.com/a1245582339/tvbox-web/releases/latest)
+[![下载客户端](https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD%E5%AE%A2%E6%88%B7%E7%AB%AF-Releases-d4b47c?style=flat-square&logo=github)](https://github.com/a1245582339/AUV-TV/releases/latest)
 [![使用文档](https://img.shields.io/badge/%E4%BD%BF%E7%94%A8%E6%96%87%E6%A1%A3-docs.auvtv.ccwu.cc-8c672d?style=flat-square)](https://docs.auvtv.ccwu.cc)
 [![MIT License](https://img.shields.io/badge/License-MIT-3f3f46?style=flat-square)](./LICENSE)
 
@@ -53,7 +53,7 @@
 ## 快速开始 & 入口
 
 - 🌐 **在线网页版**：[https://auvtv.bbroot.com](https://auvtv.bbroot.com)（备用：[auvbox.bbroot.com](https://auvbox.bbroot.com) · [auvtv.ccwu.cc](https://auvtv.ccwu.cc)）
-- 💻 **桌面客户端**：[GitHub Releases 下载最新版](https://github.com/a1245582339/tvbox-web/releases/latest)（支持 macOS Apple Silicon / Intel、Windows、Linux，内置自动检查更新）
+- 💻 **桌面客户端**：[GitHub Releases 下载最新版](https://github.com/a1245582339/AUV-TV/releases/latest)（支持 macOS Apple Silicon / Intel、Windows、Linux，内置自动检查更新）
 - 📖 **使用指南**：[新手 3 步上手](https://docs.auvtv.ccwu.cc/guide/getting-started) · [主流播放器对比](https://docs.auvtv.ccwu.cc/guide/comparison) · [常见问题 FAQ](https://docs.auvtv.ccwu.cc/guide/faq)
 - 🧠 **进阶与源码文档**：[底层原理解析 (ARCHITECTURE.md)](./ARCHITECTURE.md) · [未来规划 (ROADMAP.md)](./ROADMAP.md)
 

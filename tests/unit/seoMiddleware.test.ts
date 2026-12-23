@@ -363,7 +363,7 @@ describe('index.html SEO, GEO & JSON-LD Graph Integrity', () => {
     expect(org?.['@id']).toBe('https://auvtv.bbroot.com/#organization');
     expect(org?.sameAs).toEqual([
       'https://docs.auvtv.ccwu.cc',
-      'https://github.com/a1245582339/tvbox-web',
+      'https://github.com/a1245582339/AUV-TV',
       'https://ko-fi.com/zhipeng0216',
     ]);
 
@@ -376,8 +376,8 @@ describe('index.html SEO, GEO & JSON-LD Graph Integrity', () => {
     expect(app?.['@id']).toBe('https://auvtv.bbroot.com/#app');
     expect(app?.softwareVersion).toBe('1.2.0');
     expect(app?.downloadUrl).toBe('https://docs.auvtv.ccwu.cc/download');
-    expect(app?.codeRepository).toBe('https://github.com/a1245582339/tvbox-web');
-    expect(app?.license).toBe('https://github.com/a1245582339/tvbox-web/blob/main/LICENSE');
+    expect(app?.codeRepository).toBe('https://github.com/a1245582339/AUV-TV');
+    expect(app?.license).toBe('https://github.com/a1245582339/AUV-TV/blob/main/LICENSE');
     expect((app?.offers as Record<string, unknown>)?.price).toBe('0');
     expect(Array.isArray(app?.featureList) && (app?.featureList as unknown[]).length >= 5).toBe(true);
 

@@ -30,7 +30,7 @@ import { cleanSiteDisplayName } from '../utils/displayClean';
 export type TvTab = 'vod' | 'live' | 'search' | 'history' | 'cloud' | 'settings';
 
 export const DOCS_SITE_URL = 'https://docs.auvtv.ccwu.cc';
-export const GITHUB_REPO_URL = 'https://github.com/a1245582339/tvbox-web';
+export const GITHUB_REPO_URL = 'https://github.com/a1245582339/AUV-TV';
 
 export const BACKUP_DOMAINS: Array<{
   label: string;

@@ -287,7 +287,7 @@ function buildLlmsTxt(version, latestDate) {
 - **官方文档与下载**：
   - 使用指南首页：${DOCS_ORIGIN}/
   - 客户端下载指南：${DOCS_ORIGIN}/download
-  - 最新发布页：https://github.com/a1245582339/tvbox-web/releases/latest
+  - 最新发布页：https://github.com/a1245582339/AUV-TV/releases/latest
 
 ## Documentation Pages (Markdown)
 
