@@ -111,6 +111,8 @@ a:focus-visible {
   font-weight: 700;
   font-size: 17px;
   letter-spacing: 0.3px;
+  white-space: nowrap;
+  flex-shrink: 0;
   transition: background 0.15s ease;
 }
 
@@ -128,6 +130,7 @@ a:focus-visible {
   background: linear-gradient(135deg, #f5e7c8 0%, #c9a461 50%, #8a6730 100%);
   color: #0b0905;
   font-size: 11px;
+  flex-shrink: 0;
   box-shadow:
     inset 0 1px 0 rgba(255, 251, 240, 0.6),
     0 2px 12px rgba(201, 166, 107, 0.28);
@@ -138,6 +141,7 @@ a:focus-visible {
   align-items: center;
   gap: 6px;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .tv-brand-en {
@@ -3290,14 +3294,6 @@ body,
 
 /* Very Narrow Phones (<= 380px) */
 @media (max-width: 380px) {
-  .tv-brand-text {
-    display: none;
-  }
-
-  .tv-source-capsule {
-    max-width: 140px;
-  }
-
   .tv-poster-grid {
     gap: 12px 8px;
   }
@@ -3807,10 +3803,12 @@ body,
     padding: 3px 4px 3px 0;
     gap: 5px;
     font-size: 14.5px;
+    flex-shrink: 0;
   }
 
   .tv-source-capsule {
-    max-width: 118px;
+    flex: 0 1 auto;
+    max-width: 132px;
     min-width: 0;
     overflow: hidden;
     padding: 5px 8px;
@@ -3865,14 +3863,33 @@ body,
     padding: calc(10px + env(safe-area-inset-top)) 10px 8px;
   }
 
+  .tv-topbar-left {
+    gap: 4px;
+  }
+
   .tv-brand-badge {
+    padding: 3px 2px 3px 0;
+    gap: 4px;
     font-size: 14px;
+    letter-spacing: 0.1px;
+    flex-shrink: 0;
+  }
+
+  .tv-brand-icon {
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    font-size: 10px;
+    flex-shrink: 0;
   }
 
   .tv-source-capsule {
-    max-width: 112px;
+    flex: 0 1 auto;
+    max-width: 116px;
+    min-width: 0;
     padding: 4px 7px;
     font-size: 12px;
+    gap: 4px;
   }
 
   .tv-topbar-right {
@@ -3906,6 +3923,123 @@ body,
 
   .tv-sponsor-channel-btn {
     justify-content: center;
+  }
+}
+
+/* Compact Phones (<= 380px): keep brand title always visible on one row */
+@media (max-width: 380px) {
+  .tv-topbar {
+    gap: 4px;
+    padding: calc(10px + env(safe-area-inset-top)) 8px 8px;
+  }
+
+  .tv-topbar-left {
+    gap: 4px;
+  }
+
+  .tv-brand-badge {
+    padding: 2px 2px 2px 0;
+    gap: 4px;
+    font-size: 13.5px;
+    letter-spacing: 0.1px;
+    flex-shrink: 0;
+  }
+
+  .tv-brand-icon {
+    width: 20px;
+    height: 20px;
+    border-radius: 6px;
+    font-size: 9.5px;
+    flex-shrink: 0;
+  }
+
+  .tv-brand-text {
+    flex-shrink: 0;
+  }
+
+  .tv-source-capsule {
+    flex: 0 1 auto;
+    max-width: 110px;
+    min-width: 0;
+    padding: 4px 6px;
+    font-size: 11.5px;
+    gap: 3px;
+  }
+
+  .tv-source-dot {
+    width: 6px;
+    height: 6px;
+  }
+
+  .tv-source-caret {
+    font-size: 11px;
+  }
+
+  .tv-topbar-right {
+    gap: 4px;
+  }
+
+  .tv-topbar-action-btn {
+    height: 27px;
+    padding: 0 6px;
+    font-size: 11px;
+    gap: 3px;
+  }
+
+  .tv-topbar-action-btn svg {
+    width: 12px;
+    height: 12px;
+    flex-shrink: 0;
+  }
+
+  .tv-topbar-icon-btn,
+  .tv-sponsor-btn {
+    width: 27px;
+    height: 27px;
+    padding: 0;
+  }
+
+  .tv-topbar-icon-btn svg,
+  .tv-sponsor-btn svg {
+    width: 13px;
+    height: 13px;
+  }
+}
+
+/* Ultra-Narrow Phones (<= 340px, e.g. 320px) */
+@media (max-width: 340px) {
+  .tv-topbar {
+    gap: 3px;
+    padding: calc(10px + env(safe-area-inset-top)) 6px 8px;
+  }
+
+  .tv-topbar-left,
+  .tv-topbar-right {
+    gap: 3px;
+  }
+
+  .tv-brand-badge {
+    gap: 3px;
+    font-size: 13px;
+  }
+
+  .tv-source-capsule {
+    max-width: 96px;
+    padding: 3px 5px;
+    font-size: 11px;
+  }
+
+  .tv-topbar-action-btn {
+    height: 26px;
+    padding: 0 5px;
+    font-size: 10.5px;
+    gap: 2px;
+  }
+
+  .tv-topbar-icon-btn,
+  .tv-sponsor-btn {
+    width: 26px;
+    height: 26px;
   }
 }
 
