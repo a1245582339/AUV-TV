@@ -166,9 +166,6 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
   return (
     <>
       <header className="tv-topbar-wrap" data-testid="tv-topbar">
-        <div className="tv-topbar-free-banner" data-testid="brand-free-badge">
-          永久免费
-        </div>
         <div className="tv-topbar">
           <div className="tv-topbar-left">
             <button
@@ -306,6 +303,9 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
             {clock}
           </span>
         </div>
+        </div>
+        <div className="tv-topbar-free-banner" data-testid="brand-free-badge">
+          永久免费
         </div>
       </header>
 
