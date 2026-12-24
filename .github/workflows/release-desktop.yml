@@ -278,7 +278,7 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KC_PW}" "${KC_PATH}" >/dev/null
           security list-keychains -d user -s "${KC_PATH}" ${ORIG_KEYCHAINS[@]+"${ORIG_KEYCHAINS[@]}"}
 
-          CERT_SHA1="$(security find-identity -v -p codesigning "${KC_PATH}" | grep -F "${CERT_IDENTITY}" | awk '{print $2}' | head -n 1)"
+          CERT_SHA1="$(security find-identity -p codesigning "${KC_PATH}" | grep -F "${CERT_IDENTITY}" | awk '{print $2}' | head -n 1 || true)"
           if [[ -z "${CERT_SHA1:-}" ]]; then
             echo "::error::Imported keychain does not contain expected identity: ${CERT_IDENTITY}"
             security find-identity -p codesigning "${KC_PATH}" || true
