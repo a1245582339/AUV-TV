@@ -20,10 +20,29 @@ const RUNTIME_DIR = join(REPO_ROOT, 'java-spider-runtime');
 const SRC_DIR = join(RUNTIME_DIR, 'src');
 const DEPS_DIR = join(RUNTIME_DIR, '.deps');
 const BUILD_DIR = join(RUNTIME_DIR, 'build');
-const OUT_DIR = join(REPO_ROOT, 'src-tauri', 'vendor', 'java-spider');
+const rawArgs = process.argv.slice(2);
+let skipJre = false;
+let customOutDir = '';
+let customJmodsDir = (process.env.JAVA_TARGET_JMODS || '').trim();
 
-const args = new Set(process.argv.slice(2));
-const skipJre = args.has('--skip-jre');
+for (let i = 0; i < rawArgs.length; i += 1) {
+  const arg = rawArgs[i];
+  if (arg === '--skip-jre') {
+    skipJre = true;
+  } else if (arg === '--out-dir' && rawArgs[i + 1]) {
+    customOutDir = rawArgs[++i];
+  } else if (arg.startsWith('--out-dir=')) {
+    customOutDir = arg.slice('--out-dir='.length);
+  } else if (arg === '--jmods-dir' && rawArgs[i + 1]) {
+    customJmodsDir = rawArgs[++i];
+  } else if (arg.startsWith('--jmods-dir=')) {
+    customJmodsDir = arg.slice('--jmods-dir='.length);
+  }
+}
+
+const OUT_DIR = customOutDir
+  ? resolve(REPO_ROOT, customOutDir)
+  : join(REPO_ROOT, 'src-tauri', 'vendor', 'java-spider');
 
 const MAVEN_DEPS = [
   {
@@ -185,11 +204,33 @@ function buildFatJar(classesDir, depJars, outJarPath) {
   run(jarTool, ['cfm', outJarPath, manifestFile, '-C', stageDir, '.']);
 }
 
+function resolveJmodsDir(rawDir) {
+  if (!rawDir) return '';
+  const candidates = [
+    rawDir,
+    join(rawDir, 'jmods'),
+    join(rawDir, 'Contents', 'Home', 'jmods'),
+  ];
+  for (const cand of candidates) {
+    if (existsSync(join(cand, 'java.base.jmod'))) {
+      return cand;
+    }
+  }
+  throw new Error(`Could not locate java.base.jmod under --jmods-dir / JAVA_TARGET_JMODS: ${rawDir}`);
+}
+
 function buildMinimalJre(jreOutDir) {
   rmSync(jreOutDir, { recursive: true, force: true });
   const jlinkTool = resolveJdkTool('jlink');
-  console.log(`[java-spider] Building minimal custom JRE via ${jlinkTool}...`);
-  run(jlinkTool, [
+  const resolvedJmods = resolveJmodsDir(customJmodsDir);
+  console.log(
+    `[java-spider] Building minimal custom JRE via ${jlinkTool}${resolvedJmods ? ` (cross jmods: ${resolvedJmods})` : ''}...`
+  );
+  const jlinkArgs = [];
+  if (resolvedJmods) {
+    jlinkArgs.push('--module-path', resolvedJmods);
+  }
+  jlinkArgs.push(
     '--add-modules',
     'java.base,java.logging,java.xml,java.net.http,jdk.httpserver,jdk.crypto.ec,jdk.unsupported,java.naming,jdk.zipfs,jdk.charsets',
     '--strip-debug',
@@ -197,8 +238,9 @@ function buildMinimalJre(jreOutDir) {
     '--no-header-files',
     '--compress=2',
     '--output',
-    jreOutDir,
-  ]);
+    jreOutDir
+  );
+  run(jlinkTool, jlinkArgs);
 
   // Ensure all JRE files/dirs are owner-writable (jlink creates 0444 legal files which breaks macOS xattr -cr)
   if (process.platform !== 'win32') {
@@ -252,11 +294,12 @@ function buildMinimalJre(jreOutDir) {
 }
 
 function writeTauriOverlayConfig(hasJre) {
+  const relDir = relative(join(REPO_ROOT, 'src-tauri'), OUT_DIR).replace(/\\/g, '/');
   const resources = {
-    'vendor/java-spider/auv-spider-runtime.jar': 'java-spider/auv-spider-runtime.jar',
+    [`${relDir}/auv-spider-runtime.jar`]: 'java-spider/auv-spider-runtime.jar',
   };
   if (hasJre) {
-    resources['vendor/java-spider/jre'] = 'java-spider/jre';
+    resources[`${relDir}/jre`] = 'java-spider/jre';
   }
   const overlay = {
     bundle: {

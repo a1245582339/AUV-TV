@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release tag name (e.g. v1.2.0, defaults to v<package.json version>)'
+        description: 'Release tag name (e.g. v1.4.3, defaults to v<package.json version>)'
         required: false
         default: ''
       release_notes:
@@ -15,9 +15,14 @@ on:
         required: false
         default: ''
       target_filter:
-        description: 'Optional single platform to rebuild (all, macos-arm64, macos-intel, windows-x64, linux-x64)'
+        description: 'Optional target to build (all, macos-arm64, macos-intel, windows-x64, linux-x64)'
         required: false
         default: 'all'
+      warm_cache_only:
+        description: 'Build & verify installers on main to warm caches without creating/modifying any GitHub Release'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -28,43 +33,103 @@ jobs:
     outputs:
       tag_name: ${{ steps.resolve.outputs.tag_name }}
       matrix: ${{ steps.resolve.outputs.matrix }}
+      warm_cache_only: ${{ steps.resolve.outputs.warm_cache_only }}
     steps:
       - uses: actions/checkout@v4
       - id: resolve
         env:
           INPUT_TAG_NAME: ${{ inputs.tag_name }}
           INPUT_TARGET_FILTER: ${{ inputs.target_filter }}
+          INPUT_WARM_CACHE_ONLY: ${{ inputs.warm_cache_only }}
         shell: bash
         run: |
           set -euo pipefail
           if [[ "${{ github.event_name }}" == "push" ]]; then
             TAG="${GITHUB_REF_NAME}"
-          elif [[ -n "${INPUT_TAG_NAME:-}" ]]; then
-            TAG="${INPUT_TAG_NAME}"
+            WARM_ONLY="false"
           else
-            PKG_VER=$(node -p "require('./package.json').version")
-            TAG="v${PKG_VER}"
+            WARM_ONLY="${INPUT_WARM_CACHE_ONLY:-false}"
+            if [[ -n "${INPUT_TAG_NAME:-}" ]]; then
+              TAG="${INPUT_TAG_NAME}"
+            else
+              PKG_VER=$(node -p "require('./package.json').version")
+              TAG="v${PKG_VER}"
+            fi
           fi
           echo "tag_name=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "warm_cache_only=${WARM_ONLY}" >> "$GITHUB_OUTPUT"
 
+          # Run BOTH macOS Apple Silicon (native) and macOS Intel (x86_64 cross-compile + cross-jlink)
+          # inside one fast macos-15 runner so we never queue or cold-build on slow macos-15-intel VMs.
           MATRIX_JSON=$(node -e '
-            const all = [
-              { platform: "macos-15", target_id: "macos-arm64", tauri_args: "--target aarch64-apple-darwin --bundles app,dmg", rust_target: "aarch64-apple-darwin", bundle_dir: "src-tauri/target/aarch64-apple-darwin/release/bundle", label: "macOS Apple Silicon (M1-M4)" },
-              { platform: "macos-15-intel", target_id: "macos-intel", tauri_args: "--target x86_64-apple-darwin --bundles app,dmg", rust_target: "x86_64-apple-darwin", bundle_dir: "src-tauri/target/x86_64-apple-darwin/release/bundle", label: "macOS Intel" },
-              { platform: "windows-latest", target_id: "windows-x64", tauri_args: "--bundles nsis,msi", rust_target: "x86_64-pc-windows-msvc", bundle_dir: "src-tauri/target/release/bundle", label: "Windows 64-bit" },
-              { platform: "ubuntu-22.04", target_id: "linux-x64", tauri_args: "--bundles appimage,deb", rust_target: "x86_64-unknown-linux-gnu", bundle_dir: "src-tauri/target/release/bundle", label: "Linux 64-bit" },
-            ];
-            const filter = (process.env.INPUT_TARGET_FILTER || "").trim();
-            const picked = (!filter || filter === "all") ? all : all.filter((x) => x.target_id === filter);
-            if (picked.length === 0) {
+            const filter = (process.env.INPUT_TARGET_FILTER || "").trim() || "all";
+            const entries = [];
+            if (filter === "all") {
+              entries.push(
+                {
+                  platform: "macos-15",
+                  target_id: "macos-all",
+                  targets: "macos-arm64 macos-intel",
+                  rust_targets: "aarch64-apple-darwin,x86_64-apple-darwin",
+                  label: "macOS (Apple Silicon + Intel)",
+                },
+                {
+                  platform: "windows-latest",
+                  target_id: "windows-x64",
+                  targets: "windows-x64",
+                  rust_targets: "x86_64-pc-windows-msvc",
+                  label: "Windows 64-bit",
+                },
+                {
+                  platform: "ubuntu-22.04",
+                  target_id: "linux-x64",
+                  targets: "linux-x64",
+                  rust_targets: "x86_64-unknown-linux-gnu",
+                  label: "Linux 64-bit",
+                },
+              );
+            } else if (filter === "macos-arm64") {
+              entries.push({
+                platform: "macos-15",
+                target_id: "macos-arm64",
+                targets: "macos-arm64",
+                rust_targets: "aarch64-apple-darwin",
+                label: "macOS Apple Silicon (M1-M4)",
+              });
+            } else if (filter === "macos-intel") {
+              entries.push({
+                platform: "macos-15",
+                target_id: "macos-intel",
+                targets: "macos-intel",
+                rust_targets: "x86_64-apple-darwin",
+                label: "macOS Intel (cross-built on M-series)",
+              });
+            } else if (filter === "windows-x64") {
+              entries.push({
+                platform: "windows-latest",
+                target_id: "windows-x64",
+                targets: "windows-x64",
+                rust_targets: "x86_64-pc-windows-msvc",
+                label: "Windows 64-bit",
+              });
+            } else if (filter === "linux-x64") {
+              entries.push({
+                platform: "ubuntu-22.04",
+                target_id: "linux-x64",
+                targets: "linux-x64",
+                rust_targets: "x86_64-unknown-linux-gnu",
+                label: "Linux 64-bit",
+              });
+            } else {
               console.error("Invalid target_filter:", filter);
               process.exit(1);
             }
-            console.log(JSON.stringify({ include: picked }));
+            console.log(JSON.stringify({ include: entries }));
           ')
           echo "matrix=${MATRIX_JSON}" >> "$GITHUB_OUTPUT"
 
       - name: Create or update GitHub Release with beginner-friendly notes
+        if: steps.resolve.outputs.warm_cache_only != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.resolve.outputs.tag_name }}
@@ -155,29 +220,28 @@ jobs:
             libssl-dev \
             pkg-config
 
-      - name: Setup JDK 17 (Temurin) for Java spider.jar runtime & minimal jlink JRE
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: '17'
-
       - name: Setup Rust toolchain (host + target)
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.rust_target }}
+          targets: ${{ matrix.rust_targets }}
 
       - name: Cache Rust artifacts
         uses: swatinem/rust-cache@v2
         with:
+          shared-key: tauri-${{ matrix.platform }}
           workspaces: |
             crates/tvbox-core -> target
             src-tauri -> target
 
-      - name: Install frontend dependencies
-        run: npm ci
+      - name: Install frontend dependencies & build web dist once
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci --prefer-offline --no-audit
+          npm run build:web
 
       - name: Import macOS self-signed code-signing certificate into temporary keychain
-        if: startsWith(matrix.target_id, 'macos-')
+        if: matrix.platform == 'macos-15'
         env:
           MACOS_CODESIGN_P12_BASE64: ${{ secrets.MACOS_CODESIGN_P12_BASE64 }}
           MACOS_CODESIGN_P12_PASSWORD: ${{ secrets.MACOS_CODESIGN_P12_PASSWORD }}
@@ -214,12 +278,13 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KC_PW}" "${KC_PATH}" >/dev/null
           security list-keychains -d user -s "${KC_PATH}" ${ORIG_KEYCHAINS[@]+"${ORIG_KEYCHAINS[@]}"}
 
-          if ! security find-identity -p codesigning "${KC_PATH}" | grep -qF "${CERT_IDENTITY}"; then
+          CERT_SHA1="$(security find-identity -v -p codesigning "${KC_PATH}" | grep -F "${CERT_IDENTITY}" | awk '{print $2}' | head -n 1)"
+          if [[ -z "${CERT_SHA1:-}" ]]; then
             echo "::error::Imported keychain does not contain expected identity: ${CERT_IDENTITY}"
             security find-identity -p codesigning "${KC_PATH}" || true
             exit 1
           fi
-          echo "Imported X.509 code-signing identity '${CERT_IDENTITY}' into temporary keychain."
+          echo "Imported X.509 code-signing identity '${CERT_IDENTITY}' (${CERT_SHA1}) into temporary keychain."
 
           ORIG_KC_FILE="${SIGN_TMP_DIR}/original-keychains.txt"
           if [[ ${#ORIG_KEYCHAINS[@]} -gt 0 ]]; then
@@ -230,22 +295,40 @@ jobs:
 
           {
             echo "APPLE_SIGNING_IDENTITY=${CERT_IDENTITY}"
+            echo "MACOS_CERT_SHA1=${CERT_SHA1}"
             echo "MACOS_CODESIGN_KEYCHAIN=${KC_PATH}"
             echo "MACOS_CODESIGN_TMP_DIR=${SIGN_TMP_DIR}"
             echo "MACOS_ORIGINAL_KEYCHAINS_FILE=${ORIG_KC_FILE}"
           } >> "$GITHUB_ENV"
 
+      # --- Cached macOS libmpv + libplacebo + MoltenVK Frameworks (~90s -> ~3s on hit) ---
+      - name: Cache macOS libmpv + MoltenVK frameworks
+        if: contains(matrix.targets, 'macos-arm64')
+        id: cache-macos-libmpv
+        uses: actions/cache@v4
+        with:
+          path: src-tauri/vendor/macos
+          key: macos-libmpv-v1-${{ env.MACOS_CERT_SHA1 }}-${{ hashFiles('scripts/bundle-macos-libmpv.sh') }}
+
       - name: Install and stage self-contained macOS libmpv + libplacebo + MoltenVK frameworks
-        if: matrix.target_id == 'macos-arm64'
+        if: contains(matrix.targets, 'macos-arm64') && steps.cache-macos-libmpv.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
           HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew install mpv
           bash scripts/bundle-macos-libmpv.sh
-          echo "TAURI_EXTRA_CONFIG=src-tauri/vendor/macos/tauri.bundle.json" >> "$GITHUB_ENV"
+
+      # --- Cached Windows libmpv-2.dll ---
+      - name: Cache Windows libmpv-2.dll
+        if: matrix.target_id == 'windows-x64'
+        id: cache-windows-libmpv
+        uses: actions/cache@v4
+        with:
+          path: src-tauri/vendor/windows
+          key: windows-libmpv-v1
 
       - name: Download and stage Windows libmpv-2.dll (libplacebo + D3D11 HDR)
-        if: matrix.target_id == 'windows-x64'
+        if: matrix.target_id == 'windows-x64' && steps.cache-windows-libmpv.outputs.cache-hit != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
@@ -283,79 +366,97 @@ jobs:
             }
           }
           JSON
-          echo "TAURI_EXTRA_CONFIG=src-tauri/vendor/windows/tauri.bundle.json" >> "$GITHUB_ENV"
 
-      - name: Build and stage Java spider.jar runtime + minimal custom JRE
+      # --- Cached Java spider.jar runtime + minimal custom JRE (per target arch) ---
+      - name: Cache Java spider runtime (macOS arm64)
+        if: contains(matrix.targets, 'macos-arm64')
+        id: cache-java-macos-arm64
+        uses: actions/cache@v4
+        with:
+          path: src-tauri/vendor/java-spider-macos-arm64
+          key: java-spider-macos-arm64-v1-${{ env.MACOS_CERT_SHA1 }}-${{ hashFiles('java-spider-runtime/src/**', 'scripts/build-java-spider.mjs') }}
+
+      - name: Cache Java spider runtime (macOS Intel x64)
+        if: contains(matrix.targets, 'macos-intel')
+        id: cache-java-macos-intel
+        uses: actions/cache@v4
+        with:
+          path: src-tauri/vendor/java-spider-macos-intel
+          key: java-spider-macos-intel-v1-${{ env.MACOS_CERT_SHA1 }}-${{ hashFiles('java-spider-runtime/src/**', 'scripts/build-java-spider.mjs') }}
+
+      - name: Cache Java spider runtime (Windows / Linux)
+        if: matrix.platform != 'macos-15'
+        id: cache-java-other
+        uses: actions/cache@v4
+        with:
+          path: src-tauri/vendor/java-spider
+          key: java-spider-${{ matrix.target_id }}-v1-${{ hashFiles('java-spider-runtime/src/**', 'scripts/build-java-spider.mjs') }}
+
+      # Install x64 Temurin JDK FIRST (only if macos-intel JRE cache missed) so host JDK overrides JAVA_HOME below
+      - name: Setup JDK 17 (Temurin x64) for macOS Intel cross-jlink
+        if: contains(matrix.targets, 'macos-intel') && steps.cache-java-macos-intel.outputs.cache-hit != 'true'
+        id: setup-java-x64
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          architecture: x64
+
+      - name: Setup JDK 17 (Temurin host) for Java spider.jar runtime & minimal jlink JRE
+        if: >-
+          (contains(matrix.targets, 'macos-arm64') && steps.cache-java-macos-arm64.outputs.cache-hit != 'true') ||
+          (contains(matrix.targets, 'macos-intel') && steps.cache-java-macos-intel.outputs.cache-hit != 'true') ||
+          (matrix.platform != 'macos-15' && steps.cache-java-other.outputs.cache-hit != 'true')
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Build and stage Java spider runtime (macOS arm64)
+        if: contains(matrix.targets, 'macos-arm64') && steps.cache-java-macos-arm64.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/build-java-spider.mjs --out-dir src-tauri/vendor/java-spider-macos-arm64
+
+      - name: Build and stage Java spider runtime (macOS Intel x64 via cross-jlink)
+        if: contains(matrix.targets, 'macos-intel') && steps.cache-java-macos-intel.outputs.cache-hit != 'true'
+        env:
+          JAVA_TARGET_JMODS: ${{ steps.setup-java-x64.outputs.path }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/build-java-spider.mjs \
+            --out-dir src-tauri/vendor/java-spider-macos-intel \
+            --jmods-dir "${JAVA_TARGET_JMODS}"
+
+      - name: Build and stage Java spider runtime (Windows / Linux)
+        if: matrix.platform != 'macos-15' && steps.cache-java-other.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
           node scripts/build-java-spider.mjs
-          echo "TAURI_JAVA_SPIDER_CONFIG=src-tauri/vendor/java-spider/tauri.bundle.json" >> "$GITHUB_ENV"
 
-      - name: Build Tauri desktop installers
+      # --- Build, verify & upload all targets assigned to this runner ---
+      - name: Build, verify, and upload Tauri desktop installers
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare-release.outputs.tag_name }}
+          WARM_CACHE_ONLY: ${{ needs.prepare-release.outputs.warm_cache_only }}
+          TARGETS: ${{ matrix.targets }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          BUNDLE_DIR: ${{ matrix.bundle_dir }}
-          TARGET_ID: ${{ matrix.target_id }}
+          SIGNING_ENABLED: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
           NO_STRIP: 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          rm -rf "${BUNDLE_DIR}"
-          if [[ "${TARGET_ID}" == "linux-x64" ]]; then
-            export LD_LIBRARY_PATH="${PWD}/src-tauri/vendor/java-spider/jre/lib:${PWD}/src-tauri/vendor/java-spider/jre/lib/server:${LD_LIBRARY_PATH:-}"
-          fi
-          MERGED_CONFIG="src-tauri/vendor/merged.tauri.bundle.json"
-          TAURI_EXTRA_CONFIG="${TAURI_EXTRA_CONFIG:-}" TAURI_JAVA_SPIDER_CONFIG="${TAURI_JAVA_SPIDER_CONFIG:-}" MERGED_CONFIG="${MERGED_CONFIG}" node -e '
-            const fs = require("fs");
-            const files = [process.env.TAURI_EXTRA_CONFIG, process.env.TAURI_JAVA_SPIDER_CONFIG].filter((f) => f && fs.existsSync(f));
-            const merged = { bundle: {} };
-            for (const f of files) {
-              const cfg = JSON.parse(fs.readFileSync(f, "utf8"));
-              if (cfg.bundle?.macOS) {
-                merged.bundle.macOS = { ...(merged.bundle.macOS || {}), ...cfg.bundle.macOS };
-              }
-              if (cfg.bundle?.resources) {
-                merged.bundle.resources = { ...(merged.bundle.resources || {}), ...cfg.bundle.resources };
-              }
-            }
-            fs.mkdirSync("src-tauri/vendor", { recursive: true });
-            fs.writeFileSync(process.env.MERGED_CONFIG, JSON.stringify(merged, null, 2) + "\n");
-            console.log("Merged Tauri overlay config:", fs.readFileSync(process.env.MERGED_CONFIG, "utf8"));
-          '
-          EXTRA_CONFIG_ARGS=(--config "${MERGED_CONFIG}")
-          if [[ "${TARGET_ID}" == "linux-x64" ]]; then
-            EXTRA_CONFIG_ARGS+=(--verbose)
-          fi
-          if [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
-            echo "TAURI_SIGNING_PRIVATE_KEY is configured: building signed installers and updater artifacts."
-            npx --no-install tauri build --ci "${EXTRA_CONFIG_ARGS[@]}" ${{ matrix.tauri_args }}
-          else
-            echo "::warning::TAURI_SIGNING_PRIVATE_KEY is not configured; building unsigned installers without updater artifacts."
-            unset TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
-            npx --no-install tauri build --ci "${EXTRA_CONFIG_ARGS[@]}" --config '{"bundle":{"createUpdaterArtifacts":false}}' ${{ matrix.tauri_args }}
-          fi
-
-      - name: Verify macOS app bundle metadata and X.509 code signature
-        if: startsWith(matrix.target_id, 'macos-')
-        env:
-          BUNDLE_DIR: ${{ matrix.bundle_dir }}
-          TARGET_ID: ${{ matrix.target_id }}
         shell: bash
         run: |
           set -euo pipefail
           shopt -s nullglob
 
-          APP_PATH="${BUNDLE_DIR}/macos/地道影视.app"
-          if [[ ! -d "${APP_PATH}" ]]; then
-            echo "::error::Expected macOS app bundle not found at ${APP_PATH}"
-            ls -la "${BUNDLE_DIR}/macos" || true
-            exit 1
-          fi
-
-          verify_signed_app() {
-            local target_app="$1"
+          verify_signed_macos_app() {
+            local target_id="$1"
+            local target_app="$2"
+            local expected_arch="$3"
             local plist="${target_app}/Contents/Info.plist"
             local bundle_name display_name exec_name short_ver
             bundle_name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleName' "${plist}")"
@@ -372,7 +473,16 @@ jobs:
               echo "::error::Unexpected CFBundleExecutable=${exec_name} (expected auv-desktop)"
               exit 1
             fi
-            if [[ "${TARGET_ID}" == "macos-arm64" ]]; then
+
+            local bin_file_info jre_file_info
+            bin_file_info="$(file "${target_app}/Contents/MacOS/auv-desktop")"
+            echo "Main binary arch: ${bin_file_info}"
+            if ! grep -qF "${expected_arch}" <<< "${bin_file_info}"; then
+              echo "::error::Expected ${expected_arch} main binary for ${target_id}, got: ${bin_file_info}"
+              exit 1
+            fi
+
+            if [[ "${target_id}" == "macos-arm64" ]]; then
               for req_rel in \
                 "Contents/Frameworks/libmpv.2.dylib" \
                 "Contents/Frameworks/libMoltenVK.dylib" \
@@ -394,7 +504,12 @@ jobs:
                 exit 1
               fi
             done
-            echo "Verified bundled Java spider.jar runtime + minimal JRE in ${target_app}."
+            jre_file_info="$(file "${target_app}/Contents/Resources/java-spider/jre/bin/java")"
+            echo "Bundled JRE arch: ${jre_file_info}"
+            if ! grep -qF "${expected_arch}" <<< "${jre_file_info}"; then
+              echo "::error::Expected ${expected_arch} JRE binary for ${target_id}, got: ${jre_file_info}"
+              exit 1
+            fi
 
             codesign --verify --deep --strict --verbose=2 "${target_app}"
             local info
@@ -419,26 +534,208 @@ jobs:
             fi
           }
 
-          verify_signed_app "${APP_PATH}"
-
-          dmg_matches=( "${BUNDLE_DIR}/dmg"/*.dmg )
-          if [[ ${#dmg_matches[@]} -eq 0 ]]; then
-            echo "::error::No DMG found in ${BUNDLE_DIR}/dmg"
-            exit 1
-          fi
-          MNT_DIR="$(mktemp -d)"
-          cleanup_dmg() {
-            hdiutil detach "${MNT_DIR}" -quiet >/dev/null 2>&1 || true
-            rmdir "${MNT_DIR}" >/dev/null 2>&1 || true
+          copy_asset() {
+            local dir="$1"
+            local pattern="$2"
+            local out_dir="$3"
+            local dest_name="$4"
+            local matches=( "$dir"/$pattern )
+            if [[ ${#matches[@]} -eq 0 ]]; then
+              echo "::error::Expected release artifact not found: ${dir}/${pattern}"
+              ls -la "$dir" || true
+              exit 1
+            fi
+            cp -f "${matches[0]}" "${out_dir}/${dest_name}"
+            echo "Staged ${matches[0]} -> ${out_dir}/${dest_name}"
           }
-          trap cleanup_dmg EXIT
-          hdiutil attach -nobrowse -readonly -mountpoint "${MNT_DIR}" "${dmg_matches[0]}" >/dev/null
-          verify_signed_app "${MNT_DIR}/地道影视.app"
-          cleanup_dmg
-          trap - EXIT
+
+          OUT_DIR="release-assets"
+          rm -rf "$OUT_DIR"
+          mkdir -p "$OUT_DIR"
+
+          for TARGET_ID in ${TARGETS}; do
+            echo "================================================================"
+            echo "Building target: ${TARGET_ID}"
+            echo "================================================================"
+
+            EXTRA_CFG=""
+            JAVA_CFG=""
+            BUNDLE_DIR=""
+            TAURI_ARGS=()
+            EXPECTED_ARCH=""
+
+            case "${TARGET_ID}" in
+              macos-arm64)
+                EXTRA_CFG="src-tauri/vendor/macos/tauri.bundle.json"
+                JAVA_CFG="src-tauri/vendor/java-spider-macos-arm64/tauri.bundle.json"
+                BUNDLE_DIR="src-tauri/target/aarch64-apple-darwin/release/bundle"
+                TAURI_ARGS=(--target aarch64-apple-darwin --bundles app,dmg)
+                EXPECTED_ARCH="arm64"
+                ;;
+              macos-intel)
+                EXTRA_CFG=""
+                JAVA_CFG="src-tauri/vendor/java-spider-macos-intel/tauri.bundle.json"
+                BUNDLE_DIR="src-tauri/target/x86_64-apple-darwin/release/bundle"
+                TAURI_ARGS=(--target x86_64-apple-darwin --bundles app,dmg)
+                EXPECTED_ARCH="x86_64"
+                ;;
+              windows-x64)
+                EXTRA_CFG="src-tauri/vendor/windows/tauri.bundle.json"
+                JAVA_CFG="src-tauri/vendor/java-spider/tauri.bundle.json"
+                BUNDLE_DIR="src-tauri/target/release/bundle"
+                TAURI_ARGS=(--bundles nsis,msi)
+                ;;
+              linux-x64)
+                EXTRA_CFG=""
+                JAVA_CFG="src-tauri/vendor/java-spider/tauri.bundle.json"
+                BUNDLE_DIR="src-tauri/target/release/bundle"
+                TAURI_ARGS=(--bundles appimage,deb --verbose)
+                export LD_LIBRARY_PATH="${PWD}/src-tauri/vendor/java-spider/jre/lib:${PWD}/src-tauri/vendor/java-spider/jre/lib/server:${LD_LIBRARY_PATH:-}"
+                ;;
+              *)
+                echo "::error::Unknown target_id: ${TARGET_ID}"
+                exit 1
+                ;;
+            esac
+
+            rm -rf "${BUNDLE_DIR}"
+            MERGED_CONFIG="src-tauri/vendor/merged-${TARGET_ID}.tauri.bundle.json"
+            EXTRA_CFG="${EXTRA_CFG}" JAVA_CFG="${JAVA_CFG}" MERGED_CONFIG="${MERGED_CONFIG}" node -e '
+              const fs = require("fs");
+              const files = [process.env.EXTRA_CFG, process.env.JAVA_CFG].filter((f) => f && fs.existsSync(f));
+              // dist/ was already built once via npm run build:web above; skip redundant rebuild per arch
+              const merged = { build: { beforeBuildCommand: "node -e \"\"" }, bundle: {} };
+              for (const f of files) {
+                const cfg = JSON.parse(fs.readFileSync(f, "utf8"));
+                if (cfg.bundle?.macOS) {
+                  merged.bundle.macOS = { ...(merged.bundle.macOS || {}), ...cfg.bundle.macOS };
+                }
+                if (cfg.bundle?.resources) {
+                  merged.bundle.resources = { ...(merged.bundle.resources || {}), ...cfg.bundle.resources };
+                }
+              }
+              fs.mkdirSync("src-tauri/vendor", { recursive: true });
+              fs.writeFileSync(process.env.MERGED_CONFIG, JSON.stringify(merged, null, 2) + "\n");
+              console.log("Merged Tauri overlay config:", fs.readFileSync(process.env.MERGED_CONFIG, "utf8"));
+            '
+
+            if [[ "${SIGNING_ENABLED}" == "true" ]]; then
+              echo "TAURI_SIGNING_PRIVATE_KEY is configured: building signed installers and updater artifacts."
+              npx --no-install tauri build --ci --config "${MERGED_CONFIG}" "${TAURI_ARGS[@]}"
+            else
+              echo "::warning::TAURI_SIGNING_PRIVATE_KEY is not configured; building unsigned installers without updater artifacts."
+              (
+                unset TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+                npx --no-install tauri build --ci --config "${MERGED_CONFIG}" --config '{"bundle":{"createUpdaterArtifacts":false}}' "${TAURI_ARGS[@]}"
+              )
+            fi
+
+            if [[ "${TARGET_ID}" == macos-* ]]; then
+              APP_PATH="${BUNDLE_DIR}/macos/地道影视.app"
+              if [[ ! -d "${APP_PATH}" ]]; then
+                echo "::error::Expected macOS app bundle not found at ${APP_PATH}"
+                ls -la "${BUNDLE_DIR}/macos" || true
+                exit 1
+              fi
+              verify_signed_macos_app "${TARGET_ID}" "${APP_PATH}" "${EXPECTED_ARCH}"
+
+              dmg_matches=( "${BUNDLE_DIR}/dmg"/*.dmg )
+              if [[ ${#dmg_matches[@]} -eq 0 ]]; then
+                echo "::error::No DMG found in ${BUNDLE_DIR}/dmg"
+                exit 1
+              fi
+              MNT_DIR="$(mktemp -d)"
+              hdiutil attach -nobrowse -readonly -mountpoint "${MNT_DIR}" "${dmg_matches[0]}" >/dev/null
+              verify_signed_macos_app "${TARGET_ID}" "${MNT_DIR}/地道影视.app" "${EXPECTED_ARCH}" || {
+                hdiutil detach "${MNT_DIR}" -quiet >/dev/null 2>&1 || true
+                rmdir "${MNT_DIR}" >/dev/null 2>&1 || true
+                exit 1
+              }
+              hdiutil detach "${MNT_DIR}" -quiet >/dev/null 2>&1 || true
+              rmdir "${MNT_DIR}" >/dev/null 2>&1 || true
+            fi
+
+            case "${TARGET_ID}" in
+              macos-arm64)
+                copy_asset "${BUNDLE_DIR}/dmg" "*.dmg" "$OUT_DIR" "AUV-${TAG}-macOS-AppleSilicon-M1-M4.dmg"
+                if [[ "${SIGNING_ENABLED}" == "true" ]]; then
+                  copy_asset "${BUNDLE_DIR}/macos" "*.app.tar.gz" "$OUT_DIR" "AUV-${TAG}-macOS-AppleSilicon-M1-M4.app.tar.gz"
+                  copy_asset "${BUNDLE_DIR}/macos" "*.app.tar.gz.sig" "$OUT_DIR" "AUV-${TAG}-macOS-AppleSilicon-M1-M4.app.tar.gz.sig"
+                fi
+                ;;
+              macos-intel)
+                copy_asset "${BUNDLE_DIR}/dmg" "*.dmg" "$OUT_DIR" "AUV-${TAG}-macOS-Intel.dmg"
+                if [[ "${SIGNING_ENABLED}" == "true" ]]; then
+                  copy_asset "${BUNDLE_DIR}/macos" "*.app.tar.gz" "$OUT_DIR" "AUV-${TAG}-macOS-Intel.app.tar.gz"
+                  copy_asset "${BUNDLE_DIR}/macos" "*.app.tar.gz.sig" "$OUT_DIR" "AUV-${TAG}-macOS-Intel.app.tar.gz.sig"
+                fi
+                ;;
+              windows-x64)
+                setup_matches=( "${BUNDLE_DIR}/nsis"/*-setup.exe )
+                if [[ ${#setup_matches[@]} -gt 0 ]]; then
+                  NSIS_SRC="${setup_matches[0]}"
+                else
+                  exe_matches=( "${BUNDLE_DIR}/nsis"/*.exe )
+                  if [[ ${#exe_matches[@]} -eq 0 ]]; then
+                    echo "::error::Expected installer not found: ${BUNDLE_DIR}/nsis/*.exe"
+                    ls -la "${BUNDLE_DIR}/nsis" || true
+                    exit 1
+                  fi
+                  NSIS_SRC="${exe_matches[0]}"
+                fi
+                cp -f "$NSIS_SRC" "${OUT_DIR}/AUV-${TAG}-Windows-64bit-Setup.exe"
+                echo "Staged ${NSIS_SRC} -> ${OUT_DIR}/AUV-${TAG}-Windows-64bit-Setup.exe"
+
+                msi_matches=( "${BUNDLE_DIR}/msi"/*.msi )
+                if [[ ${#msi_matches[@]} -eq 0 ]]; then
+                  echo "::error::Expected installer not found: ${BUNDLE_DIR}/msi/*.msi"
+                  ls -la "${BUNDLE_DIR}/msi" || true
+                  exit 1
+                fi
+                MSI_SRC="${msi_matches[0]}"
+                cp -f "$MSI_SRC" "${OUT_DIR}/AUV-${TAG}-Windows-64bit-MSI.msi"
+                echo "Staged ${MSI_SRC} -> ${OUT_DIR}/AUV-${TAG}-Windows-64bit-MSI.msi"
+
+                if [[ "${SIGNING_ENABLED}" == "true" ]]; then
+                  if [[ -f "${NSIS_SRC}.sig" ]]; then
+                    cp -f "${NSIS_SRC}.sig" "${OUT_DIR}/AUV-${TAG}-Windows-64bit-Setup.exe.sig"
+                  else
+                    copy_asset "${BUNDLE_DIR}/nsis" "*.exe.sig" "$OUT_DIR" "AUV-${TAG}-Windows-64bit-Setup.exe.sig"
+                  fi
+                  if [[ -f "${MSI_SRC}.sig" ]]; then
+                    cp -f "${MSI_SRC}.sig" "${OUT_DIR}/AUV-${TAG}-Windows-64bit-MSI.msi.sig"
+                  else
+                    copy_asset "${BUNDLE_DIR}/msi" "*.msi.sig" "$OUT_DIR" "AUV-${TAG}-Windows-64bit-MSI.msi.sig"
+                  fi
+                fi
+                ;;
+              linux-x64)
+                copy_asset "${BUNDLE_DIR}/appimage" "*.AppImage" "$OUT_DIR" "AUV-${TAG}-Linux-64bit.AppImage"
+                copy_asset "${BUNDLE_DIR}/deb" "*.deb" "$OUT_DIR" "AUV-${TAG}-Linux-64bit-Ubuntu-Debian.deb"
+                ;;
+            esac
+          done
+
+          ls -lh "$OUT_DIR"
+
+          if [[ "${WARM_CACHE_ONLY}" == "true" ]]; then
+            echo "warm_cache_only=true: skipping GitHub Release upload (all installers built & verified cleanly)."
+            exit 0
+          fi
+
+          for attempt in 1 2 3; do
+            if gh release upload "$TAG" "${OUT_DIR}"/* --clobber; then
+              exit 0
+            fi
+            echo "Upload attempt ${attempt} failed, retrying in 5s..."
+            sleep 5
+          done
+
+          echo "::error::Failed to upload release assets after 3 attempts"
+          exit 1
 
       - name: Cleanup temporary macOS code-signing keychain
-        if: always() && startsWith(matrix.target_id, 'macos-')
+        if: always() && matrix.platform == 'macos-15'
         shell: bash
         run: |
           set -euo pipefail
@@ -460,124 +757,9 @@ jobs:
             rm -rf "${MACOS_CODESIGN_TMP_DIR}"
           fi
 
-      - name: Rename installers and signed updater artifacts, then upload to GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.prepare-release.outputs.tag_name }}
-          TARGET_ID: ${{ matrix.target_id }}
-          BUNDLE_DIR: ${{ matrix.bundle_dir }}
-          SIGNING_ENABLED: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-
-          OUT_DIR="release-assets"
-          rm -rf "$OUT_DIR"
-          mkdir -p "$OUT_DIR"
-
-          copy_asset() {
-            local dir="$1"
-            local pattern="$2"
-            local dest_name="$3"
-            local matches=( "$dir"/$pattern )
-            if [[ ${#matches[@]} -eq 0 ]]; then
-              echo "::error::Expected release artifact not found: ${dir}/${pattern}"
-              ls -la "$dir" || true
-              exit 1
-            fi
-            cp -f "${matches[0]}" "${OUT_DIR}/${dest_name}"
-            echo "Staged ${matches[0]} -> ${OUT_DIR}/${dest_name}"
-          }
-
-          case "$TARGET_ID" in
-            macos-arm64)
-              copy_asset "${BUNDLE_DIR}/dmg" "*.dmg" "AUV-${TAG}-macOS-AppleSilicon-M1-M4.dmg"
-              if [[ "${SIGNING_ENABLED}" == "true" ]]; then
-                copy_asset "${BUNDLE_DIR}/macos" "*.app.tar.gz" "AUV-${TAG}-macOS-AppleSilicon-M1-M4.app.tar.gz"
-                copy_asset "${BUNDLE_DIR}/macos" "*.app.tar.gz.sig" "AUV-${TAG}-macOS-AppleSilicon-M1-M4.app.tar.gz.sig"
-              else
-                echo "::warning::Skipping macOS arm64 updater archive/signature because TAURI_SIGNING_PRIVATE_KEY is not set."
-              fi
-              ;;
-            macos-intel)
-              copy_asset "${BUNDLE_DIR}/dmg" "*.dmg" "AUV-${TAG}-macOS-Intel.dmg"
-              if [[ "${SIGNING_ENABLED}" == "true" ]]; then
-                copy_asset "${BUNDLE_DIR}/macos" "*.app.tar.gz" "AUV-${TAG}-macOS-Intel.app.tar.gz"
-                copy_asset "${BUNDLE_DIR}/macos" "*.app.tar.gz.sig" "AUV-${TAG}-macOS-Intel.app.tar.gz.sig"
-              else
-                echo "::warning::Skipping macOS Intel updater archive/signature because TAURI_SIGNING_PRIVATE_KEY is not set."
-              fi
-              ;;
-            windows-x64)
-              setup_matches=( "${BUNDLE_DIR}/nsis"/*-setup.exe )
-              if [[ ${#setup_matches[@]} -gt 0 ]]; then
-                NSIS_SRC="${setup_matches[0]}"
-              else
-                exe_matches=( "${BUNDLE_DIR}/nsis"/*.exe )
-                if [[ ${#exe_matches[@]} -eq 0 ]]; then
-                  echo "::error::Expected installer not found: ${BUNDLE_DIR}/nsis/*.exe"
-                  ls -la "${BUNDLE_DIR}/nsis" || true
-                  exit 1
-                fi
-                NSIS_SRC="${exe_matches[0]}"
-              fi
-              cp -f "$NSIS_SRC" "${OUT_DIR}/AUV-${TAG}-Windows-64bit-Setup.exe"
-              echo "Staged ${NSIS_SRC} -> ${OUT_DIR}/AUV-${TAG}-Windows-64bit-Setup.exe"
-
-              msi_matches=( "${BUNDLE_DIR}/msi"/*.msi )
-              if [[ ${#msi_matches[@]} -eq 0 ]]; then
-                echo "::error::Expected installer not found: ${BUNDLE_DIR}/msi/*.msi"
-                ls -la "${BUNDLE_DIR}/msi" || true
-                exit 1
-              fi
-              MSI_SRC="${msi_matches[0]}"
-              cp -f "$MSI_SRC" "${OUT_DIR}/AUV-${TAG}-Windows-64bit-MSI.msi"
-              echo "Staged ${MSI_SRC} -> ${OUT_DIR}/AUV-${TAG}-Windows-64bit-MSI.msi"
-
-              if [[ "${SIGNING_ENABLED}" == "true" ]]; then
-                if [[ -f "${NSIS_SRC}.sig" ]]; then
-                  cp -f "${NSIS_SRC}.sig" "${OUT_DIR}/AUV-${TAG}-Windows-64bit-Setup.exe.sig"
-                  echo "Staged ${NSIS_SRC}.sig -> ${OUT_DIR}/AUV-${TAG}-Windows-64bit-Setup.exe.sig"
-                else
-                  copy_asset "${BUNDLE_DIR}/nsis" "*.exe.sig" "AUV-${TAG}-Windows-64bit-Setup.exe.sig"
-                fi
-
-                if [[ -f "${MSI_SRC}.sig" ]]; then
-                  cp -f "${MSI_SRC}.sig" "${OUT_DIR}/AUV-${TAG}-Windows-64bit-MSI.msi.sig"
-                  echo "Staged ${MSI_SRC}.sig -> ${OUT_DIR}/AUV-${TAG}-Windows-64bit-MSI.msi.sig"
-                else
-                  copy_asset "${BUNDLE_DIR}/msi" "*.msi.sig" "AUV-${TAG}-Windows-64bit-MSI.msi.sig"
-                fi
-              else
-                echo "::warning::Skipping Windows updater signatures because TAURI_SIGNING_PRIVATE_KEY is not set."
-              fi
-              ;;
-            linux-x64)
-              copy_asset "${BUNDLE_DIR}/appimage" "*.AppImage" "AUV-${TAG}-Linux-64bit.AppImage"
-              copy_asset "${BUNDLE_DIR}/deb" "*.deb" "AUV-${TAG}-Linux-64bit-Ubuntu-Debian.deb"
-              ;;
-            *)
-              echo "::error::Unknown target_id: ${TARGET_ID}"
-              exit 1
-              ;;
-          esac
-
-          ls -lh "$OUT_DIR"
-
-          for attempt in 1 2 3; do
-            if gh release upload "$TAG" "${OUT_DIR}"/* --clobber; then
-              exit 0
-            fi
-            echo "Upload attempt ${attempt} failed, retrying in 5s..."
-            sleep 5
-          done
-
-          echo "::error::Failed to upload release assets after 3 attempts"
-          exit 1
-
   publish-updater-manifest:
     needs: [prepare-release, publish-tauri]
+    if: success() && needs.prepare-release.outputs.warm_cache_only != 'true'
     runs-on: ubuntu-latest
     name: Publish Tauri Updater Manifest (latest.json)
     steps:
