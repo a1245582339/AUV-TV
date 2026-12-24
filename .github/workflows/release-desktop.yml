@@ -15,7 +15,7 @@ on:
         required: false
         default: ''
       target_filter:
-        description: 'Optional target to build (all, macos-arm64, macos-intel, windows-x64, linux-x64)'
+        description: 'Optional target to build (all, macos-all, macos-arm64, macos-intel, windows-x64, linux-x64)'
         required: false
         default: 'all'
       warm_cache_only:
@@ -60,14 +60,14 @@ jobs:
           echo "warm_cache_only=${WARM_ONLY}" >> "$GITHUB_OUTPUT"
 
           # Run BOTH macOS Apple Silicon (native) and macOS Intel (x86_64 cross-compile + cross-jlink)
-          # inside one fast macos-15 runner so we never queue or cold-build on slow macos-15-intel VMs.
+          # inside one fast macos-latest (Apple Silicon) runner so we never queue on legacy macos-15 / macos-15-intel pools.
           MATRIX_JSON=$(node -e '
             const filter = (process.env.INPUT_TARGET_FILTER || "").trim() || "all";
             const entries = [];
             if (filter === "all") {
               entries.push(
                 {
-                  platform: "macos-15",
+                  platform: "macos-latest",
                   target_id: "macos-all",
                   targets: "macos-arm64 macos-intel",
                   rust_targets: "aarch64-apple-darwin,x86_64-apple-darwin",
@@ -88,9 +88,17 @@ jobs:
                   label: "Linux 64-bit",
                 },
               );
+            } else if (filter === "macos-all") {
+              entries.push({
+                platform: "macos-latest",
+                target_id: "macos-all",
+                targets: "macos-arm64 macos-intel",
+                rust_targets: "aarch64-apple-darwin,x86_64-apple-darwin",
+                label: "macOS (Apple Silicon + Intel)",
+              });
             } else if (filter === "macos-arm64") {
               entries.push({
-                platform: "macos-15",
+                platform: "macos-latest",
                 target_id: "macos-arm64",
                 targets: "macos-arm64",
                 rust_targets: "aarch64-apple-darwin",
@@ -98,7 +106,7 @@ jobs:
               });
             } else if (filter === "macos-intel") {
               entries.push({
-                platform: "macos-15",
+                platform: "macos-latest",
                 target_id: "macos-intel",
                 targets: "macos-intel",
                 rust_targets: "x86_64-apple-darwin",
@@ -241,7 +249,7 @@ jobs:
           npm run build:web
 
       - name: Import macOS self-signed code-signing certificate into temporary keychain
-        if: matrix.platform == 'macos-15'
+        if: startsWith(matrix.platform, 'macos-')
         env:
           MACOS_CODESIGN_P12_BASE64: ${{ secrets.MACOS_CODESIGN_P12_BASE64 }}
           MACOS_CODESIGN_P12_PASSWORD: ${{ secrets.MACOS_CODESIGN_P12_PASSWORD }}
@@ -385,7 +393,7 @@ jobs:
           key: java-spider-macos-intel-v1-${{ env.MACOS_CERT_SHA1 }}-${{ hashFiles('java-spider-runtime/src/**', 'scripts/build-java-spider.mjs') }}
 
       - name: Cache Java spider runtime (Windows / Linux)
-        if: matrix.platform != 'macos-15'
+        if: "!startsWith(matrix.platform, 'macos-')"
         id: cache-java-other
         uses: actions/cache@v4
         with:
@@ -406,7 +414,7 @@ jobs:
         if: >-
           (contains(matrix.targets, 'macos-arm64') && steps.cache-java-macos-arm64.outputs.cache-hit != 'true') ||
           (contains(matrix.targets, 'macos-intel') && steps.cache-java-macos-intel.outputs.cache-hit != 'true') ||
-          (matrix.platform != 'macos-15' && steps.cache-java-other.outputs.cache-hit != 'true')
+          (!startsWith(matrix.platform, 'macos-') && steps.cache-java-other.outputs.cache-hit != 'true')
         uses: actions/setup-java@v5
         with:
           distribution: temurin
@@ -431,7 +439,7 @@ jobs:
             --jmods-dir "${JAVA_TARGET_JMODS}"
 
       - name: Build and stage Java spider runtime (Windows / Linux)
-        if: matrix.platform != 'macos-15' && steps.cache-java-other.outputs.cache-hit != 'true'
+        if: "!startsWith(matrix.platform, 'macos-') && steps.cache-java-other.outputs.cache-hit != 'true'"
         shell: bash
         run: |
           set -euo pipefail
@@ -735,7 +743,7 @@ jobs:
           exit 1
 
       - name: Cleanup temporary macOS code-signing keychain
-        if: always() && matrix.platform == 'macos-15'
+        if: always() && startsWith(matrix.platform, 'macos-')
         shell: bash
         run: |
           set -euo pipefail
