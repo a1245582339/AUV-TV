@@ -18,7 +18,11 @@ import {
 import mpegts from 'mpegts.js';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { classifyAnalyticsErrorKind, trackEvent } from '../analytics/posthog';
-import { loadLiveSourceGroups, pickBestInitialGroupIndex } from '../engine/liveEngine';
+import {
+  getCachedLiveSourceGroups,
+  loadLiveSourceGroups,
+  pickBestInitialGroupIndex,
+} from '../engine/liveEngine';
 import { getLastLiveChannel, setLastLiveChannel } from '../storage/localStore';
 import { buildProxiedUrl, proxyFetch, toAbsoluteProxyUrl } from '../transport/proxyClient';
 import type { LiveChannel, LiveGroup, TvBoxLiveSource } from '../types/tvbox';
@@ -246,19 +250,42 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
   const livePlaybackTrackedRef = useRef<'none' | 'played' | 'failed'>('none');
 
   const [isMobilePlayback, setIsMobilePlayback] = useState<boolean>(() => isMobilePlaybackDevice());
-  const [sourceIdx, setSourceIdx] = useState<number>(() => {
+  const initialSourceIdx = useMemo(() => {
     const last = getLastLiveChannel();
     if (last && liveSources.length > 0) {
       const idx = liveSources.findIndex((s) => s.url === last.sourceUrl);
       if (idx >= 0) return idx;
     }
     return 0;
-  });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const initialCachedLive = useMemo(() => {
+    const src = liveSources[initialSourceIdx];
+    const hit = getCachedLiveSourceGroups(src);
+    if (!src || !hit || hit.groups.length === 0) {
+      return { groups: [] as LiveGroup[], groupIdx: 0, channel: null as LiveChannel | null };
+    }
+    const last = getLastLiveChannel();
+    if (last && last.sourceUrl === src.url) {
+      const gIdx = hit.groups.findIndex((g) => g.name === last.groupName);
+      if (gIdx >= 0) {
+        const ch = hit.groups[gIdx].channels.find((c) => c.name === last.channelName);
+        if (ch) return { groups: hit.groups, groupIdx: gIdx, channel: ch };
+      }
+    }
+    const bestGrpIdx = pickBestInitialGroupIndex(hit.groups);
+    const firstCh = hit.groups[bestGrpIdx]?.channels[0] || hit.groups[0]?.channels[0] || null;
+    return { groups: hit.groups, groupIdx: bestGrpIdx, channel: firstCh };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const [sourceIdx, setSourceIdx] = useState<number>(initialSourceIdx);
   const [sourcePickerOpen, setSourcePickerOpen] = useState(false);
 
-  const [groups, setGroups] = useState<LiveGroup[]>([]);
-  const [groupIdx, setGroupIdx] = useState(0);
-  const [currentChannel, setCurrentChannel] = useState<LiveChannel | null>(null);
+  const [groups, setGroups] = useState<LiveGroup[]>(initialCachedLive.groups);
+  const [groupIdx, setGroupIdx] = useState(initialCachedLive.groupIdx);
+  const [currentChannel, setCurrentChannel] = useState<LiveChannel | null>(initialCachedLive.channel);
   const [lineIdx, setLineIdx] = useState(0);
   const [retryNonce, setRetryNonce] = useState(0);
 
@@ -519,7 +546,7 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
     [activeGroup, currentChannelIndexInGroup, revealOsd]
   );
 
-  // Load selected live source playlist
+  // Load selected live source playlist with instant persistent SWR cache
   useEffect(() => {
     if (!activeSource) {
       setGroups([]);
@@ -527,6 +554,52 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
       return;
     }
     let cancelled = false;
+
+    const selectInitialChannel = (loadedGroups: LiveGroup[]) => {
+      const last = getLastLiveChannel();
+      if (last && last.sourceUrl === activeSource.url) {
+        const gIdx = loadedGroups.findIndex((g) => g.name === last.groupName);
+        if (gIdx >= 0) {
+          const ch = loadedGroups[gIdx].channels.find((c) => c.name === last.channelName);
+          if (ch) {
+            setGroupIdx(gIdx);
+            setCurrentChannel(ch);
+            setLineIdx(0);
+            return;
+          }
+        }
+      }
+      const initialGrpIdx = pickBestInitialGroupIndex(loadedGroups);
+      setGroupIdx(initialGrpIdx);
+      const firstCh =
+        loadedGroups[initialGrpIdx]?.channels[0] || loadedGroups[0]?.channels[0] || null;
+      setCurrentChannel(firstCh);
+      setLineIdx(0);
+    };
+
+    const cached = getCachedLiveSourceGroups(activeSource);
+    if (cached && cached.groups.length > 0) {
+      setListError(null);
+      setGroups(cached.groups);
+      selectInitialChannel(cached.groups);
+      setLoadingList(false);
+      if (cached.isFresh) {
+        return;
+      }
+      // Stale-while-revalidate: refresh playlist silently in background without interrupting playback
+      void loadLiveSourceGroups(activeSource, true)
+        .then((freshGroups) => {
+          if (cancelled || freshGroups.length === 0) return;
+          setGroups(freshGroups);
+        })
+        .catch(() => {
+          // Keep cached channel list silently on background refresh failure
+        });
+      return () => {
+        cancelled = true;
+      };
+    }
+
     setLoadingList(true);
     setListError(null);
 
@@ -534,29 +607,7 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
       .then((loadedGroups) => {
         if (cancelled) return;
         setGroups(loadedGroups);
-
-        // Try restoring last watched group & channel if it belongs to this source
-        const last = getLastLiveChannel();
-        if (last && last.sourceUrl === activeSource.url) {
-          const gIdx = loadedGroups.findIndex((g) => g.name === last.groupName);
-          if (gIdx >= 0) {
-            const ch = loadedGroups[gIdx].channels.find((c) => c.name === last.channelName);
-            if (ch) {
-              setGroupIdx(gIdx);
-              setCurrentChannel(ch);
-              setLineIdx(0);
-              setLoadingList(false);
-              return;
-            }
-          }
-        }
-
-        const initialGrpIdx = pickBestInitialGroupIndex(loadedGroups);
-        setGroupIdx(initialGrpIdx);
-        const firstCh =
-          loadedGroups[initialGrpIdx]?.channels[0] || loadedGroups[0]?.channels[0] || null;
-        setCurrentChannel(firstCh);
-        setLineIdx(0);
+        selectInitialChannel(loadedGroups);
         setLoadingList(false);
       })
       .catch((err) => {

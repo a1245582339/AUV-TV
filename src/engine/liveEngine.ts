@@ -1,9 +1,14 @@
+import {
+  PAGE_CACHE_TTL,
+  readLiveGroupsCache,
+  writeLiveGroupsCache,
+} from '../storage/pageCache';
 import { proxyFetch } from '../transport/proxyClient';
 import type { LiveChannel, LiveGroup, TvBoxLiveSource } from '../types/tvbox';
 import { coreNormalizeUrl, coreParseLive, toError } from '../wasm/coreBridge';
 import { loadSubscriptionFromUrl } from './configLoader';
 
-const liveGroupsCache = new Map<string, LiveGroup[]>();
+const liveGroupsCache = new Map<string, { groups: LiveGroup[]; updatedAt: number }>();
 
 const JUNK_GROUP_RE =
   /更新时间|列表更新|公告|说明|声明|免责|广告|测试|影音剧场|免费分享|切勿贩卖|组播|multicast/i;
@@ -141,13 +146,39 @@ export function pickBestInitialGroupIndex(groups: LiveGroup[]): number {
   return bestIdx;
 }
 
+export function getCachedLiveSourceGroups(
+  source: TvBoxLiveSource | undefined
+): { groups: LiveGroup[]; isFresh: boolean } | null {
+  if (!source?.url) return null;
+  const cacheKey = `${source.name}::${source.url}`;
+  const mem = liveGroupsCache.get(cacheKey);
+  if (mem && mem.groups.length > 0) {
+    return {
+      groups: mem.groups,
+      isFresh: Date.now() - mem.updatedAt < PAGE_CACHE_TTL.LIVE_FRESH_MS,
+    };
+  }
+  const persisted = readLiveGroupsCache(source.url);
+  if (persisted && persisted.data.length > 0) {
+    liveGroupsCache.set(cacheKey, {
+      groups: persisted.data,
+      updatedAt: persisted.updatedAt,
+    });
+    return { groups: persisted.data, isFresh: persisted.isFresh };
+  }
+  return null;
+}
+
 export async function loadLiveSourceGroups(
   source: TvBoxLiveSource,
   forceRefresh = false
 ): Promise<LiveGroup[]> {
   const cacheKey = `${source.name}::${source.url}`;
-  if (!forceRefresh && liveGroupsCache.has(cacheKey)) {
-    return liveGroupsCache.get(cacheKey)!;
+  if (!forceRefresh) {
+    const cached = getCachedLiveSourceGroups(source);
+    if (cached && cached.isFresh) {
+      return cached.groups;
+    }
   }
 
   const normalizedUrl = await coreNormalizeUrl(source.url);
@@ -172,7 +203,8 @@ export async function loadLiveSourceGroups(
     throw new Error(`直播源 ${source.name} 中未解析到可播放的直播频道`);
   }
 
-  liveGroupsCache.set(cacheKey, groups);
+  liveGroupsCache.set(cacheKey, { groups, updatedAt: Date.now() });
+  writeLiveGroupsCache(source.url, groups);
   return groups;
 }
 
@@ -219,7 +251,8 @@ export async function resolveCustomLiveUrl(rawUrl: string): Promise<{
             // keep default
           }
           const src: TvBoxLiveSource = { name: label, type: 0, url: normalized };
-          liveGroupsCache.set(`${src.name}::${src.url}`, parsed);
+          liveGroupsCache.set(`${src.name}::${src.url}`, { groups: parsed, updatedAt: Date.now() });
+          writeLiveGroupsCache(src.url, parsed);
           return { sources: [src], fromSubscription: false };
         }
       }

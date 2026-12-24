@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { FolderSearch, Tv, Link2 } from 'lucide-react';
+import { FolderSearch, Tv, Link2, RefreshCw } from 'lucide-react';
 import type { WebAccessState } from '../auth/webAccess';
 import { isAggregatePanSite } from '../engine/adapters/netdiskAdapter';
 import type { CloudProviderKey, TvBoxSite, VodCategory, VodItem } from '../types/tvbox';
@@ -14,11 +14,13 @@ interface HomeVodViewProps {
   activeCategoryId: string;
   items: VodItem[];
   loading: boolean;
+  refreshing?: boolean;
   loadingMore: boolean;
   hasMore: boolean;
   errorMsg: string | null;
   webAccess?: WebAccessState;
   onSelectCategory: (catId: string) => void;
+  onRefresh?: () => void;
   onLoadMore: () => void;
   onSelectVod: (item: VodItem) => void;
   onSearchAggregatePan?: (keyword: string) => void;
@@ -35,11 +37,13 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
   activeCategoryId,
   items,
   loading,
+  refreshing = false,
   loadingMore,
   hasMore,
   errorMsg,
   webAccess,
   onSelectCategory,
+  onRefresh,
   onLoadMore,
   onSelectVod,
   onSearchAggregatePan,
@@ -174,14 +178,40 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
             {cat.type_name}
           </button>
         ))}
+        {onRefresh && (
+          <button
+            type="button"
+            className={`tv-cat-pill tv-cat-refresh-btn ${refreshing ? 'is-syncing' : ''}`}
+            data-testid="home-refresh-btn"
+            title={refreshing ? '正在后台同步最新片单…' : '刷新当前片单'}
+            aria-label={refreshing ? '正在后台同步最新片单' : '刷新当前片单'}
+            onClick={onRefresh}
+            disabled={loading || refreshing}
+          >
+            <RefreshCw size={13} className={refreshing ? 'tv-spin-icon' : ''} />
+            <span>{refreshing ? '同步中' : '刷新'}</span>
+          </button>
+        )}
       </div>
 
-      {loading ? (
-        <div className="tv-loading-stage" data-testid="vod-loading">
-          <div className="tv-spinner" />
-          <span>加载中…</span>
+      {loading && items.length === 0 ? (
+        <div
+          className={`tv-poster-grid tv-skeleton-grid ${isLandscapeGrid ? 'is-landscape-grid' : ''}`}
+          data-testid="vod-loading"
+          aria-busy="true"
+          aria-label="加载中"
+        >
+          {Array.from({ length: 12 }).map((_, idx) => (
+            <div
+              key={idx}
+              className={`tv-poster-card tv-poster-skeleton ${isLandscapeGrid ? 'is-landscape' : ''}`}
+            >
+              <div className="tv-poster-frame tv-skeleton-shimmer" />
+              <div className="tv-skeleton-title tv-skeleton-shimmer" />
+            </div>
+          ))}
         </div>
-      ) : errorMsg ? (
+      ) : errorMsg && items.length === 0 ? (
         <div className="tv-empty-stage">
           <div className="tv-empty-box">
             <h3>{errorMsg}</h3>

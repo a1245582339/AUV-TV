@@ -12,6 +12,7 @@ import {
 import type { WebAccessState } from '../auth/webAccess';
 import { fetchAggregatePanDriveGroups } from '../engine/adapters/netdiskAdapter';
 import { hasCloudCredential } from '../storage/localStore';
+import { readAggregatePanCache, writeAggregatePanCache } from '../storage/pageCache';
 import { formatPosterUrl } from '../transport/proxyClient';
 import type {
   AggregatePanDriveGroup,
@@ -114,8 +115,16 @@ export const AggregatePanView: React.FC<AggregatePanViewProps> = ({
   onSearchKeyword,
   onOpenQrLogin,
 }) => {
-  const [drives, setDrives] = useState<AggregatePanDriveGroup[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [drives, setDrives] = useState<AggregatePanDriveGroup[]>(() => {
+    const cached = canUseNetdisk ? readAggregatePanCache(keyword) : null;
+    return cached?.data || [];
+  });
+  const [loading, setLoading] = useState<boolean>(() => {
+    if (!canUseNetdisk || !keyword.trim()) return false;
+    const cached = readAggregatePanCache(keyword);
+    return !(cached && cached.data.length > 0);
+  });
+  const [refreshing, setRefreshing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [searchInput, setSearchInput] = useState(keyword);
@@ -141,30 +150,56 @@ export const AggregatePanView: React.FC<AggregatePanViewProps> = ({
   useEffect(() => {
     if (!canUseNetdisk) {
       setLoading(false);
+      setRefreshing(false);
       return;
     }
     const cleanKw = keyword.trim();
     if (!cleanKw) {
       setDrives([]);
       setLoading(false);
+      setRefreshing(false);
       return;
     }
+
+    const cached = readAggregatePanCache(cleanKw);
+    const hasCached = Boolean(cached && cached.data.length > 0);
+    if (hasCached && cached) {
+      setDrives(cached.data);
+      setErrorMsg(null);
+      setLoading(false);
+      if (cached.isFresh && reloadNonce === 0) {
+        setRefreshing(false);
+        return;
+      }
+    }
+
     let cancelled = false;
     const ac = new AbortController();
-    setLoading(true);
+    if (hasCached) {
+      setRefreshing(true);
+    } else {
+      setLoading(true);
+    }
     setErrorMsg(null);
 
     fetchAggregatePanDriveGroups(cleanKw, ac.signal)
       .then((groups) => {
         if (cancelled) return;
         setDrives(groups);
+        if (groups.length > 0) {
+          writeAggregatePanCache(cleanKw, groups);
+        }
         setLoading(false);
+        setRefreshing(false);
       })
       .catch((err) => {
         if (cancelled || ac.signal.aborted) return;
-        setErrorMsg(err instanceof Error ? err.message : '聚合网盘检索失败，请重试');
-        setDrives([]);
+        if (!hasCached) {
+          setErrorMsg(err instanceof Error ? err.message : '聚合网盘检索失败，请重试');
+          setDrives([]);
+        }
         setLoading(false);
+        setRefreshing(false);
       });
 
     return () => {
@@ -264,9 +299,9 @@ export const AggregatePanView: React.FC<AggregatePanViewProps> = ({
                 {loading
                   ? '正在聚合检索各大网盘资源…'
                   : activeProvider && activeGroup
-                    ? `共 ${activeGroup.items.length} 条可解析资源 · 点击任意资源进入播放详情`
+                    ? `共 ${activeGroup.items.length} 条可解析资源 · 点击任意资源进入播放详情${refreshing ? '（后台同步中…）' : ''}`
                     : drives.length > 0
-                      ? `共找到 ${drives.length} 个网盘、${totalResources} 条资源 · 先选择网盘，再挑选资源进入播放详情`
+                      ? `共找到 ${drives.length} 个网盘、${totalResources} 条资源 · 先选择网盘，再挑选资源进入播放详情${refreshing ? '（后台同步中…）' : ''}`
                       : '暂未检索到可用网盘资源，可尝试缩短或调整片名重新检索'}
               </p>
             </div>

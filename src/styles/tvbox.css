@@ -2060,6 +2060,65 @@ html.tv-native-mpv-active .tv-app-shell > .tv-mobile-bottom-nav {
   }
 }
 
+/* Native-feel Poster Skeleton Shimmer & Subtle Category Refresh Pill */
+.tv-poster-skeleton {
+  pointer-events: none;
+  cursor: default;
+}
+
+.tv-poster-skeleton .tv-poster-frame {
+  border-color: rgba(255, 255, 255, 0.05);
+}
+
+.tv-skeleton-title {
+  height: 14px;
+  width: 72%;
+  margin-top: 8px;
+  border-radius: 6px;
+}
+
+.tv-skeleton-shimmer {
+  background: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0.04) 25%,
+    rgba(201, 166, 107, 0.1) 50%,
+    rgba(255, 255, 255, 0.04) 75%
+  );
+  background-size: 200% 100%;
+  animation: tv-shimmer 1.35s ease-in-out infinite;
+}
+
+@keyframes tv-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.tv-cat-refresh-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  opacity: 0.78;
+}
+
+.tv-cat-refresh-btn:hover {
+  opacity: 1;
+}
+
+.tv-cat-refresh-btn.is-syncing {
+  color: #e6c786;
+  border-color: rgba(201, 166, 107, 0.35);
+  opacity: 0.95;
+}
+
+.tv-spin-icon {
+  animation: tv-spin 0.9s linear infinite;
+}
+
 
 /* OK影视 / 影视仓 CollectActivity Aggregate Search Layout */
 .tv-search-input-wrap {

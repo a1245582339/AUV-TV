@@ -63,6 +63,19 @@ import {
   upsertSavedSubscription,
 } from './storage/localStore';
 import {
+  clearAllPageCaches,
+  getRouteScroll,
+  isSubscriptionCacheFresh,
+  markSubscriptionCacheFresh,
+  readSiteCategoryCache,
+  readSiteHomeCache,
+  readVodDetailCache,
+  saveRouteScroll,
+  writeSiteCategoryCache,
+  writeSiteHomeCache,
+  writeVodDetailCache,
+} from './storage/pageCache';
+import {
   formatPosterUrl,
   resolveProxyBase,
   setActiveSubscriptionHosts,
@@ -114,11 +127,102 @@ export function cleanTitleForAggregateSearch(rawTitle: string): string {
   return cleaned || trimmed;
 }
 
+function pickDefaultSiteFromList(sites: TvBoxSite[], preferredKey?: string): TvBoxSite | null {
+  const allowNetdisk = isWebNetdiskAllowed();
+  const usable = sites.filter((s) => s.capability !== 'notice');
+  if (usable.length === 0) return sites[0] || null;
+  if (preferredKey) {
+    const found = usable.find((s) => s.key === preferredKey);
+    if (found && (allowNetdisk || found.capability !== 'netdisk')) return found;
+  }
+  const doubanHome = usable.find(
+    (s) => s.capability !== 'config' && (s.api.includes('DouDou') || s.indexs === 1)
+  );
+  if (doubanHome) return doubanHome;
+  const nonConfig = usable.find(
+    (s) => s.capability !== 'config' && (allowNetdisk || s.capability !== 'netdisk')
+  );
+  return nonConfig || usable[0];
+}
+
+interface InitialBootHydration {
+  subscription: TvBoxSubscription | null;
+  site: TvBoxSite;
+  categories: VodCategory[];
+  recommend: VodItem[];
+  activeCategoryId: string;
+  vodItems: VodItem[];
+  vodPage: number;
+  vodPageCount: number;
+}
+
+function hydrateInitialBootState(): InitialBootHydration {
+  const savedUrl = getActiveSubUrl();
+  const cachedSub = savedUrl ? getCachedSubscriptionPayload(savedUrl) : null;
+  let bootSite: TvBoxSite = DEFAULT_DOUBAN_HOME_SITE;
+
+  if (cachedSub) {
+    setActiveSubscriptionHosts(cachedSub.hosts);
+    setActiveSubscriptionSpider(cachedSub.spider);
+    registerSubscriptionNetdiskSites(cachedSub.sites);
+    registerSubscriptionVodSites(cachedSub.sites);
+    bootSite =
+      pickDefaultSiteFromList(cachedSub.sites, getActiveSiteKey()) || DEFAULT_DOUBAN_HOME_SITE;
+  }
+
+  const subScope = cachedSub?.sourceUrl || savedUrl || '';
+  const cachedHome = readSiteHomeCache(subScope, bootSite.key);
+  if (cachedHome) {
+    const targetCat = cachedHome.data.activeCategoryId || '__recommend__';
+    if (targetCat !== '__recommend__') {
+      const cachedCat = readSiteCategoryCache(subScope, bootSite.key, targetCat);
+      if (cachedCat && cachedCat.data.list.length > 0) {
+        return {
+          subscription: cachedSub,
+          site: bootSite,
+          categories: cachedHome.data.categories,
+          recommend: cachedHome.data.recommend,
+          activeCategoryId: targetCat,
+          vodItems: cachedCat.data.list,
+          vodPage: cachedCat.data.page,
+          vodPageCount: cachedCat.data.pageCount,
+        };
+      }
+    }
+    return {
+      subscription: cachedSub,
+      site: bootSite,
+      categories: cachedHome.data.categories,
+      recommend: cachedHome.data.recommend,
+      activeCategoryId: '__recommend__',
+      vodItems: cachedHome.data.recommend,
+      vodPage: 1,
+      vodPageCount: 1,
+    };
+  }
+
+  return {
+    subscription: cachedSub,
+    site: bootSite,
+    categories: [],
+    recommend: [],
+    activeCategoryId: '__recommend__',
+    vodItems: [],
+    vodPage: 1,
+    vodPageCount: 1,
+  };
+}
+
 export const App: React.FC = () => {
   const { route, navigate, goBack } = useAppRouter();
   const activeTab: TvTab = route.tab;
 
-  const [subscription, setSubscription] = useState<TvBoxSubscription | null>(null);
+  const [bootHydration] = useState<InitialBootHydration>(hydrateInitialBootState);
+  const [runtimeReady, setRuntimeReady] = useState(false);
+
+  const [subscription, setSubscription] = useState<TvBoxSubscription | null>(
+    bootHydration.subscription
+  );
   const [savedSubs, setSavedSubs] = useState<SavedSubRecord[]>(getSavedSubscriptions);
   const [activeLiveUrl, setActiveLiveUrlState] = useState<string>(getActiveLiveUrl);
   const [customLiveSources, setCustomLiveSources] = useState<TvBoxLiveSource[] | null>(() =>
@@ -146,7 +250,7 @@ export const App: React.FC = () => {
     });
   }, [webAccess.isDesktopClient]);
 
-  // Never auto-open ConfigModal on cold start — show Douban trending home immediately
+  // Never auto-open ConfigModal on cold start — show cached content or Douban trending home immediately
   const [configModalOpen, setConfigModalOpen] = useState<boolean>(false);
   const [configModalMode, setConfigModalMode] = useState<'vod' | 'live'>('vod');
   const [configModalHint, setConfigModalHint] = useState<string | null>(null);
@@ -156,16 +260,23 @@ export const App: React.FC = () => {
   const [qrLoginReq, setQrLoginReq] = useState<QrLoginRequestState | null>(null);
   const [playerAuthRetryNonce, setPlayerAuthRetryNonce] = useState(0);
 
-  const [currentSite, setCurrentSite] = useState<TvBoxSite | null>(DEFAULT_DOUBAN_HOME_SITE);
-  const [categories, setCategories] = useState<VodCategory[]>([]);
-  const [recommendCache, setRecommendCache] = useState<VodItem[]>([]);
-  const [activeCategoryId, setActiveCategoryId] = useState<string>('__recommend__');
-  const [vodItems, setVodItems] = useState<VodItem[]>([]);
-  const [vodPage, setVodPage] = useState(1);
-  const [vodPageCount, setVodPageCount] = useState(1);
-  const [vodLoading, setVodLoading] = useState(false);
+  const [currentSite, setCurrentSite] = useState<TvBoxSite | null>(bootHydration.site);
+  const [categories, setCategories] = useState<VodCategory[]>(bootHydration.categories);
+  const [recommendCache, setRecommendCache] = useState<VodItem[]>(bootHydration.recommend);
+  const [activeCategoryId, setActiveCategoryId] = useState<string>(bootHydration.activeCategoryId);
+  const [vodItems, setVodItems] = useState<VodItem[]>(bootHydration.vodItems);
+  const [vodPage, setVodPage] = useState(bootHydration.vodPage);
+  const [vodPageCount, setVodPageCount] = useState(bootHydration.vodPageCount);
+  const [vodLoading, setVodLoading] = useState<boolean>(
+    () => bootHydration.vodItems.length === 0 && bootHydration.site.capability !== 'config'
+  );
+  const [vodRefreshing, setVodRefreshing] = useState(false);
   const [vodLoadingMore, setVodLoadingMore] = useState(false);
   const [vodError, setVodError] = useState<string | null>(null);
+  const [homeRefreshNonce, setHomeRefreshNonce] = useState(0);
+  const lastHandledHomeRefreshRef = useRef(0);
+  const categoryReqSeqRef = useRef(0);
+  const mainViewportRef = useRef<HTMLElement | null>(null);
 
   const [activeDetail, setActiveDetail] = useState<VodDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -175,6 +286,7 @@ export const App: React.FC = () => {
   const visitedPanDrivesRef = useRef<Set<string>>(new Set());
 
   const [historyList, setHistoryList] = useState<WatchHistoryItem[]>(getWatchHistory);
+  const subCacheScope = subscription?.sourceUrl || getActiveSubUrl() || '';
 
   const openVodConfigModal = useCallback((hint?: string) => {
     setConfigModalMode('vod');
@@ -213,36 +325,33 @@ export const App: React.FC = () => {
   );
 
   const pickDefaultSite = useCallback(
-    (sites: TvBoxSite[], preferredKey?: string): TvBoxSite | null => {
-      const allowNetdisk = isWebNetdiskAllowed();
-      const usable = sites.filter((s) => s.capability !== 'notice');
-      if (usable.length === 0) return sites[0] || null;
-      if (preferredKey) {
-        const found = usable.find((s) => s.key === preferredKey);
-        if (found && (allowNetdisk || found.capability !== 'netdisk')) return found;
-      }
-      const doubanHome = usable.find(
-        (s) => s.capability !== 'config' && (s.api.includes('DouDou') || s.indexs === 1)
-      );
-      if (doubanHome) return doubanHome;
-      const nonConfig = usable.find(
-        (s) => s.capability !== 'config' && (allowNetdisk || s.capability !== 'netdisk')
-      );
-      return nonConfig || usable[0];
-    },
+    (sites: TvBoxSite[], preferredKey?: string): TvBoxSite | null =>
+      pickDefaultSiteFromList(sites, preferredKey),
     []
   );
 
   const applySubscription = useCallback(
-    (sub: TvBoxSubscription, preferredSiteKey?: string) => {
+    (sub: TvBoxSubscription, preferredSiteKey?: string, options: { silent?: boolean } = {}) => {
       setSubscription(sub);
       setActiveSubscriptionHosts(sub.hosts);
       setActiveSubscriptionSpider(sub.spider);
       registerSubscriptionNetdiskSites(sub.sites);
       registerSubscriptionVodSites(sub.sites);
-      const nextSite = pickDefaultSite(sub.sites, preferredSiteKey || getActiveSiteKey());
-      setCurrentSite(nextSite || DEFAULT_DOUBAN_HOME_SITE);
-      if (nextSite) setActiveSiteKey(nextSite.key);
+      const desiredKey = preferredSiteKey || getActiveSiteKey();
+      const nextSite = pickDefaultSite(sub.sites, desiredKey) || DEFAULT_DOUBAN_HOME_SITE;
+      if (options.silent) {
+        setCurrentSite((prev) => {
+          if (prev && prev.key === nextSite.key && prev.api === nextSite.api) {
+            return prev;
+          }
+          return nextSite;
+        });
+      } else {
+        setCurrentSite(nextSite);
+      }
+      if (nextSite.key !== DEFAULT_DOUBAN_HOME_SITE.key) {
+        setActiveSiteKey(nextSite.key);
+      }
     },
     [pickDefaultSite]
   );
@@ -250,6 +359,8 @@ export const App: React.FC = () => {
   useEffect(() => {
     void refreshWebAccessStatus();
     void Promise.all([resolveProxyBase(), ensureCoreWasm()]).then(() => {
+      setRuntimeReady(true);
+
       const savedLive = getActiveLiveUrl();
       if (savedLive && !getCachedCustomLiveSources(savedLive)) {
         void resolveCustomLiveUrl(savedLive)
@@ -266,15 +377,23 @@ export const App: React.FC = () => {
       }
 
       const savedUrl = getActiveSubUrl();
-      if (!savedUrl) {
-        setCurrentSite(DEFAULT_DOUBAN_HOME_SITE);
-        return;
-      }
+      if (!savedUrl) return;
+
       const cached = getCachedSubscriptionPayload(savedUrl);
-      if (cached) {
-        applySubscription(cached);
-      } else {
+      if (!cached) {
         void handleLoadConfigUrl(savedUrl, { track: false });
+      } else if (!isSubscriptionCacheFresh(savedUrl)) {
+        // Stale-while-revalidate: refresh subscription config silently in the background
+        void loadSubscriptionFromUrl(savedUrl)
+          .then((res) => {
+            if (res.kind !== 'single') return;
+            cacheSubscriptionPayload(savedUrl, res.subscription);
+            markSubscriptionCacheFresh(savedUrl);
+            applySubscription(res.subscription, undefined, { silent: true });
+          })
+          .catch(() => {
+            // Keep cached subscription silently when offline/unreachable
+          });
       }
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -298,6 +417,7 @@ export const App: React.FC = () => {
       const sub = res.subscription;
       setActiveSubUrl(rawUrl);
       cacheSubscriptionPayload(rawUrl, sub);
+      markSubscriptionCacheFresh(rawUrl);
       setSavedSubs(upsertSavedSubscription(rawUrl));
       applySubscription(sub);
       setConfigModalOpen(false);
@@ -388,29 +508,121 @@ export const App: React.FC = () => {
       if (!webAccess.loaded && !webAccess.isDesktopClient) return;
       if (!webAccess.canUseWebNetdisk) {
         setVodLoading(false);
+        setVodRefreshing(false);
         setVodError(null);
         setCategories([]);
         setVodItems([]);
         return;
       }
     }
+
+    const forceRefresh = homeRefreshNonce > lastHandledHomeRefreshRef.current;
+    const cachedHome = readSiteHomeCache(subCacheScope, currentSite.key);
+    const cachedCatId = cachedHome?.data.activeCategoryId || '__recommend__';
+    const cachedCat =
+      cachedHome && cachedCatId !== '__recommend__'
+        ? readSiteCategoryCache(subCacheScope, currentSite.key, cachedCatId)
+        : null;
+
+    let hasPaintedCache = false;
+    if (cachedHome) {
+      setCategories(cachedHome.data.categories);
+      setRecommendCache(cachedHome.data.recommend);
+      setVodError(null);
+      if (cachedCatId !== '__recommend__' && cachedCat && cachedCat.data.list.length > 0) {
+        setActiveCategoryId(cachedCatId);
+        setVodItems(cachedCat.data.list);
+        setVodPage(cachedCat.data.page);
+        setVodPageCount(cachedCat.data.pageCount);
+        hasPaintedCache = true;
+      } else if (cachedHome.data.recommend.length > 0) {
+        setActiveCategoryId('__recommend__');
+        setVodItems(cachedHome.data.recommend);
+        setVodPage(1);
+        setVodPageCount(1);
+        hasPaintedCache = true;
+      } else if (cachedHome.data.categories.length > 0) {
+        setActiveCategoryId(cachedHome.data.categories[0].type_id);
+        setVodItems([]);
+        setVodPage(1);
+        setVodPageCount(1);
+      }
+      if (hasPaintedCache) {
+        setVodLoading(false);
+      }
+    }
+
+    // If cached data is still fresh and user didn't request a manual refresh, skip network completely
+    const catIsFresh = cachedCatId === '__recommend__' || Boolean(cachedCat?.isFresh);
+    if (hasPaintedCache && cachedHome?.isFresh && catIsFresh && !forceRefresh) {
+      setVodRefreshing(false);
+      return;
+    }
+
+    // Wait for proxy base & core runtime before hitting network (cached content is already painted above)
+    if (!runtimeReady) {
+      return;
+    }
+
+    if (forceRefresh) {
+      lastHandledHomeRefreshRef.current = homeRefreshNonce;
+    }
+
     let cancelled = false;
-    setVodLoading(true);
-    setVodError(null);
-    setActiveCategoryId('__recommend__');
-    setCategories([]);
-    setVodItems([]);
-    setVodPage(1);
-    setVodPageCount(1);
+    if (hasPaintedCache) {
+      setVodRefreshing(true);
+    } else {
+      setVodLoading(true);
+      setVodError(null);
+      setActiveCategoryId('__recommend__');
+      setCategories([]);
+      setVodItems([]);
+      setVodPage(1);
+      setVodPageCount(1);
+    }
+
+    const activeCatBeforeRefresh = hasPaintedCache ? cachedCatId : '__recommend__';
 
     fetchSiteHome(currentSite)
       .then((payload) => {
         if (cancelled) return;
         setCategories(payload.categories);
         setRecommendCache(payload.recommend);
+
+        const targetCatStillValid =
+          activeCatBeforeRefresh !== '__recommend__' &&
+          payload.categories.some((c) => c.type_id === activeCatBeforeRefresh);
+
+        if (targetCatStillValid) {
+          return fetchSiteCategory(currentSite, activeCatBeforeRefresh, 1).then((catPage) => {
+            if (cancelled) return;
+            setActiveCategoryId(activeCatBeforeRefresh);
+            setVodItems(catPage.list);
+            setVodPage(catPage.page);
+            setVodPageCount(catPage.pageCount);
+            writeSiteHomeCache(subCacheScope, currentSite.key, {
+              categories: payload.categories,
+              recommend: payload.recommend,
+              activeCategoryId: activeCatBeforeRefresh,
+            });
+            writeSiteCategoryCache(subCacheScope, currentSite.key, activeCatBeforeRefresh, catPage);
+            setVodLoading(false);
+            setVodRefreshing(false);
+          });
+        }
+
         if (payload.recommend.length > 0) {
+          setActiveCategoryId('__recommend__');
           setVodItems(payload.recommend);
+          setVodPage(1);
+          setVodPageCount(1);
+          writeSiteHomeCache(subCacheScope, currentSite.key, {
+            categories: payload.categories,
+            recommend: payload.recommend,
+            activeCategoryId: '__recommend__',
+          });
           setVodLoading(false);
+          setVodRefreshing(false);
         } else if (payload.categories.length > 0 && currentSite.capability !== 'config') {
           const firstCat = payload.categories[0].type_id;
           setActiveCategoryId(firstCat);
@@ -419,44 +631,117 @@ export const App: React.FC = () => {
             setVodItems(catPage.list);
             setVodPage(catPage.page);
             setVodPageCount(catPage.pageCount);
+            writeSiteHomeCache(subCacheScope, currentSite.key, {
+              categories: payload.categories,
+              recommend: payload.recommend,
+              activeCategoryId: firstCat,
+            });
+            writeSiteCategoryCache(subCacheScope, currentSite.key, firstCat, catPage);
             setVodLoading(false);
+            setVodRefreshing(false);
           });
         } else {
           setVodLoading(false);
+          setVodRefreshing(false);
         }
       })
       .catch((err) => {
         if (cancelled) return;
         setVodLoading(false);
-        setVodError(toError(err, '加载失败').message);
+        setVodRefreshing(false);
+        // Never wipe cached posters on transient background refresh error
+        if (!hasPaintedCache) {
+          setVodError(toError(err, '加载失败').message);
+        }
       });
 
     return () => {
       cancelled = true;
     };
-  }, [currentSite, webAccess.canUseWebNetdisk, webAccess.isDesktopClient, webAccess.loaded]);
+  }, [
+    currentSite,
+    homeRefreshNonce,
+    runtimeReady,
+    subCacheScope,
+    webAccess.canUseWebNetdisk,
+    webAccess.isDesktopClient,
+    webAccess.loaded,
+  ]);
 
-  const handleSelectCategory = async (catId: string) => {
+  const handleSelectCategory = async (catId: string, forceRefresh = false) => {
     if (!currentSite) return;
+    const reqSeq = ++categoryReqSeqRef.current;
     setActiveCategoryId(catId);
     setVodError(null);
+
+    // Persist selected category for this site so reopening restores the exact tab
+    if (categories.length > 0 || recommendCache.length > 0) {
+      writeSiteHomeCache(subCacheScope, currentSite.key, {
+        categories,
+        recommend: recommendCache,
+        activeCategoryId: catId,
+      });
+    }
+
     if (catId === '__recommend__') {
-      setVodItems(recommendCache);
-      setVodPage(1);
-      setVodPageCount(1);
+      if (recommendCache.length > 0 && !forceRefresh) {
+        setVodItems(recommendCache);
+        setVodPage(1);
+        setVodPageCount(1);
+        setVodLoading(false);
+        setVodRefreshing(false);
+        return;
+      }
+      setHomeRefreshNonce((n) => n + 1);
       return;
     }
 
-    setVodLoading(true);
+    const cachedCat = readSiteCategoryCache(subCacheScope, currentSite.key, catId);
+    const hasCached = Boolean(cachedCat && cachedCat.data.list.length > 0);
+    if (hasCached && cachedCat) {
+      setVodItems(cachedCat.data.list);
+      setVodPage(cachedCat.data.page);
+      setVodPageCount(cachedCat.data.pageCount);
+      setVodLoading(false);
+      if (cachedCat.isFresh && !forceRefresh) {
+        setVodRefreshing(false);
+        return;
+      }
+      setVodRefreshing(true);
+    } else {
+      setVodItems([]);
+      setVodPage(1);
+      setVodPageCount(1);
+      setVodLoading(true);
+      setVodRefreshing(false);
+    }
+
     try {
       const pageData = await fetchSiteCategory(currentSite, catId, 1);
+      if (categoryReqSeqRef.current !== reqSeq) return;
       setVodItems(pageData.list);
       setVodPage(pageData.page);
       setVodPageCount(pageData.pageCount);
+      writeSiteCategoryCache(subCacheScope, currentSite.key, catId, pageData);
     } catch (err) {
-      setVodError(toError(err, '加载失败').message);
+      if (categoryReqSeqRef.current !== reqSeq) return;
+      if (!hasCached) {
+        setVodError(toError(err, '加载失败').message);
+      }
     } finally {
-      setVodLoading(false);
+      if (categoryReqSeqRef.current === reqSeq) {
+        setVodLoading(false);
+        setVodRefreshing(false);
+      }
+    }
+  };
+
+  const handleForceRefreshVod = () => {
+    if (!currentSite) return;
+    if (activeCategoryId === '__recommend__') {
+      setHomeRefreshNonce((n) => n + 1);
+    } else {
+      void handleSelectCategory(activeCategoryId, true);
     }
   };
 
@@ -467,7 +752,15 @@ export const App: React.FC = () => {
     try {
       const pageData = await fetchSiteCategory(currentSite, activeCategoryId, nextPg);
       if (pageData.list.length > 0) {
-        setVodItems((prev) => [...prev, ...pageData.list]);
+        setVodItems((prev) => {
+          const merged = [...prev, ...pageData.list];
+          writeSiteCategoryCache(subCacheScope, currentSite.key, activeCategoryId, {
+            list: merged,
+            page: nextPg,
+            pageCount: pageData.pageCount,
+          });
+          return merged;
+        });
         setVodPage(nextPg);
         setVodPageCount(pageData.pageCount);
       } else {
@@ -507,7 +800,7 @@ export const App: React.FC = () => {
     }
 
     const compoundKey = `${siteKey}::${vodId}`;
-    if (loadedDetailKeyRef.current === compoundKey && activeDetail) {
+    if (loadedDetailKeyRef.current === compoundKey && activeDetail && detailReloadNonce === 0) {
       return;
     }
 
@@ -517,6 +810,17 @@ export const App: React.FC = () => {
       setActiveDetail(cachedDirect);
       setDetailLoading(false);
       return;
+    }
+
+    const persistedDetail = readVodDetailCache(siteKey, vodId);
+    const hasPersistedDetail = Boolean(persistedDetail && persistedDetail.data);
+    if (hasPersistedDetail && persistedDetail) {
+      loadedDetailKeyRef.current = compoundKey;
+      setActiveDetail(persistedDetail.data);
+      setDetailLoading(false);
+      if (persistedDetail.isFresh && detailReloadNonce === 0) {
+        return;
+      }
     }
 
     const isSelfContainedNetdiskId =
@@ -546,10 +850,14 @@ export const App: React.FC = () => {
       }
     }
 
+    if (!runtimeReady) return;
+
     let cancelled = false;
     const controller = new AbortController();
     loadedDetailKeyRef.current = compoundKey;
-    setDetailLoading(true);
+    if (!hasPersistedDetail) {
+      setDetailLoading(true);
+    }
 
     fetchSiteDetail(targetSite, vodId, controller.signal)
       .then((detail) => {
@@ -572,20 +880,28 @@ export const App: React.FC = () => {
         if (!resolvedDetail.vod_pic && route.picHint) {
           resolvedDetail.vod_pic = route.picHint;
         }
-        setActiveDetail(resolvedDetail);
+        // Only overwrite cached detail if fresh fetch returned valid lines (or there was no cache)
+        if (!hasPersistedDetail || resolvedDetail.playLines.length > 0) {
+          setActiveDetail(resolvedDetail);
+          if (resolvedDetail.playLines.length > 0) {
+            writeVodDetailCache(siteKey, vodId, resolvedDetail);
+          }
+        }
         setDetailLoading(false);
       })
       .catch(() => {
         if (cancelled || controller.signal.aborted) return;
-        const fallbackName = route.titleHint || vodId;
-        setActiveDetail({
-          vod_id: vodId,
-          vod_name: fallbackName,
-          vod_pic: route.picHint || '',
-          siteKey: targetSite.key,
-          siteName: targetSite.name,
-          playLines: [],
-        });
+        if (!hasPersistedDetail) {
+          const fallbackName = route.titleHint || vodId;
+          setActiveDetail({
+            vod_id: vodId,
+            vod_name: fallbackName,
+            vod_pic: route.picHint || '',
+            siteKey: targetSite.key,
+            siteName: targetSite.name,
+            playLines: [],
+          });
+        }
         setDetailLoading(false);
       });
 
@@ -601,6 +917,7 @@ export const App: React.FC = () => {
     route.titleHint,
     route.view,
     route.vodId,
+    runtimeReady,
     subscription,
     webAccess.canUseWebNetdisk,
     webAccess.isDesktopClient,
@@ -773,9 +1090,52 @@ export const App: React.FC = () => {
       activeDetail &&
       `${activeDetail.siteKey}::${activeDetail.vod_id}` === routeDetailCompoundKey
   );
-  const effectiveDetail = isActiveDetailMatched ? activeDetail : null;
+  const syncCachedDetail =
+    !isActiveDetailMatched && routeDetailCompoundKey && route.siteKey && route.vodId
+      ? directDetailCacheRef.current.get(routeDetailCompoundKey) ||
+        readVodDetailCache(route.siteKey, route.vodId)?.data ||
+        null
+      : null;
+  const effectiveDetail = isActiveDetailMatched ? activeDetail : syncCachedDetail;
   const effectiveDetailLoading =
-    detailLoading || (Boolean(routeDetailCompoundKey) && !isActiveDetailMatched);
+    !effectiveDetail && (detailLoading || Boolean(routeDetailCompoundKey));
+
+  const scrollRouteKey = useMemo(() => {
+    switch (route.view) {
+      case 'vod':
+        return `vod::${currentSite?.key || ''}::${activeCategoryId}`;
+      case 'search':
+        return `search::${route.searchQuery || ''}`;
+      case 'pan':
+        return `pan::${route.siteKey || ''}::${route.searchQuery || ''}::${route.panProvider || 'drives'}`;
+      case 'history':
+        return 'history';
+      case 'detail':
+        return `detail::${route.siteKey || ''}::${route.vodId || ''}`;
+      default:
+        return route.view;
+    }
+  }, [
+    activeCategoryId,
+    currentSite?.key,
+    route.panProvider,
+    route.searchQuery,
+    route.siteKey,
+    route.view,
+    route.vodId,
+  ]);
+
+  useEffect(() => {
+    const el = mainViewportRef.current;
+    if (!el) return;
+    const savedY = getRouteScroll(scrollRouteKey);
+    const raf = window.requestAnimationFrame(() => {
+      if (mainViewportRef.current) {
+        mainViewportRef.current.scrollTop = savedY;
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [scrollRouteKey]);
 
   useEffect(() => {
     syncDocumentTitle(route.view, {
@@ -811,7 +1171,13 @@ export const App: React.FC = () => {
         onOpenExternalUrl={(url) => void updater.openExternalUrl(url)}
       />
 
-      <main className="tv-main-viewport">
+      <main
+        ref={mainViewportRef}
+        className="tv-main-viewport"
+        onScroll={(e) => {
+          saveRouteScroll(scrollRouteKey, e.currentTarget.scrollTop);
+        }}
+      >
         {route.view === 'vod' && (
           <HomeVodView
             site={currentSite}
@@ -820,11 +1186,13 @@ export const App: React.FC = () => {
             activeCategoryId={activeCategoryId}
             items={vodItems}
             loading={vodLoading}
+            refreshing={vodRefreshing}
             loadingMore={vodLoadingMore}
             hasMore={vodPage < vodPageCount}
             errorMsg={vodError}
             webAccess={webAccess}
             onSelectCategory={(id) => void handleSelectCategory(id)}
+            onRefresh={handleForceRefreshVod}
             onLoadMore={() => void handleLoadMore()}
             onSelectVod={handleSelectHomePoster}
             onSearchAggregatePan={(kw) => {
@@ -852,6 +1220,7 @@ export const App: React.FC = () => {
         {route.view === 'search' && (
           <SearchView
             sites={subscription?.sites || []}
+            subscriptionScope={subCacheScope}
             hasSubscription={Boolean(subscription)}
             initialQuery={route.searchQuery || ''}
             canGoBack={route.tab === 'vod'}
@@ -890,6 +1259,7 @@ export const App: React.FC = () => {
             onClearCustomLiveUrl={handleClearCustomLiveUrl}
             onReloadSubscription={() => {
               if (subscription?.sourceUrl) {
+                clearAllPageCaches();
                 void handleLoadConfigUrl(subscription.sourceUrl);
               }
             }}
@@ -1048,6 +1418,7 @@ export const App: React.FC = () => {
           activeSiteKey={currentSite?.key || ''}
           canUseNetdisk={webAccess.canUseWebNetdisk}
           onSelectSite={(site) => {
+            setHomeRefreshNonce(0);
             setCurrentSite(site);
             setActiveSiteKey(site.key);
             setSourcePickerOpen(false);

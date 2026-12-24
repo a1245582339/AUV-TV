@@ -23,6 +23,12 @@ import {
   saveCloudCredentials,
   savePlayerSettings,
 } from '../storage/localStore';
+import {
+  clearAllPageCaches,
+  getPageCacheStats,
+  readCloudDirCache,
+  writeCloudDirCache,
+} from '../storage/pageCache';
 import type {
   CloudDriveCredentials,
   CloudProviderKey,
@@ -113,6 +119,13 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
   const [localAutoCheck, setLocalAutoCheck] = useState<boolean>(getAutoCheckUpdates);
   const [mpvAvailability, setMpvAvailability] = useState<MpvAvailability | null>(null);
   const [javaSpiderStatus, setJavaSpiderStatus] = useState<JavaSpiderStatus | null>(null);
+  const [cacheStats, setCacheStats] = useState<{ entries: number; bytes: number }>(getPageCacheStats);
+
+  useEffect(() => {
+    if (mode === 'settings') {
+      setCacheStats(getPageCacheStats());
+    }
+  }, [mode]);
 
   useEffect(() => {
     if (!webAccess.isDesktopClient) return;
@@ -189,10 +202,12 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
 
   const switchBrowserDrive = (drive: 'quark' | 'baidu' | 'ali') => {
     driveReqSeqRef.current += 1;
+    const rootFid = rootFidForDrive(drive);
+    const cached = readCloudDirCache(drive, rootFid);
     setActiveBrowserDrive(drive);
-    setDriveFiles([]);
+    setDriveFiles(cached?.data || []);
     setDriveError('');
-    setFolderStack([{ fid: rootFidForDrive(drive), name: '全部文件' }]);
+    setFolderStack([{ fid: rootFid, name: '全部文件' }]);
   };
 
   useEffect(() => {
@@ -208,38 +223,57 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
     }
   }, [activeBrowserDrive, hasAli, hasBaidu, hasQuark]);
 
-  const loadDriveFolder = useCallback(async (drive: 'quark' | 'baidu' | 'ali', fid: string) => {
-    const reqSeq = ++driveReqSeqRef.current;
-    const cur = getCloudCredentials();
-    if (
-      (drive === 'quark' && !cur.quarkCookie.trim()) ||
-      (drive === 'baidu' && !cur.baiduCookie.trim()) ||
-      (drive === 'ali' && !cur.aliRefreshToken.trim())
-    ) {
-      setDriveFiles([]);
-      setDriveLoading(false);
-      return;
-    }
-    setDriveLoading(true);
-    setDriveError('');
-    try {
-      const files =
-        drive === 'baidu'
-          ? await listMyBaiduDriveFiles(fid)
-          : drive === 'ali'
-            ? await listMyAliDriveFiles(fid)
-            : await listMyQuarkDriveFiles(fid);
-      if (driveReqSeqRef.current !== reqSeq) return;
-      setDriveFiles(files);
-    } catch (err) {
-      if (driveReqSeqRef.current !== reqSeq) return;
-      setDriveError(err instanceof Error ? err.message : '读取目录失败');
-    } finally {
-      if (driveReqSeqRef.current === reqSeq) {
+  const loadDriveFolder = useCallback(
+    async (drive: 'quark' | 'baidu' | 'ali', fid: string, forceRefresh = false) => {
+      const reqSeq = ++driveReqSeqRef.current;
+      const cur = getCloudCredentials();
+      if (
+        (drive === 'quark' && !cur.quarkCookie.trim()) ||
+        (drive === 'baidu' && !cur.baiduCookie.trim()) ||
+        (drive === 'ali' && !cur.aliRefreshToken.trim())
+      ) {
+        setDriveFiles([]);
         setDriveLoading(false);
+        return;
       }
-    }
-  }, []);
+
+      const cached = readCloudDirCache(drive, fid);
+      const hasCached = Boolean(cached);
+      if (hasCached && cached) {
+        setDriveFiles(cached.data);
+        setDriveError('');
+        setDriveLoading(false);
+        if (cached.isFresh && !forceRefresh) {
+          return;
+        }
+      } else {
+        setDriveLoading(true);
+      }
+
+      setDriveError('');
+      try {
+        const files =
+          drive === 'baidu'
+            ? await listMyBaiduDriveFiles(fid)
+            : drive === 'ali'
+              ? await listMyAliDriveFiles(fid)
+              : await listMyQuarkDriveFiles(fid);
+        if (driveReqSeqRef.current !== reqSeq) return;
+        setDriveFiles(files);
+        writeCloudDirCache(drive, fid, files);
+      } catch (err) {
+        if (driveReqSeqRef.current !== reqSeq) return;
+        if (!hasCached) {
+          setDriveError(err instanceof Error ? err.message : '读取目录失败');
+        }
+      } finally {
+        if (driveReqSeqRef.current === reqSeq) {
+          setDriveLoading(false);
+        }
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     if (mode === 'cloud' && webAccess.canUseWebNetdisk && hasBrowsableDrive) {
@@ -661,7 +695,7 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
                 <button
                   type="button"
                   className="tv-text-action-btn"
-                  onClick={() => void loadDriveFolder(activeBrowserDrive, currentFolder.fid)}
+                  onClick={() => void loadDriveFolder(activeBrowserDrive, currentFolder.fid, true)}
                 >
                   刷新
                 </button>
@@ -1214,9 +1248,25 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
           <div className="tv-setting-row">
             <div className="tv-setting-info">
               <strong>本地缓存清理</strong>
-              <span>清空搜索历史与播放进度记录</span>
+              <span>
+                {cacheStats.entries > 0
+                  ? `已缓存 ${cacheStats.entries} 个页面数据（约 ${Math.max(1, Math.round(cacheStats.bytes / 1024))} KB），再次打开秒显示`
+                  : '清空页面缓存、搜索历史与播放进度记录'}
+              </span>
             </div>
             <div className="tv-row-btns">
+              <button
+                type="button"
+                className="tv-pill-btn is-subtle"
+                data-testid="clear-page-cache-btn"
+                onClick={() => {
+                  clearAllPageCaches();
+                  setCacheStats({ entries: 0, bytes: 0 });
+                  showToast('已清空页面缓存');
+                }}
+              >
+                清页面缓存
+              </button>
               <button
                 type="button"
                 className="tv-pill-btn is-subtle"
