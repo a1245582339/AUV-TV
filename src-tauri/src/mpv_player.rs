@@ -775,8 +775,16 @@ impl MpvState {
         let _ = lib.set_option_string(handle, "input-default-bindings", "no");
         let _ = lib.set_option_string(handle, "input-vo-keyboard", "no");
         let _ = lib.set_option_string(handle, "cache", "yes");
-        let _ = lib.set_option_string(handle, "demuxer-max-bytes", "150MiB");
-        let _ = lib.set_option_string(handle, "demuxer-readahead-secs", "20");
+        let _ = lib.set_option_string(handle, "demuxer-max-bytes", "240MiB");
+        let _ = lib.set_option_string(handle, "demuxer-max-back-bytes", "60MiB");
+        let _ = lib.set_option_string(handle, "demuxer-readahead-secs", "120");
+        let _ = lib.set_option_string(handle, "stream-buffer-size", "4MiB");
+        let _ = lib.set_option_string(handle, "network-timeout", "30");
+        let _ = lib.set_option_string(
+            handle,
+            "stream-lavf-o",
+            "reconnect=1,reconnect_streamed=1,reconnect_delay_max=3",
+        );
         let _ = lib.set_option_string(handle, "sub-auto", "fuzzy");
         let _ = lib.set_option_string(handle, "audio-client-name", "地道影视");
         let _ = lib.request_log_messages(handle, "warn");

@@ -24,20 +24,27 @@ use tokio::{
 use url::Url;
 
 const RANGE_PROBE_BYTES: u64 = 64 * 1024; // 64 KiB instant cold probe
-const RANGE_SMALL_DIRECT_MAX_BYTES: u64 = 2 * 1024 * 1024; // <= 2 MiB probes bypass multi-worker fanout
-const RANGE_CHUNK_SIZE: u64 = 512 * 1024; // 512 KiB chunks
-const RANGE_INITIAL_WORKERS: usize = 2; // Fast-start before consumer confirms sustained reads
-const RANGE_RAMP_WORKERS: usize = 4; // Ramp after first chunk accepted
-const RANGE_PARALLEL_WORKERS: usize = 6; // Bounded 6x concurrency avoids CDN 403/429 & starvation
-const RANGE_CHANNEL_CAPACITY: usize = 1; // 1-chunk channel enforces strict downstream backpressure
-const MAX_RANGE_CACHE_CHUNKS: usize = 64; // 32 MiB LRU RAM cache
+const RANGE_SMALL_DIRECT_MAX_BYTES: u64 = 1024 * 1024; // <= 1 MiB probes on normal CDNs bypass fanout (EOF moov)
+const RANGE_CLOUD_SMALL_DIRECT_MAX_BYTES: u64 = 256 * 1024; // Cloud netdisks accelerate any range > 256 KiB
+const RANGE_CHUNK_SIZE: u64 = 512 * 1024; // 512 KiB chunks for crisp startup + high parallel overlap
+const RANGE_INITIAL_WORKERS: usize = 2; // Fast-start on unthrottled hosts before consumer confirms reads
+const RANGE_RAMP_WORKERS: usize = 6;
+const RANGE_PARALLEL_WORKERS: usize = 12; // Steady-state concurrency for standard hosts
+const RANGE_CLOUD_INITIAL_WORKERS: usize = 6; // Immediate multi-socket burst on throttled Quark/UC/Baidu CDNs
+const RANGE_CLOUD_RAMP_WORKERS: usize = 16;
+const RANGE_CLOUD_PARALLEL_WORKERS: usize = 24; // Matches OK影视 16-24 thread acceleration safely below 32+ risk control
+const RANGE_CLOUD_EXTRA_LOOKAHEAD: usize = 8; // Decouples worker pool from head-of-line stragglers
+const RANGE_CHANNEL_CAPACITY: usize = 6; // 3 MiB pipe buffer prevents dispatcher stalls while preserving backpressure
+const MAX_RANGE_CACHE_CHUNKS: usize = 192; // 96 MiB LRU RAM cache for instant seeks
+const RANGE_CLOUD_HEDGE_DELAY: Duration = Duration::from_millis(2500); // Race slow Quark socket on fresh TCP conn
+const RANGE_DEFAULT_HEDGE_DELAY: Duration = Duration::from_millis(5000);
 const UPSTREAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const STREAM_META_TTL: Duration = Duration::from_secs(300);
 
-const HLS_PREFETCH_CONCURRENCY: usize = 8; // Bounded concurrency for HLS prefetch
-const HLS_LOOKAHEAD_SEGMENTS: usize = 6;
-const HLS_LOOKAHEAD_CLOUD_SEGMENTS: usize = 10;
-const MAX_HLS_CACHE_BYTES: usize = 48 * 1024 * 1024; // 48 MiB
+const HLS_PREFETCH_CONCURRENCY: usize = 20; // High concurrency for throttled cloud HLS (Quark/UC 普画)
+const HLS_LOOKAHEAD_SEGMENTS: usize = 8;
+const HLS_LOOKAHEAD_CLOUD_SEGMENTS: usize = 24;
+const MAX_HLS_CACHE_BYTES: usize = 96 * 1024 * 1024; // 96 MiB
 
 struct ActiveWorkerGuard {
     meter: Arc<ThroughputMeter>,
@@ -280,6 +287,7 @@ impl HlsCacheStore {
 #[derive(Clone)]
 pub struct ProxyState {
     pub follow_client: reqwest::Client,
+    pub fresh_client: reqwest::Client,
     pub manual_client: reqwest::Client,
     meter: Arc<ThroughputMeter>,
     meta_cache: Arc<Mutex<HashMap<String, StreamMeta>>>,
@@ -479,6 +487,37 @@ struct BinaryReqContext {
     extra: BTreeMap<String, String>,
 }
 
+fn is_throttled_cloud_text(val: &str) -> bool {
+    let lower = val.to_ascii_lowercase();
+    lower.contains("quark.cn")
+        || lower.contains("uc.cn")
+        || lower.contains("baidupcs.com")
+        || lower.contains("pcs.baidu.com")
+        || lower.contains("pan.baidu.com")
+        || lower.contains("alipan.com")
+        || lower.contains("aliyundrive.com")
+        || lower.contains("alicloudccp.com")
+        || lower.contains("123pan.com")
+        || lower.contains("123pan.cn")
+        || lower.contains("123684.com")
+        || lower.contains("123865.com")
+        || lower.contains("123912.com")
+        || lower.contains("123592.com")
+        || lower.contains("cjjd19.com")
+}
+
+fn is_cloud_netdisk_stream(
+    orig_url: &str,
+    final_url: &str,
+    ctx: &BinaryReqContext,
+) -> bool {
+    is_throttled_cloud_text(orig_url)
+        || is_throttled_cloud_text(final_url)
+        || ctx.referer.as_deref().map(is_throttled_cloud_text).unwrap_or(false)
+        || ctx.origin.as_deref().map(is_throttled_cloud_text).unwrap_or(false)
+        || ctx.ua.to_ascii_lowercase().contains("quark-cloud-drive")
+}
+
 pub fn infer_media_content_type(
     upstream_ct: Option<&str>,
     target_url: &str,
@@ -614,11 +653,14 @@ async fn fetch_range_chunk_tauri(
     total_size: u64,
     chunk_idx: u64,
     ctx: BinaryReqContext,
+    force_fresh_socket: bool,
 ) -> Result<Bytes, String> {
     let chunk_key = format!("{}::{}", stream_key, chunk_idx);
-    if let Ok(mut guard) = state.range_cache.lock() {
-        if let Some(hit) = guard.get(&chunk_key) {
-            return Ok(hit);
+    if !force_fresh_socket {
+        if let Ok(mut guard) = state.range_cache.lock() {
+            if let Some(hit) = guard.get(&chunk_key) {
+                return Ok(hit);
+            }
         }
     }
 
@@ -633,13 +675,16 @@ async fn fetch_range_chunk_tauri(
             continue;
         };
         let (connect_url, orig_host) = apply_hosts_override(&norm, ctx.hosts.as_deref());
-        let b = build_binary_get_request(
-            &state.follow_client,
-            &connect_url,
-            orig_host,
-            &range_val,
-            &ctx,
-        );
+        // Use fresh non-pooled HTTP/1.1 TCP socket on hedged retries & retry attempts to escape throttled edge nodes
+        let client = if force_fresh_socket || attempt > 0 {
+            &state.fresh_client
+        } else {
+            &state.follow_client
+        };
+        let mut b = build_binary_get_request(client, &connect_url, orig_host, &range_val, &ctx);
+        if force_fresh_socket || attempt > 0 {
+            b = b.header("Connection", "close");
+        }
         if let Ok(res) = b.send().await {
             let code = res.status().as_u16();
             if matches!(code, 401 | 403 | 404 | 410 | 412) {
@@ -650,6 +695,10 @@ async fn fetch_range_chunk_tauri(
                     continue;
                 }
                 return Err(format!("Upstream HTTP {} for chunk {}", code, chunk_idx));
+            }
+            if matches!(code, 429 | 502 | 503 | 504) {
+                tokio::time::sleep(Duration::from_millis(200 * (attempt as u64 + 1))).await;
+                continue;
             }
             if code == 206 || (code == 200 && c_start == 0 && total_size <= RANGE_CHUNK_SIZE) {
                 if let Ok(raw) = read_response_metered(res, state.meter.clone()).await {
@@ -1073,9 +1122,16 @@ async fn try_parallel_media_range_tauri(
         return Some((out_status, out_headers, slice).into_response());
     }
 
-    // Fast Path 2: Small Range probes (<= 2 MiB, e.g. EOF `moov` atom or MKV `Cues` reads)
-    // bypass multi-worker fanout completely via a direct low-latency single Range request!
-    if content_len <= RANGE_SMALL_DIRECT_MAX_BYTES {
+    let is_cloud = is_cloud_netdisk_stream(normalized_target, &meta.final_url, &ctx);
+    let small_direct_limit = if is_cloud {
+        RANGE_CLOUD_SMALL_DIRECT_MAX_BYTES
+    } else {
+        RANGE_SMALL_DIRECT_MAX_BYTES
+    };
+
+    // Fast Path 2: Small metadata probes (e.g. EOF `moov` atom or MKV `Cues` reads)
+    // bypass multi-worker fanout via a direct low-latency single Range request.
+    if content_len <= small_direct_limit {
         return serve_direct_small_range_tauri(
             state,
             &stream_key,
@@ -1089,16 +1145,37 @@ async fn try_parallel_media_range_tauri(
         .await;
     }
 
-    // Fast Path 3: Large stream with instant probe_head fast-start, bounded 2->4->6 sliding window,
-    // true downstream backpressure via `tx.reserve().await`, and instant worker abort on disconnect.
-    out_headers.insert("x-tvbox-accel", HeaderValue::from_static("bounded-parallel-6x"));
+    // Fast Path 3: Adaptive multi-socket HTTP/1.1 Range streamer (up to 24x on throttled cloud netdisks
+    // like Quark/UC/Baidu, 12x on standard hosts) with decoupled lookahead, straggler hedging onto
+    // fresh TCP sockets, downstream backpressure via `tx.reserve().await`, and instant abort on drop.
+    let (init_workers, ramp_workers, max_workers, extra_lookahead, hedge_delay, accel_label) =
+        if is_cloud {
+            (
+                RANGE_CLOUD_INITIAL_WORKERS,
+                RANGE_CLOUD_RAMP_WORKERS,
+                RANGE_CLOUD_PARALLEL_WORKERS,
+                RANGE_CLOUD_EXTRA_LOOKAHEAD,
+                RANGE_CLOUD_HEDGE_DELAY,
+                "cloud-parallel-24x",
+            )
+        } else {
+            (
+                RANGE_INITIAL_WORKERS,
+                RANGE_RAMP_WORKERS,
+                RANGE_PARALLEL_WORKERS,
+                0usize,
+                RANGE_DEFAULT_HEDGE_DELAY,
+                "bounded-parallel-12x",
+            )
+        };
+    out_headers.insert("x-tvbox-accel", HeaderValue::from_static(accel_label));
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(RANGE_CHANNEL_CAPACITY);
     let orig_url = normalized_target.to_string();
     tokio::spawn(async move {
         let mut stream_start = req_start;
         let mut delivered_chunks: usize = 0;
 
-        // Flush cached probe_head immediately so byte 0 (`ftyp` / EBML) reaches <video> in < 1ms
+        // Flush cached probe_head immediately so byte 0 (`ftyp` / EBML) reaches player in < 1ms
         if stream_start < meta.probe_head.len() as u64 {
             let head_end = std::cmp::min(meta.probe_head.len() as u64, req_end + 1) as usize;
             let head_slice = meta.probe_head.slice(stream_start as usize..head_end);
@@ -1117,30 +1194,35 @@ async fn try_parallel_media_range_tauri(
         let last_chunk = req_end / RANGE_CHUNK_SIZE;
         let mut next_dispatch = first_chunk;
         let mut window = WindowGuard::new();
+        let worker_sem = Arc::new(Semaphore::new(max_workers));
 
         for cursor in first_chunk..=last_chunk {
             if tx.is_closed() {
                 break;
             }
 
-            // Enforce true downstream backpressure: do not dispatch more read-ahead until consumer
-            // accepts prior buffered chunks (or cancels the response stream).
+            // Enforce downstream backpressure: pause dispatching once consumer stops draining
             let permit = match tx.reserve().await {
                 Ok(p) => p,
                 Err(_) => break,
             };
 
             let target_workers = if delivered_chunks == 0 {
-                RANGE_INITIAL_WORKERS
+                init_workers
             } else if delivered_chunks == 1 {
-                RANGE_RAMP_WORKERS
+                ramp_workers
             } else {
-                RANGE_PARALLEL_WORKERS
+                max_workers
+            };
+            let lookahead_span = if delivered_chunks >= 2 {
+                target_workers + extra_lookahead
+            } else {
+                target_workers
             };
 
-            while window.tasks.len() < target_workers
+            while window.tasks.len() < lookahead_span
                 && next_dispatch <= last_chunk
-                && next_dispatch < cursor + target_workers as u64
+                && next_dispatch < cursor + lookahead_span as u64
             {
                 let idx = next_dispatch;
                 next_dispatch += 1;
@@ -1150,34 +1232,92 @@ async fn try_parallel_media_range_tauri(
                 let ou = orig_url.clone();
                 let ts = meta.total_size;
                 let c = ctx.clone();
+                let sem = worker_sem.clone();
                 window.tasks.insert(
                     idx,
                     tokio::spawn(async move {
-                        fetch_range_chunk_tauri(st, sk, fu, ou, ts, idx, c).await
+                        let _sem_permit = sem
+                            .acquire_owned()
+                            .await
+                            .map_err(|_| "semaphore closed".to_string())?;
+                        fetch_range_chunk_tauri(st, sk, fu, ou, ts, idx, c, false).await
                     }),
                 );
             }
 
-            let Some(handle) = window.tasks.remove(&cursor) else {
+            let Some(mut handle) = window.tasks.remove(&cursor) else {
                 break;
             };
-            let abort_handle = handle.abort_handle();
-            let chunk_bytes = tokio::select! {
-                biased;
-                _ = tx.closed() => {
-                    abort_handle.abort();
-                    break;
-                }
-                join_res = handle => match join_res {
-                    Ok(Ok(bytes)) => bytes,
-                    _ => {
+
+            let chunk_bytes = {
+                let hedge_timer = tokio::time::sleep(hedge_delay);
+                tokio::pin!(hedge_timer);
+                let first_outcome = tokio::select! {
+                    biased;
+                    _ = tx.closed() => {
+                        handle.abort();
+                        break;
+                    }
+                    join_res = &mut handle => Some(join_res),
+                    _ = &mut hedge_timer => None,
+                };
+
+                match first_outcome {
+                    Some(Ok(Ok(bytes))) => bytes,
+                    Some(_) => {
                         permit.send(Err(std::io::Error::new(
                             std::io::ErrorKind::UnexpectedEof,
                             format!("Failed fetching Range chunk {}", cursor),
                         )));
                         break;
                     }
-                },
+                    None => {
+                        // Head-of-line chunk is taking too long (common on throttled Quark edge sockets).
+                        // Race a hedged duplicate on a fresh non-pooled TCP connection; first winner cancels slower.
+                        let mut hedge_handle = tokio::spawn(fetch_range_chunk_tauri(
+                            state.clone(),
+                            stream_key.clone(),
+                            meta.final_url.clone(),
+                            orig_url.clone(),
+                            meta.total_size,
+                            cursor,
+                            ctx.clone(),
+                            true,
+                        ));
+                        let raced = tokio::select! {
+                            biased;
+                            _ = tx.closed() => {
+                                handle.abort();
+                                hedge_handle.abort();
+                                break;
+                            }
+                            res1 = &mut handle => match res1 {
+                                Ok(Ok(bytes)) => {
+                                    hedge_handle.abort();
+                                    Ok(Ok(bytes))
+                                }
+                                _ => hedge_handle.await,
+                            },
+                            res2 = &mut hedge_handle => match res2 {
+                                Ok(Ok(bytes)) => {
+                                    handle.abort();
+                                    Ok(Ok(bytes))
+                                }
+                                _ => handle.await,
+                            },
+                        };
+                        match raced {
+                            Ok(Ok(bytes)) => bytes,
+                            _ => {
+                                permit.send(Err(std::io::Error::new(
+                                    std::io::ErrorKind::UnexpectedEof,
+                                    format!("Failed fetching Range chunk {}", cursor),
+                                )));
+                                break;
+                            }
+                        }
+                    }
+                }
             };
 
             let chunk_global_start = cursor * RANGE_CHUNK_SIZE;
@@ -1576,6 +1716,7 @@ async fn proxy_handler(
 
 fn create_proxy_router() -> Result<(Router, Arc<ProxyState>), String> {
     let follow_client = reqwest::Client::builder()
+        .http1_only()
         .connect_timeout(Duration::from_secs(12))
         .tcp_nodelay(true)
         .tcp_keepalive(Duration::from_secs(30))
@@ -1586,7 +1727,18 @@ fn create_proxy_router() -> Result<(Router, Arc<ProxyState>), String> {
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
 
+    let fresh_client = reqwest::Client::builder()
+        .http1_only()
+        .connect_timeout(Duration::from_secs(12))
+        .tcp_nodelay(true)
+        .pool_max_idle_per_host(0)
+        .redirect(reqwest::redirect::Policy::limited(8))
+        .danger_accept_invalid_certs(true)
+        .build()
+        .map_err(|e| format!("Failed to build fresh HTTP client: {}", e))?;
+
     let manual_client = reqwest::Client::builder()
+        .http1_only()
         .connect_timeout(Duration::from_secs(12))
         .tcp_nodelay(true)
         .pool_max_idle_per_host(16)
@@ -1597,6 +1749,7 @@ fn create_proxy_router() -> Result<(Router, Arc<ProxyState>), String> {
 
     let state = Arc::new(ProxyState {
         follow_client,
+        fresh_client,
         manual_client,
         meter: Arc::new(ThroughputMeter::new()),
         meta_cache: Arc::new(Mutex::new(HashMap::new())),
@@ -1915,7 +2068,7 @@ mod tests {
         assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(
             res.headers().get("x-tvbox-accel").unwrap().to_str().unwrap(),
-            "bounded-parallel-6x"
+            "bounded-parallel-12x"
         );
         let mut body_stream = res.bytes_stream();
         let first_frame = body_stream.next().await.unwrap().unwrap();
@@ -1923,20 +2076,19 @@ mod tests {
         assert_eq!(first_frame.as_ref(), &payload[..first_frame.len()]);
 
         // Wait for the bounded window + OS loopback socket buffer to settle while consumer is paused
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
-            std::thread::sleep(Duration::from_millis(20));
+        for _ in 0..16 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
         }
 
         // Backpressure check: must NOT prefetch the 64-chunk file! Workers MUST pause cleanly.
         let reqs_while_paused = up_state.requests_seen.load(Ordering::SeqCst);
         assert!(
-            reqs_while_paused <= 16,
+            reqs_while_paused <= 28,
             "Runaway prefetch detected while consumer paused: {} upstream requests for 64-chunk file!",
             reqs_while_paused
         );
         // Verify workers stay completely paused (zero additional requests after extra wait)
-        std::thread::sleep(Duration::from_millis(80));
+        tokio::time::sleep(Duration::from_millis(80)).await;
         assert_eq!(
             up_state.requests_seen.load(Ordering::SeqCst),
             reqs_while_paused,
@@ -2023,6 +2175,116 @@ mod tests {
             stats_body.contains(r#""activeWorkers":0"#),
             "Unexpected stats payload: {}",
             stats_body
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cloud_netdisk_stream_enables_24x_parallel_and_multiplies_throttled_speed() {
+        // Simulate a Quark-like throttled CDN where each single HTTP connection delivers 512 KiB in ~120ms (~4.2 MB/s cap),
+        // or ~100ms delay per chunk, proving 24x parallel workers dramatically multiply throughput and verify exact bytes!
+        let total_size = 12 * 1024 * 1024; // 12 MiB (24 chunks of 512 KiB)
+        let payload = Arc::new(make_fake_mp4_payload(total_size));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let cur_concurrent = Arc::new(AtomicUsize::new(0));
+
+        let p_clone = payload.clone();
+        let max_c = max_concurrent.clone();
+        let cur_c = cur_concurrent.clone();
+
+        let throttled_app = Router::new().route(
+            "/quark.mkv",
+            any(move |headers: HeaderMap| {
+                let data = p_clone.clone();
+                let max_c = max_c.clone();
+                let cur_c = cur_c.clone();
+                async move {
+                    let range_str = headers
+                        .get("range")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let Some((status, start, end)) =
+                        parse_client_range(Some(range_str), data.len() as u64)
+                    else {
+                        return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+                    };
+                    let len = end - start + 1;
+                    // Track concurrency & simulate per-connection throttling (~180ms per 512 KiB chunk)
+                    if len > RANGE_PROBE_BYTES {
+                        let active = cur_c.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_c.fetch_max(active, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(180)).await;
+                        cur_c.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    let mut out_h = HeaderMap::new();
+                    out_h.insert("content-type", HeaderValue::from_static("video/x-matroska"));
+                    out_h.insert("accept-ranges", HeaderValue::from_static("bytes"));
+                    out_h.insert("content-length", HeaderValue::from_str(&len.to_string()).unwrap());
+                    if status == StatusCode::PARTIAL_CONTENT {
+                        out_h.insert(
+                            "content-range",
+                            HeaderValue::from_str(&format!("bytes {}-{}/{}", start, end, data.len()))
+                                .unwrap(),
+                        );
+                    }
+                    (status, out_h, Bytes::copy_from_slice(&data[start as usize..=end as usize]))
+                        .into_response()
+                }
+            }),
+        );
+
+        let up_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let up_port = up_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(up_listener, throttled_app).await;
+        });
+
+        let (proxy_app, _proxy_state) = create_proxy_router().unwrap();
+        let proxy_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(proxy_listener, proxy_app).await;
+        });
+
+        let target = format!("http://127.0.0.1:{}/quark.mkv", up_port);
+        let proxy_url = format!(
+            "http://127.0.0.1:{}/api/proxy?url={}&referer={}&media=1",
+            proxy_port,
+            url::form_urlencoded::byte_serialize(target.as_bytes()).collect::<String>(),
+            url::form_urlencoded::byte_serialize(b"https://pan.quark.cn/").collect::<String>()
+        );
+
+        let t0 = Instant::now();
+        let client = reqwest::Client::new();
+        let res = client
+            .get(&proxy_url)
+            .header("Range", "bytes=0-")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            res.headers().get("x-tvbox-accel").unwrap().to_str().unwrap(),
+            "cloud-parallel-24x"
+        );
+        let received = res.bytes().await.unwrap();
+        let elapsed = t0.elapsed();
+
+        assert_eq!(received.len(), total_size);
+        assert_eq!(received.as_ref(), payload.as_slice());
+        // Single-threaded 24 chunks * 180ms = 4320ms; parallel 24x must finish far faster (< 1500ms) with high concurrency!
+        assert!(
+            max_concurrent.load(Ordering::SeqCst) >= 12,
+            "Expected >=12 parallel cloud workers, saw only {}",
+            max_concurrent.load(Ordering::SeqCst)
+        );
+        assert!(
+            elapsed < Duration::from_millis(1600),
+            "Expected 24x parallel cloud download to complete in <1600ms, took {:?}",
+            elapsed
         );
     }
 }

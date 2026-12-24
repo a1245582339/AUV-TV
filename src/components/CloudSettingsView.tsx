@@ -1149,7 +1149,7 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
             <div className="tv-setting-row" data-testid="settings-local-proxy-row">
               <div className="tv-setting-info">
                 <strong>本机高速代理</strong>
-                <span>本机 Rust 32 线程加速引擎，直连网盘与高码率流媒体</span>
+                <span>本机 Rust 24 线程多连接加速引擎，支持网盘并发分片与慢节点自动对冲</span>
               </div>
               <span
                 className={`tv-proxy-status-pill ${localProxyPort > 0 ? 'is-running' : ''}`}
