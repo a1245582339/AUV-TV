@@ -163,6 +163,38 @@ describe('Matroska / EBML VINT Parser (4K MKV Demuxer Core)', () => {
   });
 });
 
+describe('QuickJS Release-Sync Wasm Sandbox (drpySandbox)', () => {
+  it('executes self-contained CatVod JS spider code in isolated Wasm memory without host globals', async () => {
+    const { evalInQuickJsSandbox } = await import('../../src/engine/adapters/drpySandbox');
+    const spiderScript = `
+      var __JS_SPIDER__ = {
+        home: function(filter) {
+          return {
+            filter: Boolean(filter),
+            hasWindow: typeof window !== 'undefined',
+            hasLocalStorage: typeof localStorage !== 'undefined',
+            class: [{ type_id: '1', type_name: '电影' }]
+          };
+        }
+      };
+    `;
+    const out = await evalInQuickJsSandbox(
+      spiderScript,
+      'JSON.stringify(__JS_SPIDER__.home(true))'
+    );
+    const parsed = JSON.parse(out) as {
+      filter: boolean;
+      hasWindow: boolean;
+      hasLocalStorage: boolean;
+      class: Array<{ type_id: string; type_name: string }>;
+    };
+    expect(parsed.filter).toBe(true);
+    expect(parsed.hasWindow).toBe(false);
+    expect(parsed.hasLocalStorage).toBe(false);
+    expect(parsed.class).toEqual([{ type_id: '1', type_name: '电影' }]);
+  });
+});
+
 describe('Subscription Redirect Diagnostics, Multi-UA Fallback & Edge Proxy Redirects', () => {
   const originalFetch = globalThis.fetch;
 

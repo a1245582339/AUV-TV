@@ -343,7 +343,8 @@ pub fn run() {
                 main_win.on_window_event(move |event| match event {
                     WindowEvent::Moved(_)
                     | WindowEvent::Resized(_)
-                    | WindowEvent::Focused(true) => {
+                    | WindowEvent::ScaleFactorChanged { .. }
+                    | WindowEvent::Focused(_) => {
                         let st = app_handle_evt.state::<MpvState>();
                         st.sync_video_window(&app_handle_evt);
                     }

@@ -1,6 +1,6 @@
 {
   "name": "auv-tv",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "private": true,
   "type": "module",
   "description": "AUV-TV (地道影视 · AUV) — Web (Cloudflare Pages + Wasm) & Tauri v2 Isomorphic Empty-Shell Media Player",

@@ -1,4 +1,4 @@
-import { getQuickJS } from 'quickjs-emscripten';
+import type { QuickJSWASMModule } from 'quickjs-emscripten-core';
 import { proxyFetch } from '../../transport/proxyClient';
 import type { TvBoxSite, VodDetail, VodItem } from '../../types/tvbox';
 import { biliCategory, biliDetail, biliHome, biliSearchByKeyword } from './biliAdapter';
@@ -11,12 +11,36 @@ import {
 } from './cspVodAdapter';
 import type { CategoryPagePayload, HomeCategoryPayload } from './maccmsAdapter';
 
+let releaseQuickJsPromise: Promise<QuickJSWASMModule> | null = null;
+
+/**
+ * Lazily loads ONLY the production Release-Sync QuickJS Wasm variant (`@jitl/quickjs-wasmfile-release-sync`)
+ * instead of `quickjs-emscripten`'s barrel entrypoint, pruning 3 unused Debug/Asyncify `.wasm`
+ * binaries (~9.26 MB raw / ~1.74 MB gzipped) from `dist/assets/` and desktop Tauri bundles.
+ */
+function getReleaseQuickJS(): Promise<QuickJSWASMModule> {
+  if (!releaseQuickJsPromise) {
+    releaseQuickJsPromise = Promise.all([
+      import('quickjs-emscripten-core'),
+      import('@jitl/quickjs-wasmfile-release-sync'),
+    ])
+      .then(([{ newQuickJSWASMModuleFromVariant }, variantMod]) =>
+        newQuickJSWASMModuleFromVariant(variantMod.default)
+      )
+      .catch((err) => {
+        releaseQuickJsPromise = null;
+        throw err;
+      });
+  }
+  return releaseQuickJsPromise;
+}
+
 /**
  * Executes a CatVodOpen / self-contained JS spider inside an isolated QuickJS WebAssembly linear-memory sandbox.
- * Untrusted third-party JS sources cannot access browser DOM, `IndexedDB`, or cloud drive cookies.
+ * External JS spider scripts run without access to browser globals or local storage.
  */
 export async function evalInQuickJsSandbox(scriptCode: string, exprCode: string): Promise<string> {
-  const QuickJS = await getQuickJS();
+  const QuickJS = await getReleaseQuickJS();
   const runtime = QuickJS.newRuntime();
   runtime.setMemoryLimit(16 * 1024 * 1024);
   runtime.setMaxStackSize(512 * 1024);

@@ -224,6 +224,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
   const [mpvAudioTracks, setMpvAudioTracks] = useState<MpvMediaTrack[]>([]);
   const [mpvSubTracks, setMpvSubTracks] = useState<MpvMediaTrack[]>([]);
   const [mpvEngineBadge, setMpvEngineBadge] = useState('');
+  const [mpvSurfaceAligned, setMpvSurfaceAligned] = useState(false);
   const [speedIdx, setSpeedIdx] = useState(1);
   const [ratioIdx, setRatioIdx] = useState(0);
   const [osdVisible, setOsdVisible] = useState(true);
@@ -249,12 +250,12 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
   }, []);
 
   useEffect(() => {
-    const isNativeMpv = activeCore === 'native-mpv';
-    document.documentElement.classList.toggle('tv-native-mpv-active', isNativeMpv);
+    const revealNativeSurface = activeCore === 'native-mpv' && mpvSurfaceAligned;
+    document.documentElement.classList.toggle('tv-native-mpv-active', revealNativeSurface);
     return () => {
       document.documentElement.classList.remove('tv-native-mpv-active');
     };
-  }, [activeCore]);
+  }, [activeCore, mpvSurfaceAligned]);
   const [activeSubPanel, setActiveSubPanel] = useState<
     'none' | 'episodes' | 'lines' | 'more'
   >('none');
@@ -423,6 +424,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
       mkvSessionRef.current = null;
     }
     if (activeCoreKindRef.current === 'native-mpv') {
+      setMpvSurfaceAligned(false);
       void stopNativeMpv();
     }
     if (activeBlobUrlRef.current) {
@@ -862,6 +864,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
       setIsMuted(st.muted);
       setMpvHdrPassthrough(st.hdrPassthrough);
       setMpvHdrActive(st.hdrActive);
+      setMpvSurfaceAligned(st.videoSurfaceAligned !== false);
       setMpvAudioTracks(st.audioTracks || []);
       setMpvSubTracks(st.subTracks || []);
 

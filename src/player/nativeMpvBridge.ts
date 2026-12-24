@@ -41,6 +41,7 @@ export interface MpvPlaybackState {
   hdrActive: boolean;
   edrHeadroom: number;
   metalLayerInfo: string;
+  videoSurfaceAligned?: boolean;
   audioTracks: MpvMediaTrack[];
   subTracks: MpvMediaTrack[];
   lastError: string | null;

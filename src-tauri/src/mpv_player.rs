@@ -10,15 +10,15 @@ use std::sync::{
 use tauri::{AppHandle, Manager};
 
 #[cfg(target_os = "macos")]
-use objc2::runtime::{AnyObject, Bool};
+use objc2::runtime::{AnyObject, Bool, Sel};
 #[cfg(target_os = "macos")]
-use objc2::{msg_send, ClassType, MainThreadMarker};
+use objc2::{msg_send, sel, ClassType, MainThreadMarker};
 #[cfg(target_os = "macos")]
 use objc2_app_kit::{
     NSApplication, NSColor, NSScreen, NSView, NSWindow, NSWindowOrderingMode, NSWindowStyleMask,
 };
 #[cfg(target_os = "macos")]
-use objc2_foundation::NSString;
+use objc2_foundation::{NSRect, NSSize, NSString};
 #[cfg(target_os = "macos")]
 use objc2_quartz_core::CAMetalLayer;
 
@@ -69,6 +69,7 @@ pub struct MpvPlaybackState {
     pub hdr_active: bool,
     pub edr_headroom: f64,
     pub metal_layer_info: String,
+    pub video_surface_aligned: bool,
     pub audio_tracks: Vec<MpvMediaTrack>,
     pub sub_tracks: Vec<MpvMediaTrack>,
     pub last_error: Option<String>,
@@ -76,11 +77,13 @@ pub struct MpvPlaybackState {
 
 pub struct MpvState {
     lib: Mutex<Option<Arc<MpvLib>>>,
+    #[allow(dead_code)]
     load_error: Mutex<Option<String>>,
     handle: Mutex<Option<usize>>,
     main_window_ptr: Mutex<usize>,
     attached_video_win_ptr: Mutex<usize>,
     active: AtomicBool,
+    surface_aligned: AtomicBool,
     shutting_down: AtomicBool,
     hdr_passthrough: AtomicBool,
     file_loaded: AtomicBool,
@@ -98,6 +101,7 @@ impl Default for MpvState {
             main_window_ptr: Mutex::new(0),
             attached_video_win_ptr: Mutex::new(0),
             active: AtomicBool::new(false),
+            surface_aligned: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             hdr_passthrough: AtomicBool::new(true),
             file_loaded: AtomicBool::new(false),
@@ -198,6 +202,137 @@ fn current_backend_label() -> &'static str {
 #[cfg(target_os = "macos")]
 extern "C" {
     fn CGColorSpaceGetName(space: *mut std::ffi::c_void) -> *const std::ffi::c_void;
+}
+
+/// Bypass `swift.Window`'s `constrainFrameRect:toScreen:` override in libmpv's CocoaCB.
+/// Without this, macOS clamps `setFrame:display:` to whichever monitor `mpv` originally
+/// spawned on (e.g. a secondary vertical monitor), leaving the transparent main window
+/// on another display showing desktop wallpaper behind the OSD controls.
+#[cfg(target_os = "macos")]
+unsafe extern "C-unwind" fn unconstrained_mpv_frame_rect(
+    _this: *mut AnyObject,
+    _cmd: Sel,
+    frame: NSRect,
+    _screen: *mut AnyObject,
+) -> NSRect {
+    frame
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn install_unconstrained_frame_patch(mpv_win: &NSWindow) {
+    static PATCH_ONCE: std::sync::Once = std::sync::Once::new();
+    PATCH_ONCE.call_once(|| {
+        let obj_ptr = (mpv_win as *const NSWindow).cast::<AnyObject>();
+        let cls = objc2::ffi::object_getClass(obj_ptr) as *mut objc2::runtime::AnyClass;
+        if cls.is_null() {
+            return;
+        }
+        let sel = sel!(constrainFrameRect:toScreen:);
+        let types = c"{CGRect={CGPoint=dd}{CGSize=dd}}@:{CGRect={CGPoint=dd}{CGSize=dd}}@";
+        let imp: objc2::runtime::Imp = std::mem::transmute::<
+            unsafe extern "C-unwind" fn(*mut AnyObject, Sel, NSRect, *mut AnyObject) -> NSRect,
+            objc2::runtime::Imp,
+        >(unconstrained_mpv_frame_rect);
+        let _ = objc2::ffi::class_replaceMethod(cls, sel, imp, types.as_ptr());
+    });
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn is_mpv_cocoa_window(w: &NSWindow) -> bool {
+    let cls_name: *mut NSString = msg_send![w, className];
+    let cls = if cls_name.is_null() {
+        String::new()
+    } else {
+        (*cls_name).to_string()
+    };
+    if cls == "swift.Window" || cls.contains("MpvVideoWindow") {
+        return true;
+    }
+    let title = w.title().to_string();
+    if title.ends_with(" - mpv") || title == "mpv" {
+        return true;
+    }
+    if let Some(cv) = w.contentView() {
+        if find_metal_layer_in_view((&*cv as *const NSView) as *mut AnyObject, 0).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn style_solid_dark_titlebar(main_win: &NSWindow) {
+    let _: () = msg_send![main_win, setTitlebarAppearsTransparent: Bool::NO];
+    let dark_name = NSString::from_str("NSAppearanceNameDarkAqua");
+    let appearance: *mut AnyObject =
+        msg_send![objc2::class!(NSAppearance), appearanceNamed: &*dark_name];
+    if !appearance.is_null() {
+        let current_app: *mut AnyObject = msg_send![main_win, appearance];
+        if current_app != appearance {
+            let _: () = msg_send![main_win, setAppearance: appearance];
+        }
+    }
+
+    // Explicitly paint NSTitlebarContainerView & NSTitlebarView with an opaque dark layer so the
+    // 28px macOS titlebar stays solid even while main_win is non-opaque during libmpv HDR playback.
+    let close_btn: *mut AnyObject = msg_send![main_win, standardWindowButton: 0usize];
+    if close_btn.is_null() {
+        return;
+    }
+    let titlebar_view: *mut AnyObject = msg_send![close_btn, superview];
+    if titlebar_view.is_null() {
+        return;
+    }
+    let titlebar_container: *mut AnyObject = msg_send![titlebar_view, superview];
+
+    let bar_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.086, 0.090, 0.106, 1.0);
+    let cg_color: *mut std::ffi::c_void = msg_send![&*bar_color, CGColor];
+    for view in [titlebar_container, titlebar_view] {
+        if view.is_null() {
+            continue;
+        }
+        let _: () = msg_send![view, setWantsLayer: Bool::YES];
+        let layer: *mut AnyObject = msg_send![view, layer];
+        if !layer.is_null() {
+            let _: () = msg_send![layer, setBackgroundColor: cg_color];
+            let _: () = msg_send![layer, setOpaque: Bool::YES];
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn apply_main_window_background(main_win: &NSWindow, transparent: bool) {
+    style_solid_dark_titlebar(main_win);
+    let currently_opaque: Bool = msg_send![main_win, isOpaque];
+    let want_opaque = !transparent;
+    if want_opaque {
+        if !currently_opaque.as_bool() {
+            let _: () = msg_send![main_win, setOpaque: Bool::YES];
+            // Match obsidian app shell (#090a0d) so idle windows stay 100% solid opaque
+            let dark = NSColor::colorWithSRGBRed_green_blue_alpha(0.035, 0.039, 0.051, 1.0);
+            main_win.setBackgroundColor(Some(&dark));
+            let _: () = msg_send![main_win, invalidateShadow];
+            if let Some(cv) = main_win.contentView() {
+                let _: () = msg_send![&*cv, setNeedsDisplay: Bool::YES];
+            }
+        }
+    } else if currently_opaque.as_bool() {
+        let _: () = msg_send![main_win, setOpaque: Bool::NO];
+        let clear = NSColor::clearColor();
+        main_win.setBackgroundColor(Some(&clear));
+        let _: () = msg_send![main_win, invalidateShadow];
+        if let Some(cv) = main_win.contentView() {
+            let _: () = msg_send![&*cv, setNeedsDisplay: Bool::YES];
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn rects_close(a: NSRect, b: NSRect, tolerance: f64) -> bool {
+    (a.origin.x - b.origin.x).abs() <= tolerance
+        && (a.origin.y - b.origin.y).abs() <= tolerance
+        && (a.size.width - b.size.width).abs() <= tolerance
+        && (a.size.height - b.size.height).abs() <= tolerance
 }
 
 #[cfg(target_os = "macos")]
@@ -470,9 +605,15 @@ impl MpvState {
         {
             if let Ok(raw_win) = window.ns_window() {
                 *self.main_window_ptr.lock().unwrap() = raw_win as usize;
-                // Ensure WKWebView background is transparent so tethered Metal HDR surface shines through
+                // Keep main window & macOS titlebar solid dark when idle; switch content to clearColor only while native mpv surface is aligned behind it
                 unsafe {
                     let ns_win: &NSWindow = &*(raw_win as *const NSWindow);
+                    let _: () = msg_send![ns_win, setOpaque: Bool::YES];
+                    let dark =
+                        NSColor::colorWithSRGBRed_green_blue_alpha(0.035, 0.039, 0.051, 1.0);
+                    ns_win.setBackgroundColor(Some(&dark));
+                    style_solid_dark_titlebar(ns_win);
+                    let _: () = msg_send![ns_win, invalidateShadow];
                     if let Some(content_view) = ns_win.contentView() {
                         let subviews = content_view.subviews();
                         for i in 0..subviews.count() {
@@ -607,6 +748,9 @@ impl MpvState {
             let _ = lib.set_option_string(handle, "gpu-api", "vulkan");
             let _ = lib.set_option_string(handle, "gpu-context", "macvk");
             let _ = lib.set_option_string(handle, "hwdec", "videotoolbox");
+            // Prevent mpv CocoaCB from resizing/re-centering its NSWindow on loadfile or stop
+            let _ = lib.set_option_string(handle, "auto-window-resize", "no");
+            let _ = lib.set_option_string(handle, "keepaspect-window", "no");
         }
         #[cfg(target_os = "windows")]
         {
@@ -739,58 +883,86 @@ impl MpvState {
                         if p == main_p {
                             continue;
                         }
-                        if let Some(cv) = w.contentView() {
-                            if find_metal_layer_in_view((&*cv as *const NSView) as *mut AnyObject, 0)
-                                .is_some()
-                            {
-                                mpv_win_ptr = p;
-                                *st.attached_video_win_ptr.lock().unwrap() = p;
+                        if is_mpv_cocoa_window(&w) {
+                            mpv_win_ptr = p;
+                            *st.attached_video_win_ptr.lock().unwrap() = p;
 
-                                w.setStyleMask(NSWindowStyleMask::Borderless);
-                                w.setHasShadow(false);
-                                w.setIgnoresMouseEvents(true);
-                                let _: () = msg_send![&*w, setExcludedFromWindowsMenu: Bool::YES];
-                                let _: () = msg_send![&*w, setOpaque: Bool::YES];
-                                // FullScreenAuxiliary (1 << 8) keeps the tethered HDR window in the same Space during macOS native fullscreen
-                                let behavior: usize = 1usize << 8;
-                                let _: () = msg_send![&*w, setCollectionBehavior: behavior];
-                                let black = NSColor::blackColor();
-                                w.setBackgroundColor(Some(&black));
-                                break;
+                            install_unconstrained_frame_patch(&w);
+                            w.setStyleMask(NSWindowStyleMask::Borderless);
+                            w.setHasShadow(false);
+                            w.setIgnoresMouseEvents(true);
+                            w.setMinSize(NSSize::new(1.0, 1.0));
+                            w.setMaxSize(NSSize::new(1_000_000.0, 1_000_000.0));
+                            let _: () = msg_send![&*w, setExcludedFromWindowsMenu: Bool::YES];
+                            let _: () = msg_send![&*w, setOpaque: Bool::YES];
+                            // FullScreenAuxiliary (1 << 8) keeps the tethered HDR window in the same Space during macOS native fullscreen
+                            let behavior: usize = 1usize << 8;
+                            let _: () = msg_send![&*w, setCollectionBehavior: behavior];
+                            let black = NSColor::blackColor();
+                            w.setBackgroundColor(Some(&black));
+
+                            // Hide mpv's built-in swift.TitleBar subview so it never obscures the top strip
+                            if let Some(cv) = w.contentView() {
+                                let subviews = cv.subviews();
+                                for j in 0..subviews.count() {
+                                    let sub = subviews.objectAtIndex(j);
+                                    let cname: *mut NSString = msg_send![&*sub, className];
+                                    if !cname.is_null() && (*cname).to_string().contains("TitleBar") {
+                                        let _: () = msg_send![&*sub, setHidden: Bool::YES];
+                                    }
+                                }
                             }
+                            break;
                         }
                     }
                 }
 
                 if mpv_win_ptr == 0 {
+                    st.surface_aligned.store(false, Ordering::SeqCst);
+                    apply_main_window_background(main_win, false);
                     return;
                 }
 
                 let mpv_win: &NSWindow = &*(mpv_win_ptr as *const NSWindow);
                 if visible {
                     let target_rect = main_win.contentRectForFrameRect(main_win.frame());
-                    let cur_rect = mpv_win.frame();
-                    if (cur_rect.origin.x - target_rect.origin.x).abs() > 0.5
-                        || (cur_rect.origin.y - target_rect.origin.y).abs() > 0.5
-                        || (cur_rect.size.width - target_rect.size.width).abs() > 0.5
-                        || (cur_rect.size.height - target_rect.size.height).abs() > 0.5
-                    {
+                    if !rects_close(mpv_win.frame(), target_rect, 0.5) {
                         mpv_win.setFrame_display(target_rect, true);
                     }
+                    // Belt-and-suspenders: if macOS still constrained the frame across displays,
+                    // temporarily orderOut so constrainFrameRect has no old screen, apply frame, then re-order below main_win.
+                    if !rects_close(mpv_win.frame(), target_rect, 2.0) {
+                        let parent: *mut AnyObject = msg_send![mpv_win, parentWindow];
+                        if !parent.is_null() {
+                            main_win.removeChildWindow(mpv_win);
+                        }
+                        mpv_win.orderOut(None);
+                        mpv_win.setFrame_display(target_rect, true);
+                    }
+
                     let parent: *mut AnyObject = msg_send![mpv_win, parentWindow];
                     if parent.is_null() {
                         main_win.addChildWindow_ordered(mpv_win, NSWindowOrderingMode::Below);
-                        main_win.makeKeyAndOrderFront(None);
                     }
                     let is_vis: Bool = msg_send![mpv_win, isVisible];
-                    if !is_vis.as_bool() {
+                    let main_vis: Bool = msg_send![main_win, isVisible];
+                    if main_vis.as_bool() && !is_vis.as_bool() {
                         mpv_win.orderWindow_relativeTo(
                             NSWindowOrderingMode::Below,
                             main_win.windowNumber(),
                         );
-                        main_win.makeKeyAndOrderFront(None);
                     }
+                    if !rects_close(mpv_win.frame(), target_rect, 1.0) {
+                        mpv_win.setFrame_display(target_rect, true);
+                    }
+
+                    let final_vis: Bool = msg_send![mpv_win, isVisible];
+                    let aligned = final_vis.as_bool() && rects_close(mpv_win.frame(), target_rect, 4.0);
+                    st.surface_aligned.store(aligned, Ordering::SeqCst);
+                    apply_main_window_background(main_win, aligned);
                 } else {
+                    st.surface_aligned.store(false, Ordering::SeqCst);
+                    apply_main_window_background(main_win, false);
                     let parent: *mut AnyObject = msg_send![mpv_win, parentWindow];
                     if !parent.is_null() {
                         main_win.removeChildWindow(mpv_win);
@@ -804,8 +976,10 @@ impl MpvState {
         {
             let mpv_p = *self.attached_video_win_ptr.lock().unwrap();
             if mpv_p == 0 {
+                self.surface_aligned.store(false, Ordering::SeqCst);
                 return;
             }
+            self.surface_aligned.store(visible, Ordering::SeqCst);
             let _ = app.run_on_main_thread(move || unsafe {
                 win_host::sync_video_hwnd(
                     main_p as win_host::HWND,
@@ -878,6 +1052,7 @@ impl MpvState {
 
     pub fn stop_and_hide(&self, app: &AppHandle) -> Result<(), String> {
         self.active.store(false, Ordering::SeqCst);
+        self.surface_aligned.store(false, Ordering::SeqCst);
         self.file_loaded.store(false, Ordering::SeqCst);
         self.eof_reached.store(false, Ordering::SeqCst);
         *self.last_error.lock().unwrap() = None;
@@ -1017,6 +1192,7 @@ impl MpvState {
                 hdr_active: false,
                 edr_headroom: 1.0,
                 metal_layer_info: String::new(),
+                video_surface_aligned: false,
                 audio_tracks: Vec::new(),
                 sub_tracks: Vec::new(),
                 last_error,
@@ -1053,6 +1229,7 @@ impl MpvState {
                 hdr_active: false,
                 edr_headroom,
                 metal_layer_info,
+                video_surface_aligned: self.surface_aligned.load(Ordering::SeqCst),
                 audio_tracks: Vec::new(),
                 sub_tracks: Vec::new(),
                 last_error,
@@ -1084,6 +1261,7 @@ impl MpvState {
                 hdr_active: false,
                 edr_headroom,
                 metal_layer_info,
+                video_surface_aligned: self.surface_aligned.load(Ordering::SeqCst),
                 audio_tracks: Vec::new(),
                 sub_tracks: Vec::new(),
                 last_error,
@@ -1157,6 +1335,7 @@ impl MpvState {
             hdr_active,
             edr_headroom,
             metal_layer_info,
+            video_surface_aligned: self.surface_aligned.load(Ordering::SeqCst),
             audio_tracks,
             sub_tracks,
             last_error,
@@ -1212,6 +1391,7 @@ impl MpvState {
             return;
         }
         self.active.store(false, Ordering::SeqCst);
+        self.surface_aligned.store(false, Ordering::SeqCst);
 
         // Detach and hide child window on main thread BEFORE terminating libmpv
         let main_p = *self.main_window_ptr.lock().unwrap();
