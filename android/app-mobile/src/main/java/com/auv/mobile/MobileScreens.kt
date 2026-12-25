@@ -186,6 +186,7 @@ fun MobileRootScreen(vm: MobileViewModel) {
     val pendingPairingOverwrite by vm.pendingPairingOverwrite.collectAsState()
     val pendingSourceChange by vm.pendingSourceChange.collectAsState()
     val syncBusy by vm.syncBusy.collectAsState()
+    val createPairError by vm.createPairError.collectAsState()
     val relayTitle by vm.relayResolvingTitle.collectAsState()
 
     val snackbarHostState = remember { SnackbarHostState() }
@@ -197,6 +198,20 @@ fun MobileRootScreen(vm: MobileViewModel) {
     var pairModalTab by remember { mutableStateOf<MobilePairModalTab?>(null) }
     var claimErrorEpoch by remember { mutableIntStateOf(0) }
     var observedGeneratedCode by remember { mutableStateOf<String?>(null) }
+
+    val openPairModal: (MobilePairModalTab) -> Unit = { tab ->
+        pairModalTab = tab
+        if (tab == MobilePairModalTab.GENERATE) {
+            val currentSession = pairingSession
+            val sessionValid = currentSession != null &&
+                (currentSession.expiresAtMs <= 0L || System.currentTimeMillis() < currentSession.expiresAtMs)
+            if (!sessionValid) {
+                vm.generatePairingCode()
+            }
+        } else {
+            vm.cancelPairingOperations()
+        }
+    }
 
     LaunchedEffect(pairingSession) {
         if (pairingSession != null) {
@@ -261,23 +276,13 @@ fun MobileRootScreen(vm: MobileViewModel) {
                             MobileTab.SEARCH -> MobileSearchScreen(vm)
                             MobileTab.HISTORY -> MobileHistoryScreen(
                                 vm = vm,
-                                onOpenPairModal = { tab ->
-                                    pairModalTab = tab
-                                    if (tab == MobilePairModalTab.GENERATE && pairingSession == null && !syncBusy) {
-                                        vm.generatePairingCode()
-                                    }
-                                },
+                                onOpenPairModal = openPairModal,
                                 onBack = { vm.selectTab(MobileTab.HOME) },
                             )
                             MobileTab.CLOUD -> MobileCloudScreen(vm)
                             MobileTab.SETTINGS -> MobileSettingsScreen(
                                 vm = vm,
-                                onOpenPairModal = { tab ->
-                                    pairModalTab = tab
-                                    if (tab == MobilePairModalTab.GENERATE && pairingSession == null && !syncBusy) {
-                                        vm.generatePairingCode()
-                                    }
-                                },
+                                onOpenPairModal = openPairModal,
                             )
                         }
                     }
@@ -345,12 +350,24 @@ fun MobileRootScreen(vm: MobileViewModel) {
                 activeTab = currentTab,
                 session = pairingSession,
                 busy = syncBusy,
+                createPairError = createPairError,
                 resetEpoch = claimErrorEpoch,
                 onSelectTab = { nextTab ->
-                    pairModalTab = nextTab
-                    if (nextTab == MobilePairModalTab.GENERATE && pairingSession == null && !syncBusy) {
-                        vm.generatePairingCode()
+                    if (nextTab != currentTab) {
+                        vm.cancelPairingOperations()
+                        pairModalTab = nextTab
+                        if (nextTab == MobilePairModalTab.GENERATE) {
+                            val currentSession = pairingSession
+                            val sessionValid = currentSession != null &&
+                                (currentSession.expiresAtMs <= 0L || System.currentTimeMillis() < currentSession.expiresAtMs)
+                            if (!sessionValid) {
+                                vm.generatePairingCode()
+                            }
+                        }
                     }
+                },
+                onRetryGenerate = {
+                    vm.generatePairingCode()
                 },
                 onClaim = { digits ->
                     vm.claimPairingCode(
@@ -364,12 +381,11 @@ fun MobileRootScreen(vm: MobileViewModel) {
                     )
                 },
                 onDismiss = {
-                    if (!syncBusy) {
-                        observedGeneratedCode = null
-                        pairModalTab = null
-                        if (pairingSession != null) {
-                            vm.dismissPairingSession()
-                        }
+                    vm.cancelPairingOperations()
+                    observedGeneratedCode = null
+                    pairModalTab = null
+                    if (pairingSession != null) {
+                        vm.dismissPairingSession()
                     }
                 },
             )
@@ -566,8 +582,10 @@ private fun MobilePairConnectDialog(
     activeTab: MobilePairModalTab,
     session: PairingCodeSession?,
     busy: Boolean,
+    createPairError: String?,
     resetEpoch: Int,
     onSelectTab: (MobilePairModalTab) -> Unit,
+    onRetryGenerate: () -> Unit,
     onClaim: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -606,7 +624,7 @@ private fun MobilePairConnectDialog(
                             .size(28.dp)
                             .clip(CircleShape)
                             .background(Color(0x18FFFFFF))
-                            .clickable(enabled = !busy, onClick = onDismiss),
+                            .clickable(onClick = onDismiss),
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(Icons.Rounded.Close, "关闭", tint = CinemaTheme.TextSecondary, modifier = Modifier.size(16.dp))
@@ -629,7 +647,7 @@ private fun MobilePairConnectDialog(
                                 .weight(1f)
                                 .clip(RoundedCornerShape(999.dp))
                                 .background(if (selected) CinemaTheme.PureWhite else Color.Transparent)
-                                .clickable(enabled = !busy) { onSelectTab(tab) }
+                                .clickable { onSelectTab(tab) }
                                 .padding(vertical = 7.dp),
                             contentAlignment = Alignment.Center,
                         ) {
@@ -712,10 +730,15 @@ private fun MobilePairConnectDialog(
                     }
                     Spacer(Modifier.height(12.dp))
                     if (busy) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
                             CircularProgressIndicator(color = CinemaTheme.PureWhite, strokeWidth = 2.dp, modifier = Modifier.size(15.dp))
-                            Spacer(Modifier.width(8.dp))
                             Text("正在连接并同步数据...", color = CinemaTheme.IceCrystal, fontSize = 12.sp)
+                            TextButton(onClick = onDismiss) {
+                                Text("取消", color = CinemaTheme.TextSecondary, fontSize = 12.sp)
+                            }
                         }
                     } else {
                         Text(
@@ -732,8 +755,55 @@ private fun MobilePairConnectDialog(
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     if (session == null) {
-                        Box(modifier = Modifier.height(190.dp), contentAlignment = Alignment.Center) {
-                            CircularProgressIndicator(color = CinemaTheme.PureWhite, strokeWidth = 2.2.dp, modifier = Modifier.size(28.dp))
+                        if (busy) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(190.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center,
+                            ) {
+                                CircularProgressIndicator(
+                                    color = CinemaTheme.PureWhite,
+                                    strokeWidth = 2.2.dp,
+                                    modifier = Modifier.size(28.dp),
+                                )
+                                Spacer(Modifier.height(14.dp))
+                                Text(
+                                    text = "正在生成 6 位接力码...",
+                                    color = CinemaTheme.IceCrystal,
+                                    fontSize = 12.5.sp,
+                                )
+                                Spacer(Modifier.height(14.dp))
+                                FrostedGlassPill(label = "取消", onClick = onDismiss)
+                            }
+                        } else {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 18.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                Text(
+                                    text = createPairError ?: "生成 6 位接力码未完成，请检查网络后重试",
+                                    color = CinemaTheme.Danger,
+                                    fontSize = 13.sp,
+                                    textAlign = TextAlign.Center,
+                                    lineHeight = 19.sp,
+                                )
+                                Spacer(Modifier.height(16.dp))
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    WhitePrimaryPill(
+                                        label = "重试生成",
+                                        icon = Icons.Rounded.Refresh,
+                                        onClick = onRetryGenerate,
+                                    )
+                                    FrostedGlassPill(label = "取消", onClick = onDismiss)
+                                }
+                            }
                         }
                     } else {
                         val clean = session.code.filter { it.isDigit() }.padEnd(6, '0').take(6)
@@ -789,12 +859,20 @@ private fun MobilePairConnectDialog(
                             text = if (remainSec > 0L) {
                                 "在另一台设备输入此码（%02d:%02d 内有效），连接后自动同步".format(mm, ss)
                             } else {
-                                "接力码已过期，请重新打开生成"
+                                "接力码已过期，请重新生成"
                             },
                             color = if (remainSec > 0L) CinemaTheme.TextMuted else CinemaTheme.Danger,
                             fontSize = 11.5.sp,
                             textAlign = TextAlign.Center,
                         )
+                        if (remainSec <= 0L) {
+                            Spacer(Modifier.height(10.dp))
+                            WhitePrimaryPill(
+                                label = "重新生成",
+                                icon = Icons.Rounded.Refresh,
+                                onClick = onRetryGenerate,
+                            )
+                        }
                     }
                 }
             }

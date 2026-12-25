@@ -30,6 +30,7 @@ import com.auv.core.TvBoxSubscription
 import com.auv.core.VodDetail
 import com.auv.core.VodItem
 import com.auv.core.WatchHistoryItem
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -203,6 +204,9 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     private val _syncBusy = MutableStateFlow(false)
     val syncBusy: StateFlow<Boolean> = _syncBusy.asStateFlow()
 
+    private val _createPairError = MutableStateFlow<String?>(null)
+    val createPairError: StateFlow<String?> = _createPairError.asStateFlow()
+
     // Cloud & Settings
     private val _credentials = MutableStateFlow(repo.getCredentials())
     val credentials: StateFlow<CloudCredentials> = _credentials.asStateFlow()
@@ -233,6 +237,8 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     private var sitePatrolJob: Job? = null
     private var syncPushDebounceJob: Job? = null
     private var pairingPollJob: Job? = null
+    private var generatePairJob: Job? = null
+    private var claimPairJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -273,6 +279,11 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                 checkAppUpdate(silent = true)
             }
         }
+    }
+
+    override fun onCleared() {
+        cancelPairingOperations()
+        super.onCleared()
     }
 
     private fun refreshHealthySiteFlows() {
@@ -495,8 +506,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         // Disconnect local sync FIRST so the new source is never pushed to the previous sync box!
         syncPushDebounceJob?.cancel()
         syncPushDebounceJob = null
-        pairingPollJob?.cancel()
-        pairingPollJob = null
+        cancelPairingOperations()
         repo.disconnectSync()
         _pairingSession.value = null
         _syncStatus.value = repo.getSyncStatus()
@@ -897,22 +907,51 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun generatePairingCode() {
+    fun cancelPairingOperations() {
+        generatePairJob?.cancel()
+        generatePairJob = null
+        claimPairJob?.cancel()
+        claimPairJob = null
         pairingPollJob?.cancel()
-        viewModelScope.launch {
-            _syncBusy.value = true
-            runCatching { repo.createPairingCode() }
-                .onSuccess { session ->
+        pairingPollJob = null
+        _createPairError.value = null
+        _syncBusy.value = false
+    }
+
+    fun generatePairingCode() {
+        generatePairJob?.cancel()
+        claimPairJob?.cancel()
+        claimPairJob = null
+        pairingPollJob?.cancel()
+        pairingPollJob = null
+        _pairingSession.value = null
+        _createPairError.value = null
+        _syncBusy.value = true
+        val job = viewModelScope.launch {
+            val thisJob = coroutineContext[Job]
+            try {
+                val session = repo.createPairingCode()
+                if (generatePairJob == thisJob) {
                     _pairingSession.value = session
+                    _createPairError.value = null
                     _syncStatus.value = repo.getSyncStatus()
                     refreshHistoryAndFollowFlows()
                     startPairingSessionWatcher(session)
                 }
-                .onFailure {
-                    showToast(friendlyError(it, "生成 6 位接力码失败"))
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (generatePairJob == thisJob) {
+                    _createPairError.value = friendlyError(t, "生成 6 位接力码失败，请检查网络后重试")
                 }
-            _syncBusy.value = false
+            } finally {
+                if (generatePairJob == thisJob) {
+                    _syncBusy.value = false
+                    generatePairJob = null
+                }
+            }
         }
+        generatePairJob = job
     }
 
     private fun startPairingSessionWatcher(session: PairingCodeSession) {
@@ -929,6 +968,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                 if (summary != null && summary.version > baselineVersion) {
                     if (_pairingSession.value?.code == session.code) {
                         _pairingSession.value = null
+                        _createPairError.value = null
                         _syncStatus.value = repo.getSyncStatus()
                         applySyncSummaryToUi(
                             summary = summary,
@@ -943,9 +983,8 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun dismissPairingSession() {
-        pairingPollJob?.cancel()
-        pairingPollJob = null
         val hadSession = _pairingSession.value != null
+        cancelPairingOperations()
         _pairingSession.value = null
         if (hadSession) {
             syncNow(silent = true)
@@ -962,11 +1001,16 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
             showToast("请输入完整的 6 位数字接力码")
             return
         }
-        if (_syncBusy.value) return
-        viewModelScope.launch {
-            _syncBusy.value = true
-            runCatching { repo.claimPairingCode(digits) }
-                .onSuccess { outcome ->
+        generatePairJob?.cancel()
+        generatePairJob = null
+        claimPairJob?.cancel()
+        _createPairError.value = null
+        _syncBusy.value = true
+        val job = viewModelScope.launch {
+            val thisJob = coroutineContext[Job]
+            try {
+                val outcome = repo.claimPairingCode(digits)
+                if (claimPairJob == thisJob) {
                     when (outcome) {
                         is ClaimPairingOutcome.AutoSynced -> {
                             _syncStatus.value = repo.getSyncStatus()
@@ -983,12 +1027,21 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                         }
                     }
                 }
-                .onFailure {
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (claimPairJob == thisJob) {
                     onFailed?.invoke()
-                    showToast(friendlyError(it, "接力码无效或已过期"))
+                    showToast(friendlyError(t, "接力码无效或已过期"))
                 }
-            _syncBusy.value = false
+            } finally {
+                if (claimPairJob == thisJob) {
+                    _syncBusy.value = false
+                    claimPairJob = null
+                }
+            }
         }
+        claimPairJob = job
     }
 
     fun cancelPairingOverwrite() {
@@ -1047,8 +1100,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun disconnectSync() {
-        pairingPollJob?.cancel()
-        pairingPollJob = null
+        cancelPairingOperations()
         repo.disconnectSync()
         _pairingSession.value = null
         _syncStatus.value = repo.getSyncStatus()

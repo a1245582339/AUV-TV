@@ -18,6 +18,7 @@ use std::collections::HashMap;
 pub const DEFAULT_SYNC_API_BASE: &str = "https://sync.auvtv.ccwu.cc";
 pub const PBKDF2_ITERATIONS: u32 = 100_000;
 pub const PAIR_TTL_SEC: u32 = 600;
+pub const SYNC_HTTP_TIMEOUT_MS: u64 = 7_000;
 pub const MAX_SYNC_HISTORY_ITEMS: usize = 80;
 pub const MAX_SYNC_FOLLOW_ITEMS: usize = 50;
 pub const MAX_SYNC_HEALTH_ITEMS: usize = 200;
@@ -456,6 +457,36 @@ pub fn decrypt_pairing_credentials(
     Ok(creds)
 }
 
+async fn encrypt_pairing_credentials_async(
+    code: String,
+    salt_16: [u8; 16],
+    creds: SyncCredentials,
+) -> AuvResult<String> {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        tokio::task::spawn_blocking(move || encrypt_pairing_credentials(&code, &salt_16, &creds))
+            .await
+            .map_err(|e| AuvError::Other(format!("配对密钥派生任务异常: {}", e)))?
+    } else {
+        encrypt_pairing_credentials(&code, &salt_16, &creds)
+    }
+}
+
+async fn decrypt_pairing_credentials_async(
+    code: String,
+    salt_b64: String,
+    encrypted_credentials: String,
+) -> AuvResult<SyncCredentials> {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        tokio::task::spawn_blocking(move || {
+            decrypt_pairing_credentials(&code, &salt_b64, &encrypted_credentials)
+        })
+        .await
+        .map_err(|e| AuvError::Other(format!("配对密钥解密任务异常: {}", e)))?
+    } else {
+        decrypt_pairing_credentials(&code, &salt_b64, &encrypted_credentials)
+    }
+}
+
 pub fn encrypt_sync_state(master_key_b64: &str, state: &SyncStateV1) -> AuvResult<String> {
     let key = decode_master_key_32(master_key_b64)?;
     let plain = serde_json::to_vec(state).map_err(|e| AuvError::Parse(e.to_string()))?;
@@ -717,7 +748,8 @@ pub async fn create_pairing_code_remote(
         let mut salt_16 = [0u8; 16];
         rand::thread_rng().fill_bytes(&mut salt_16);
         let salt_b64 = b64url_encode(&salt_16);
-        let encrypted_credentials = encrypt_pairing_credentials(&code, &salt_16, creds)?;
+        let encrypted_credentials =
+            encrypt_pairing_credentials_async(code.clone(), salt_16, creds.clone()).await?;
 
         let body = json!({
             "codeHash": code_hash,
@@ -728,7 +760,7 @@ pub async fn create_pairing_code_remote(
         .to_string();
 
         let mut req = HttpRequest::post_json(&url, body);
-        req.timeout_ms = Some(10_000);
+        req.timeout_ms = Some(SYNC_HTTP_TIMEOUT_MS);
         let res = transport.send(req).await?;
 
         if res.status == 409 && attempt < 3 {
@@ -771,7 +803,7 @@ pub async fn claim_pairing_code_remote(
     let url = format!("{}/v1/pair/claim", base);
 
     let mut req = HttpRequest::post_json(&url, json!({ "codeHash": code_hash }).to_string());
-    req.timeout_ms = Some(10_000);
+    req.timeout_ms = Some(SYNC_HTTP_TIMEOUT_MS);
     let res = transport.send(req).await?;
 
     if res.status == 404 {
@@ -801,7 +833,12 @@ pub async fn claim_pairing_code_remote(
         .and_then(|v| v.as_str())
         .ok_or_else(|| AuvError::Parse("服务端响应缺少 encryptedCredentials".to_string()))?;
 
-    decrypt_pairing_credentials(&code, salt_b64, encrypted_credentials)
+    decrypt_pairing_credentials_async(
+        code,
+        salt_b64.to_string(),
+        encrypted_credentials.to_string(),
+    )
+    .await
 }
 
 pub async fn push_sync_state_remote(
@@ -841,7 +878,7 @@ pub async fn push_sync_state_remote(
     .to_string();
 
     let mut req = HttpRequest::put_json(url, body);
-    req.timeout_ms = Some(12_000);
+    req.timeout_ms = Some(SYNC_HTTP_TIMEOUT_MS);
     req.extra_headers.insert("X-Box-Auth".to_string(), auth_token);
 
     let res = transport.send(req).await?;
@@ -883,7 +920,7 @@ pub async fn pull_sync_state_remote(
     let auth_token = derive_box_auth_token(&creds.master_key);
 
     let mut req = HttpRequest::get(url);
-    req.timeout_ms = Some(12_000);
+    req.timeout_ms = Some(SYNC_HTTP_TIMEOUT_MS);
     req.extra_headers.insert("X-Box-Auth".to_string(), auth_token);
 
     let res = transport.send(req).await?;
@@ -1279,6 +1316,7 @@ mod tests {
         #[async_trait]
         impl HttpTransport for ServerTransport {
             async fn send(&self, req: HttpRequest) -> AuvResult<HttpResponse> {
+                assert_eq!(req.timeout_ms, Some(SYNC_HTTP_TIMEOUT_MS));
                 let body_val: Value = req
                     .body
                     .as_deref()

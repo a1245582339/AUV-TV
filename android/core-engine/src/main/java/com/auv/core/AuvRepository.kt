@@ -1,13 +1,23 @@
 package com.auv.core
 
 import android.content.Context
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import uniffi.auv_core_ffi.AuvNativeCore
@@ -15,6 +25,11 @@ import uniffi.auv_core_ffi.NativeLanPushCallback
 import uniffi.auv_core_ffi.NativeLanPushInfo
 import uniffi.auv_core_ffi.NativeProxyProfile
 import uniffi.auv_core_ffi.NativeProxyStats
+import java.security.SecureRandom
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 data class RelayPlaybackTarget(
     val detail: VodDetail,
@@ -22,6 +37,14 @@ data class RelayPlaybackTarget(
     val episodeIndex: Int,
     val startPositionMs: Long,
     val switchedSite: Boolean,
+)
+
+@Serializable
+internal data class StoredSyncConfigRecord(
+    val apiBase: String = AuvRepository.DEFAULT_SYNC_API_BASE,
+    val credentials: ClaimedSyncCredentials? = null,
+    val lastVersion: Long = 0L,
+    val lastSyncedAtMs: Long = 0L,
 )
 
 /**
@@ -37,6 +60,15 @@ class AuvRepository(
     private val spiderHost = AndroidDexSpiderHost(context.applicationContext)
     private val core = AuvNativeCore(spiderHost, store)
     private val syncMutex = Mutex()
+    private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val activePairAttemptId = AtomicLong(0L)
+
+    @Volatile
+    private var snapshotPushJob: Job? = null
+
+    @Volatile
+    private var lastSelfPushedVersion: Long = 0L
+
     private val json = Json {
         ignoreUnknownKeys = true
         isLenient = true
@@ -574,6 +606,10 @@ class AuvRepository(
             .getOrDefault(NativeSyncStatus(lastSyncedAtMs = store.syncLastSyncedAtMs))
 
     fun disconnectSync() {
+        activePairAttemptId.incrementAndGet()
+        snapshotPushJob?.cancel()
+        snapshotPushJob = null
+        lastSelfPushedVersion = 0L
         runCatching { core.syncDisconnect() }
         store.syncDirty = false
     }
@@ -751,28 +787,107 @@ class AuvRepository(
         )
     }
 
-    suspend fun createPairingCode(): PairingCodeSession = withContext(Dispatchers.IO) {
-        syncMutex.withLock {
-            val rawSession = core.syncCreatePairingCodeJson(DEFAULT_SYNC_API_BASE)
-            val session = json.decodeFromString<PairingCodeSession>(rawSession)
-            var baselineVersion = getSyncStatus().lastVersion
-            // Push/merge current device state into the box immediately so the claiming device gets all data
-            runCatching {
-                val localJson = json.encodeToString(buildLocalSyncState())
-                val mergedRaw = core.syncPullAndMergeJson(
-                    localJson,
-                    true,
-                    true,
-                    DEFAULT_SYNC_API_BASE,
-                )
-                val out = json.decodeFromString<SyncPullAndMergeOutcome>(mergedRaw)
-                applyMergedSyncState(out.mergedState, out.version, out.updatedAt)
-                store.syncDirty = false
-                if (out.version > 0L) {
-                    baselineVersion = out.version
+    private suspend fun <T> Deferred<T>.awaitCancellable(onCancelled: (() -> Unit)? = null): T =
+        suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation {
+                onCancelled?.invoke()
+                this.cancel()
+            }
+            this.invokeOnCompletion { err ->
+                if (cont.isActive) {
+                    if (err != null) {
+                        cont.resumeWithException(err)
+                    } else {
+                        @OptIn(ExperimentalCoroutinesApi::class)
+                        cont.resume(this.getCompleted())
+                    }
                 }
             }
+        }
+
+    @Synchronized
+    private fun ensureLocalSyncCredentialsReady(): Pair<Boolean, String?> {
+        val prevRaw = store.getString(SYNC_CONFIG_STORAGE_KEY)
+        if (getSyncStatus().configured) {
+            return true to prevRaw
+        }
+        val existingBase = prevRaw?.let {
+            runCatching { json.decodeFromString<StoredSyncConfigRecord>(it).apiBase }.getOrNull()
+        }?.takeIf { it.isNotBlank() } ?: DEFAULT_SYNC_API_BASE
+        val freshCfg = StoredSyncConfigRecord(
+            apiBase = existingBase,
+            credentials = generateFreshSyncCredentials(),
+            lastVersion = 0L,
+            lastSyncedAtMs = 0L,
+        )
+        store.setString(SYNC_CONFIG_STORAGE_KEY, json.encodeToString(freshCfg))
+        return false to prevRaw
+    }
+
+    suspend fun createPairingCode(): PairingCodeSession = withContext(Dispatchers.IO) {
+        val attemptId = activePairAttemptId.incrementAndGet()
+        val (wasConfigured, previousConfigRaw) = ensureLocalSyncCredentialsReady()
+        val preVersion = getSyncStatus().lastVersion
+        val localStateJson = runCatching { json.encodeToString(buildLocalSyncState()) }.getOrNull()
+        val abortedUnconfigured = AtomicBoolean(false)
+
+        // Launch snapshot push in parallel without waiting on syncMutex or blocking 6-digit code UI display
+        snapshotPushJob?.cancel()
+        val pushJob = if (localStateJson != null) {
+            repoScope.launch {
+                runCatching {
+                    withTimeout(PAIR_SNAPSHOT_PUSH_TIMEOUT_MS) {
+                        val ackRaw = core.syncPushStateJson(localStateJson, DEFAULT_SYNC_API_BASE)
+                        if (abortedUnconfigured.get() && activePairAttemptId.get() == attemptId) {
+                            restorePreviousSyncConfigOnly(previousConfigRaw)
+                            return@withTimeout
+                        }
+                        val ack = json.decodeFromString<SyncPushAck>(ackRaw)
+                        if (ack.version > 0L && ack.version <= preVersion + 1L) {
+                            lastSelfPushedVersion = maxOf(lastSelfPushedVersion, ack.version)
+                        }
+                        store.syncDirty = false
+                        store.syncLastSyncedAtMs = if (ack.updatedAt > 0L) ack.updatedAt else System.currentTimeMillis()
+                    }
+                }.onFailure { err ->
+                    if (abortedUnconfigured.get() && activePairAttemptId.get() == attemptId) {
+                        restorePreviousSyncConfigOnly(previousConfigRaw)
+                    } else if (err !is CancellationException) {
+                        store.syncDirty = true
+                    }
+                }
+            }.also { snapshotPushJob = it }
+        } else {
+            null
+        }
+
+        try {
+            val createDeferred = repoScope.async(Dispatchers.IO) {
+                core.syncCreatePairingCodeJson(DEFAULT_SYNC_API_BASE)
+            }
+            val rawSession = withTimeout(PAIR_CREATE_TIMEOUT_MS) {
+                createDeferred.awaitCancellable()
+            }
+            val session = json.decodeFromString<PairingCodeSession>(rawSession)
+            val baselineVersion = maxOf(preVersion, getSyncStatus().lastVersion, lastSelfPushedVersion)
             session.copy(initialVersion = baselineVersion)
+        } catch (t: Throwable) {
+            if (!wasConfigured) {
+                abortedUnconfigured.set(true)
+                if (activePairAttemptId.get() == attemptId) {
+                    restorePreviousSyncConfigOnly(previousConfigRaw)
+                }
+            }
+            pushJob?.cancel()
+            throw t
+        }
+    }
+
+    private fun restorePreviousSyncConfigOnly(previousSyncConfigRaw: String?) {
+        if (previousSyncConfigRaw != null) {
+            store.setString(SYNC_CONFIG_STORAGE_KEY, previousSyncConfigRaw)
+        } else {
+            store.remove(SYNC_CONFIG_STORAGE_KEY)
         }
     }
 
@@ -784,11 +899,13 @@ class AuvRepository(
         withContext(Dispatchers.IO) {
             val status = getSyncStatus()
             if (!status.configured) return@withContext null
-            syncMutex.withLock {
-                val sinceArg = sinceVersion.takeIf { it > 0L }?.toULong()
+            if (!syncMutex.tryLock()) return@withContext null
+            try {
+                val effectiveSince = maxOf(sinceVersion, lastSelfPushedVersion)
+                val sinceArg = effectiveSince.takeIf { it > 0L }?.toULong()
                 val pulledRaw = core.syncPullStateJson(sinceArg, DEFAULT_SYNC_API_BASE)
                 val pulled = json.decodeFromString<SyncPullOutcome>(pulledRaw)
-                if (!pulled.found || pulled.notModified || pulled.version <= sinceVersion) {
+                if (!pulled.found || pulled.notModified || pulled.version <= effectiveSince) {
                     return@withContext null
                 }
                 val remoteState = pulled.state
@@ -823,6 +940,8 @@ class AuvRepository(
                 )
                 val out = json.decodeFromString<SyncPullAndMergeOutcome>(raw)
                 applyMergedSyncState(out.mergedState, out.version, out.updatedAt)
+            } finally {
+                syncMutex.unlock()
             }
         }
 
@@ -844,60 +963,74 @@ class AuvRepository(
     suspend fun claimPairingCode(rawCode: String): ClaimPairingOutcome = withContext(Dispatchers.IO) {
         val clean = rawCode.filter { it.isDigit() }
         require(clean.length == 6) { "请输入完整的 6 位数字接力码" }
-        syncMutex.withLock {
-            val previousSyncConfigRaw = store.getString(SYNC_CONFIG_STORAGE_KEY)
-            val previousHealthLedgerRaw = runCatching { core.getSiteHealthLedgerJson() }.getOrDefault("")
+        val callerCancelled = AtomicBoolean(false)
+        val claimDeferred = repoScope.async(Dispatchers.IO) {
+            syncMutex.withLock {
+                if (callerCancelled.get()) throw CancellationException()
+                val previousSyncConfigRaw = store.getString(SYNC_CONFIG_STORAGE_KEY)
+                val previousHealthLedgerRaw = runCatching { core.getSiteHealthLedgerJson() }.getOrDefault("")
 
-            core.syncClaimPairingCodeJson(clean, DEFAULT_SYNC_API_BASE)
-            val claimedSyncConfigRaw = store.getString(SYNC_CONFIG_STORAGE_KEY)
-                ?: error("配对凭证解析失败")
+                core.syncClaimPairingCodeJson(clean, DEFAULT_SYNC_API_BASE)
+                if (callerCancelled.get()) {
+                    restoreSyncConfigAndLedger(previousSyncConfigRaw, previousHealthLedgerRaw)
+                    throw CancellationException()
+                }
+                val claimedSyncConfigRaw = store.getString(SYNC_CONFIG_STORAGE_KEY)
+                    ?: error("配对凭证解析失败")
 
-            val pulled = try {
-                val pulledRaw = core.syncPullStateJson(null, DEFAULT_SYNC_API_BASE)
-                json.decodeFromString<SyncPullOutcome>(pulledRaw)
-            } catch (t: Throwable) {
-                restoreSyncConfigAndLedger(previousSyncConfigRaw, previousHealthLedgerRaw)
-                throw t
-            }
+                val pulled = try {
+                    val pulledRaw = core.syncPullStateJson(null, DEFAULT_SYNC_API_BASE)
+                    json.decodeFromString<SyncPullOutcome>(pulledRaw)
+                } catch (t: Throwable) {
+                    restoreSyncConfigAndLedger(previousSyncConfigRaw, previousHealthLedgerRaw)
+                    throw t
+                }
 
-            val remoteState = pulled.state
-            val branch = SyncSourceMatcher.classifyPairing(
-                localVodUrl = store.vodSubUrl,
-                localLiveUrl = store.liveSubUrl,
-                remoteSubs = remoteState?.subscriptions,
-            )
+                if (callerCancelled.get()) {
+                    restoreSyncConfigAndLedger(previousSyncConfigRaw, previousHealthLedgerRaw)
+                    throw CancellationException()
+                }
 
-            if (branch == PairingConflictBranch.CONFLICT_PROMPT_OVERWRITE && remoteState != null) {
-                // Keep credentials & remote snapshot strictly in memory; restore disk state untouched!
-                restoreSyncConfigAndLedger(previousSyncConfigRaw, previousHealthLedgerRaw)
-                return@withContext ClaimPairingOutcome.RequiresOverwriteConfirm(
-                    PendingPairingOverwriteSession(
-                        stagedSyncConfigRaw = claimedSyncConfigRaw,
-                        remoteState = remoteState,
-                        remoteVersion = pulled.version,
-                        remoteUpdatedAt = pulled.updatedAt,
-                    ),
+                val remoteState = pulled.state
+                val branch = SyncSourceMatcher.classifyPairing(
+                    localVodUrl = store.vodSubUrl,
+                    localLiveUrl = store.liveSubUrl,
+                    remoteSubs = remoteState?.subscriptions,
                 )
-            }
 
-            val localJson = json.encodeToString(buildLocalSyncState())
-            val merged = if (remoteState != null) {
-                val mergedRaw = core.syncMergeStatesJson(
-                    localJson,
-                    json.encodeToString(remoteState),
-                    true,
-                )
-                json.decodeFromString<SyncStateV1>(mergedRaw)
-            } else {
-                json.decodeFromString<SyncStateV1>(localJson)
-            }
+                if (branch == PairingConflictBranch.CONFLICT_PROMPT_OVERWRITE && remoteState != null) {
+                    // Keep credentials & remote snapshot strictly in memory; restore disk state untouched!
+                    restoreSyncConfigAndLedger(previousSyncConfigRaw, previousHealthLedgerRaw)
+                    return@withLock ClaimPairingOutcome.RequiresOverwriteConfirm(
+                        PendingPairingOverwriteSession(
+                            stagedSyncConfigRaw = claimedSyncConfigRaw,
+                            remoteState = remoteState,
+                            remoteVersion = pulled.version,
+                            remoteUpdatedAt = pulled.updatedAt,
+                        ),
+                    )
+                }
 
-            val ackRaw = core.syncPushStateJson(json.encodeToString(merged), DEFAULT_SYNC_API_BASE)
-            val ack = json.decodeFromString<SyncPushAck>(ackRaw)
-            store.syncDirty = false
-            val summary = applyMergedSyncState(merged, ack.version, ack.updatedAt)
-            ClaimPairingOutcome.AutoSynced(summary)
+                val localJson = json.encodeToString(buildLocalSyncState())
+                val merged = if (remoteState != null) {
+                    val mergedRaw = core.syncMergeStatesJson(
+                        localJson,
+                        json.encodeToString(remoteState),
+                        true,
+                    )
+                    json.decodeFromString<SyncStateV1>(mergedRaw)
+                } else {
+                    json.decodeFromString<SyncStateV1>(localJson)
+                }
+
+                val ackRaw = core.syncPushStateJson(json.encodeToString(merged), DEFAULT_SYNC_API_BASE)
+                val ack = json.decodeFromString<SyncPushAck>(ackRaw)
+                store.syncDirty = false
+                val summary = applyMergedSyncState(merged, ack.version, ack.updatedAt)
+                ClaimPairingOutcome.AutoSynced(summary)
+            }
         }
+        claimDeferred.awaitCancellable(onCancelled = { callerCancelled.set(true) })
     }
 
     suspend fun confirmOverwriteWithRemotePairing(
@@ -1141,7 +1274,57 @@ class AuvRepository(
     companion object {
         const val DEFAULT_SYNC_API_BASE = "https://sync.auvtv.ccwu.cc"
         private const val SYNC_CONFIG_STORAGE_KEY = "auv_e2ee_sync_config_v1"
+        private const val PAIR_CREATE_TIMEOUT_MS = 7_500L
+        private const val PAIR_SNAPSHOT_PUSH_TIMEOUT_MS = 7_500L
+        private const val URL_SAFE_B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
         private val CLOUD_PROVIDER_KEYS = setOf("quark", "uc", "baidu", "ali", "pan123", "bili")
+        private val secureRandom = SecureRandom()
+
+        internal fun encodeBase64UrlNoPad(bytes: ByteArray): String {
+            if (bytes.isEmpty()) return ""
+            val out = StringBuilder((bytes.size * 4 + 2) / 3)
+            var i = 0
+            while (i + 3 <= bytes.size) {
+                val n = ((bytes[i].toInt() and 0xFF) shl 16) or
+                    ((bytes[i + 1].toInt() and 0xFF) shl 8) or
+                    (bytes[i + 2].toInt() and 0xFF)
+                out.append(URL_SAFE_B64_ALPHABET[(n ushr 18) and 0x3F])
+                out.append(URL_SAFE_B64_ALPHABET[(n ushr 12) and 0x3F])
+                out.append(URL_SAFE_B64_ALPHABET[(n ushr 6) and 0x3F])
+                out.append(URL_SAFE_B64_ALPHABET[n and 0x3F])
+                i += 3
+            }
+            val rem = bytes.size - i
+            if (rem == 1) {
+                val n = (bytes[i].toInt() and 0xFF) shl 16
+                out.append(URL_SAFE_B64_ALPHABET[(n ushr 18) and 0x3F])
+                out.append(URL_SAFE_B64_ALPHABET[(n ushr 12) and 0x3F])
+            } else if (rem == 2) {
+                val n = ((bytes[i].toInt() and 0xFF) shl 16) or ((bytes[i + 1].toInt() and 0xFF) shl 8)
+                out.append(URL_SAFE_B64_ALPHABET[(n ushr 18) and 0x3F])
+                out.append(URL_SAFE_B64_ALPHABET[(n ushr 12) and 0x3F])
+                out.append(URL_SAFE_B64_ALPHABET[(n ushr 6) and 0x3F])
+            }
+            return out.toString()
+        }
+
+        internal fun generateFreshSyncCredentials(): ClaimedSyncCredentials {
+            val boxBytes = ByteArray(16)
+            val keyBytes = ByteArray(32)
+            secureRandom.nextBytes(boxBytes)
+            secureRandom.nextBytes(keyBytes)
+            val boxHex = buildString(32) {
+                for (b in boxBytes) {
+                    val v = b.toInt() and 0xFF
+                    append("0123456789abcdef"[v ushr 4])
+                    append("0123456789abcdef"[v and 0x0F])
+                }
+            }
+            return ClaimedSyncCredentials(
+                boxId = boxHex,
+                masterKey = encodeBase64UrlNoPad(keyBytes),
+            )
+        }
 
         @Volatile
         private var sharedInstance: AuvRepository? = null

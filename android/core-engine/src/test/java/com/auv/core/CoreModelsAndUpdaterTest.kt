@@ -264,4 +264,22 @@ class CoreModelsAndUpdaterTest {
             SyncSourceMatcher.classifyPairing("https://example.com/vod.json", "https://other.example.com/live.m3u", remoteA),
         )
     }
+
+    @Test
+    fun generatesRustCompatibleSyncCredentialsForParallelPairing() {
+        val sample16 = ByteArray(16) { it.toByte() }
+        assertEquals("AAECAwQFBgcICQoLDA0ODw", AuvRepository.encodeBase64UrlNoPad(sample16))
+
+        val creds = AuvRepository.generateFreshSyncCredentials()
+        assertEquals(32, creds.boxId.length)
+        assertTrue(creds.boxId.all { it in '0'..'9' || it in 'a'..'f' })
+        assertEquals(43, creds.masterKey.length)
+        assertFalse(creds.masterKey.contains('='))
+
+        val record = StoredSyncConfigRecord(credentials = creds)
+        val serialized = json.encodeToString(record)
+        val parsed = json.decodeFromString<StoredSyncConfigRecord>(serialized)
+        assertEquals(creds, parsed.credentials)
+        assertEquals(AuvRepository.DEFAULT_SYNC_API_BASE, parsed.apiBase)
+    }
 }
