@@ -1,26 +1,53 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Check, Copy, Link2Off, MoreHorizontal, RefreshCw, Smartphone } from 'lucide-react';
+import {
+  Check,
+  ChevronDown,
+  Cloud,
+  Copy,
+  Globe,
+  HardDrive,
+  Link2,
+  Monitor,
+  RefreshCw,
+  Smartphone,
+  Tv,
+} from 'lucide-react';
+import type { WebAccessState } from '../auth/webAccess';
 import { useBackdropClose } from '../hooks/useBackdropClose';
+import { getCloudCredentials } from '../storage/localStore';
 import {
   claimPairingCode,
   confirmOverwriteWithRemoteSync,
   createPairingCode,
-  disconnectLocalSync,
-  getSyncCredentials,
+  getLoggedInSyncDrives,
+  getNetdiskSyncConfig,
+  getSyncDriveLabel,
+  getSyncDriveNickname,
   getSyncRuntimeMeta,
   isAbortError,
+  isSyncDriveLoggedIn,
+  type NetdiskSyncConfig,
   PAIR_CODE_TTL_SEC,
   PAIR_WAIT_POLL_INTERVAL_MS,
   type PairingCodeSession,
   type PendingSyncConflictSession,
+  pollPairingStatus,
+  removeLinkedDevice,
+  selectSyncDrive,
+  SYNC_DRIVE_PROVIDERS,
+  type SyncDevicePlatform,
+  type SyncDriveProvider,
+  type SyncedDeviceInfo,
   syncNow,
-  type SyncCredentials,
   type SyncRuntimeMeta,
 } from '../sync/e2eeSync';
+import type { CloudDriveCredentials, CloudProviderKey } from '../types/tvbox';
 
-interface MultiDeviceSyncCardProps {
-  variant?: 'settings' | 'compact';
+export interface MultiDeviceSyncCardProps {
+  creds?: CloudDriveCredentials;
+  onOpenQrLogin?: (provider: CloudProviderKey) => void;
+  webAccess?: WebAccessState;
   onSyncCompleted?: () => void;
 }
 
@@ -53,132 +80,177 @@ function extractHalfWidthDigits(raw: string): string {
   return halfWidth.replace(/\D+/g, '').slice(0, 6);
 }
 
+function renderPlatformIcon(platform: SyncDevicePlatform, size = 18): React.ReactNode {
+  switch (platform) {
+    case 'desktop':
+      return <Monitor size={size} aria-hidden="true" />;
+    case 'mobile':
+      return <Smartphone size={size} aria-hidden="true" />;
+    case 'tv':
+      return <Tv size={size} aria-hidden="true" />;
+    case 'web':
+    default:
+      return <Globe size={size} aria-hidden="true" />;
+  }
+}
+
+function formatPlatformSubtitle(platform: SyncDevicePlatform): string {
+  switch (platform) {
+    case 'desktop':
+      return '桌面端';
+    case 'mobile':
+      return '手机端';
+    case 'tv':
+      return '电视端';
+    case 'web':
+    default:
+      return '网页端';
+  }
+}
+
 export const MultiDeviceSyncCard: React.FC<MultiDeviceSyncCardProps> = ({
-  variant = 'settings',
+  creds: credsProp,
+  onOpenQrLogin,
   onSyncCompleted,
 }) => {
-  const [creds, setCreds] = useState<SyncCredentials | null>(getSyncCredentials);
+  const [localCreds, setLocalCreds] = useState<CloudDriveCredentials>(() =>
+    credsProp ?? getCloudCredentials()
+  );
+  const [config, setConfig] = useState<NetdiskSyncConfig>(getNetdiskSyncConfig);
   const [meta, setMeta] = useState<SyncRuntimeMeta>(getSyncRuntimeMeta);
   const [toastMsg, setToastMsg] = useState('');
-  const [modalMode, setModalMode] = useState<'closed' | 'create' | 'claim'>('closed');
-  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [activeModal, setActiveModal] = useState<'none' | 'show-code' | 'enter-code'>('none');
+  const [driveSwitcherOpen, setDriveSwitcherOpen] = useState(false);
+  const [showOtherDrivesInPicker, setShowOtherDrivesInPicker] = useState(false);
+  const [removingDeviceId, setRemovingDeviceId] = useState<string | null>(null);
 
   const toastTimerRef = useRef<number | null>(null);
-  const moreMenuWrapRef = useRef<HTMLDivElement | null>(null);
+  const switcherWrapRef = useRef<HTMLDivElement | null>(null);
+  const pendingLoginProviderRef = useRef<SyncDriveProvider | null>(null);
+  const prevLoggedInCountRef = useRef<number>(
+    getLoggedInSyncDrives(credsProp ?? getCloudCredentials()).length
+  );
 
-  const refreshSyncSnapshot = useCallback(() => {
-    setCreds(getSyncCredentials());
+  const effectiveCreds = credsProp ?? localCreds;
+
+  const showToast = useCallback((msg: string) => {
+    setToastMsg(msg);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToastMsg(''), 2800);
+  }, []);
+
+  const refreshSnapshot = useCallback(() => {
+    setLocalCreds(getCloudCredentials());
+    setConfig(getNetdiskSyncConfig());
     setMeta(getSyncRuntimeMeta());
   }, []);
 
   useEffect(() => {
-    window.addEventListener('tvbox-sync-status-changed', refreshSyncSnapshot);
-    window.addEventListener('tvbox-sync-state-applied', refreshSyncSnapshot);
+    window.addEventListener('tvbox-sync-status-changed', refreshSnapshot);
+    window.addEventListener('tvbox-sync-state-applied', refreshSnapshot);
+    window.addEventListener('tvbox-cloud-creds-updated', refreshSnapshot);
     return () => {
-      window.removeEventListener('tvbox-sync-status-changed', refreshSyncSnapshot);
-      window.removeEventListener('tvbox-sync-state-applied', refreshSyncSnapshot);
+      window.removeEventListener('tvbox-sync-status-changed', refreshSnapshot);
+      window.removeEventListener('tvbox-sync-state-applied', refreshSnapshot);
+      window.removeEventListener('tvbox-cloud-creds-updated', refreshSnapshot);
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     };
-  }, [refreshSyncSnapshot]);
+  }, [refreshSnapshot]);
+
+  const loggedInDrives = useMemo(
+    () => getLoggedInSyncDrives(effectiveCreds),
+    [effectiveCreds]
+  );
+
+  const activeDrive: SyncDriveProvider | null = useMemo(() => {
+    if (config.syncDriveProvider && isSyncDriveLoggedIn(config.syncDriveProvider, effectiveCreds)) {
+      return config.syncDriveProvider;
+    }
+    return null;
+  }, [config.syncDriveProvider, effectiveCreds]);
+
+  // Auto-select sync drive right after user completes login triggered from this panel
+  useEffect(() => {
+    const pending = pendingLoginProviderRef.current;
+    if (pending && isSyncDriveLoggedIn(pending, effectiveCreds)) {
+      pendingLoginProviderRef.current = null;
+      selectSyncDrive(pending);
+      setConfig(getNetdiskSyncConfig());
+      setMeta(getSyncRuntimeMeta());
+      setDriveSwitcherOpen(false);
+      setShowOtherDrivesInPicker(false);
+      showToast(`已选择${getSyncDriveLabel(pending)}作为同步网盘`);
+    } else if (
+      prevLoggedInCountRef.current === 0 &&
+      loggedInDrives.length === 1 &&
+      !config.syncDriveProvider
+    ) {
+      selectSyncDrive(loggedInDrives[0]);
+      setConfig(getNetdiskSyncConfig());
+      setMeta(getSyncRuntimeMeta());
+    }
+    prevLoggedInCountRef.current = loggedInDrives.length;
+  }, [config.syncDriveProvider, effectiveCreds, loggedInDrives, showToast]);
 
   useEffect(() => {
-    if (!moreMenuOpen) return;
+    if (!driveSwitcherOpen) return;
     const onPointerDown = (e: MouseEvent) => {
-      if (moreMenuWrapRef.current && !moreMenuWrapRef.current.contains(e.target as Node)) {
-        setMoreMenuOpen(false);
+      if (switcherWrapRef.current && !switcherWrapRef.current.contains(e.target as Node)) {
+        setDriveSwitcherOpen(false);
       }
     };
     window.addEventListener('mousedown', onPointerDown);
     return () => window.removeEventListener('mousedown', onPointerDown);
-  }, [moreMenuOpen]);
+  }, [driveSwitcherOpen]);
 
-  const showToast = (msg: string) => {
-    setToastMsg(msg);
-    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToastMsg(''), 2800);
-  };
-
-  const handleDisconnect = () => {
-    setMoreMenuOpen(false);
-    disconnectLocalSync();
-    refreshSyncSnapshot();
-    showToast('已断开本机同步');
-  };
-
-  const isConnected = Boolean(creds);
-
-  const modalOverlay = modalMode !== 'closed' && (
-    <MultiDeviceSyncModal
-      initialTab={modalMode}
-      onPaired={(reason) => {
-        refreshSyncSnapshot();
-        onSyncCompleted?.();
-        showToast(
-          reason === 'remote_connected'
-            ? '新设备已连接，数据已自动同步'
-            : '多端接力配对成功，数据已同步'
-        );
-      }}
-      onClose={() => {
-        setModalMode('closed');
-        refreshSyncSnapshot();
-        if (getSyncCredentials()) {
-          void syncNow({ forceFullPull: false }).then(() => {
-            refreshSyncSnapshot();
-          });
-        }
-      }}
-    />
+  const otherDevices = useMemo(
+    () => config.devices.filter((d) => d.deviceId !== config.deviceId),
+    [config.deviceId, config.devices]
   );
 
-  if (variant === 'compact') {
-    return (
-      <>
-        <button
-          type="button"
-          className={`tv-sync-compact-pill ${isConnected ? 'is-connected' : ''}`}
-          data-testid="multi-device-sync-card-compact"
-          onClick={() => setModalMode('claim')}
-        >
-          {isConnected ? (
-            <span className="tv-sync-live-dot" aria-hidden="true" />
-          ) : (
-            <Smartphone size={13} aria-hidden="true" />
-          )}
-          <span>{isConnected ? '多端接力 · 已连接' : '多端接力'}</span>
-        </button>
-        {toastMsg && (
-          <span className="tv-save-toast" data-testid="sync-toast-msg">
-            {toastMsg}
-          </span>
-        )}
-        {modalOverlay}
-      </>
-    );
-  }
+  const handleRequestDriveLogin = (provider: SyncDriveProvider) => {
+    pendingLoginProviderRef.current = provider;
+    setDriveSwitcherOpen(false);
+    onOpenQrLogin?.(provider);
+  };
+
+  const handleSelectDrive = (provider: SyncDriveProvider) => {
+    selectSyncDrive(provider);
+    refreshSnapshot();
+    setDriveSwitcherOpen(false);
+    setShowOtherDrivesInPicker(false);
+    showToast(`同步网盘已切换为${getSyncDriveLabel(provider)}`);
+  };
+
+  const handleUnlinkOtherDevice = async (device: SyncedDeviceInfo) => {
+    if (removingDeviceId) return;
+    setRemovingDeviceId(device.deviceId);
+    try {
+      await removeLinkedDevice(device.deviceId);
+      refreshSnapshot();
+      showToast(`已取消与「${device.name}」的关联`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '取消关联失败，请稍后重试');
+    } finally {
+      setRemovingDeviceId(null);
+    }
+  };
+
+  const unloggedDrives = useMemo(
+    () => SYNC_DRIVE_PROVIDERS.filter((p) => !loggedInDrives.includes(p)),
+    [loggedInDrives]
+  );
+
+  const selfSubtitle =
+    meta.lastSyncedAt > 0 && config.groupId
+      ? `本机 · ${formatRelativeSyncTime(meta.lastSyncedAt)}`
+      : '本机';
 
   return (
-    <>
-      <div
-        className="tv-sync-card tv-sync-slim-bar"
-        data-testid="multi-device-sync-card-settings"
-      >
-        <div className="tv-sync-slim-left">
-          <div className="tv-sync-mini-orb" aria-hidden="true">
-            <Smartphone size={14} />
-          </div>
-          <span className="tv-sync-slim-title">多端接力</span>
-          <span
-            className={`tv-sync-slim-status ${isConnected ? 'is-connected' : ''}`}
-            data-testid="sync-connection-status"
-          >
-            {isConnected && <span className="tv-sync-live-dot" aria-hidden="true" />}
-            <span>
-              {isConnected
-                ? `已连接 · ${formatRelativeSyncTime(meta.lastSyncedAt)}`
-                : '未连接其他设备'}
-            </span>
-          </span>
+    <div className="tv-my-devices-section" data-testid="multi-device-sync-card-settings">
+      <div className="tv-my-devices-header">
+        <div className="tv-my-devices-title-wrap">
+          <h2 className="tv-my-devices-heading">我的设备</h2>
           {toastMsg && (
             <span className="tv-save-toast" data-testid="sync-toast-msg">
               {toastMsg}
@@ -186,172 +258,333 @@ export const MultiDeviceSyncCard: React.FC<MultiDeviceSyncCardProps> = ({
           )}
         </div>
 
-        <div className="tv-sync-slim-actions">
-          <button
-            type="button"
-            className="tv-pill-btn is-subtle is-primary tv-sync-main-btn"
-            data-testid="open-sync-modal-btn"
-            onClick={() => setModalMode('claim')}
-          >
-            <span>{isConnected ? '添加设备' : '连接设备'}</span>
-          </button>
+        {activeDrive && (
+          <div className="tv-sync-drive-switcher-wrap" ref={switcherWrapRef}>
+            <button
+              type="button"
+              className="tv-sync-drive-pill"
+              data-testid="sync-drive-switcher-btn"
+              aria-expanded={driveSwitcherOpen}
+              onClick={() => setDriveSwitcherOpen((prev) => !prev)}
+            >
+              <Cloud size={13} aria-hidden="true" />
+              <span>{getSyncDriveLabel(activeDrive)} · 切换</span>
+              <ChevronDown size={13} aria-hidden="true" />
+            </button>
 
-          {isConnected && (
-            <div className="tv-sync-more-wrap" ref={moreMenuWrapRef}>
+            {driveSwitcherOpen && (
+              <div
+                className="tv-sync-drive-popover"
+                role="menu"
+                data-testid="sync-drive-picker-popover"
+              >
+                {SYNC_DRIVE_PROVIDERS.map((provider) => {
+                  const loggedIn = loggedInDrives.includes(provider);
+                  const isCurrent = provider === activeDrive;
+                  const nickname = loggedIn ? getSyncDriveNickname(provider, effectiveCreds) : '';
+                  return (
+                    <button
+                      key={provider}
+                      type="button"
+                      role="menuitem"
+                      className={`tv-sync-drive-popover-item ${isCurrent ? 'is-current' : ''}`}
+                      data-testid={`sync-switcher-item-${provider}`}
+                      onClick={() => {
+                        if (isCurrent) {
+                          setDriveSwitcherOpen(false);
+                        } else if (loggedIn) {
+                          handleSelectDrive(provider);
+                        } else {
+                          handleRequestDriveLogin(provider);
+                        }
+                      }}
+                    >
+                      <span className="tv-sync-drive-popover-name">
+                        <strong>{getSyncDriveLabel(provider)}</strong>
+                        {nickname && <small>{nickname}</small>}
+                      </span>
+                      <span className={`tv-sync-drive-popover-tag ${loggedIn ? 'is-logged' : ''}`}>
+                        {isCurrent ? (
+                          <>
+                            <Check size={12} aria-hidden="true" />
+                            <span>当前</span>
+                          </>
+                        ) : loggedIn ? (
+                          '切换'
+                        ) : (
+                          '去登录'
+                        )}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {loggedInDrives.length === 0 ? (
+        <div
+          className="tv-sync-card tv-sync-onboarding-card"
+          data-testid="sync-drive-login-guide"
+        >
+          <p className="tv-sync-onboarding-desc">
+            多端同步数据直接保存在您自己的网盘，请选择一个网盘登录
+          </p>
+          <div className="tv-sync-drive-grid">
+            {SYNC_DRIVE_PROVIDERS.map((provider) => (
+              <button
+                key={provider}
+                type="button"
+                className="tv-sync-drive-option"
+                data-testid={`sync-login-drive-${provider}`}
+                onClick={() => handleRequestDriveLogin(provider)}
+              >
+                <span className="tv-sync-drive-option-left">
+                  <HardDrive size={15} aria-hidden="true" />
+                  <span>{getSyncDriveLabel(provider)}</span>
+                </span>
+                <span className="tv-sync-drive-option-action">去登录</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      ) : !activeDrive ? (
+        <div
+          className="tv-sync-card tv-sync-onboarding-card"
+          data-testid="sync-drive-select-guide"
+        >
+          <p className="tv-sync-onboarding-desc">
+            请选择一个已登录的网盘用于保存多端同步数据
+          </p>
+          <div className="tv-sync-drive-grid">
+            {loggedInDrives.map((provider) => {
+              const nickname = getSyncDriveNickname(provider, effectiveCreds);
+              return (
+                <button
+                  key={provider}
+                  type="button"
+                  className="tv-sync-drive-option is-ready"
+                  data-testid={`sync-select-drive-${provider}`}
+                  onClick={() => handleSelectDrive(provider)}
+                >
+                  <span className="tv-sync-drive-option-left">
+                    <Cloud size={15} aria-hidden="true" />
+                    <span>
+                      {getSyncDriveLabel(provider)}
+                      {nickname ? ` · ${nickname}` : ''}
+                    </span>
+                  </span>
+                  <span className="tv-sync-drive-option-action is-primary">使用此网盘</span>
+                </button>
+              );
+            })}
+          </div>
+
+          {unloggedDrives.length > 0 && (
+            <div className="tv-sync-other-drives-wrap">
               <button
                 type="button"
-                className="tv-sync-more-btn"
-                data-testid="sync-more-menu-btn"
-                aria-label="更多同步选项"
-                aria-expanded={moreMenuOpen}
-                onClick={() => setMoreMenuOpen((prev) => !prev)}
+                className="tv-pair-help-link"
+                data-testid="sync-login-other-drive-btn"
+                onClick={() => setShowOtherDrivesInPicker((prev) => !prev)}
               >
-                <MoreHorizontal size={15} />
+                {showOtherDrivesInPicker ? '收起其他网盘' : '登录其他网盘'}
               </button>
 
-              {moreMenuOpen && (
-                <div className="tv-sync-more-popover" role="menu">
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="tv-sync-more-danger-item"
-                    data-testid="disconnect-sync-btn"
-                    onClick={handleDisconnect}
-                  >
-                    <Link2Off size={13} />
-                    <span>断开本机同步</span>
-                  </button>
+              {showOtherDrivesInPicker && (
+                <div className="tv-sync-drive-grid tv-sync-other-drives-grid">
+                  {unloggedDrives.map((provider) => (
+                    <button
+                      key={provider}
+                      type="button"
+                      className="tv-sync-drive-option"
+                      data-testid={`sync-login-drive-${provider}`}
+                      onClick={() => handleRequestDriveLogin(provider)}
+                    >
+                      <span className="tv-sync-drive-option-left">
+                        <HardDrive size={15} aria-hidden="true" />
+                        <span>{getSyncDriveLabel(provider)}</span>
+                      </span>
+                      <span className="tv-sync-drive-option-action">去登录</span>
+                    </button>
+                  ))}
                 </div>
               )}
             </div>
           )}
         </div>
-      </div>
+      ) : (
+        <div className="tv-wechat-devices-stack" data-testid="sync-wechat-devices-layout">
+          <div className="tv-sync-card tv-my-devices-list-card">
+            <div className="tv-my-device-row" data-testid="sync-device-row-self">
+              <div className="tv-my-device-left">
+                <div className="tv-my-device-icon is-self">
+                  {renderPlatformIcon(config.platform, 18)}
+                </div>
+                <div className="tv-my-device-meta">
+                  <strong className="tv-my-device-name">{config.deviceName}</strong>
+                  <span className="tv-my-device-sub" data-testid="sync-connection-status">
+                    {selfSubtitle}
+                  </span>
+                </div>
+              </div>
 
-      {modalOverlay}
-    </>
+              <button
+                type="button"
+                className="tv-pill-btn is-primary tv-my-device-code-btn"
+                data-testid="view-pair-code-btn"
+                onClick={() => setActiveModal('show-code')}
+              >
+                查看匹配码
+              </button>
+            </div>
+
+            {otherDevices.map((device) => (
+              <div
+                key={device.deviceId}
+                className="tv-my-device-row is-peer"
+                data-testid={`sync-device-row-${device.deviceId}`}
+              >
+                <div className="tv-my-device-left">
+                  <div className="tv-my-device-icon">
+                    {renderPlatformIcon(device.platform, 18)}
+                  </div>
+                  <div className="tv-my-device-meta">
+                    <strong className="tv-my-device-name">{device.name}</strong>
+                    <span className="tv-my-device-sub">
+                      {formatPlatformSubtitle(device.platform)}
+                    </span>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  className="tv-my-device-unlink-btn"
+                  data-testid={`unlink-device-btn-${device.deviceId}`}
+                  disabled={removingDeviceId === device.deviceId}
+                  onClick={() => void handleUnlinkOtherDevice(device)}
+                >
+                  {removingDeviceId === device.deviceId ? '取消中…' : '取消关联'}
+                </button>
+              </div>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            className="tv-sync-card tv-link-device-card-btn"
+            data-testid="link-device-btn"
+            onClick={() => setActiveModal('enter-code')}
+          >
+            <Link2 size={16} aria-hidden="true" />
+            <span>关联设备</span>
+          </button>
+        </div>
+      )}
+
+      {activeModal === 'show-code' && activeDrive && (
+        <ShowPairingCodeModal
+          provider={activeDrive}
+          onPaired={() => {
+            refreshSnapshot();
+            onSyncCompleted?.();
+            showToast('新设备已关联，数据已自动同步');
+          }}
+          onClose={() => {
+            setActiveModal('none');
+            refreshSnapshot();
+            if (getNetdiskSyncConfig().groupId) {
+              void syncNow({ forceFullPull: false }).then(() => {
+                refreshSnapshot();
+              });
+            }
+          }}
+        />
+      )}
+
+      {activeModal === 'enter-code' && activeDrive && (
+        <EnterPairingCodeModal
+          provider={activeDrive}
+          onPaired={() => {
+            refreshSnapshot();
+            onSyncCompleted?.();
+            showToast('设备关联成功，数据已同步');
+          }}
+          onClose={() => {
+            setActiveModal('none');
+            refreshSnapshot();
+          }}
+        />
+      )}
+    </div>
   );
 };
 
-interface MultiDeviceSyncModalProps {
-  initialTab?: 'create' | 'claim';
-  syncSourcesEnabled?: boolean;
-  onToggleSyncSources?: () => void;
-  onPaired: (reason?: 'claimed' | 'remote_connected') => void;
+// ---------------------------------------------------------------------------
+// Independent Modal 1: 本机匹配码 (Show 6 Individual Rounded Digit Boxes)
+// ---------------------------------------------------------------------------
+
+export interface ShowPairingCodeModalProps {
+  provider?: SyncDriveProvider;
+  onPaired: () => void;
   onClose: () => void;
 }
 
-export const MultiDeviceSyncModal: React.FC<MultiDeviceSyncModalProps> = ({
-  initialTab = 'claim',
+export const ShowPairingCodeModal: React.FC<ShowPairingCodeModalProps> = ({
+  provider,
   onPaired,
   onClose,
 }) => {
-  const [tab, setTab] = useState<'create' | 'claim'>(initialTab);
   const [session, setSession] = useState<PairingCodeSession | null>(null);
-  const [creating, setCreating] = useState(false);
+  const [creating, setCreating] = useState(true);
   const [createError, setCreateError] = useState('');
   const [copied, setCopied] = useState(false);
-  const [remainingMs, setRemainingMs] = useState(0);
+  const [remainingMs, setRemainingMs] = useState(PAIR_CODE_TTL_SEC * 1000);
 
-  const [codeInput, setCodeInput] = useState('');
-  const [claiming, setClaiming] = useState(false);
-  const [claimError, setClaimError] = useState('');
-  const [pendingConflict, setPendingConflict] = useState<PendingSyncConflictSession | null>(null);
-  const [overwritingConflict, setOverwritingConflict] = useState(false);
-
-  const autoClaimTriggeredRef = useRef<string>('');
-  const initialVersionRef = useRef<number>(0);
-  const pollInFlightRef = useRef<boolean>(false);
-  const remotePairedDoneRef = useRef<boolean>(false);
   const createAbortRef = useRef<AbortController | null>(null);
-  const claimAbortRef = useRef<AbortController | null>(null);
-  const overwriteAbortRef = useRef<AbortController | null>(null);
   const pollAbortRef = useRef<AbortController | null>(null);
+  const pollInFlightRef = useRef(false);
+  const pairedDoneRef = useRef(false);
   const onPairedRef = useRef(onPaired);
   const onCloseRef = useRef(onClose);
   onPairedRef.current = onPaired;
   onCloseRef.current = onClose;
 
-  const abortActiveOperations = useCallback(() => {
-    if (createAbortRef.current) {
-      createAbortRef.current.abort();
-      createAbortRef.current = null;
-    }
-    if (claimAbortRef.current) {
-      claimAbortRef.current.abort();
-      claimAbortRef.current = null;
-    }
-    if (overwriteAbortRef.current) {
-      overwriteAbortRef.current.abort();
-      overwriteAbortRef.current = null;
-    }
-    if (pollAbortRef.current) {
-      pollAbortRef.current.abort();
-      pollAbortRef.current = null;
-    }
+  const abortAll = useCallback(() => {
+    createAbortRef.current?.abort();
+    createAbortRef.current = null;
+    pollAbortRef.current?.abort();
+    pollAbortRef.current = null;
     pollInFlightRef.current = false;
-    autoClaimTriggeredRef.current = '';
-    setCreating(false);
-    setClaiming(false);
-    setOverwritingConflict(false);
   }, []);
 
-  useEffect(() => {
-    return () => {
-      createAbortRef.current?.abort();
-      createAbortRef.current = null;
-      claimAbortRef.current?.abort();
-      claimAbortRef.current = null;
-      overwriteAbortRef.current?.abort();
-      overwriteAbortRef.current = null;
-      pollAbortRef.current?.abort();
-      pollAbortRef.current = null;
-      pollInFlightRef.current = false;
-    };
-  }, []);
-
-  const handleCancelModal = useCallback(() => {
-    abortActiveOperations();
-    setPendingConflict(null);
+  const handleClose = useCallback(() => {
+    abortAll();
     onCloseRef.current();
-  }, [abortActiveOperations]);
+  }, [abortAll]);
 
-  const handleSelectTab = useCallback(
-    (nextTab: 'create' | 'claim') => {
-      if (nextTab === tab) return;
-      abortActiveOperations();
-      if (nextTab === 'claim') {
-        setCreateError('');
-      } else {
-        setClaimError('');
-      }
-      setTab(nextTab);
-    },
-    [abortActiveOperations, tab]
-  );
+  const backdropProps = useBackdropClose(handleClose);
 
-  const backdropProps = useBackdropClose(handleCancelModal);
-
-  const startNewCode = useCallback(async () => {
-    if (createAbortRef.current) {
-      createAbortRef.current.abort();
-    }
+  const startGenerateCode = useCallback(async () => {
+    createAbortRef.current?.abort();
     const controller = new AbortController();
     createAbortRef.current = controller;
 
     setCreating(true);
     setCreateError('');
     setCopied(false);
-    remotePairedDoneRef.current = false;
+    pairedDoneRef.current = false;
+
     try {
-      const next = await createPairingCode({ signal: controller.signal });
+      const next = await createPairingCode({
+        provider,
+        signal: controller.signal,
+      });
       if (controller.signal.aborted || createAbortRef.current !== controller) {
         return;
       }
-      initialVersionRef.current =
-        typeof next.initialVersion === 'number' && next.initialVersion > 0
-          ? next.initialVersion
-          : getSyncRuntimeMeta().lastVersion;
       setSession(next);
       setRemainingMs(Math.max(0, next.expiresAtMs - Date.now()));
     } catch (err) {
@@ -362,53 +595,53 @@ export const MultiDeviceSyncModal: React.FC<MultiDeviceSyncModalProps> = ({
       ) {
         return;
       }
-      setCreateError(err instanceof Error ? err.message : '生成接力码失败，请检查网络后重试');
+      setCreateError(err instanceof Error ? err.message : '获取匹配码失败，请稍后重试');
     } finally {
       if (createAbortRef.current === controller) {
         createAbortRef.current = null;
         setCreating(false);
       }
     }
-  }, []);
+  }, [provider]);
 
   useEffect(() => {
-    if (tab === 'create' && !session && !creating && !createError) {
-      void startNewCode();
-    }
-  }, [createError, creating, session, startNewCode, tab]);
+    void startGenerateCode();
+    return () => {
+      abortAll();
+    };
+  }, [abortAll, startGenerateCode]);
 
   useEffect(() => {
-    if (!session || tab !== 'create') return;
+    if (!session) return;
     const tick = () => {
       setRemainingMs(Math.max(0, session.expiresAtMs - Date.now()));
     };
     tick();
     const timer = window.setInterval(tick, 1000);
     return () => window.clearInterval(timer);
-  }, [session, tab]);
+  }, [session]);
 
-  // While displaying the 6-digit pairing code, quietly poll every 2.5s via lightweight `?sinceVersion=`.
   useEffect(() => {
-    if (tab !== 'create' || !session || creating) return;
+    if (!session || creating) return;
     if (session.expiresAtMs <= Date.now()) return;
 
     let cancelled = false;
-    const checkRemotePaired = async () => {
-      if (cancelled || pollInFlightRef.current || remotePairedDoneRef.current) return;
+    const runPoll = async () => {
+      if (cancelled || pollInFlightRef.current || pairedDoneRef.current) return;
       if (session.expiresAtMs <= Date.now()) return;
       pollInFlightRef.current = true;
       const controller = new AbortController();
       pollAbortRef.current = controller;
       try {
-        const res = await syncNow({ forceFullPull: false, signal: controller.signal });
-        if (cancelled || controller.signal.aborted || remotePairedDoneRef.current) return;
-        const latestVer = getSyncRuntimeMeta().lastVersion;
-        if (res.diff && latestVer > initialVersionRef.current) {
-          remotePairedDoneRef.current = true;
-          onPairedRef.current('remote_connected');
+        const res = await pollPairingStatus(session, {
+          provider: provider ?? session.provider,
+          signal: controller.signal,
+        });
+        if (cancelled || controller.signal.aborted || pairedDoneRef.current) return;
+        if (res.paired) {
+          pairedDoneRef.current = true;
+          onPairedRef.current();
           onCloseRef.current();
-        } else if (!res.diff && latestVer > initialVersionRef.current) {
-          initialVersionRef.current = latestVer;
         }
       } finally {
         if (pollAbortRef.current === controller) {
@@ -419,70 +652,377 @@ export const MultiDeviceSyncModal: React.FC<MultiDeviceSyncModalProps> = ({
     };
 
     const timer = window.setInterval(() => {
-      void checkRemotePaired();
+      void runPoll();
     }, PAIR_WAIT_POLL_INTERVAL_MS);
 
     return () => {
       cancelled = true;
       window.clearInterval(timer);
-      if (pollAbortRef.current) {
-        pollAbortRef.current.abort();
-        pollAbortRef.current = null;
-      }
+      pollAbortRef.current?.abort();
+      pollAbortRef.current = null;
       pollInFlightRef.current = false;
     };
-  }, [creating, session, tab]);
+  }, [creating, provider, session]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.stopPropagation();
-        handleCancelModal();
+        handleClose();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleCancelModal]);
+  }, [handleClose]);
 
-  const handleClaim = useCallback(async (targetCode: string) => {
-    const digits = extractHalfWidthDigits(targetCode);
-    if (digits.length !== 6 || claimAbortRef.current) return;
+  const handleCopy = () => {
+    if (!session) return;
+    void navigator.clipboard?.writeText(session.code).catch(() => {});
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1800);
+  };
 
-    const controller = new AbortController();
-    claimAbortRef.current = controller;
-    setClaiming(true);
+  const isExpired = Boolean(session && !creating && remainingMs <= 0);
+  const digits = session ? session.code.padEnd(6, ' ').slice(0, 6).split('') : Array(6).fill('');
+
+  const modalNode = (
+    <div
+      className="tv-modal-backdrop ph-no-capture"
+      data-ph-no-capture="true"
+      data-testid="show-pair-code-modal"
+      {...backdropProps}
+    >
+      <div
+        className="tv-modal-card tv-sync-dialog tv-pair-modal ph-no-capture"
+        data-ph-no-capture="true"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <button
+          type="button"
+          className="tv-icon-close-btn tv-pair-modal-close"
+          data-testid="sync-modal-close-btn"
+          onClick={handleClose}
+          aria-label="关闭"
+        >
+          ✕
+        </button>
+
+        <div className="tv-pair-modal-body">
+          <h2 className="tv-pair-modal-title">本机匹配码</h2>
+
+          <div className="tv-pair-modal-subtitle-row">
+            <span>匹配码5分钟内有效</span>
+            {session && !creating && (
+              <span
+                className={`tv-sync-countdown-pill ${isExpired ? 'is-expired' : ''}`}
+                data-testid="pair-code-countdown"
+              >
+                {isExpired ? '已过期' : formatCountdownClock(remainingMs)}
+              </span>
+            )}
+          </div>
+
+          {creating ? (
+            <div className="tv-pair-loading-stage" data-testid="create-pair-loading">
+              <div className="tv-pair-code-grid is-loading" aria-hidden="true">
+                {Array.from({ length: 6 }).map((_, idx) => (
+                  <div key={idx} className="tv-pair-digit-tile is-skeleton" />
+                ))}
+              </div>
+              <div className="tv-sync-claiming-status">
+                <div className="tv-mini-spinner" aria-hidden="true" />
+                <span>正在生成匹配码…</span>
+              </div>
+            </div>
+          ) : createError ? (
+            <div className="tv-sync-error-box" data-testid="create-pair-error-box">
+              <div className="tv-inline-alert" data-testid="create-pair-error">
+                {createError}
+              </div>
+              <button
+                type="button"
+                className="tv-pill-btn is-primary"
+                data-testid="retry-create-pair-btn"
+                onClick={() => void startGenerateCode()}
+              >
+                重新获取
+              </button>
+            </div>
+          ) : (
+            <>
+              <div
+                className={`tv-pair-code-grid ${isExpired ? 'is-expired' : ''}`}
+                data-testid="pair-code-digits"
+                aria-label={session?.code || ''}
+              >
+                {digits.map((ch, idx) => (
+                  <div
+                    key={idx}
+                    className="tv-pair-digit-tile"
+                    data-testid={`pair-code-digit-${idx}`}
+                  >
+                    {ch}
+                  </div>
+                ))}
+              </div>
+
+              <div className="tv-pair-utility-row">
+                {isExpired ? (
+                  <button
+                    type="button"
+                    className="tv-pill-btn is-primary"
+                    data-testid="retry-create-pair-btn"
+                    onClick={() => void startGenerateCode()}
+                  >
+                    <RefreshCw size={13} aria-hidden="true" />
+                    <span>重新获取</span>
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      className="tv-pill-btn is-subtle tv-sync-mini-action"
+                      data-testid="copy-pair-code-btn"
+                      onClick={handleCopy}
+                    >
+                      {copied ? <Check size={12} /> : <Copy size={12} />}
+                      <span>{copied ? '已复制' : '复制'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="tv-pill-btn is-subtle tv-sync-mini-action"
+                      data-testid="refresh-pair-code-btn"
+                      onClick={() => void startGenerateCode()}
+                    >
+                      <RefreshCw size={12} />
+                      <span>重新获取</span>
+                    </button>
+                  </>
+                )}
+              </div>
+            </>
+          )}
+
+          <p className="tv-pair-modal-footer-guide">
+            请在你的另一台设备中进入「设置 → 我的设备 → 关联设备」输入上方匹配码关联
+          </p>
+        </div>
+      </div>
+    </div>
+  );
+
+  if (typeof document !== 'undefined') {
+    return createPortal(modalNode, document.body);
+  }
+  return modalNode;
+};
+
+// ---------------------------------------------------------------------------
+// Independent Modal 2: 请输入另一台设备的匹配码 (6 Individual Input Boxes)
+// ---------------------------------------------------------------------------
+
+export interface EnterPairingCodeModalProps {
+  provider?: SyncDriveProvider;
+  onPaired: () => void;
+  onClose: () => void;
+}
+
+export const EnterPairingCodeModal: React.FC<EnterPairingCodeModalProps> = ({
+  provider,
+  onPaired,
+  onClose,
+}) => {
+  const [digits, setDigits] = useState<string[]>(() => Array(6).fill(''));
+  const [focusedIdx, setFocusedIdx] = useState<number>(0);
+  const [claiming, setClaiming] = useState(false);
+  const [claimError, setClaimError] = useState('');
+  const [showHowToTip, setShowHowToTip] = useState(false);
+  const [pendingConflict, setPendingConflict] = useState<PendingSyncConflictSession | null>(null);
+  const [overwritingConflict, setOverwritingConflict] = useState(false);
+
+  const inputRefs = useRef<Array<HTMLInputElement | null>>([]);
+  const autoClaimTriggeredRef = useRef('');
+  const claimAbortRef = useRef<AbortController | null>(null);
+  const overwriteAbortRef = useRef<AbortController | null>(null);
+  const onPairedRef = useRef(onPaired);
+  const onCloseRef = useRef(onClose);
+  onPairedRef.current = onPaired;
+  onCloseRef.current = onClose;
+
+  const abortAll = useCallback(() => {
+    claimAbortRef.current?.abort();
+    claimAbortRef.current = null;
+    overwriteAbortRef.current?.abort();
+    overwriteAbortRef.current = null;
+    autoClaimTriggeredRef.current = '';
+    setClaiming(false);
+    setOverwritingConflict(false);
+  }, []);
+
+  const handleClose = useCallback(() => {
+    abortAll();
+    setPendingConflict(null);
+    onCloseRef.current();
+  }, [abortAll]);
+
+  const backdropProps = useBackdropClose(handleClose);
+
+  useEffect(() => {
+    const first = inputRefs.current[0];
+    if (first) {
+      first.focus();
+    }
+    return () => {
+      claimAbortRef.current?.abort();
+      claimAbortRef.current = null;
+      overwriteAbortRef.current?.abort();
+      overwriteAbortRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        handleClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleClose]);
+
+  const submitCode = useCallback(
+    async (fullCode: string) => {
+      const clean = extractHalfWidthDigits(fullCode);
+      if (clean.length !== 6 || claimAbortRef.current) return;
+
+      const controller = new AbortController();
+      claimAbortRef.current = controller;
+      setClaiming(true);
+      setClaimError('');
+
+      try {
+        const res = await claimPairingCode(clean, {
+          provider,
+          deferOnSourceConflict: true,
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted || claimAbortRef.current !== controller) {
+          return;
+        }
+        if (res.status === 'conflict' && res.conflict) {
+          setPendingConflict(res.conflict);
+          return;
+        }
+        onPairedRef.current();
+        onCloseRef.current();
+      } catch (err) {
+        if (
+          controller.signal.aborted ||
+          isAbortError(err) ||
+          claimAbortRef.current !== controller
+        ) {
+          return;
+        }
+        autoClaimTriggeredRef.current = '';
+        setClaimError(err instanceof Error ? err.message : '关联失败，请核对 6 位匹配码');
+      } finally {
+        if (claimAbortRef.current === controller) {
+          claimAbortRef.current = null;
+          setClaiming(false);
+        }
+      }
+    },
+    [provider]
+  );
+
+  const focusSlot = (idx: number) => {
+    const clamped = Math.max(0, Math.min(5, idx));
+    setFocusedIdx(clamped);
+    inputRefs.current[clamped]?.focus();
+  };
+
+  const applyDigitsAndMaybeSubmit = (nextDigits: string[], nextFocusIdx: number) => {
+    setDigits(nextDigits);
     setClaimError('');
-    try {
-      const res = await claimPairingCode(digits, {
-        deferOnSourceConflict: true,
-        signal: controller.signal,
-      });
-      if (controller.signal.aborted || claimAbortRef.current !== controller) {
-        return;
+    focusSlot(nextFocusIdx);
+    const joined = nextDigits.join('');
+    if (joined.length === 6 && nextDigits.every((d) => /^\d$/.test(d))) {
+      if (autoClaimTriggeredRef.current !== joined) {
+        autoClaimTriggeredRef.current = joined;
+        void submitCode(joined);
       }
-      if (res.status === 'conflict' && res.conflict) {
-        setPendingConflict(res.conflict);
-        return;
-      }
-      onPairedRef.current('claimed');
-      onCloseRef.current();
-    } catch (err) {
-      if (
-        controller.signal.aborted ||
-        isAbortError(err) ||
-        claimAbortRef.current !== controller
-      ) {
-        return;
-      }
+    } else {
       autoClaimTriggeredRef.current = '';
-      setClaimError(err instanceof Error ? err.message : '配对失败，请确认接力码未过期');
-    } finally {
-      if (claimAbortRef.current === controller) {
-        claimAbortRef.current = null;
-        setClaiming(false);
+    }
+  };
+
+  const handleSlotChange = (index: number, rawVal: string) => {
+    if (claiming || claimAbortRef.current) return;
+    const cleaned = extractHalfWidthDigits(rawVal);
+
+    if (!cleaned) {
+      const next = [...digits];
+      next[index] = '';
+      applyDigitsAndMaybeSubmit(next, index);
+      return;
+    }
+
+    if (cleaned.length >= 2) {
+      const next = [...digits];
+      const startAt = cleaned.length === 6 ? 0 : index;
+      for (let offset = 0; offset < cleaned.length && startAt + offset < 6; offset++) {
+        next[startAt + offset] = cleaned[offset];
+      }
+      const nextFocus = Math.min(5, startAt + cleaned.length);
+      applyDigitsAndMaybeSubmit(next, nextFocus);
+      return;
+    }
+
+    const next = [...digits];
+    next[index] = cleaned[0];
+    applyDigitsAndMaybeSubmit(next, index < 5 ? index + 1 : 5);
+  };
+
+  const handleSlotKeyDown = (index: number, e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (claiming) return;
+    if (e.key === 'Backspace') {
+      if (!digits[index] && index > 0) {
+        e.preventDefault();
+        const next = [...digits];
+        next[index - 1] = '';
+        applyDigitsAndMaybeSubmit(next, index - 1);
+      }
+    } else if (e.key === 'ArrowLeft' && index > 0) {
+      e.preventDefault();
+      focusSlot(index - 1);
+    } else if (e.key === 'ArrowRight' && index < 5) {
+      e.preventDefault();
+      focusSlot(index + 1);
+    } else if (e.key === 'Enter') {
+      const joined = digits.join('');
+      if (joined.length === 6 && !claiming) {
+        e.preventDefault();
+        void submitCode(joined);
       }
     }
-  }, []);
+  };
+
+  const handleSlotPaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
+    if (claiming || claimAbortRef.current) {
+      e.preventDefault();
+      return;
+    }
+    const pasted = e.clipboardData?.getData('text') || '';
+    const cleaned = extractHalfWidthDigits(pasted);
+    if (!cleaned) return;
+    e.preventDefault();
+    const next = Array(6).fill('');
+    for (let i = 0; i < cleaned.length && i < 6; i++) {
+      next[i] = cleaned[i];
+    }
+    applyDigitsAndMaybeSubmit(next, Math.min(5, cleaned.length));
+  };
 
   const handleConfirmConflictOverwrite = async () => {
     if (!pendingConflict || overwriteAbortRef.current) return;
@@ -490,15 +1030,17 @@ export const MultiDeviceSyncModal: React.FC<MultiDeviceSyncModalProps> = ({
     overwriteAbortRef.current = controller;
     setOverwritingConflict(true);
     setClaimError('');
+
     try {
       await confirmOverwriteWithRemoteSync(pendingConflict, {
+        provider,
         signal: controller.signal,
       });
       if (controller.signal.aborted || overwriteAbortRef.current !== controller) {
         return;
       }
       setPendingConflict(null);
-      onPairedRef.current('claimed');
+      onPairedRef.current();
       onCloseRef.current();
     } catch (err) {
       if (
@@ -508,7 +1050,7 @@ export const MultiDeviceSyncModal: React.FC<MultiDeviceSyncModalProps> = ({
       ) {
         return;
       }
-      setClaimError(err instanceof Error ? err.message : '覆盖同步失败，请稍后重试');
+      setClaimError(err instanceof Error ? err.message : '覆盖关联失败，请稍后重试');
     } finally {
       if (overwriteAbortRef.current === controller) {
         overwriteAbortRef.current = null;
@@ -517,41 +1059,17 @@ export const MultiDeviceSyncModal: React.FC<MultiDeviceSyncModalProps> = ({
     }
   };
 
-  const handleCancelConflict = () => {
-    handleCancelModal();
-  };
-
-  const handleCodeInputChange = (rawVal: string) => {
-    if (claiming || claimAbortRef.current) return;
-    const digits = extractHalfWidthDigits(rawVal);
-    setCodeInput(digits);
-    setClaimError('');
-    if (digits.length === 6 && autoClaimTriggeredRef.current !== digits) {
-      autoClaimTriggeredRef.current = digits;
-      void handleClaim(digits);
-    } else if (digits.length < 6) {
-      autoClaimTriggeredRef.current = '';
-    }
-  };
-
-  const handleCopyCode = () => {
-    if (!session) return;
-    void navigator.clipboard?.writeText(session.code).catch(() => {});
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1800);
-  };
-
-  const isExpired = Boolean(session && remainingMs <= 0);
+  const joinedCode = digits.join('');
 
   const modalNode = (
     <div
       className="tv-modal-backdrop ph-no-capture"
       data-ph-no-capture="true"
-      data-testid="multi-device-sync-modal"
+      data-testid="enter-pair-code-modal"
       {...backdropProps}
     >
       <div
-        className="tv-modal-card tv-sync-dialog ph-no-capture"
+        className="tv-modal-card tv-sync-dialog tv-pair-modal ph-no-capture"
         data-ph-no-capture="true"
         onClick={(e) => e.stopPropagation()}
       >
@@ -562,7 +1080,8 @@ export const MultiDeviceSyncModal: React.FC<MultiDeviceSyncModalProps> = ({
               <button
                 type="button"
                 className="tv-icon-close-btn"
-                onClick={handleCancelConflict}
+                data-testid="sync-modal-close-btn"
+                onClick={handleClose}
                 aria-label="关闭"
               >
                 ✕
@@ -570,7 +1089,7 @@ export const MultiDeviceSyncModal: React.FC<MultiDeviceSyncModalProps> = ({
             </div>
 
             <p className="tv-sync-conflict-desc">
-              当前设备配置的片源与对方设备不同。继续同步将使用对方设备的片源，并覆盖本机当前的片源、观看历史与追更记录。
+              当前设备配置的片源与对方设备不同。继续关联将使用对方设备的片源，并覆盖本机当前的片源、观看历史与追更记录。
             </p>
 
             {claimError && (
@@ -584,9 +1103,9 @@ export const MultiDeviceSyncModal: React.FC<MultiDeviceSyncModalProps> = ({
                 type="button"
                 className="tv-pill-btn"
                 data-testid="conflict-cancel-sync-btn"
-                onClick={handleCancelConflict}
+                onClick={handleClose}
               >
-                取消同步
+                取消
               </button>
               <button
                 type="button"
@@ -595,201 +1114,99 @@ export const MultiDeviceSyncModal: React.FC<MultiDeviceSyncModalProps> = ({
                 disabled={overwritingConflict}
                 onClick={() => void handleConfirmConflictOverwrite()}
               >
-                {overwritingConflict ? '同步中…' : '覆盖本机并同步'}
+                {overwritingConflict ? '关联中…' : '覆盖并关联'}
               </button>
             </div>
           </div>
         ) : (
           <>
-            <div className="tv-modal-header">
-              <h2 className="tv-modal-title">多端接力</h2>
-              <button
-                type="button"
-                className="tv-icon-close-btn"
-                data-testid="sync-modal-close-btn"
-                onClick={handleCancelModal}
-                aria-label="关闭"
-              >
-                ✕
-              </button>
-            </div>
+            <button
+              type="button"
+              className="tv-icon-close-btn tv-pair-modal-close"
+              data-testid="sync-modal-close-btn"
+              onClick={handleClose}
+              aria-label="关闭"
+            >
+              ✕
+            </button>
 
-            <div className="tv-sync-segmented" role="tablist">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={tab === 'claim'}
-                data-testid="sync-tab-claim"
-                className={`tv-sync-seg-btn ${tab === 'claim' ? 'is-active' : ''}`}
-                onClick={() => handleSelectTab('claim')}
-              >
-                输入接力码
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={tab === 'create'}
-                data-testid="sync-tab-create"
-                className={`tv-sync-seg-btn ${tab === 'create' ? 'is-active' : ''}`}
-                onClick={() => handleSelectTab('create')}
-              >
-                生成接力码
-              </button>
-            </div>
+            <div className="tv-pair-modal-body">
+              <h2 className="tv-pair-modal-title">请输入另一台设备的匹配码</h2>
+              <p className="tv-pair-modal-subtitle">
+                在另一台设备的「设置 → 我的设备」页面查看匹配码
+              </p>
 
-            {tab === 'claim' ? (
-              <form
-                className="tv-sync-claim-pane"
-                data-testid="sync-claim-pane"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  if (!claiming) {
-                    void handleClaim(codeInput);
-                  }
-                }}
+              <div
+                className="tv-pair-code-grid"
+                data-testid="pair-code-otp-group"
+                role="group"
+                aria-label="6 位设备匹配码输入框"
               >
-                <p className="tv-sync-pane-hint">输入另一台设备的 6 位接力码，输满自动同步</p>
-
-                <div className="tv-sync-pin-box">
+                {digits.map((digit, idx) => (
                   <input
+                    key={idx}
+                    ref={(el) => {
+                      inputRefs.current[idx] = el;
+                    }}
                     type="text"
                     inputMode="numeric"
-                    autoComplete="one-time-code"
-                    autoFocus
-                    className="tv-sync-pin-input"
-                    data-testid="claim-pair-code-input"
-                    placeholder="000 000"
-                    value={
-                      codeInput.length > 3
-                        ? `${codeInput.slice(0, 3)} ${codeInput.slice(3)}`
-                        : codeInput
-                    }
-                    onChange={(e) => handleCodeInputChange(e.target.value)}
-                    onCompositionEnd={(e) => handleCodeInputChange(e.currentTarget.value)}
-                    onPaste={(e) => {
-                      if (claiming) {
-                        e.preventDefault();
-                        return;
-                      }
-                      const pasted = e.clipboardData?.getData('text') || '';
-                      const digits = extractHalfWidthDigits(pasted);
-                      if (digits.length > 0) {
-                        e.preventDefault();
-                        handleCodeInputChange(digits);
-                      }
-                    }}
+                    autoComplete={idx === 0 ? 'one-time-code' : 'off'}
+                    aria-label={`匹配码第 ${idx + 1} 位`}
+                    data-testid={`pair-code-input-${idx}`}
+                    className={`tv-pair-digit-input ${focusedIdx === idx ? 'is-focused' : ''} ${digit ? 'is-filled' : ''}`}
+                    value={digit}
                     readOnly={claiming}
                     aria-readonly={claiming}
+                    onFocus={() => setFocusedIdx(idx)}
+                    onChange={(e) => handleSlotChange(idx, e.target.value)}
+                    onCompositionEnd={(e) => handleSlotChange(idx, e.currentTarget.value)}
+                    onKeyDown={(e) => handleSlotKeyDown(idx, e)}
+                    onPaste={handleSlotPaste}
                   />
+                ))}
+              </div>
+
+              {claiming && (
+                <div className="tv-sync-claiming-status" data-testid="claim-pair-loading">
+                  <div className="tv-mini-spinner" aria-hidden="true" />
+                  <span>正在验证匹配码并同步…</span>
                 </div>
+              )}
 
-                {claiming && (
-                  <div className="tv-sync-claiming-status" data-testid="claim-pair-loading">
-                    <div className="tv-mini-spinner" aria-hidden="true" />
-                    <span>正在连接并自动同步…</span>
+              {claimError && (
+                <div className="tv-pair-error-wrap">
+                  <div className="tv-inline-alert" data-testid="claim-pair-error">
+                    {claimError}
                   </div>
-                )}
-
-                {claimError && (
-                  <>
-                    <div className="tv-inline-alert" data-testid="claim-pair-error">
-                      {claimError}
-                    </div>
-                    {!claiming && codeInput.length === 6 && (
-                      <div className="tv-sync-claim-actions">
-                        <button
-                          type="button"
-                          className="tv-pill-btn is-primary"
-                          data-testid="retry-claim-pair-btn"
-                          onClick={() => void handleClaim(codeInput)}
-                        >
-                          重试
-                        </button>
-                      </div>
-                    )}
-                  </>
-                )}
-              </form>
-            ) : (
-              <div className="tv-sync-create-pane" data-testid="sync-create-pane">
-                {creating ? (
-                  <div className="tv-sync-loading-box" data-testid="create-pair-loading">
-                    <div className="tv-spinner" />
-                    <span>正在生成接力码…</span>
-                  </div>
-                ) : createError ? (
-                  <div className="tv-sync-error-box" data-testid="create-pair-error-box">
-                    <div className="tv-inline-alert" data-testid="create-pair-error">
-                      {createError}
-                    </div>
+                  {!claiming && joinedCode.length === 6 && (
                     <button
                       type="button"
                       className="tv-pill-btn is-primary"
-                      data-testid="retry-create-pair-btn"
-                      onClick={() => void startNewCode()}
+                      data-testid="retry-claim-pair-btn"
+                      onClick={() => void submitCode(joinedCode)}
                     >
                       重试
                     </button>
-                  </div>
-                ) : session ? (
-                  <>
-                    <p className="tv-sync-pane-hint">在其他设备输入 6 位数字或扫码即可自动同步</p>
+                  )}
+                </div>
+              )}
 
-                    <div className="tv-sync-code-showcase">
-                      <div
-                        className={`tv-sync-digits-display ${isExpired ? 'is-expired' : ''}`}
-                        data-testid="pair-code-digits"
-                      >
-                        {session.formattedCode}
-                      </div>
+              <button
+                type="button"
+                className="tv-pair-help-link"
+                data-testid="how-to-find-pair-code-btn"
+                onClick={() => setShowHowToTip((prev) => !prev)}
+              >
+                如何找到设备匹配码
+              </button>
 
-                      <div className="tv-sync-code-meta-row">
-                        <span
-                          className={`tv-sync-countdown-pill ${isExpired ? 'is-expired' : ''}`}
-                          data-testid="pair-code-countdown"
-                        >
-                          {isExpired ? '已过期' : `${formatCountdownClock(remainingMs)} 内有效`}
-                        </span>
-
-                        <div className="tv-row-btns">
-                          <button
-                            type="button"
-                            className="tv-pill-btn is-subtle tv-sync-mini-action"
-                            data-testid="copy-pair-code-btn"
-                            disabled={isExpired}
-                            onClick={handleCopyCode}
-                          >
-                            {copied ? <Check size={12} /> : <Copy size={12} />}
-                            <span>{copied ? '已复制' : '复制'}</span>
-                          </button>
-                          <button
-                            type="button"
-                            className="tv-pill-btn is-subtle tv-sync-mini-action"
-                            data-testid="refresh-pair-code-btn"
-                            onClick={() => void startNewCode()}
-                          >
-                            <RefreshCw size={12} />
-                            <span>换码</span>
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-
-                    {session.qrDataUrl && !isExpired && (
-                      <div className="tv-sync-qr-wrap">
-                        <div className="tv-sync-qr-frame">
-                          <img
-                            src={session.qrDataUrl}
-                            alt="6位接力码二维码"
-                            data-testid="pair-code-qr-img"
-                          />
-                        </div>
-                      </div>
-                    )}
-                  </>
-                ) : null}
-              </div>
-            )}
+              {showHowToTip && (
+                <div className="tv-pair-help-box" data-testid="how-to-find-pair-code-tip">
+                  <p>1. 两台设备均登录并选择同一个网盘</p>
+                  <p>2. 在原设备点击「查看匹配码」，将 6 位数字输入上方即可自动关联</p>
+                </div>
+              )}
+            </div>
           </>
         )}
       </div>

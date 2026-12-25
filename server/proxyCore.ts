@@ -1519,9 +1519,10 @@ export async function handleProxyRequest(
     if (handled) return;
   }
 
-  // 5. Standard Stateless Relay (API JSON/HTML, QR Cookie Capture, & Unplanned HLS Segments)
+  // 5. Standard Stateless Relay (API JSON/HTML, QR Cookie Capture, Cloud Drive PUT/POST & Unplanned HLS Segments)
+  const isBodyMethod = (m: string | undefined) => m === 'POST' || m === 'PUT';
   let bodyBuf: Buffer | undefined;
-  if (req.method === 'POST') {
+  if (isBodyMethod(req.method)) {
     const chunks: Buffer[] = [];
     for await (const chunk of req) {
       chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
@@ -1565,7 +1566,7 @@ export async function handleProxyRequest(
       if (range && (currentMethod === 'GET' || currentMethod === 'HEAD')) {
         upstreamHeaders['Range'] = range;
       }
-      if (contentType && currentMethod === 'POST') upstreamHeaders['Content-Type'] = contentType;
+      if (contentType && isBodyMethod(currentMethod)) upstreamHeaders['Content-Type'] = contentType;
       for (const [hk, hv] of Object.entries(parsedExtraHeaders)) {
         if (hk && typeof hv === 'string' && !/^(host|content-length)$/i.test(hk)) {
           upstreamHeaders[hk] = hv;
@@ -1575,7 +1576,7 @@ export async function handleProxyRequest(
       upstreamRes = await fetch(connectUrl, {
         method: currentMethod,
         headers: upstreamHeaders,
-        body: currentMethod === 'POST' && bodyBuf ? new Uint8Array(bodyBuf) : undefined,
+        body: isBodyMethod(currentMethod) && bodyBuf ? new Uint8Array(bodyBuf) : undefined,
         redirect: 'manual',
         signal: abortController.signal,
       });
@@ -1646,7 +1647,7 @@ export async function handleProxyRequest(
     // Node fetch() transparently decompresses gzip/br/deflate bodies; forwarding the upstream
     // compressed Content-Length causes Chrome ERR_CONTENT_LENGTH_MISMATCH on Baidu M3U8 & JSON!
     const wasEncoded = Boolean(upstreamRes.headers.get('content-encoding'));
-    for (const key of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
+    for (const key of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'etag']) {
       if (key === 'content-length' && wasEncoded) continue;
       const v = upstreamRes.headers.get(key);
       if (v) outHeaders[key] = v;

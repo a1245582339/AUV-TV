@@ -1,12 +1,12 @@
 // @vitest-environment jsdom
-import nodeCrypto from 'node:crypto';
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DetailModalView } from '../../src/components/DetailModalView';
 import {
+  EnterPairingCodeModal,
   MultiDeviceSyncCard,
-  MultiDeviceSyncModal,
+  ShowPairingCodeModal,
 } from '../../src/components/MultiDeviceSyncCard';
 import { resolveAutoSubscriptionFromUrl } from '../../src/engine/configLoader';
 import { checkFollowedSeriesUpdates } from '../../src/engine/followChecker';
@@ -44,36 +44,35 @@ import {
   getActiveSubUrl,
   getWatchHistory,
   removeWatchHistoryItem,
+  saveCloudCredentials,
   saveWatchProgress,
   setActiveLiveUrl,
   setActiveSubUrl,
 } from '../../src/storage/localStore';
 import {
-  base64UrlNoPadDecode,
-  base64UrlNoPadEncode,
   buildLocalSyncState,
   claimPairingCode,
   classifySyncSourceCompatibility,
-  computeBoxAuthHeader,
-  computePairingCodeHash,
   createPairingCode,
-  decryptAes256GcmV1WithCryptoKey,
-  decryptWithMasterKey,
-  DEFAULT_SYNC_API_BASE,
-  derivePairingAesKey,
   disconnectLocalSync,
-  encryptAes256GcmV1WithCryptoKey,
-  encryptWithMasterKey,
   generateSixDigitPairingCode,
-  generateSyncCredentials,
-  getSyncCredentials,
-  getSyncRuntimeMeta,
+  getLocalDeviceInfo,
+  getNetdiskSyncConfig,
+  getOtherLinkedDevices,
+  hasLinkedOtherDevices,
   isValidSixDigitPairingCode,
   mergeSyncStates,
+  type NetdiskSyncFileAdapter,
   normalizeSyncSourceUrl,
-  pushSyncStateToBox,
-  type SyncStateV1,
+  PAIR_WAIT_POLL_INTERVAL_MS,
+  removeLinkedDevice,
+  selectSyncDrive,
+  SYNC_PAIR_FILE_NAME,
+  SYNC_STATE_FILE_NAME,
+  syncNow,
+  type SyncStateV2,
 } from '../../src/sync/e2eeSync';
+import { setNetdiskSyncStorageAdapterForTest } from '../../src/sync/netdiskSyncStorage';
 import { App } from '../../src/App';
 import type { TvBoxSite, VodDetail, VodPlayLine } from '../../src/types/tvbox';
 import {
@@ -85,29 +84,43 @@ import {
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
-describe('1. 6-Digit Pairing & AES-256-GCM E2EE Interop (WebCrypto <-> Rust Core Standard Vectors)', () => {
+function createInMemorySyncNetdisk(files = new Map<string, string>()): NetdiskSyncFileAdapter & {
+  files: Map<string, string>;
+  writeCount: number;
+} {
+  const adapter = {
+    files,
+    writeCount: 0,
+    async readJsonFile(provider: string, fileName: string) {
+      return files.get(`${provider}:${fileName}`) ?? null;
+    },
+    async writeJsonFile(provider: string, fileName: string, content: string) {
+      adapter.writeCount += 1;
+      files.set(`${provider}:${fileName}`, content);
+    },
+  };
+  return adapter;
+}
+
+describe('1. Netdisk Sync v2 Protocol, 6-Digit Pairing & Backdrop Drag Protection', () => {
   beforeEach(() => {
     localStorage.clear();
-    disconnectLocalSync();
+    setNetdiskSyncStorageAdapterForTest(null);
+    disconnectLocalSync({ clearProvider: true });
   });
 
   afterEach(() => {
+    setNetdiskSyncStorageAdapterForTest(null);
     vi.restoreAllMocks();
   });
 
-  it('produces RFC 4648 URL-safe base64 without padding and validates 6-digit pairing codes', () => {
-    const sample = new Uint8Array([251, 255, 254, 1, 2, 3, 248]);
-    const encoded = base64UrlNoPadEncode(sample);
-    expect(encoded).not.toContain('=');
-    expect(encoded).not.toContain('+');
-    expect(encoded).not.toContain('/');
-    expect(Array.from(base64UrlNoPadDecode(encoded))).toEqual(Array.from(sample));
-
+  it('validates 6-digit pairing codes (including leading zeros) and rejects trivial sequences', () => {
+    expect(isValidSixDigitPairingCode('087309')).toBe(true);
     expect(isValidSixDigitPairingCode('583921')).toBe(true);
     expect(isValidSixDigitPairingCode('123456')).toBe(false);
     expect(isValidSixDigitPairingCode('654321')).toBe(false);
     expect(isValidSixDigitPairingCode('888888')).toBe(false);
-    expect(isValidSixDigitPairingCode('012345')).toBe(false);
+    expect(isValidSixDigitPairingCode('000000')).toBe(false);
     expect(isValidSixDigitPairingCode('99999')).toBe(false);
 
     for (let i = 0; i < 30; i++) {
@@ -116,184 +129,13 @@ describe('1. 6-Digit Pairing & AES-256-GCM E2EE Interop (WebCrypto <-> Rust Core
     }
   });
 
-  it('interoperates byte-for-byte with raw AES-256-GCM + PBKDF2-HMAC-SHA256(100_000) reference implementation', async () => {
-    const creds = generateSyncCredentials();
-    expect(creds.boxId).toMatch(/^[0-9a-f]{32}$/);
-    expect(base64UrlNoPadDecode(creds.masterKey).byteLength).toBe(32);
+  it('pairs Device A and Device B strictly through netdisk JSON files, supports device unlinking, and detects remote removal', async () => {
+    const netdisk = createInMemorySyncNetdisk();
+    setNetdiskSyncStorageAdapterForTest(netdisk);
 
-    // Reference X-Box-Auth & codeHash check against node:crypto SHA-256
-    const expectedAuth = nodeCrypto
-      .createHash('sha256')
-      .update(`auv-auth-v1:${creds.masterKey}`, 'utf8')
-      .digest('hex');
-    expect(await computeBoxAuthHeader(creds.masterKey)).toBe(expectedAuth);
-
-    const code = '583921';
-    const expectedCodeHash = nodeCrypto
-      .createHash('sha256')
-      .update(`auv-pair-v1:${code}`, 'utf8')
-      .digest('hex');
-    expect(await computePairingCodeHash(code)).toBe(expectedCodeHash);
-
-    // Encrypt in WebCrypto -> Decrypt in independent node:crypto (simulating rust-core `aes-gcm` + `pbkdf2`)
-    const rawSalt = new Uint8Array(nodeCrypto.randomBytes(16));
-    const webPairKey = await derivePairingAesKey(code, rawSalt, 100_000);
-    const payloadJson = JSON.stringify({ boxId: creds.boxId, masterKey: creds.masterKey });
-    const envelope = await encryptAes256GcmV1WithCryptoKey(webPairKey, payloadJson);
-
-    expect(envelope.startsWith('v1.')).toBe(true);
-    const [ver, ivB64, ctTagB64] = envelope.split('.');
-    expect(ver).toBe('v1');
-
-    const rustDerivedKey = nodeCrypto.pbkdf2Sync(
-      Buffer.from(code, 'utf8'),
-      Buffer.from(rawSalt),
-      100_000,
-      32,
-      'sha256'
-    );
-    const ivBuf = Buffer.from(base64UrlNoPadDecode(ivB64));
-    const ctWithTag = Buffer.from(base64UrlNoPadDecode(ctTagB64));
-    const ciphertextOnly = ctWithTag.subarray(0, ctWithTag.length - 16);
-    const authTag = ctWithTag.subarray(ctWithTag.length - 16);
-
-    const decipher = nodeCrypto.createDecipheriv('aes-256-gcm', rustDerivedKey, ivBuf);
-    decipher.setAuthTag(authTag);
-    const rustDecrypted = Buffer.concat([
-      decipher.update(ciphertextOnly),
-      decipher.final(),
-    ]).toString('utf8');
-    expect(JSON.parse(rustDecrypted)).toEqual({
-      boxId: creds.boxId,
-      masterKey: creds.masterKey,
-    });
-
-    // Reverse direction: Encrypt in node:crypto (simulating rust-core) -> Decrypt in WebCrypto
-    const rustMasterRaw = Buffer.from(base64UrlNoPadDecode(creds.masterKey));
-    const rustIv = nodeCrypto.randomBytes(12);
-    const cipher = nodeCrypto.createCipheriv('aes-256-gcm', rustMasterRaw, rustIv);
-    const sampleState = JSON.stringify({ schemaVersion: 1, updatedAt: 1735000000000, history: [], follows: [], siteHealth: {} });
-    const encPart = Buffer.concat([cipher.update(sampleState, 'utf8'), cipher.final()]);
-    const tagPart = cipher.getAuthTag();
-    const rustEnvelope = `v1.${base64UrlNoPadEncode(new Uint8Array(rustIv))}.${base64UrlNoPadEncode(
-      new Uint8Array(Buffer.concat([encPart, tagPart]))
-    )}`;
-
-    const webDecrypted = await decryptWithMasterKey(creds.masterKey, rustEnvelope);
-    expect(webDecrypted).toBe(sampleState);
-    expect(await decryptAes256GcmV1WithCryptoKey(webPairKey, envelope)).toBe(payloadJson);
-
-    // Master key roundtrip
-    const webBoxCt = await encryptWithMasterKey(creds.masterKey, sampleState);
-    expect(await decryptWithMasterKey(creds.masterKey, webBoxCt)).toBe(sampleState);
-  });
-
-  it('handles 409 collision retry on createPairingCode, claims on Device B, merges state, and stays silent on 429/offline', async () => {
-    // Mock in-memory sync server matching sync.auvtv.ccwu.cc contract
-    const boxes = new Map<string, { authHeader: string; version: number; updatedAt: number; ciphertext: string }>();
-    const pairs = new Map<string, { salt: string; encryptedCredentials: string; expiresAt: number }>();
-    let injectedFirst409 = false;
-
-    const mockServerFetch: typeof fetch = vi.fn(async (input, init) => {
-      const url = new URL(typeof input === 'string' ? input : input.toString());
-      const method = (init?.method || 'GET').toUpperCase();
-      const headers = new Headers(init?.headers);
-
-      if (url.pathname === '/v1/pair/create' && method === 'POST') {
-        const body = JSON.parse(String(init?.body || '{}'));
-        if (!injectedFirst409) {
-          injectedFirst409 = true;
-          return new Response(JSON.stringify({ ok: false, error: 'CODE_COLLISION' }), { status: 409 });
-        }
-        const expiresAt = Date.now() + (body.ttlSec || 600) * 1000;
-        pairs.set(body.codeHash, {
-          salt: body.salt,
-          encryptedCredentials: body.encryptedCredentials,
-          expiresAt,
-        });
-        return new Response(JSON.stringify({ ok: true, expiresAt }), { status: 200 });
-      }
-
-      if (url.pathname === '/v1/pair/claim' && method === 'POST') {
-        const body = JSON.parse(String(init?.body || '{}'));
-        const entry = pairs.get(body.codeHash);
-        if (!entry) {
-          return new Response(JSON.stringify({ ok: false, error: 'CODE_NOT_FOUND_OR_EXPIRED' }), {
-            status: 404,
-          });
-        }
-        pairs.delete(body.codeHash); // Burn after reading
-        return new Response(
-          JSON.stringify({
-            ok: true,
-            salt: entry.salt,
-            encryptedCredentials: entry.encryptedCredentials,
-          }),
-          { status: 200 }
-        );
-      }
-
-      const boxMatch = url.pathname.match(/^\/v1\/box\/([0-9a-f]{32})$/);
-      if (boxMatch) {
-        const boxId = boxMatch[1];
-        const auth = headers.get('X-Box-Auth') || '';
-        if (method === 'PUT') {
-          const body = JSON.parse(String(init?.body || '{}'));
-          const prev = boxes.get(boxId);
-          if (prev && prev.authHeader !== auth) {
-            return new Response(JSON.stringify({ ok: false }), { status: 403 });
-          }
-          const version = (prev?.version || 0) + 1;
-          boxes.set(boxId, {
-            authHeader: auth,
-            version,
-            updatedAt: body.updatedAt,
-            ciphertext: body.ciphertext,
-          });
-          return new Response(
-            JSON.stringify({ ok: true, version, updatedAt: body.updatedAt }),
-            { status: 200 }
-          );
-        }
-        if (method === 'GET') {
-          const existing = boxes.get(boxId);
-          if (!existing) {
-            return new Response(JSON.stringify({ ok: false, error: 'BOX_NOT_FOUND' }), {
-              status: 404,
-            });
-          }
-          if (existing.authHeader !== auth) {
-            return new Response(JSON.stringify({ ok: false }), { status: 403 });
-          }
-          const sinceVer = Number(url.searchParams.get('sinceVersion') || '0');
-          if (sinceVer > 0 && sinceVer === existing.version) {
-            return new Response(
-              JSON.stringify({
-                ok: true,
-                notModified: true,
-                version: existing.version,
-                updatedAt: existing.updatedAt,
-              }),
-              { status: 200 }
-            );
-          }
-          return new Response(
-            JSON.stringify({
-              ok: true,
-              notModified: false,
-              version: existing.version,
-              updatedAt: existing.updatedAt,
-              ciphertext: existing.ciphertext,
-            }),
-            { status: 200 }
-          );
-        }
-      }
-
-      return new Response('Not Found', { status: 404 });
-    });
-
-    // Device A: configure VOD/Live URLs, watch progress, and follow a drama
+    // Device A: log into Quark, configure VOD/Live URLs, watch progress, and follow a drama
+    saveCloudCredentials({ quarkCookie: '__pus=a; __puus=a', quarkNickname: '夸克主号' });
+    selectSyncDrive('quark');
     setActiveSubUrl('https://example.com/vod-a.json');
     setActiveLiveUrl('https://example.com/live-a.m3u');
     saveWatchProgress({
@@ -330,18 +172,29 @@ describe('1. 6-Digit Pairing & AES-256-GCM E2EE Interop (WebCrypto <-> Rust Core
       ],
     });
 
-    const session = await createPairingCode({
-      apiBase: DEFAULT_SYNC_API_BASE,
-      fetchImpl: mockServerFetch,
-    });
-    expect(injectedFirst409).toBe(true); // Proves 409 collision retry worked
+    const session = await createPairingCode();
+    const deviceAId = getLocalDeviceInfo().deviceId;
     expect(session.code).toMatch(/^\d{6}$/);
-    expect(session.qrPayload).toBe(`auvsync://pair?code=${session.code}`);
-    const deviceACreds = getSyncCredentials()!;
-    expect(deviceACreds.boxId).toBe(session.boxId);
+    expect(netdisk.files.has(`quark:${SYNC_STATE_FILE_NAME}`)).toBe(true);
+    expect(netdisk.files.has(`quark:${SYNC_PAIR_FILE_NAME}`)).toBe(true);
 
-    // Simulate Device B (fresh empty localStorage, except one distinct local watch item)
+    const writtenState = JSON.parse(netdisk.files.get(`quark:${SYNC_STATE_FILE_NAME}`)!) as SyncStateV2;
+    expect(writtenState.schemaVersion).toBe(2);
+    expect(writtenState.groupId).toBe(session.groupId);
+    expect(writtenState.devices).toHaveLength(1);
+    expect(writtenState.devices[0].deviceId).toBe(deviceAId);
+
+    // Snapshot Device A localStorage before simulating Device B
+    const deviceAStorage = new Map<string, string>();
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i)!;
+      deviceAStorage.set(k, localStorage.getItem(k)!);
+    }
+
+    // Simulate Device B (fresh device on same Quark drive with one local watch item)
     localStorage.clear();
+    saveCloudCredentials({ quarkCookie: '__pus=b; __puus=b', quarkNickname: '夸克主号' });
+    selectSyncDrive('quark');
     saveWatchProgress({
       vod_id: '3002',
       vod_name: '漫长的季节',
@@ -357,13 +210,14 @@ describe('1. 6-Digit Pairing & AES-256-GCM E2EE Interop (WebCrypto <-> Rust Core
       durationSec: 3200,
     });
 
-    const claimed = await claimPairingCode(` ${session.code.slice(0, 3)} ${session.code.slice(3)} `, {
-      fetchImpl: mockServerFetch,
-    });
-    expect(claimed.creds.boxId).toBe(deviceACreds.boxId);
-    expect(claimed.creds.masterKey).toBe(deviceACreds.masterKey);
+    const claimed = await claimPairingCode(` ${session.code.slice(0, 3)} ${session.code.slice(3)} `);
+    const deviceBId = getLocalDeviceInfo().deviceId;
+    expect(claimed.status).toBe('paired');
+    expect(claimed.groupId).toBe(session.groupId);
+    expect(claimed.devices?.map((d) => d.deviceId).sort()).toEqual([deviceAId, deviceBId].sort());
+    expect(hasLinkedOtherDevices()).toBe(true);
 
-    // Subscriptions, Watch History (merged 2 items!), and Followed Series (knownMaxEpisode=2) are all synced!
+    // Subscriptions, Watch History (merged 2 items), and Followed Series (knownMaxEpisode=2) are all synced
     expect(getActiveSubUrl()).toBe('https://example.com/vod-a.json');
     expect(getActiveLiveUrl()).toBe('https://example.com/live-a.m3u');
     expect(getWatchHistory().map((h) => normalizeMediaTitle(h.vod_name)).sort()).toEqual(
@@ -373,21 +227,37 @@ describe('1. 6-Digit Pairing & AES-256-GCM E2EE Interop (WebCrypto <-> Rust Core
     expect(followsOnB).toHaveLength(1);
     expect(followsOnB[0].knownMaxEpisode).toBe(2);
 
-    // Claiming the same code again must fail with 404 (burn-after-reading)
-    await expect(
-      claimPairingCode(session.code, { fetchImpl: mockServerFetch })
-    ).rejects.toThrow(/不存在或已过期/);
+    // Snapshot Device B storage, then switch back to Device A and unlink Device B
+    const deviceBStorage = new Map<string, string>();
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i)!;
+      deviceBStorage.set(k, localStorage.getItem(k)!);
+    }
 
-    // Simulate 429 rate-limit during push -> quietly marks dirty=true without throwing
-    const rateLimitedPush = await pushSyncStateToBox(claimed.creds, buildLocalSyncState(), {
-      fetchImpl: async () => new Response(JSON.stringify({ ok: false }), { status: 429 }),
-    });
-    expect(rateLimitedPush.ok).toBe(false);
-    expect(rateLimitedPush.rateLimitedOrOffline).toBe(true);
-    expect(getSyncRuntimeMeta().dirty).toBe(true);
+    localStorage.clear();
+    for (const [k, v] of deviceAStorage.entries()) localStorage.setItem(k, v);
+    const syncA = await syncNow({ forceFullPull: true });
+    expect(syncA.ok).toBe(true);
+    expect(getOtherLinkedDevices().map((d) => d.deviceId)).toEqual([deviceBId]);
+
+    await removeLinkedDevice(deviceBId);
+    expect(getOtherLinkedDevices()).toHaveLength(0);
+
+    // Switch back to Device B -> syncNow detects removal from group and disconnects locally!
+    localStorage.clear();
+    for (const [k, v] of deviceBStorage.entries()) localStorage.setItem(k, v);
+    const syncB = await syncNow({ forceFullPull: true });
+    expect(syncB.ok).toBe(true);
+    expect(syncB.removed).toBe(true);
+    expect(getNetdiskSyncConfig().groupId).toBeNull();
   });
 
-  it('MultiDeviceSyncModal protects against drag-out backdrop accidental closes', () => {
+  it('EnterPairingCodeModal & ShowPairingCodeModal protect against drag-out backdrop accidental closes', () => {
+    const netdisk = createInMemorySyncNetdisk();
+    setNetdiskSyncStorageAdapterForTest(netdisk);
+    saveCloudCredentials({ quarkCookie: '__pus=ok; __puus=ok' });
+    selectSyncDrive('quark');
+
     const container = document.createElement('div');
     document.body.appendChild(container);
     const root: Root = createRoot(container);
@@ -395,10 +265,8 @@ describe('1. 6-Digit Pairing & AES-256-GCM E2EE Interop (WebCrypto <-> Rust Core
 
     act(() => {
       root.render(
-        React.createElement(MultiDeviceSyncModal, {
-          initialTab: 'claim',
-          syncSourcesEnabled: true,
-          onToggleSyncSources: vi.fn(),
+        React.createElement(EnterPairingCodeModal, {
+          provider: 'quark',
           onPaired: vi.fn(),
           onClose,
         })
@@ -406,10 +274,10 @@ describe('1. 6-Digit Pairing & AES-256-GCM E2EE Interop (WebCrypto <-> Rust Core
     });
 
     const backdrop = document.body.querySelector(
-      '[data-testid="multi-device-sync-modal"]'
+      '[data-testid="enter-pair-code-modal"]'
     ) as HTMLElement;
     const input = document.body.querySelector(
-      '[data-testid="claim-pair-code-input"]'
+      '[data-testid="pair-code-input-0"]'
     ) as HTMLElement;
     expect(backdrop).toBeTruthy();
     expect(input).toBeTruthy();
@@ -429,6 +297,27 @@ describe('1. 6-Digit Pairing & AES-256-GCM E2EE Interop (WebCrypto <-> Rust Core
       backdrop.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 0 }));
     });
     expect(onClose).toHaveBeenCalledTimes(1);
+
+    // Also verify ShowPairingCodeModal backdrop behavior
+    const onShowClose = vi.fn();
+    act(() => {
+      root.render(
+        React.createElement(ShowPairingCodeModal, {
+          provider: 'quark',
+          onPaired: vi.fn(),
+          onClose: onShowClose,
+        })
+      );
+    });
+    const showBackdrop = document.body.querySelector(
+      '[data-testid="show-pair-code-modal"]'
+    ) as HTMLElement;
+    act(() => {
+      showBackdrop.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
+      showBackdrop.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 0 }));
+      showBackdrop.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 0 }));
+    });
+    expect(onShowClose).toHaveBeenCalledTimes(1);
 
     act(() => root.unmount());
     container.remove();
@@ -450,14 +339,17 @@ describe('2. Soft-Delete Tombstone Merge & Cross-Source Seamless Relay Playback'
     expect(normalizeMediaTitle('庆余年 (2019) 4K HDR 杜比视界')).toBe('庆余年');
     expect(normalizeMediaTitle('流浪地球2 2023 REMUX')).toBe('流浪地球2');
 
-    const local: SyncStateV1 = {
-      schemaVersion: 1,
+    const local: SyncStateV2 = {
+      schemaVersion: 2,
+      groupId: 'g1',
+      version: 1,
       updatedAt: 2000,
       subscriptions: {
         vodUrl: 'https://example.com/local.json',
         liveUrl: '',
         updatedAt: 1500,
       },
+      devices: [],
       history: [
         {
           normKey: '庆余年第二季',
@@ -510,14 +402,17 @@ describe('2. Soft-Delete Tombstone Merge & Cross-Source Seamless Relay Playback'
       siteHealth: {},
     };
 
-    const remote: SyncStateV1 = {
-      schemaVersion: 1,
+    const remote: SyncStateV2 = {
+      schemaVersion: 2,
+      groupId: 'g1',
+      version: 2,
       updatedAt: 2500,
       subscriptions: {
         vodUrl: 'https://example.com/remote-newer.json',
         liveUrl: 'https://example.com/live.m3u',
         updatedAt: 2400,
       },
+      devices: [],
       history: [
         {
           // Stale active record from t=1800 -> MUST NOT resurrect over local t=2000 tombstone!
@@ -1097,51 +992,57 @@ describe('4. Anti-Fake-Episode Real Count Algorithm & Background Follow Update C
   });
 });
 
-describe('5. Zero-Click Two-Way 6-Digit Auto-Sync, Empty-Device Timestamp Guard & Multi-Repo Auto-Load', () => {
+describe('5. Zero-Click Two-Way 6-Digit Netdisk Auto-Sync, Source Conflict & Disconnect on Source Switch', () => {
   beforeEach(() => {
     localStorage.clear();
-    disconnectLocalSync();
+    setNetdiskSyncStorageAdapterForTest(null);
+    disconnectLocalSync({ clearProvider: true });
   });
 
   afterEach(() => {
+    setNetdiskSyncStorageAdapterForTest(null);
     vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
   it('preserves non-empty VOD/Live subscription URLs even when an unconfigured empty device has a newer updatedAt timestamp', () => {
-    const configuredOlder: SyncStateV1 = {
-      schemaVersion: 1,
+    const configuredOlder: SyncStateV2 = {
+      schemaVersion: 2,
+      groupId: 'g1',
+      version: 1,
       updatedAt: 1_700_000_000_000,
       subscriptions: {
         vodUrl: 'https://example.com/multi-repo.json',
         liveUrl: 'https://example.com/iptv.m3u',
         updatedAt: 1_700_000_000_000,
       },
+      devices: [],
       history: [],
       follows: [],
       siteHealth: {},
     };
 
-    const emptyNewer: SyncStateV1 = {
-      schemaVersion: 1,
+    const emptyNewer: SyncStateV2 = {
+      schemaVersion: 2,
+      groupId: 'g1',
+      version: 2,
       updatedAt: 1_700_000_999_000,
       subscriptions: {
         vodUrl: '',
         liveUrl: '',
         updatedAt: 1_700_000_999_000,
       },
+      devices: [],
       history: [],
       follows: [],
       siteHealth: {},
     };
 
-    // Case A: Configured device (local) merges with freshly booted empty device (remote)
     const mergedA = mergeSyncStates(configuredOlder, emptyNewer, true);
     expect(mergedA.subscriptions?.vodUrl).toBe('https://example.com/multi-repo.json');
     expect(mergedA.subscriptions?.liveUrl).toBe('https://example.com/iptv.m3u');
     expect(mergedA.subscriptions?.updatedAt).toBe(1_700_000_999_000);
 
-    // Case B: Freshly booted empty device (local) merges with configured device (remote)
     const mergedB = mergeSyncStates(emptyNewer, configuredOlder, true);
     expect(mergedB.subscriptions?.vodUrl).toBe('https://example.com/multi-repo.json');
     expect(mergedB.subscriptions?.liveUrl).toBe('https://example.com/iptv.m3u');
@@ -1196,154 +1097,52 @@ describe('5. Zero-Click Two-Way 6-Digit Auto-Sync, Empty-Device Timestamp Guard 
     expect(resolved?.subscription.sites[0].key).toBe('vod_main');
   });
 
-  it('auto-syncs on 6th digit input (including full-width/pasted codes) and auto-closes creator modal with toast within 2.5s when remote device connects', async () => {
+  it('auto-syncs on 6th digit input across 6 OTP boxes, auto-closes host modal within 3s poll, renders peer device row, and unlinks cleanly', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
+    const netdisk = createInMemorySyncNetdisk();
+    setNetdiskSyncStorageAdapterForTest(netdisk);
 
-    const boxes = new Map<
-      string,
-      { authHeader: string; version: number; updatedAt: number; ciphertext: string }
-    >();
-    const pairs = new Map<
-      string,
-      { salt: string; encryptedCredentials: string; expiresAt: number }
-    >();
+    // Step 1: Device A logs into Quark, selects it, clicks "查看匹配码"
+    saveCloudCredentials({ quarkCookie: '__pus=a; __puus=a', quarkNickname: '测试夸克' });
+    selectSyncDrive('quark');
 
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
-      const url = new URL(typeof input === 'string' ? input : input.toString());
-      const method = (init?.method || 'GET').toUpperCase();
-      const headers = new Headers(init?.headers);
-
-      if (url.pathname === '/v1/pair/create' && method === 'POST') {
-        const body = JSON.parse(String(init?.body || '{}'));
-        const expiresAt = Date.now() + 600_000;
-        pairs.set(body.codeHash, {
-          salt: body.salt,
-          encryptedCredentials: body.encryptedCredentials,
-          expiresAt,
-        });
-        return new Response(JSON.stringify({ ok: true, expiresAt }), { status: 200 });
-      }
-
-      if (url.pathname === '/v1/pair/claim' && method === 'POST') {
-        const body = JSON.parse(String(init?.body || '{}'));
-        const entry = pairs.get(body.codeHash);
-        if (!entry) {
-          return new Response(JSON.stringify({ ok: false }), { status: 404 });
-        }
-        pairs.delete(body.codeHash);
-        return new Response(
-          JSON.stringify({
-            ok: true,
-            salt: entry.salt,
-            encryptedCredentials: entry.encryptedCredentials,
-          }),
-          { status: 200 }
-        );
-      }
-
-      const boxMatch = url.pathname.match(/^\/v1\/box\/([0-9a-f]{32})$/);
-      if (boxMatch) {
-        const boxId = boxMatch[1];
-        const auth = headers.get('X-Box-Auth') || '';
-        if (method === 'PUT') {
-          const body = JSON.parse(String(init?.body || '{}'));
-          const prev = boxes.get(boxId);
-          const version = (prev?.version || 0) + 1;
-          boxes.set(boxId, {
-            authHeader: auth,
-            version,
-            updatedAt: body.updatedAt,
-            ciphertext: body.ciphertext,
-          });
-          return new Response(
-            JSON.stringify({ ok: true, version, updatedAt: body.updatedAt }),
-            { status: 200 }
-          );
-        }
-        if (method === 'GET') {
-          const existing = boxes.get(boxId);
-          if (!existing) return new Response(JSON.stringify({ ok: false }), { status: 404 });
-          const sinceVer = Number(url.searchParams.get('sinceVersion') || '0');
-          if (sinceVer > 0 && sinceVer === existing.version) {
-            return new Response(
-              JSON.stringify({
-                ok: true,
-                notModified: true,
-                version: existing.version,
-                updatedAt: existing.updatedAt,
-              }),
-              { status: 200 }
-            );
-          }
-          return new Response(
-            JSON.stringify({
-              ok: true,
-              notModified: false,
-              version: existing.version,
-              updatedAt: existing.updatedAt,
-              ciphertext: existing.ciphertext,
-            }),
-            { status: 200 }
-          );
-        }
-      }
-
-      return new Response('Not Found', { status: 404 });
-    });
-
-    // Step 1: Fresh unconfigured Device A clicks "连接设备" -> switches to "生成接力码" tab
     const containerA = document.createElement('div');
     document.body.appendChild(containerA);
     const rootA: Root = createRoot(containerA);
 
     act(() => {
-      rootA.render(React.createElement(MultiDeviceSyncCard, { variant: 'settings' }));
+      rootA.render(React.createElement(MultiDeviceSyncCard, {}));
     });
 
-    const openModalBtn = containerA.querySelector(
-      '[data-testid="open-sync-modal-btn"]'
-    ) as HTMLButtonElement;
-    expect(openModalBtn.textContent).toContain('连接设备');
     await act(async () => {
-      openModalBtn.click();
-    });
-
-    // Default tab when unconnected must be "输入接力码" (claim)
-    const claimTabBtn = document.body.querySelector(
-      '[data-testid="sync-tab-claim"]'
-    ) as HTMLButtonElement;
-    const createTabBtn = document.body.querySelector(
-      '[data-testid="sync-tab-create"]'
-    ) as HTMLButtonElement;
-    expect(claimTabBtn.getAttribute('aria-selected')).toBe('true');
-
-    await act(async () => {
-      createTabBtn.click();
+      (containerA.querySelector('[data-testid="view-pair-code-btn"]') as HTMLButtonElement).click();
     });
 
     await vi.waitFor(
       () => {
-        expect(document.body.querySelector('[data-testid="pair-code-digits"]')).toBeTruthy();
+        expect(document.body.querySelector('[data-testid="pair-code-digit-5"]')?.textContent).toMatch(
+          /^\d$/
+        );
       },
       { timeout: 4000 }
     );
 
-    const digitsEl = document.body.querySelector('[data-testid="pair-code-digits"]') as HTMLElement;
-    const generatedCode = (digitsEl.textContent || '').replace(/\D+/g, '');
+    const generatedCode = Array.from({ length: 6 }, (_, i) =>
+      document.body.querySelector(`[data-testid="pair-code-digit-${i}"]`)?.textContent?.trim()
+    ).join('');
     expect(generatedCode).toMatch(/^\d{6}$/);
-    const deviceABoxId = getSyncCredentials()!.boxId;
-    expect(getSyncRuntimeMeta().lastVersion).toBe(1);
 
-    // Snapshot Device A's localStorage so we can simulate Device B claiming on another machine,
-    // then restore Device A's storage before firing the 2.5s poll timer!
+    // Snapshot Device A localStorage
     const deviceAStorage = new Map<string, string>();
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i)!;
       deviceAStorage.set(k, localStorage.getItem(k)!);
     }
 
-    // Step 2: Simulate Device B (already has VOD URL + watch progress) typing/pasting full-width 6 digits
+    // Step 2: Simulate Device B with VOD/Live URLs + watch progress pasting full-width 6 digits into EnterPairingCodeModal
     localStorage.clear();
+    saveCloudCredentials({ quarkCookie: '__pus=b; __puus=b', quarkNickname: '测试夸克' });
+    selectSyncDrive('quark');
     setActiveSubUrl('https://example.com/device-b-vod.json');
     setActiveLiveUrl('https://example.com/device-b-live.m3u');
     saveWatchProgress({
@@ -1361,6 +1160,7 @@ describe('5. Zero-Click Two-Way 6-Digit Auto-Sync, Empty-Device Timestamp Guard 
       durationSec: 2600,
     });
 
+    const deviceBId = getLocalDeviceInfo().deviceId;
     const onClaimPaired = vi.fn();
     const onClaimClose = vi.fn();
     const containerB = document.createElement('div');
@@ -1369,47 +1169,40 @@ describe('5. Zero-Click Two-Way 6-Digit Auto-Sync, Empty-Device Timestamp Guard 
 
     act(() => {
       rootB.render(
-        React.createElement(MultiDeviceSyncModal, {
-          initialTab: 'claim',
-          syncSourcesEnabled: true,
-          onToggleSyncSources: vi.fn(),
+        React.createElement(EnterPairingCodeModal, {
+          provider: 'quark',
           onPaired: onClaimPaired,
           onClose: onClaimClose,
         })
       );
     });
 
-    const claimInputs = document.body.querySelectorAll('[data-testid="claim-pair-code-input"]');
-    const claimInput = claimInputs[claimInputs.length - 1] as HTMLInputElement;
-    // Convert digits to full-width Unicode digits with spaces to verify IME/paste normalization + auto-submit!
+    const firstSlot = document.body.querySelector(
+      '[data-testid="pair-code-input-0"]'
+    ) as HTMLInputElement;
     const fullWidthWithSpaces = `  ${generatedCode
       .split('')
       .map((d) => String.fromCharCode(d.charCodeAt(0) + 0xfee0))
       .join(' ')}  `;
 
     await act(async () => {
-      const nativeValueSetter = Object.getOwnPropertyDescriptor(
-        window.HTMLInputElement.prototype,
-        'value'
-      )?.set;
-      nativeValueSetter?.call(claimInput, fullWidthWithSpaces);
-      claimInput.dispatchEvent(new Event('input', { bubbles: true }));
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(firstSlot, fullWidthWithSpaces);
+      firstSlot.dispatchEvent(new Event('input', { bubbles: true }));
     });
 
     await vi.waitFor(
       () => {
-        expect(onClaimPaired).toHaveBeenCalledWith('claimed');
+        expect(onClaimPaired).toHaveBeenCalledTimes(1);
       },
       { timeout: 4000 }
     );
     expect(onClaimClose).toHaveBeenCalledTimes(1);
-    expect(boxes.get(deviceABoxId)?.version).toBe(2);
 
     act(() => rootB.unmount());
     containerB.remove();
 
-    // Step 3: Restore Device A's localStorage and advance timer by 2.5s -> Device A must auto-pull,
-    // apply Device B's VOD/Live URLs + Watch History, auto-close its pairing modal, and toast!
+    // Step 3: Restore Device A localStorage and advance 3s poll -> Device A auto-closes modal, syncs data, & renders Device B row with "取消关联"!
     localStorage.clear();
     for (const [k, v] of deviceAStorage.entries()) {
       localStorage.setItem(k, v);
@@ -1417,12 +1210,12 @@ describe('5. Zero-Click Two-Way 6-Digit Auto-Sync, Empty-Device Timestamp Guard 
     expect(getActiveSubUrl()).toBe('');
 
     await act(async () => {
-      vi.advanceTimersByTime(2600);
+      await vi.advanceTimersByTimeAsync(PAIR_WAIT_POLL_INTERVAL_MS + 100);
     });
 
     await vi.waitFor(
       () => {
-        expect(document.body.querySelector('[data-testid="multi-device-sync-modal"]')).toBeNull();
+        expect(document.body.querySelector('[data-testid="show-pair-code-modal"]')).toBeNull();
       },
       { timeout: 4000 }
     );
@@ -1431,37 +1224,29 @@ describe('5. Zero-Click Two-Way 6-Digit Auto-Sync, Empty-Device Timestamp Guard 
     expect(getActiveLiveUrl()).toBe('https://example.com/device-b-live.m3u');
     expect(getWatchHistory()).toHaveLength(1);
     expect(getWatchHistory()[0].vod_name).toBe('繁花');
-    expect(document.body.querySelector('[data-testid="multi-device-sync-modal"]')).toBeNull();
 
     const toastEl = containerA.querySelector('[data-testid="sync-toast-msg"]');
-    expect(toastEl?.textContent).toContain('新设备已连接，数据已自动同步');
+    expect(toastEl?.textContent).toContain('新设备已关联，数据已自动同步');
 
-    // Connected card now shows "添加设备" + "⋯" menu with red "断开本机同步"
-    expect(
-      (containerA.querySelector('[data-testid="open-sync-modal-btn"]') as HTMLElement).textContent
-    ).toContain('添加设备');
-    const moreBtn = containerA.querySelector(
-      '[data-testid="sync-more-menu-btn"]'
+    // Peer device row renders with "取消关联" button
+    const unlinkBtn = containerA.querySelector(
+      `[data-testid="unlink-device-btn-${deviceBId}"]`
     ) as HTMLButtonElement;
-    expect(moreBtn).toBeTruthy();
-    act(() => {
-      moreBtn.click();
+    expect(unlinkBtn).toBeTruthy();
+    expect(unlinkBtn.textContent).toContain('取消关联');
+
+    await act(async () => {
+      unlinkBtn.click();
     });
-    const disconnectBtn = containerA.querySelector(
-      '[data-testid="disconnect-sync-btn"]'
-    ) as HTMLButtonElement;
-    expect(disconnectBtn.textContent).toContain('断开本机同步');
-    act(() => {
-      disconnectBtn.click();
+    await vi.waitFor(() => {
+      expect(containerA.querySelector(`[data-testid="sync-device-row-${deviceBId}"]`)).toBeNull();
     });
-    expect(getSyncCredentials()).toBeNull();
 
     act(() => rootA.unmount());
     containerA.remove();
   });
 
   it('enforces 3-branch source compatibility on claim (prompting overwrite dialog on conflict without tombstones, leaving local intact on cancel)', async () => {
-    // 1. Direct unit check of 3-branch classifier & trailing slash normalization
     expect(normalizeSyncSourceUrl('  https://example.com/vod.json///  ')).toBe(
       'https://example.com/vod.json'
     );
@@ -1481,83 +1266,12 @@ describe('5. Zero-Click Two-Way 6-Digit Auto-Sync, Empty-Device Timestamp Guard 
       )
     ).toBe('conflict');
 
-    // 2. End-to-end UI flow for Branch 3 conflict: Cancel vs Overwrite
-    const boxes = new Map<
-      string,
-      { authHeader: string; version: number; updatedAt: number; ciphertext: string }
-    >();
-    const pairs = new Map<
-      string,
-      { salt: string; encryptedCredentials: string; expiresAt: number }
-    >();
+    const netdisk = createInMemorySyncNetdisk();
+    setNetdiskSyncStorageAdapterForTest(netdisk);
 
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
-      const url = new URL(typeof input === 'string' ? input : input.toString());
-      const method = (init?.method || 'GET').toUpperCase();
-      const headers = new Headers(init?.headers);
-
-      if (url.pathname === '/v1/pair/create' && method === 'POST') {
-        const body = JSON.parse(String(init?.body || '{}'));
-        const expiresAt = Date.now() + 600_000;
-        pairs.set(body.codeHash, {
-          salt: body.salt,
-          encryptedCredentials: body.encryptedCredentials,
-          expiresAt,
-        });
-        return new Response(JSON.stringify({ ok: true, expiresAt }), { status: 200 });
-      }
-      if (url.pathname === '/v1/pair/claim' && method === 'POST') {
-        const body = JSON.parse(String(init?.body || '{}'));
-        const entry = pairs.get(body.codeHash);
-        if (!entry) return new Response(JSON.stringify({ ok: false }), { status: 404 });
-        pairs.delete(body.codeHash);
-        return new Response(
-          JSON.stringify({
-            ok: true,
-            salt: entry.salt,
-            encryptedCredentials: entry.encryptedCredentials,
-          }),
-          { status: 200 }
-        );
-      }
-      const boxMatch = url.pathname.match(/^\/v1\/box\/([0-9a-f]{32})$/);
-      if (boxMatch) {
-        const boxId = boxMatch[1];
-        const auth = headers.get('X-Box-Auth') || '';
-        if (method === 'PUT') {
-          const body = JSON.parse(String(init?.body || '{}'));
-          const prev = boxes.get(boxId);
-          const version = (prev?.version || 0) + 1;
-          boxes.set(boxId, {
-            authHeader: auth,
-            version,
-            updatedAt: body.updatedAt,
-            ciphertext: body.ciphertext,
-          });
-          return new Response(
-            JSON.stringify({ ok: true, version, updatedAt: body.updatedAt }),
-            { status: 200 }
-          );
-        }
-        if (method === 'GET') {
-          const existing = boxes.get(boxId);
-          if (!existing) return new Response(JSON.stringify({ ok: false }), { status: 404 });
-          return new Response(
-            JSON.stringify({
-              ok: true,
-              notModified: false,
-              version: existing.version,
-              updatedAt: existing.updatedAt,
-              ciphertext: existing.ciphertext,
-            }),
-            { status: 200 }
-          );
-        }
-      }
-      return new Response('Not Found', { status: 404 });
-    });
-
-    // Remote Device A creates two pairing codes on a box configured with `remote-vod.json` +《远端大片》+《远端追更》
+    // Remote Device A creates a pairing code on Quark with remote sources + history + follows
+    saveCloudCredentials({ quarkCookie: '__pus=r; __puus=r' });
+    selectSyncDrive('quark');
     setActiveSubUrl('https://remote.example.com/vod.json');
     setActiveLiveUrl('https://remote.example.com/live.m3u');
     saveWatchProgress({
@@ -1583,12 +1297,12 @@ describe('5. Zero-Click Two-Way 6-Digit Auto-Sync, Empty-Device Timestamp Guard 
       playLines: [{ name: 'L1', siteKey: 'remote_site', siteName: '远端站', episodes: [{ name: '第01集', url: 'https://r/1.m3u8' }] }],
     });
 
-    const session1 = await createPairingCode();
-    const session2 = await createPairingCode();
-    const remoteCreds = getSyncCredentials()!;
+    const session = await createPairingCode();
 
-    // Switch to Local Device B with DIFFERENT sources (`local-old.json`), local watch history《本地旧片》, local follow《本地旧追更》
+    // Local Device B has DIFFERENT sources (`local-old.json`), local watch history, and local follow
     localStorage.clear();
+    saveCloudCredentials({ quarkCookie: '__pus=l; __puus=l' });
+    selectSyncDrive('quark');
     setActiveSubUrl('https://local.example.com/old-vod.json');
     setActiveLiveUrl('https://local.example.com/old-live.m3u');
     saveWatchProgress({
@@ -1614,7 +1328,7 @@ describe('5. Zero-Click Two-Way 6-Digit Auto-Sync, Empty-Device Timestamp Guard 
       playLines: [{ name: 'L1', siteKey: 'local_site', siteName: '本地站', episodes: [{ name: '第01集', url: 'https://l/1.m3u8' }] }],
     });
 
-    // Round A: Claim `session1.code` -> conflict dialog pops up -> click "取消同步"
+    // Round A: Enter code -> conflict dialog appears -> click "取消"
     const onPaired1 = vi.fn();
     const onClose1 = vi.fn();
     const container1 = document.createElement('div');
@@ -1622,18 +1336,18 @@ describe('5. Zero-Click Two-Way 6-Digit Auto-Sync, Empty-Device Timestamp Guard 
     const root1: Root = createRoot(container1);
     act(() => {
       root1.render(
-        React.createElement(MultiDeviceSyncModal, {
-          initialTab: 'claim',
+        React.createElement(EnterPairingCodeModal, {
+          provider: 'quark',
           onPaired: onPaired1,
           onClose: onClose1,
         })
       );
     });
 
-    const input1 = document.body.querySelector('[data-testid="claim-pair-code-input"]') as HTMLInputElement;
+    const input1 = document.body.querySelector('[data-testid="pair-code-input-0"]') as HTMLInputElement;
     await act(async () => {
       const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
-      setter?.call(input1, session1.code);
+      setter?.call(input1, session.code);
       input1.dispatchEvent(new Event('input', { bubbles: true }));
     });
 
@@ -1641,17 +1355,15 @@ describe('5. Zero-Click Two-Way 6-Digit Auto-Sync, Empty-Device Timestamp Guard 
       expect(document.body.querySelector('[data-testid="sync-source-conflict-dialog"]')).toBeTruthy();
     });
     expect(document.body.textContent).toContain('两端片源不一致，无法直接合并');
-    // Before confirmation, local credentials and data MUST remain untouched!
-    expect(getSyncCredentials()).toBeNull();
+    expect(getNetdiskSyncConfig().groupId).toBeNull();
     expect(getActiveSubUrl()).toBe('https://local.example.com/old-vod.json');
 
-    const cancelBtn = document.body.querySelector('[data-testid="conflict-cancel-sync-btn"]') as HTMLButtonElement;
     act(() => {
-      cancelBtn.click();
+      (document.body.querySelector('[data-testid="conflict-cancel-sync-btn"]') as HTMLButtonElement).click();
     });
     expect(onPaired1).not.toHaveBeenCalled();
     expect(onClose1).toHaveBeenCalledTimes(1);
-    expect(getSyncCredentials()).toBeNull();
+    expect(getNetdiskSyncConfig().groupId).toBeNull();
     expect(getActiveSubUrl()).toBe('https://local.example.com/old-vod.json');
     expect(getWatchHistory().map((h) => h.vod_name)).toEqual(['本地旧片']);
     expect(getFollowedSeries().map((f) => f.title)).toEqual(['本地旧追更']);
@@ -1659,7 +1371,7 @@ describe('5. Zero-Click Two-Way 6-Digit Auto-Sync, Empty-Device Timestamp Guard 
     act(() => root1.unmount());
     container1.remove();
 
-    // Round B: Claim `session2.code` -> conflict dialog pops up -> click "覆盖本机并同步"
+    // Round B: Enter same unclaimed code -> conflict dialog -> click "覆盖并关联"
     const onPaired2 = vi.fn();
     const onClose2 = vi.fn();
     const container2 = document.createElement('div');
@@ -1667,18 +1379,18 @@ describe('5. Zero-Click Two-Way 6-Digit Auto-Sync, Empty-Device Timestamp Guard 
     const root2: Root = createRoot(container2);
     act(() => {
       root2.render(
-        React.createElement(MultiDeviceSyncModal, {
-          initialTab: 'claim',
+        React.createElement(EnterPairingCodeModal, {
+          provider: 'quark',
           onPaired: onPaired2,
           onClose: onClose2,
         })
       );
     });
 
-    const input2 = document.body.querySelector('[data-testid="claim-pair-code-input"]') as HTMLInputElement;
+    const input2 = document.body.querySelector('[data-testid="pair-code-input-0"]') as HTMLInputElement;
     await act(async () => {
       const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
-      setter?.call(input2, session2.code);
+      setter?.call(input2, session.code);
       input2.dispatchEvent(new Event('input', { bubbles: true }));
     });
 
@@ -1686,51 +1398,36 @@ describe('5. Zero-Click Two-Way 6-Digit Auto-Sync, Empty-Device Timestamp Guard 
       expect(document.body.querySelector('[data-testid="conflict-overwrite-sync-btn"]')).toBeTruthy();
     });
 
-    const overwriteBtn = document.body.querySelector(
-      '[data-testid="conflict-overwrite-sync-btn"]'
-    ) as HTMLButtonElement;
     await act(async () => {
-      overwriteBtn.click();
+      (document.body.querySelector('[data-testid="conflict-overwrite-sync-btn"]') as HTMLButtonElement).click();
     });
 
     await vi.waitFor(() => {
-      expect(onPaired2).toHaveBeenCalledWith('claimed');
+      expect(onPaired2).toHaveBeenCalledTimes(1);
     });
 
-    // Local device is 100% overwritten by remote sources, history, and follows (0 local old items, 0 tombstones)
-    expect(getSyncCredentials()?.boxId).toBe(remoteCreds.boxId);
+    expect(getNetdiskSyncConfig().groupId).toBe(session.groupId);
     expect(getActiveSubUrl()).toBe('https://remote.example.com/vod.json');
     expect(getActiveLiveUrl()).toBe('https://remote.example.com/live.m3u');
     expect(getWatchHistory().map((h) => h.vod_name)).toEqual(['远端大片']);
     expect(getFollowedSeries().map((f) => f.title)).toEqual(['远端追更剧']);
 
-    // Verify cloud box was NOT polluted with local old items or tombstones
-    const cloudDecrypted = JSON.parse(
-      await decryptWithMasterKey(remoteCreds.masterKey, boxes.get(remoteCreds.boxId)!.ciphertext)
-    ) as SyncStateV1;
-    expect(cloudDecrypted.history.map((h) => h.title)).toEqual(['远端大片']);
-    expect(cloudDecrypted.follows.map((f) => f.title)).toEqual(['远端追更剧']);
+    // Verify netdisk state was NOT polluted with local old items or tombstones
+    const cloudState = JSON.parse(netdisk.files.get(`quark:${SYNC_STATE_FILE_NAME}`)!) as SyncStateV2;
+    expect(cloudState.history.map((h) => h.title)).toEqual(['远端大片']);
+    expect(cloudState.follows.map((f) => f.title)).toEqual(['远端追更剧']);
+    expect(cloudState.devices).toHaveLength(2);
 
     act(() => root2.unmount());
     container2.remove();
   });
 
-  it('prompts "更换片源将断开本机同步" when changing sources while synced, disconnects locally first, and never pushes new source to old box', async () => {
-    let boxPutCount = 0;
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+  it('prompts "更换片源将断开本机关联" when changing sources while linked to another device, removes self from netdisk devices[], and never pushes new source to old group', async () => {
+    const netdisk = createInMemorySyncNetdisk();
+    setNetdiskSyncStorageAdapterForTest(netdisk);
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const rawUrl = typeof input === 'string' ? input : input.toString();
-      const method = (init?.method || 'GET').toUpperCase();
-      if (rawUrl.includes('/v1/box/') && method === 'PUT') {
-        boxPutCount += 1;
-        return new Response(JSON.stringify({ ok: true, version: 2, updatedAt: Date.now() }), {
-          status: 200,
-        });
-      }
-      if (rawUrl.includes('/v1/box/') && method === 'GET') {
-        return new Response(JSON.stringify({ ok: true, notModified: true, version: 1 }), {
-          status: 200,
-        });
-      }
       if (rawUrl.includes('brand-new-vod.example.com')) {
         return new Response(
           JSON.stringify({
@@ -1742,10 +1439,45 @@ describe('5. Zero-Click Two-Way 6-Digit Auto-Sync, Empty-Device Timestamp Guard 
       return new Response(JSON.stringify({ list: [], class: [] }), { status: 200 });
     });
 
-    // Seed active VOD source + active sync credentials
+    // Seed active VOD source + linked group with self + peer TV device on Quark
+    saveCloudCredentials({ quarkCookie: '__pus=ok; __puus=ok' });
+    selectSyncDrive('quark');
     setActiveSubUrl('https://original.example.com/vod.json');
-    const creds = generateSyncCredentials();
-    localStorage.setItem('tvbox.e2ee_sync_creds.v1', JSON.stringify(creds));
+    const selfDevice = getLocalDeviceInfo();
+    const peerDevice = {
+      deviceId: 'tv_peer_999',
+      name: '客厅电视',
+      platform: 'tv' as const,
+      pairedAt: Date.now() - 1000,
+      lastSeenAt: Date.now(),
+    };
+    const groupId = 'group_linked_test_1';
+    const initialState: SyncStateV2 = {
+      schemaVersion: 2,
+      groupId,
+      version: 3,
+      updatedAt: Date.now(),
+      subscriptions: {
+        vodUrl: 'https://original.example.com/vod.json',
+        liveUrl: '',
+        updatedAt: Date.now(),
+      },
+      devices: [selfDevice, peerDevice],
+      history: [],
+      follows: [],
+      siteHealth: {},
+    };
+    netdisk.files.set(`quark:${SYNC_STATE_FILE_NAME}`, JSON.stringify(initialState));
+    localStorage.setItem(
+      'tvbox.netdisk_sync_config.v2',
+      JSON.stringify({
+        ...getNetdiskSyncConfig(),
+        syncDriveProvider: 'quark',
+        groupId,
+        devices: [selfDevice, peerDevice],
+      })
+    );
+    expect(hasLinkedOtherDevices()).toBe(true);
 
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -1755,7 +1487,6 @@ describe('5. Zero-Click Two-Way 6-Digit Auto-Sync, Empty-Device Timestamp Guard 
       root.render(React.createElement(App));
     });
 
-    // Open VOD config modal via topbar source capsule
     const sourceBtn = container.querySelector('[data-testid="current-source-btn"]') as HTMLButtonElement;
     act(() => {
       sourceBtn.click();
@@ -1774,38 +1505,38 @@ describe('5. Zero-Click Two-Way 6-Digit Auto-Sync, Empty-Device Timestamp Guard 
       submitBtn.click();
     });
 
-    // Must intercept with "更换片源将断开本机同步" modal!
     const disconnectModal = document.body.querySelector('[data-testid="source-change-disconnect-modal"]');
     expect(disconnectModal).toBeTruthy();
-    expect(disconnectModal?.textContent).toContain('更换片源将断开本机同步');
+    expect(disconnectModal?.textContent).toContain('更换片源将断开本机关联');
 
-    // Clicking "取消" keeps original source & sync credentials intact
-    const cancelBtn = document.body.querySelector(
-      '[data-testid="source-change-cancel-btn"]'
-    ) as HTMLButtonElement;
+    // Clicking "取消" keeps original source & group linkage intact
     act(() => {
-      cancelBtn.click();
+      (document.body.querySelector('[data-testid="source-change-cancel-btn"]') as HTMLButtonElement).click();
     });
-    expect(getSyncCredentials()?.boxId).toBe(creds.boxId);
+    expect(getNetdiskSyncConfig().groupId).toBe(groupId);
     expect(getActiveSubUrl()).toBe('https://original.example.com/vod.json');
 
-    // Submit again and click "断开同步并换源"
+    // Submit again and click "断开关联并换源"
     act(() => {
       submitBtn.click();
     });
-    const confirmBtn = document.body.querySelector(
-      '[data-testid="source-change-confirm-btn"]'
-    ) as HTMLButtonElement;
     await act(async () => {
-      confirmBtn.click();
+      (document.body.querySelector('[data-testid="source-change-confirm-btn"]') as HTMLButtonElement).click();
     });
 
     await vi.waitFor(() => {
       expect(getActiveSubUrl()).toBe('https://brand-new-vod.example.com/vod.json');
     });
-    // Sync credentials MUST be cleared BEFORE source mutation, and zero PUTs sent to the old sync box!
-    expect(getSyncCredentials()).toBeNull();
-    expect(boxPutCount).toBe(0);
+
+    expect(getNetdiskSyncConfig().groupId).toBeNull();
+    expect(hasLinkedOtherDevices()).toBe(false);
+
+    // Verify netdisk state removed ONLY selfDevice and NEVER pushed brand-new-vod.example.com!
+    await vi.waitFor(() => {
+      const updated = JSON.parse(netdisk.files.get(`quark:${SYNC_STATE_FILE_NAME}`)!) as SyncStateV2;
+      expect(updated.devices.map((d) => d.deviceId)).toEqual(['tv_peer_999']);
+      expect(updated.subscriptions?.vodUrl).toBe('https://original.example.com/vod.json');
+    });
 
     act(() => root.unmount());
     container.remove();

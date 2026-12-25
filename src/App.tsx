@@ -79,8 +79,8 @@ import {
 } from './storage/localStore';
 import {
   type AppliedSyncDiff,
-  disconnectLocalSync,
-  getSyncCredentials,
+  disconnectSync,
+  hasLinkedOtherDevices,
   installE2eeSyncLifecycle,
   normalizeSyncSourceUrl,
 } from './sync/e2eeSync';
@@ -547,7 +547,7 @@ export const App: React.FC = () => {
     async (item: WatchHistoryItem) => {
       const sites = subscription?.sites || [];
       if (sites.length === 0) {
-        openVodConfigModal(`配置点播源后即可无缝接力续播《${item.vod_name}》`);
+        openVodConfigModal(`配置点播源后即可继续观看《${item.vod_name}》`);
         return;
       }
 
@@ -735,7 +735,7 @@ export const App: React.FC = () => {
       Boolean(options.isReload) ||
       (Boolean(normNext) && (normNext === normCurSub || normNext === normCurStored));
 
-    if (!isSameSource && getSyncCredentials()) {
+    if (!isSameSource && hasLinkedOtherDevices()) {
       setPendingSourceDisconnectAction(() => () => {
         void executeLoadConfigUrl(rawUrl, options);
       });
@@ -784,7 +784,7 @@ export const App: React.FC = () => {
     const normNext = normalizeSyncSourceUrl(clean);
     const normCurLive = normalizeSyncSourceUrl(activeLiveUrl || getActiveLiveUrl());
 
-    if (normNext !== normCurLive && getSyncCredentials()) {
+    if (normNext !== normCurLive && hasLinkedOtherDevices()) {
       setPendingSourceDisconnectAction(() => () => {
         void executeSaveLiveUrl(clean);
       });
@@ -807,7 +807,7 @@ export const App: React.FC = () => {
 
   const handleClearCustomLiveUrl = (afterClear?: () => void) => {
     const normCurLive = normalizeSyncSourceUrl(activeLiveUrl || getActiveLiveUrl());
-    if (normCurLive && getSyncCredentials()) {
+    if (normCurLive && hasLinkedOtherDevices()) {
       setPendingSourceDisconnectAction(() => () => {
         executeClearCustomLiveUrl(afterClear);
       });
@@ -1971,7 +1971,7 @@ export const App: React.FC = () => {
                     normalizeSyncSourceUrl(subscription?.sourceUrl) ||
                   normalizeSyncSourceUrl(url) === normalizeSyncSourceUrl(getActiveSubUrl());
 
-            if (isActiveTarget && getSyncCredentials()) {
+            if (isActiveTarget && hasLinkedOtherDevices()) {
               setPendingSourceDisconnectAction(() => applyDelete);
               return;
             }
@@ -2002,7 +2002,7 @@ export const App: React.FC = () => {
             onClick={(e) => e.stopPropagation()}
           >
             <div className="tv-modal-header">
-              <h2 className="tv-modal-title">更换片源将断开本机同步</h2>
+              <h2 className="tv-modal-title">更换片源将断开本机关联</h2>
               <button
                 type="button"
                 className="tv-icon-close-btn"
@@ -2014,7 +2014,7 @@ export const App: React.FC = () => {
             </div>
 
             <p className="tv-sync-conflict-desc">
-              当前设备已开启多端接力同步。更换片源后，本机将自动断开多端同步（其他已同步设备的数据不受影响；如需同步新片源，换源后重新生成 6 位接力码配对即可）。
+              当前设备已与其他设备关联同步。更换片源后，本机将自动断开关联并从网盘设备列表中移除（其他已关联设备的数据不受影响；如需同步新片源，换源后重新关联即可）。
             </p>
 
             <div className="tv-sync-conflict-actions">
@@ -2033,11 +2033,11 @@ export const App: React.FC = () => {
                 onClick={() => {
                   const action = pendingSourceDisconnectAction;
                   setPendingSourceDisconnectAction(null);
-                  disconnectLocalSync();
+                  void disconnectSync();
                   action();
                 }}
               >
-                断开同步并换源
+                断开关联并换源
               </button>
             </div>
           </div>
