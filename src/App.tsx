@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { BellRing, X } from 'lucide-react';
 import {
   classifyAnalyticsErrorKind,
   initPostHog,
@@ -35,12 +36,22 @@ import {
 import { loadSubscriptionFromUrl } from './engine/configLoader';
 import { orderLiveSourcesForDefault, resolveCustomLiveUrl } from './engine/liveEngine';
 import {
+  checkFollowedSeriesUpdates,
+  type FollowUpdateNotice,
+} from './engine/followChecker';
+import {
   fetchSiteCategory,
   fetchSiteDetail,
   fetchSiteHome,
+  resolveCrossSourceRelayPlayback,
 } from './engine/spiderRouter';
 import { DualCorePlayer } from './player/DualCorePlayer';
 import { useAppRouter } from './router/appRouter';
+import {
+  type FollowSeriesItem,
+  getFollowedSeries,
+  markFollowUpdateRead,
+} from './storage/followStore';
 import {
   cacheCustomLiveSources,
   cacheSubscriptionPayload,
@@ -56,12 +67,14 @@ import {
   getWatchHistory,
   removeSavedLiveUrl,
   removeSavedSubscription,
+  removeWatchHistoryItem,
   setActiveLiveUrl,
   setActiveSiteKey,
   setActiveSubUrl,
   upsertSavedLiveUrl,
   upsertSavedSubscription,
 } from './storage/localStore';
+import { type AppliedSyncDiff, installE2eeSyncLifecycle } from './sync/e2eeSync';
 import {
   clearAllPageCaches,
   getRouteScroll,
@@ -286,7 +299,16 @@ export const App: React.FC = () => {
   const visitedPanDrivesRef = useRef<Set<string>>(new Set());
 
   const [historyList, setHistoryList] = useState<WatchHistoryItem[]>(getWatchHistory);
+  const [followedList, setFollowedList] = useState<FollowSeriesItem[]>(getFollowedSeries);
+  const [followBannerNotice, setFollowBannerNotice] = useState<FollowUpdateNotice | null>(null);
+  const [dismissedFollowKeys, setDismissedFollowKeys] = useState<Set<string>>(() => new Set());
+  const [relayStatusText, setRelayStatusText] = useState<string | null>(null);
+  const relayAbortRef = useRef<AbortController | null>(null);
   const subCacheScope = subscription?.sourceUrl || getActiveSubUrl() || '';
+  const availableSiteKeys = useMemo(
+    () => new Set((subscription?.sites || []).map((s) => s.key)),
+    [subscription?.sites]
+  );
 
   const openVodConfigModal = useCallback((hint?: string) => {
     setConfigModalMode('vod');
@@ -398,6 +420,219 @@ export const App: React.FC = () => {
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Install Local-First E2EE sync lifecycle & reactively apply synced subscriptions/history/follows
+  useEffect(() => {
+    const uninstall = installE2eeSyncLifecycle();
+    const refreshHistory = () => setHistoryList(getWatchHistory());
+    const refreshFollows = () => setFollowedList(getFollowedSeries());
+    const onSyncApplied = (ev: Event) => {
+      const diff = (ev as CustomEvent<AppliedSyncDiff>).detail;
+      setHistoryList(getWatchHistory());
+      setFollowedList(getFollowedSeries());
+      setSavedSubs(getSavedSubscriptions());
+      setSavedLiveUrls(getSavedLiveUrls());
+
+      if (diff?.vodUrlChangedTo) {
+        void loadSubscriptionFromUrl(diff.vodUrlChangedTo)
+          .then((res) => {
+            if (res.kind !== 'single') return;
+            cacheSubscriptionPayload(diff.vodUrlChangedTo!, res.subscription);
+            markSubscriptionCacheFresh(diff.vodUrlChangedTo!);
+            applySubscription(res.subscription);
+          })
+          .catch(() => {});
+      }
+      if (diff?.liveUrlChangedTo !== undefined) {
+        const nextLive = diff.liveUrlChangedTo;
+        setActiveLiveUrlState(nextLive);
+        if (!nextLive) {
+          setCustomLiveSources(null);
+        } else {
+          void resolveCustomLiveUrl(nextLive)
+            .then(({ sources }) => {
+              cacheCustomLiveSources(nextLive, sources);
+              setCustomLiveSources(sources);
+            })
+            .catch(() => {});
+        }
+      }
+    };
+
+    window.addEventListener('tvbox-history-updated', refreshHistory);
+    window.addEventListener('tvbox-follows-updated', refreshFollows);
+    window.addEventListener('tvbox-sync-state-applied', onSyncApplied);
+    return () => {
+      uninstall();
+      window.removeEventListener('tvbox-history-updated', refreshHistory);
+      window.removeEventListener('tvbox-follows-updated', refreshFollows);
+      window.removeEventListener('tvbox-sync-state-applied', onSyncApplied);
+    };
+  }, [applySubscription]);
+
+  // Delay 2s after boot, then quietly check followed series for genuine new episodes in background (max 4 healthy sites)
+  useEffect(() => {
+    if (!runtimeReady || !subscription || subscription.sites.length === 0) {
+      return;
+    }
+    const ac = new AbortController();
+    const timer = window.setTimeout(() => {
+      void checkFollowedSeriesUpdates(subscription.sites, {
+        maxSitesPerItem: 4,
+        signal: ac.signal,
+      }).then((notices) => {
+        if (ac.signal.aborted || notices.length === 0) return;
+        setFollowedList(getFollowedSeries());
+        const firstVisible = notices.find(
+          (n) => !dismissedFollowKeys.has(`${n.normKey}:${n.latestEpisodeCount}`)
+        );
+        if (firstVisible) {
+          setFollowBannerNotice(firstVisible);
+        }
+      });
+    }, 2000);
+
+    return () => {
+      window.clearTimeout(timer);
+      ac.abort();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [runtimeReady, subscription?.sourceUrl, subscription?.sites.length]);
+
+  const handleRelayHistoryItem = useCallback(
+    async (item: WatchHistoryItem) => {
+      const sites = subscription?.sites || [];
+      if (sites.length === 0) {
+        openVodConfigModal(`配置点播源后即可无缝接力续播《${item.vod_name}》`);
+        return;
+      }
+
+      relayAbortRef.current?.abort();
+      const ac = new AbortController();
+      relayAbortRef.current = ac;
+      setRelayStatusText(`正在为你定位《${item.vod_name}》${item.episodeName || ''}…`);
+
+      try {
+        const resolved = await resolveCrossSourceRelayPlayback({
+          title: item.vod_name,
+          siteKey: item.siteKey,
+          vodId: item.vod_id,
+          episodeIndex: item.episodeIndex,
+          episodeName: item.episodeName,
+          positionSec: item.positionSec,
+          poster: item.vod_pic,
+          sites,
+          signal: ac.signal,
+        });
+        if (ac.signal.aborted) return;
+        setRelayStatusText(null);
+
+        if (resolved) {
+          const compoundKey = `${resolved.detail.siteKey}::${resolved.detail.vod_id}`;
+          directDetailCacheRef.current.set(compoundKey, resolved.detail);
+          writeVodDetailCache(resolved.detail.siteKey, resolved.detail.vod_id, resolved.detail);
+          loadedDetailKeyRef.current = compoundKey;
+          setActiveDetail(resolved.detail);
+          setDetailLoading(false);
+          const fromTab: TvTab = route.view === 'history' ? 'history' : 'vod';
+          navigate(
+            {
+              view: 'play',
+              siteKey: resolved.detail.siteKey,
+              vodId: resolved.detail.vod_id,
+              titleHint: resolved.detail.vod_name,
+              lineIndex: resolved.lineIndex,
+              episodeIndex: resolved.episodeIndex,
+              resumeSec: resolved.resumeSec,
+            },
+            { fromTab }
+          );
+          return;
+        }
+
+        navigate(
+          {
+            view: 'search',
+            searchQuery: cleanTitleForAggregateSearch(item.vod_name),
+          },
+          { fromTab: route.view === 'history' ? 'history' : 'vod' }
+        );
+      } finally {
+        if (!ac.signal.aborted) {
+          setRelayStatusText(null);
+        }
+      }
+    },
+    [navigate, openVodConfigModal, route.view, subscription?.sites]
+  );
+
+  const handleOpenFollowedSeries = useCallback(
+    (item: FollowSeriesItem) => {
+      markFollowUpdateRead(item.normKey);
+      setFollowedList(getFollowedSeries());
+      if (followBannerNotice?.normKey === item.normKey) {
+        setFollowBannerNotice(null);
+      }
+      if (
+        item.lastBestSiteKey &&
+        item.lastBestVodId &&
+        availableSiteKeys.has(item.lastBestSiteKey)
+      ) {
+        navigate(
+          {
+            view: 'detail',
+            siteKey: item.lastBestSiteKey,
+            vodId: item.lastBestVodId,
+            titleHint: item.title,
+            picHint: item.poster,
+          },
+          { fromTab: 'vod' }
+        );
+        return;
+      }
+      navigate(
+        {
+          view: 'search',
+          searchQuery: cleanTitleForAggregateSearch(item.title),
+        },
+        { fromTab: 'vod' }
+      );
+    },
+    [availableSiteKeys, followBannerNotice?.normKey, navigate]
+  );
+
+  const handleClickFollowBanner = () => {
+    if (!followBannerNotice) return;
+    const notice = followBannerNotice;
+    markFollowUpdateRead(notice.normKey, notice.latestEpisodeCount);
+    setFollowedList(getFollowedSeries());
+    setFollowBannerNotice(null);
+
+    if (notice.bestSiteKey && notice.bestVodId && availableSiteKeys.has(notice.bestSiteKey)) {
+      navigate(
+        {
+          view: 'play',
+          siteKey: notice.bestSiteKey,
+          vodId: notice.bestVodId,
+          titleHint: notice.title,
+          picHint: notice.poster,
+          lineIndex: notice.bestLineIndex,
+          episodeIndex: notice.bestEpisodeIndex,
+          resumeSec: 0,
+        },
+        { fromTab: route.tab }
+      );
+      return;
+    }
+
+    navigate(
+      {
+        view: 'search',
+        searchQuery: cleanTitleForAggregateSearch(notice.title),
+      },
+      { fromTab: route.tab }
+    );
+  };
 
   const handleLoadConfigUrl = async (rawUrl: string, options: { track?: boolean } = {}) => {
     const shouldTrack = options.track !== false;
@@ -1171,6 +1406,63 @@ export const App: React.FC = () => {
         onOpenExternalUrl={(url) => void updater.openExternalUrl(url)}
       />
 
+      {followBannerNotice && route.view !== 'play' && (
+        <div className="tv-follow-floating-wrap" data-testid="follow-update-banner">
+          <div className="tv-follow-floating-capsule">
+            <button
+              type="button"
+              className="tv-follow-capsule-main"
+              data-testid="follow-update-watch-btn"
+              onClick={handleClickFollowBanner}
+            >
+              <BellRing size={15} className="tv-follow-capsule-bell" aria-hidden="true" />
+              <span>
+                🔔 你追的《{followBannerNotice.title}》已更新至第{' '}
+                {followBannerNotice.latestEpisodeCount} 集 · 立即观看
+              </span>
+            </button>
+            <button
+              type="button"
+              className="tv-follow-capsule-close"
+              data-testid="follow-update-dismiss-btn"
+              aria-label="关闭提醒"
+              onClick={() => {
+                setDismissedFollowKeys((prev) => {
+                  const next = new Set(prev);
+                  next.add(
+                    `${followBannerNotice.normKey}:${followBannerNotice.latestEpisodeCount}`
+                  );
+                  return next;
+                });
+                setFollowBannerNotice(null);
+              }}
+            >
+              <X size={14} />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {relayStatusText && (
+        <div className="tv-follow-floating-wrap" data-testid="relay-locating-banner">
+          <div className="tv-follow-floating-capsule is-locating">
+            <div className="tv-mini-spinner" aria-hidden="true" />
+            <span>{relayStatusText}</span>
+            <button
+              type="button"
+              className="tv-follow-capsule-close"
+              aria-label="取消接力定位"
+              onClick={() => {
+                relayAbortRef.current?.abort();
+                setRelayStatusText(null);
+              }}
+            >
+              <X size={14} />
+            </button>
+          </div>
+        </div>
+      )}
+
       <main
         ref={mainViewportRef}
         className="tv-main-viewport"
@@ -1191,10 +1483,15 @@ export const App: React.FC = () => {
             hasMore={vodPage < vodPageCount}
             errorMsg={vodError}
             webAccess={webAccess}
+            relayHistoryList={historyList}
+            followedList={followedList}
+            availableSiteKeys={availableSiteKeys}
             onSelectCategory={(id) => void handleSelectCategory(id)}
             onRefresh={handleForceRefreshVod}
             onLoadMore={() => void handleLoadMore()}
             onSelectVod={handleSelectHomePoster}
+            onRelayHistoryItem={(item) => void handleRelayHistoryItem(item)}
+            onSelectFollowedItem={handleOpenFollowedSeries}
             onSearchAggregatePan={(kw) => {
               if (!currentSite) return;
               openAggregatePanFolder(currentSite.key, kw, 'vod');
@@ -1241,7 +1538,12 @@ export const App: React.FC = () => {
         {route.view === 'history' && (
           <HistoryView
             historyList={historyList}
+            availableSiteKeys={availableSiteKeys}
             onSelectVod={handleOpenVodDetail}
+            onRelayHistoryItem={(item) => void handleRelayHistoryItem(item)}
+            onRemoveHistoryItem={(id) => {
+              setHistoryList(removeWatchHistoryItem(id));
+            }}
             onClearHistory={() => {
               clearWatchHistory();
               setHistoryList([]);
@@ -1375,6 +1677,7 @@ export const App: React.FC = () => {
             detail={effectiveDetail}
             loading={effectiveDetailLoading}
             canUseNetdisk={webAccess.canUseWebNetdisk}
+            sites={subscription?.sites}
             historyRecord={
               effectiveDetail
                 ? findWatchHistory(
@@ -1384,6 +1687,10 @@ export const App: React.FC = () => {
                   )
                 : undefined
             }
+            onDetailLinesMerged={(mergedDetail) => {
+              setActiveDetail(mergedDetail);
+              writeVodDetailCache(mergedDetail.siteKey, mergedDetail.vod_id, mergedDetail);
+            }}
             onPlayEpisode={(lineIndex, episodeIndex, resumeSec = 0) => {
               if (!effectiveDetail) return;
               navigate(

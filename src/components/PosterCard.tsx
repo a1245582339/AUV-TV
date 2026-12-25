@@ -9,6 +9,7 @@ interface PosterCardProps {
   siteStyle?: SiteStyle;
   showSiteBadge?: boolean;
   progressText?: string;
+  updateBadgeText?: string;
   onSelect: (item: VodItem) => void;
   onHover?: (item: VodItem) => void;
 }
@@ -18,6 +19,7 @@ export const PosterCard: React.FC<PosterCardProps> = ({
   siteStyle,
   showSiteBadge = false,
   progressText,
+  updateBadgeText,
   onSelect,
   onHover,
 }) => {
@@ -58,12 +60,18 @@ export const PosterCard: React.FC<PosterCardProps> = ({
           </span>
         )}
 
-        {(showSiteBadge || item.vod_score) && (
-          <span className="tv-poster-top-badge">
-            {showSiteBadge
-              ? cleanSiteDisplayName(item.siteName, { compact: true })
-              : `★ ${item.vod_score}`}
+        {updateBadgeText ? (
+          <span className="tv-poster-update-badge" data-testid="poster-update-badge">
+            {updateBadgeText}
           </span>
+        ) : (
+          (showSiteBadge || item.vod_score) && (
+            <span className="tv-poster-top-badge">
+              {showSiteBadge
+                ? cleanSiteDisplayName(item.siteName, { compact: true })
+                : `★ ${item.vod_score}`}
+            </span>
+          )
         )}
 
         {(progressText || item.vod_remarks) && (

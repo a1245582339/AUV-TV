@@ -1,4 +1,8 @@
-import { isWebNetdiskAllowed, makeWebNetdiskClientOnlyError } from '../auth/webAccess';
+import {
+  isWebNetdiskAllowed,
+  isWebNetdiskClientOnlyError,
+  makeWebNetdiskClientOnlyError,
+} from '../auth/webAccess';
 import { getPlayerSettings } from '../storage/localStore';
 import { buildProxiedUrl, proxyFetch } from '../transport/proxyClient';
 import type {
@@ -64,6 +68,14 @@ import {
   resolveJavaSpiderPlay,
 } from './javaSpiderBridge';
 import { filterAndRankVodItems, scoreVodRelevance } from './searchRelevance';
+import {
+  isDisguisedEmptyHomePayload,
+  isSiteInCooldown,
+  partitionSitesByHealth,
+  recordSiteRequestFailure,
+  recordSiteRequestSuccess,
+} from './siteHealth';
+import { normalizeMediaTitle } from '../utils/mediaTitle';
 
 const BROWSER_HLS_UA =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -151,37 +163,69 @@ export function mergeUniquePlayLines(
   });
 }
 
+function shouldRecordSpiderFailure(err: unknown, externalSignal?: AbortSignal): boolean {
+  if (externalSignal?.aborted) return false;
+  const msg = err instanceof Error ? err.message : String(err || '');
+  if (isWebNetdiskClientOnlyError(msg)) return false;
+  if (/CLOUD_AUTH_REQUIRED|请先登录/i.test(msg)) return false;
+  return true;
+}
+
 export async function fetchSiteHome(site: TvBoxSite): Promise<HomeCategoryPayload> {
   const kind = routeSiteAdapter(site);
-  switch (kind) {
-    case 'douban':
-      return doubanHome(site);
-    case 'bili':
-      return biliHome(site);
-    case 'drpy':
-      return drpyHome(site);
-    case 'maccms':
-      return macCmsHome(site);
-    case 'netdisk':
-      if (!isWebNetdiskAllowed()) {
-        throw makeWebNetdiskClientOnlyError();
+  if (kind === 'config') {
+    return {
+      categories: [{ type_id: 'cloud', type_name: '网盘账号' }],
+      recommend: [],
+    };
+  }
+  if (kind === 'notice') {
+    return {
+      categories: [{ type_id: 'notice', type_name: site.name }],
+      recommend: [],
+    };
+  }
+
+  const startedAt = performance.now();
+  try {
+    let payload: HomeCategoryPayload;
+    switch (kind) {
+      case 'douban':
+        payload = await doubanHome(site);
+        break;
+      case 'bili':
+        payload = await biliHome(site);
+        break;
+      case 'drpy':
+        payload = await drpyHome(site);
+        break;
+      case 'maccms':
+        payload = await macCmsHome(site);
+        break;
+      case 'netdisk':
+        if (!isWebNetdiskAllowed()) {
+          throw makeWebNetdiskClientOnlyError();
+        }
+        payload = await netdiskHome(site);
+        break;
+      case 'csp_vod': {
+        const javaHome = await javaSpiderHome(site);
+        payload = javaHome || (await cspVodHome(site));
+        break;
       }
-      return netdiskHome(site);
-    case 'csp_vod': {
-      const javaHome = await javaSpiderHome(site);
-      if (javaHome) return javaHome;
-      return cspVodHome(site);
     }
-    case 'config':
-      return {
-        categories: [{ type_id: 'cloud', type_name: '网盘账号' }],
-        recommend: [],
-      };
-    case 'notice':
-      return {
-        categories: [{ type_id: 'notice', type_name: site.name }],
-        recommend: [],
-      };
+
+    if (kind !== 'douban' && kind !== 'netdisk' && isDisguisedEmptyHomePayload(payload)) {
+      recordSiteRequestFailure(site.key, 'disguised_empty_home');
+    } else if (kind !== 'douban') {
+      recordSiteRequestSuccess(site.key, performance.now() - startedAt);
+    }
+    return payload;
+  } catch (err) {
+    if (kind !== 'douban' && shouldRecordSpiderFailure(err)) {
+      recordSiteRequestFailure(site.key, err instanceof Error ? err.message : 'home_failed');
+    }
+    throw err;
   }
 }
 
@@ -191,27 +235,45 @@ export async function fetchSiteCategory(
   pg = 1
 ): Promise<CategoryPagePayload> {
   const kind = routeSiteAdapter(site);
-  switch (kind) {
-    case 'douban':
-      return doubanCategory(site, tid, pg);
-    case 'bili':
-      return biliCategory(site, tid, pg);
-    case 'drpy':
-      return drpyCategory(site, tid, pg);
-    case 'maccms':
-      return macCmsCategory(site, tid, pg);
-    case 'netdisk':
-      if (!isWebNetdiskAllowed()) {
-        throw makeWebNetdiskClientOnlyError();
+  const startedAt = performance.now();
+  try {
+    let payload: CategoryPagePayload;
+    switch (kind) {
+      case 'douban':
+        payload = await doubanCategory(site, tid, pg);
+        break;
+      case 'bili':
+        payload = await biliCategory(site, tid, pg);
+        break;
+      case 'drpy':
+        payload = await drpyCategory(site, tid, pg);
+        break;
+      case 'maccms':
+        payload = await macCmsCategory(site, tid, pg);
+        break;
+      case 'netdisk':
+        if (!isWebNetdiskAllowed()) {
+          throw makeWebNetdiskClientOnlyError();
+        }
+        payload = await netdiskCategory(site, tid, pg);
+        break;
+      case 'csp_vod': {
+        const javaCat = await javaSpiderCategory(site, tid, pg);
+        payload = javaCat || (await cspVodCategory(site, tid, pg));
+        break;
       }
-      return netdiskCategory(site, tid, pg);
-    case 'csp_vod': {
-      const javaCat = await javaSpiderCategory(site, tid, pg);
-      if (javaCat) return javaCat;
-      return cspVodCategory(site, tid, pg);
+      default:
+        return { list: [], page: 1, pageCount: 1 };
     }
-    default:
-      return { list: [], page: 1, pageCount: 1 };
+    if (kind !== 'douban') {
+      recordSiteRequestSuccess(site.key, performance.now() - startedAt);
+    }
+    return payload;
+  } catch (err) {
+    if (kind !== 'douban' && shouldRecordSpiderFailure(err)) {
+      recordSiteRequestFailure(site.key, err instanceof Error ? err.message : 'category_failed');
+    }
+    throw err;
   }
 }
 
@@ -224,30 +286,42 @@ export async function fetchSiteDetail(
     return buildDoubanMetaPlaceholderDetail(site, vodId);
   }
   const kind = routeSiteAdapter(site);
+  const startedAt = performance.now();
   let detail: VodDetail | null = null;
-  switch (kind) {
-    case 'bili':
-      detail = await biliDetail(site, vodId);
-      break;
-    case 'drpy':
-      detail = await drpyDetail(site, vodId);
-      break;
-    case 'maccms':
-      detail = await macCmsDetail(site, vodId);
-      break;
-    case 'netdisk':
-      if (!isWebNetdiskAllowed()) {
-        throw makeWebNetdiskClientOnlyError();
+  try {
+    switch (kind) {
+      case 'bili':
+        detail = await biliDetail(site, vodId);
+        break;
+      case 'drpy':
+        detail = await drpyDetail(site, vodId);
+        break;
+      case 'maccms':
+        detail = await macCmsDetail(site, vodId);
+        break;
+      case 'netdisk':
+        if (!isWebNetdiskAllowed()) {
+          throw makeWebNetdiskClientOnlyError();
+        }
+        detail = await netdiskDetail(site, vodId, signal);
+        break;
+      case 'csp_vod': {
+        const javaDetail = await javaSpiderDetail(site, vodId);
+        detail = javaDetail || (await cspVodDetail(site, vodId));
+        break;
       }
-      detail = await netdiskDetail(site, vodId, signal);
-      break;
-    case 'csp_vod': {
-      const javaDetail = await javaSpiderDetail(site, vodId);
-      detail = javaDetail || (await cspVodDetail(site, vodId));
-      break;
+      default:
+        detail = null;
     }
-    default:
-      detail = null;
+
+    if (kind !== 'douban' && detail && detail.playLines.length > 0) {
+      recordSiteRequestSuccess(site.key, performance.now() - startedAt);
+    }
+  } catch (err) {
+    if (kind !== 'douban' && shouldRecordSpiderFailure(err, signal)) {
+      recordSiteRequestFailure(site.key, err instanceof Error ? err.message : 'detail_failed');
+    }
+    throw err;
   }
 
   if (detail) {
@@ -259,35 +333,50 @@ export async function fetchSiteDetail(
 export async function searchSingleSite(
   site: TvBoxSite,
   keyword: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  outerCancelSignal?: AbortSignal
 ): Promise<VodItem[]> {
   if (site.searchable === 0) return [];
   const kind = routeSiteAdapter(site);
+  const startedAt = performance.now();
   let rawHits: VodItem[] = [];
-  switch (kind) {
-    case 'bili':
-      rawHits = await biliSearchByKeyword(site, keyword, 1, signal, true);
-      break;
-    case 'drpy':
-      rawHits = await drpySearch(site, keyword, signal);
-      break;
-    case 'maccms':
-      rawHits = await macCmsSearch(site, keyword, signal);
-      break;
-    case 'netdisk':
-      if (!isWebNetdiskAllowed()) {
-        rawHits = [];
+  try {
+    switch (kind) {
+      case 'bili':
+        rawHits = await biliSearchByKeyword(site, keyword, 1, signal, true);
+        break;
+      case 'drpy':
+        rawHits = await drpySearch(site, keyword, signal);
+        break;
+      case 'maccms':
+        rawHits = await macCmsSearch(site, keyword, signal);
+        break;
+      case 'netdisk':
+        if (!isWebNetdiskAllowed()) {
+          rawHits = [];
+          break;
+        }
+        rawHits = await netdiskSearch(site, keyword, signal);
+        break;
+      case 'csp_vod': {
+        const javaHits = await javaSpiderSearch(site, keyword);
+        rawHits =
+          javaHits && javaHits.length > 0
+            ? javaHits
+            : await cspVodSearch(site, keyword, signal);
         break;
       }
-      rawHits = await netdiskSearch(site, keyword, signal);
-      break;
-    case 'csp_vod': {
-      const javaHits = await javaSpiderSearch(site, keyword);
-      rawHits = javaHits && javaHits.length > 0 ? javaHits : await cspVodSearch(site, keyword, signal);
-      break;
+      default:
+        rawHits = [];
     }
-    default:
-      rawHits = [];
+    if (kind !== 'douban') {
+      recordSiteRequestSuccess(site.key, performance.now() - startedAt);
+    }
+  } catch (err) {
+    if (kind !== 'douban' && shouldRecordSpiderFailure(err, outerCancelSignal ?? undefined)) {
+      recordSiteRequestFailure(site.key, err instanceof Error ? err.message : 'search_failed');
+    }
+    throw err;
   }
 
   return filterAndRankVodItems(
@@ -321,7 +410,7 @@ export async function aggregateSearchAcrossSites(
 
   const allowNetdisk = options.includeNetdisk ?? isWebNetdiskAllowed();
 
-  const searchableSites = sites.filter(
+  const allCandidateSites = sites.filter(
     (s) =>
       s.searchable !== 0 &&
       s.capability !== 'config' &&
@@ -329,6 +418,9 @@ export async function aggregateSearchAcrossSites(
       (allowNetdisk || s.capability !== 'netdisk') &&
       !s.api.includes('DouDou')
   );
+
+  // Skip 24h circuit-broken dead sites automatically during aggregate search
+  const { healthySites: searchableSites } = partitionSitesByHealth(allCandidateSites);
 
   let pool: TvBoxSite[];
   if (options.onlySiteKey) {
@@ -407,7 +499,7 @@ export async function aggregateSearchAcrossSites(
       const timeoutMs = site.capability === 'netdisk' ? 9500 : 6500;
       const siteSig = createTimeoutSignal(options.signal, timeoutMs);
       try {
-        const hits = await searchSingleSite(site, kw, siteSig);
+        const hits = await searchSingleSite(site, kw, siteSig, options.signal);
         const uniqueHits = hits.filter((h) => {
           const dedupeKey = `${h.siteKey}::${h.vod_id}::${h.vod_name}`;
           if (seenResultKeys.has(dedupeKey)) return false;
@@ -444,13 +536,15 @@ export async function matchCrossSourcePlayLines(
   if (!cleanTarget) return;
 
   const seenNativeApis = new Set<string>();
-  const nativeCmsSites = sites.filter((s) => {
+  const rawNativeCmsSites = sites.filter((s) => {
     if (s.searchable === 0 || (s.type !== 0 && s.type !== 1 && s.type !== 4)) return false;
+    if (isSiteInCooldown(s.key)) return false;
     const normApi = s.api.trim().toLowerCase().replace(/\/+$/, '');
     if (!normApi || seenNativeApis.has(normApi)) return false;
     seenNativeApis.add(normApi);
     return true;
   });
+  const { healthySites: nativeCmsSites } = partitionSitesByHealth(rawNativeCmsSites);
 
   const nativeTasks = Promise.all(
     nativeCmsSites.slice(0, 8).map(async (site) => {
@@ -507,6 +601,190 @@ export async function matchCrossSourcePlayLines(
       : Promise.resolve();
 
   await Promise.all([nativeTasks, independentTasks, netdiskTasks]);
+}
+
+export interface CrossSourceRelayTarget {
+  detail: VodDetail;
+  lineIndex: number;
+  episodeIndex: number;
+  resumeSec: number;
+}
+
+function matchRelayEpisodeIndex(
+  episodes: VodEpisode[],
+  targetEpIdx: number,
+  targetEpName?: string
+): number {
+  if (episodes.length === 0) return 0;
+  if (targetEpName) {
+    const cleanTarget = targetEpName.trim();
+    const exact = episodes.findIndex((e) => e.name.trim() === cleanTarget);
+    if (exact >= 0) return exact;
+    const numMatch = cleanTarget.match(/(\d+)/);
+    if (numMatch) {
+      const targetNum = Number(numMatch[1]);
+      const byNum = episodes.findIndex((e) => {
+        const m = e.name.match(/(\d+)/);
+        return m && Number(m[1]) === targetNum;
+      });
+      if (byNum >= 0) return byNum;
+    }
+  }
+  return Math.max(0, Math.min(targetEpIdx, episodes.length - 1));
+}
+
+/**
+ * Resolves seamless cross-source relay playback when a synced watch history item
+ * comes from another device whose `siteKey + vodId` does not exist locally or is unreachable.
+ * Searches the healthiest active VOD sites by normalized title, locates the matching episode,
+ * and returns a ready-to-play target at `positionSec`.
+ */
+export async function resolveCrossSourceRelayPlayback(params: {
+  title: string;
+  siteKey: string;
+  vodId: string;
+  episodeIndex: number;
+  episodeName?: string;
+  positionSec: number;
+  poster?: string;
+  sites: TvBoxSite[];
+  signal?: AbortSignal;
+}): Promise<CrossSourceRelayTarget | null> {
+  const { title, siteKey, vodId, episodeIndex, episodeName, positionSec, poster, sites, signal } =
+    params;
+  const resumeSec = Math.max(0, Math.floor(positionSec || 0));
+
+  // 1. Try exact origin site first if it exists locally and is not circuit-broken
+  const exactSite = sites.find(
+    (s) =>
+      s.key === siteKey &&
+      s.capability !== 'config' &&
+      s.capability !== 'notice' &&
+      !isSiteInCooldown(s.key)
+  );
+  if (exactSite && vodId) {
+    try {
+      const directDetail = await fetchSiteDetail(
+        exactSite,
+        vodId,
+        createTimeoutSignal(signal, 4500)
+      );
+      if (directDetail && directDetail.playLines.length > 0) {
+        const line0 = directDetail.playLines[0];
+        if (line0 && line0.episodes.length > 0) {
+          return {
+            detail: {
+              ...directDetail,
+              vod_pic: directDetail.vod_pic || poster || '',
+              siteKey: exactSite.key,
+              siteName: exactSite.name,
+            },
+            lineIndex: 0,
+            episodeIndex: matchRelayEpisodeIndex(line0.episodes, episodeIndex, episodeName),
+            resumeSec,
+          };
+        }
+      }
+    } catch {
+      // Fall through to cross-source relay search
+    }
+  }
+
+  // 2. Cross-source relay: search top healthy VOD sites concurrently by normalized title
+  const normTarget = normalizeMediaTitle(title);
+  const cleanSearchKw =
+    title
+      .replace(/^(?:【[^】]*】|\[[^\]]*\]|（[^）]*）|\([^)]*\))\s*/g, '')
+      .replace(/\s*[（(]\d{4}[)）]\s*$/, '')
+      .trim() || title.trim();
+  if (!cleanSearchKw) return null;
+
+  const candidates = partitionSitesByHealth(
+    sites.filter(
+      (s) =>
+        s.key !== exactSite?.key &&
+        s.searchable !== 0 &&
+        s.capability !== 'config' &&
+        s.capability !== 'notice' &&
+        s.capability !== 'netdisk' &&
+        !s.api.includes('DouDou') &&
+        !isNonDramaNoiseSite(s)
+    )
+  ).healthySites.slice(0, 6);
+
+  if (candidates.length === 0) return null;
+
+  return new Promise<CrossSourceRelayTarget | null>((resolve) => {
+    let settled = false;
+    let remaining = candidates.length;
+
+    const finishOnce = (val: CrossSourceRelayTarget | null) => {
+      if (settled) return;
+      if (val) {
+        settled = true;
+        resolve(val);
+        return;
+      }
+      remaining -= 1;
+      if (remaining <= 0) {
+        settled = true;
+        resolve(null);
+      }
+    };
+
+    for (const site of candidates) {
+      void (async () => {
+        try {
+          const siteSig = createTimeoutSignal(signal, 5000);
+          const hits = await searchSingleSite(site, cleanSearchKw, siteSig, signal);
+          if (settled || signal?.aborted || hits.length === 0) {
+            finishOnce(null);
+            return;
+          }
+          const matched =
+            hits.find((h) => normTarget && normalizeMediaTitle(h.vod_name) === normTarget) ||
+            hits.find((h) => scoreVodRelevance({ vod_name: h.vod_name }, cleanSearchKw) >= 82);
+          if (!matched) {
+            finishOnce(null);
+            return;
+          }
+          const detail = await fetchSiteDetail(
+            site,
+            matched.vod_id,
+            createTimeoutSignal(signal, 5000)
+          );
+          if (settled || !detail || detail.playLines.length === 0) {
+            finishOnce(null);
+            return;
+          }
+          const bestLineIdx = detail.playLines.findIndex(
+            (ln) => !ln.cloudProvider && ln.episodes.length > 0
+          );
+          const lineIdx = bestLineIdx >= 0 ? bestLineIdx : 0;
+          const line = detail.playLines[lineIdx];
+          if (!line || line.episodes.length === 0) {
+            finishOnce(null);
+            return;
+          }
+          const epIdx = matchRelayEpisodeIndex(line.episodes, episodeIndex, episodeName);
+          finishOnce({
+            detail: {
+              ...detail,
+              vod_id: matched.vod_id,
+              vod_pic: detail.vod_pic || matched.vod_pic || poster || '',
+              siteKey: site.key,
+              siteName: site.name,
+            },
+            lineIndex: lineIdx,
+            episodeIndex: epIdx,
+            resumeSec,
+          });
+        } catch {
+          finishOnce(null);
+        }
+      })();
+    }
+  });
 }
 
 export function pickBestHlsVariantUrl(manifestText: string, baseUrl: string): string | null {

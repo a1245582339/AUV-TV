@@ -28,12 +28,14 @@ import {
 } from '../engine/adapters/netdiskAdapter';
 import { CLOUD_PROVIDER_META } from '../engine/cloudQrAuth';
 import { markStreamHostFailed, resolveEpisodePlayback } from '../engine/spiderRouter';
+import { getCachedStreamProbe } from '../engine/streamProbe';
 import {
   getPlayerSettings,
   hasCloudCredential,
   savePlayerSettings,
   saveWatchProgress,
 } from '../storage/localStore';
+import { scheduleSyncPush } from '../sync/e2eeSync';
 import {
   buildProxiedUrl,
   fetchProxyThroughputStats,
@@ -175,6 +177,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
   const osdTimerRef = useRef<number | null>(null);
   const noVideoTrackTimerRef = useRef<number | null>(null);
   const initialStallTimerRef = useRef<number | null>(null);
+  const midPlayStallTimerRef = useRef<number | null>(null);
   const pendingSeekSecRef = useRef<number>(initialPositionSec);
   const mp4ProxyRetriedRef = useRef<boolean>(false);
   const mkvFallbackTriedRef = useRef<boolean>(false);
@@ -326,14 +329,32 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
       markStreamHostFailed(currentLine?.upstreamHost || currentEpisode?.url || '');
     }
     triedOnlineLinesRef.current.add(safeLineIdx);
-    const nextIdx = detail.playLines.findIndex(
-      (ln, idx) =>
-        idx !== safeLineIdx &&
-        !ln.cloudProvider &&
-        ln.episodes.length > 0 &&
-        !triedOnlineLinesRef.current.has(idx)
-    );
-    if (nextIdx < 0) return false;
+
+    // Prefer probed alive lines ordered by measured throughput, skipping probed dead lines
+    const candidates: Array<{ idx: number; score: number }> = [];
+    for (let idx = 0; idx < detail.playLines.length; idx++) {
+      const ln = detail.playLines[idx];
+      if (
+        idx === safeLineIdx ||
+        ln.cloudProvider ||
+        ln.episodes.length === 0 ||
+        triedOnlineLinesRef.current.has(idx)
+      ) {
+        continue;
+      }
+      const probe =
+        getCachedStreamProbe(ln.episodes[Math.min(safeEpIdx, ln.episodes.length - 1)]?.url) ||
+        getCachedStreamProbe(ln.episodes[0]?.url);
+      if (probe?.state === 'dead') {
+        continue;
+      }
+      const score = probe?.state === 'alive' && probe.alive ? 10_000 + probe.speedKbps : 1;
+      candidates.push({ idx, score });
+    }
+
+    if (candidates.length === 0) return false;
+    candidates.sort((a, b) => b.score - a.score || a.idx - b.idx);
+    const nextIdx = candidates[0].idx;
 
     const nextLine = detail.playLines[nextIdx];
     const matchedEp = findBestMatchingEpisodeIndex(
@@ -410,6 +431,10 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
     if (initialStallTimerRef.current) {
       window.clearTimeout(initialStallTimerRef.current);
       initialStallTimerRef.current = null;
+    }
+    if (midPlayStallTimerRef.current) {
+      window.clearTimeout(midPlayStallTimerRef.current);
+      midPlayStallTimerRef.current = null;
     }
     if (hlsRef.current) {
       hlsRef.current.destroy();
@@ -1015,13 +1040,24 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
 
   const togglePlay = () => {
     if (activeCore === 'native-mpv') {
-      setIsPlaying((prev) => !prev);
+      setIsPlaying((prev) => {
+        if (prev && currentTime > 2) {
+          persistProgress(currentTime, duration);
+          scheduleSyncPush('player_pause');
+        }
+        return !prev;
+      });
       void toggleNativeMpvPause();
       return;
     }
     if (activeCore === 'wasm-webcodecs' && mkvSessionRef.current) {
-      mkvSessionRef.current.paused = !mkvSessionRef.current.paused;
-      setIsPlaying(!mkvSessionRef.current.paused);
+      const nextPaused = !mkvSessionRef.current.paused;
+      mkvSessionRef.current.paused = nextPaused;
+      setIsPlaying(!nextPaused);
+      if (nextPaused && currentTime > 2) {
+        persistProgress(currentTime, duration);
+        scheduleSyncPush('player_pause');
+      }
       return;
     }
     const v = videoRef.current;
@@ -1034,6 +1070,12 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
   };
 
   const handleSelectEpisode = (targetEpIdx: number) => {
+    const livePos = activeCore === 'native-mpv' ? currentTime : videoRef.current?.currentTime || 0;
+    const liveDur = activeCore === 'native-mpv' ? duration : videoRef.current?.duration || 0;
+    if (livePos > 2) {
+      persistProgress(livePos, liveDur);
+    }
+    scheduleSyncPush('episode_switch');
     pendingSeekSecRef.current = 0;
     triedOnlineLinesRef.current.clear();
     setEpIdx(targetEpIdx);
@@ -1208,6 +1250,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
     const liveDur = activeCore === 'native-mpv' ? duration : videoRef.current?.duration || 0;
     if (livePos > 2) {
       persistProgress(livePos, liveDur);
+      scheduleSyncPush('player_exit');
     }
     if (activeCore === 'native-mpv' && isFullscreen && isTauriRuntime()) {
       void setDesktopWindowFullscreen(false);
@@ -1344,14 +1387,53 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
           setIsPlaying(true);
           setLoading(false);
         }}
-        onPause={() => setIsPlaying(false)}
-        onWaiting={() => setLoading(true)}
+        onPause={(e) => {
+          setIsPlaying(false);
+          if (midPlayStallTimerRef.current) {
+            window.clearTimeout(midPlayStallTimerRef.current);
+            midPlayStallTimerRef.current = null;
+          }
+          const v = e.currentTarget;
+          if (v && v.currentTime > 2 && !v.ended) {
+            persistProgress(v.currentTime, v.duration);
+            scheduleSyncPush('player_pause');
+          }
+        }}
+        onWaiting={(e) => {
+          setLoading(true);
+          if (!isCurrentNetdiskLine && detail.playLines.length > 1) {
+            const stallPos = e.currentTarget.currentTime;
+            if (midPlayStallTimerRef.current) {
+              window.clearTimeout(midPlayStallTimerRef.current);
+            }
+            midPlayStallTimerRef.current = window.setTimeout(() => {
+              midPlayStallTimerRef.current = null;
+              const curV = videoRef.current;
+              if (
+                curV &&
+                !curV.paused &&
+                !curV.ended &&
+                Math.abs(curV.currentTime - stallPos) < 0.25
+              ) {
+                tryAutoOnlineLineFailover();
+              }
+            }, 8500);
+          }
+        }}
         onPlaying={() => {
+          if (midPlayStallTimerRef.current) {
+            window.clearTimeout(midPlayStallTimerRef.current);
+            midPlayStallTimerRef.current = null;
+          }
           setLoading(false);
           reportVodPlayStarted();
         }}
         onTimeUpdate={(e) => {
           const v = e.currentTarget;
+          if (midPlayStallTimerRef.current && v.readyState >= 3) {
+            window.clearTimeout(midPlayStallTimerRef.current);
+            midPlayStallTimerRef.current = null;
+          }
           setCurrentTime(v.currentTime);
           if (
             settings.skipOutroSec > 0 &&
@@ -1539,7 +1621,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
               {resolutionBadge && <span className="tv-spec-badge">{resolutionBadge}</span>}
               {mpvHdrBadge && (
                 <span
-                  className={`tv-spec-badge ${mpvHdrActive ? 'is-hdr-gold' : ''}`}
+                  className={`tv-spec-badge ${mpvHdrActive ? 'is-hdr-crystal' : ''}`}
                   data-testid="player-hdr-badge"
                   title={
                     mpvHdrActive
