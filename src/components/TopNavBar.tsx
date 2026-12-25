@@ -87,6 +87,15 @@ const NAV_ITEMS: Array<{ key: TvTab; label: string; Icon: LucideIcon }> = [
   { key: 'settings', label: '设置', Icon: Settings },
 ];
 
+const MOBILE_NAV_MEDIA_QUERY = '(max-width: 768px)';
+
+function getInitialMobileNavViewport(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return false;
+  }
+  return window.matchMedia(MOBILE_NAV_MEDIA_QUERY).matches;
+}
+
 export const TopNavBar: React.FC<TopNavBarProps> = ({
   activeTab,
   onSelectTab,
@@ -100,6 +109,7 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
   onOpenExternalUrl,
 }) => {
   const [clock, setClock] = useState('');
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(getInitialMobileNavViewport);
   const [domainsModalOpen, setDomainsModalOpen] = useState(false);
   const [sponsorModalOpen, setSponsorModalOpen] = useState(false);
   const [docsModalOpen, setDocsModalOpen] = useState(false);
@@ -114,6 +124,21 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
   const koFiUrl = getKoFiUrl(sponsorOverrides?.koFiUrl);
   const wechatQr = getWechatRewardQr(sponsorOverrides?.wechatQr);
   const showSponsorEntry = hasSponsorChannels(sponsorOverrides);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return;
+    }
+    const mql = window.matchMedia(MOBILE_NAV_MEDIA_QUERY);
+    const syncViewport = () => setIsMobileViewport(mql.matches);
+    syncViewport();
+    if (typeof mql.addEventListener === 'function') {
+      mql.addEventListener('change', syncViewport);
+      return () => mql.removeEventListener('change', syncViewport);
+    }
+    mql.addListener(syncViewport);
+    return () => mql.removeListener(syncViewport);
+  }, []);
 
   useEffect(() => {
     const tick = () => {
@@ -168,6 +193,39 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
       ? cleanSiteDisplayName(currentSite.name, { compact: true })
       : '配置点播源';
 
+  const navPillsElement = (
+    <nav className="tv-nav-pills" aria-label="主导航">
+      {NAV_ITEMS.map((item) => {
+        const NavIcon = item.Icon;
+        return (
+          <button
+            key={item.key}
+            type="button"
+            data-testid={`nav-tab-${item.key}`}
+            className={`tv-nav-pill ${activeTab === item.key ? 'is-active' : ''}`}
+            onClick={() => onSelectTab(item.key)}
+          >
+            <NavIcon
+              className="tv-nav-pill-icon"
+              size={18}
+              strokeWidth={1.9}
+              aria-hidden="true"
+            />
+            <span className="tv-nav-pill-label">{item.label}</span>
+            {isDesktopClient && hasAvailableUpdate && item.key === 'settings' && (
+              <span
+                className="tv-nav-update-dot"
+                data-testid="nav-settings-update-dot"
+                aria-label="有可用更新"
+                title="发现新版本"
+              />
+            )}
+          </button>
+        );
+      })}
+    </nav>
+  );
+
   return (
     <>
       <header className="tv-topbar" data-testid="tv-topbar">
@@ -198,36 +256,7 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
           </button>
         </div>
 
-        <nav className="tv-nav-pills" aria-label="主导航">
-          {NAV_ITEMS.map((item) => {
-            const NavIcon = item.Icon;
-            return (
-              <button
-                key={item.key}
-                type="button"
-                data-testid={`nav-tab-${item.key}`}
-                className={`tv-nav-pill ${activeTab === item.key ? 'is-active' : ''}`}
-                onClick={() => onSelectTab(item.key)}
-              >
-                <NavIcon
-                  className="tv-nav-pill-icon"
-                  size={18}
-                  strokeWidth={1.9}
-                  aria-hidden="true"
-                />
-                <span className="tv-nav-pill-label">{item.label}</span>
-                {isDesktopClient && hasAvailableUpdate && item.key === 'settings' && (
-                  <span
-                    className="tv-nav-update-dot"
-                    data-testid="nav-settings-update-dot"
-                    aria-label="有可用更新"
-                    title="发现新版本"
-                  />
-                )}
-              </button>
-            );
-          })}
-        </nav>
+        {!isMobileViewport && navPillsElement}
 
         <div className="tv-topbar-right">
           {!isDesktopClient && (
@@ -312,6 +341,8 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
           </span>
         </div>
       </header>
+
+      {isMobileViewport && navPillsElement}
 
       {!isDesktopClient &&
         domainsModalOpen &&
