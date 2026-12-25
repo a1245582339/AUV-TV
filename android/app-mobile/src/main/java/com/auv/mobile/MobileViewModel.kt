@@ -16,14 +16,17 @@ import com.auv.core.FollowedSeriesItem
 import com.auv.core.HomePayload
 import com.auv.core.LiveChannel
 import com.auv.core.LiveGroup
+import com.auv.core.LoggedInSyncDrive
 import com.auv.core.MultiRepoEntry
-import com.auv.core.NativeSyncStatus
+import com.auv.core.NetdiskSyncStatus
 import com.auv.core.PairingCodeSession
 import com.auv.core.PendingPairingOverwriteSession
 import com.auv.core.ResolvedStream
 import com.auv.core.SiteWithHealth
 import com.auv.core.StreamProbeResult
 import com.auv.core.SyncApplySummary
+import com.auv.core.SyncClockAnchor
+import com.auv.core.SyncDriveProvider
 import com.auv.core.SyncSourceMatcher
 import com.auv.core.TvBoxLiveSource
 import com.auv.core.TvBoxSubscription
@@ -176,15 +179,18 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     private val _activeLiveLineIdx = MutableStateFlow(0)
     val activeLiveLineIdx: StateFlow<Int> = _activeLiveLineIdx.asStateFlow()
 
-    // History, Follows & E2EE Sync
+    // History, Follows & Personal Netdisk Multi-Device Sync
     private val _history = MutableStateFlow(repo.store.loadWatchHistory())
     val history: StateFlow<List<WatchHistoryItem>> = _history.asStateFlow()
 
     private val _follows = MutableStateFlow(repo.store.loadFollows())
     val follows: StateFlow<List<FollowedSeriesItem>> = _follows.asStateFlow()
 
+    private val _loggedInSyncDrives = MutableStateFlow(repo.loggedInSyncDrives())
+    val loggedInSyncDrives: StateFlow<List<LoggedInSyncDrive>> = _loggedInSyncDrives.asStateFlow()
+
     private val _syncStatus = MutableStateFlow(repo.getSyncStatus())
-    val syncStatus: StateFlow<NativeSyncStatus> = _syncStatus.asStateFlow()
+    val syncStatus: StateFlow<NetdiskSyncStatus> = _syncStatus.asStateFlow()
 
     private val _syncSourcesEnabled = MutableStateFlow(repo.store.syncSourcesEnabled)
     val syncSourcesEnabled: StateFlow<Boolean> = _syncSourcesEnabled.asStateFlow()
@@ -204,8 +210,23 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     private val _syncBusy = MutableStateFlow(false)
     val syncBusy: StateFlow<Boolean> = _syncBusy.asStateFlow()
 
+    private val _showCodeModalOpen = MutableStateFlow(false)
+    val showCodeModalOpen: StateFlow<Boolean> = _showCodeModalOpen.asStateFlow()
+
     private val _createPairError = MutableStateFlow<String?>(null)
     val createPairError: StateFlow<String?> = _createPairError.asStateFlow()
+
+    private val _claimPairError = MutableStateFlow<String?>(null)
+    val claimPairError: StateFlow<String?> = _claimPairError.asStateFlow()
+
+    private val _removingDeviceId = MutableStateFlow<String?>(null)
+    val removingDeviceId: StateFlow<String?> = _removingDeviceId.asStateFlow()
+
+    private val _pan123LoginBusy = MutableStateFlow(false)
+    val pan123LoginBusy: StateFlow<Boolean> = _pan123LoginBusy.asStateFlow()
+
+    private val _pan123LoginError = MutableStateFlow<String?>(null)
+    val pan123LoginError: StateFlow<String?> = _pan123LoginError.asStateFlow()
 
     // Cloud & Settings
     private val _credentials = MutableStateFlow(repo.getCredentials())
@@ -233,6 +254,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     val cacheCount: StateFlow<Int> = _cacheCount.asStateFlow()
 
     private var qrPollJob: Job? = null
+    private var pendingAutoSelectSyncDrive: String? = null
     private var detailProbeJob: Job? = null
     private var sitePatrolJob: Job? = null
     private var syncPushDebounceJob: Job? = null
@@ -255,12 +277,12 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                     .onSuccess { _liveSources.value = it.sources }
             }
 
-            // Silent E2EE pull & merge on startup if configured
+            // Silent netdisk sync pull & merge on startup if linked
             launch {
                 runCatching { repo.syncPullAndMergeIfDue(force = true) }
                     .getOrNull()
                     ?.let { applySyncSummaryToUi(it, silent = true) }
-                _syncStatus.value = repo.getSyncStatus()
+                refreshSyncFlows()
             }
 
             // Idle background site health patrol when subscription exists
@@ -296,6 +318,12 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         _follows.value = repo.store.loadFollows()
     }
 
+    private fun refreshSyncFlows() {
+        _credentials.value = repo.getCredentials()
+        _loggedInSyncDrives.value = repo.loggedInSyncDrives()
+        _syncStatus.value = repo.getSyncStatus()
+    }
+
     fun showToast(msg: String) {
         _toastMessage.value = msg
     }
@@ -313,7 +341,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
             refreshHistoryAndFollowFlows()
         }
         if (tab == MobileTab.SETTINGS) {
-            _syncStatus.value = repo.getSyncStatus()
+            refreshSyncFlows()
             refreshHealthySiteFlows()
         }
     }
@@ -375,7 +403,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         val cleanUrl = rawUrl.trim()
         if (!fromSync && !confirmedDisconnect) {
             val isChanging = !SyncSourceMatcher.isSameSourceUrl(cleanUrl, repo.store.vodSubUrl)
-            if (isChanging && repo.getSyncStatus().configured) {
+            if (isChanging && repo.getSyncStatus().hasOtherDevices) {
                 _pendingSourceChange.value = PendingMobileSourceChange(newVodUrl = cleanUrl)
                 return
             }
@@ -423,7 +451,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                         selectSite(nextKey)
                         if (!fromSync) {
                             showToast("已加载点播源（${sub.sites.size} 个站点）")
-                            if (repo.getSyncStatus().configured) {
+                            if (repo.getSyncStatus().isLinked) {
                                 scheduleDebouncedSyncPush()
                             }
                         }
@@ -451,7 +479,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         val cleanUrl = rawUrl.trim()
         if (!fromSync && !confirmedDisconnect) {
             val isChanging = !SyncSourceMatcher.isSameSourceUrl(cleanUrl, repo.store.liveSubUrl)
-            if (isChanging && repo.getSyncStatus().configured) {
+            if (isChanging && repo.getSyncStatus().hasOtherDevices) {
                 _pendingSourceChange.value = PendingMobileSourceChange(newLiveUrl = cleanUrl)
                 return
             }
@@ -481,7 +509,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                     loadLiveSource(0, forceRefresh = true)
                     if (!fromSync) {
                         showToast("已加载直播源（${res.sources.size} 条路线）")
-                        if (repo.getSyncStatus().configured) {
+                        if (repo.getSyncStatus().isLinked) {
                             scheduleDebouncedSyncPush()
                         }
                     }
@@ -503,13 +531,14 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     fun confirmDisconnectAndChangeSource() {
         val req = _pendingSourceChange.value ?: return
         _pendingSourceChange.value = null
-        // Disconnect local sync FIRST so the new source is never pushed to the previous sync box!
+        // Disconnect local sync FIRST so the new source is never pushed to the previous sync group
         syncPushDebounceJob?.cancel()
         syncPushDebounceJob = null
         cancelPairingOperations()
-        repo.disconnectSync()
+        repo.disconnectSync(clearDriveSelection = false)
         _pairingSession.value = null
-        _syncStatus.value = repo.getSyncStatus()
+        _showCodeModalOpen.value = false
+        refreshSyncFlows()
 
         req.newVodUrl?.let { applyVodSubscription(it, fromSync = false, confirmedDisconnect = true) }
         req.newLiveUrl?.let { applyLiveSubscription(it, fromSync = false, confirmedDisconnect = true) }
@@ -724,7 +753,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                 .onSuccess { target ->
                     _relayResolvingTitle.value = null
                     if (target.switchedSite) {
-                        showToast("已跨源匹配「${target.detail.siteName}」接力续播")
+                        showToast("已匹配「${target.detail.siteName}」继续播放")
                     }
                     // Prime candidate probes in background for smooth stall failover inside player
                     startDetailCandidateProbing(target.detail)
@@ -737,7 +766,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 .onFailure {
                     _relayResolvingTitle.value = null
-                    showToast(friendlyError(it, "跨源接力匹配失败"))
+                    showToast(friendlyError(it, "续播片源匹配失败"))
                 }
         }
     }
@@ -897,7 +926,17 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         scheduleDebouncedSyncPush()
     }
 
-    // --- 6-Digit Pairing & E2EE Sync Lifecycle ---
+    // --- Personal Netdisk Multi-Device Sync Lifecycle ---
+
+    fun selectSyncDrive(provider: String) {
+        cancelPairingOperations()
+        _pairingSession.value = null
+        _showCodeModalOpen.value = false
+        repo.selectSyncDrive(provider)
+        refreshSyncFlows()
+        val label = SyncDriveProvider.fromKey(provider)?.displayName ?: provider
+        showToast("已选择「$label」作为同步网盘")
+    }
 
     fun setSyncSourcesEnabled(enabled: Boolean) {
         repo.store.syncSourcesEnabled = enabled
@@ -915,7 +954,21 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         pairingPollJob?.cancel()
         pairingPollJob = null
         _createPairError.value = null
+        _claimPairError.value = null
         _syncBusy.value = false
+    }
+
+    fun clearClaimError() {
+        _claimPairError.value = null
+    }
+
+    fun openShowCodeModal() {
+        _showCodeModalOpen.value = true
+        val currentSession = _pairingSession.value
+        val valid = currentSession != null && SyncClockAnchor.remainingSeconds(currentSession.expiresAtMs) > 0L
+        if (!valid) {
+            generatePairingCode()
+        }
     }
 
     fun generatePairingCode() {
@@ -924,6 +977,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         claimPairJob = null
         pairingPollJob?.cancel()
         pairingPollJob = null
+        _showCodeModalOpen.value = true
         _pairingSession.value = null
         _createPairError.value = null
         _syncBusy.value = true
@@ -934,7 +988,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                 if (generatePairJob == thisJob) {
                     _pairingSession.value = session
                     _createPairError.value = null
-                    _syncStatus.value = repo.getSyncStatus()
+                    refreshSyncFlows()
                     refreshHistoryAndFollowFlows()
                     startPairingSessionWatcher(session)
                 }
@@ -942,7 +996,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                 throw ce
             } catch (t: Throwable) {
                 if (generatePairJob == thisJob) {
-                    _createPairError.value = friendlyError(t, "生成 6 位接力码失败，请检查网络后重试")
+                    _createPairError.value = friendlyError(t, "获取匹配码失败，请检查网盘登录状态或网络后重试")
                 }
             } finally {
                 if (generatePairJob == thisJob) {
@@ -957,38 +1011,49 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     private fun startPairingSessionWatcher(session: PairingCodeSession) {
         pairingPollJob?.cancel()
         pairingPollJob = viewModelScope.launch {
-            val baselineVersion = session.initialVersion
             while (_pairingSession.value?.code == session.code) {
-                if (session.expiresAtMs > 0L && System.currentTimeMillis() >= session.expiresAtMs) {
+                if (SyncClockAnchor.remainingSeconds(session.expiresAtMs) <= 0L) {
                     break
                 }
-                delay(2500L)
+                delay(3000L)
                 if (_pairingSession.value?.code != session.code) break
-                val summary = runCatching { repo.pollPairingPeerSync(baselineVersion) }.getOrNull()
-                if (summary != null && summary.version > baselineVersion) {
+                val outcome = runCatching { repo.pollPairingStatus(session.code, session.groupId) }.getOrNull()
+                    ?: continue
+                val (poll, summary) = outcome
+                if (poll.claimed) {
                     if (_pairingSession.value?.code == session.code) {
                         _pairingSession.value = null
+                        _showCodeModalOpen.value = false
                         _createPairError.value = null
-                        _syncStatus.value = repo.getSyncStatus()
-                        applySyncSummaryToUi(
-                            summary = summary,
-                            silent = false,
-                            toastOverride = "新设备已连接，数据已自动同步",
-                        )
+                        refreshSyncFlows()
+                        if (summary != null) {
+                            applySyncSummaryToUi(
+                                summary = summary,
+                                silent = false,
+                                toastOverride = "新设备已关联，数据已自动同步",
+                            )
+                        } else {
+                            showToast("新设备已关联，数据已自动同步")
+                        }
                     }
                     break
+                } else if (poll.expired) {
+                    if (_pairingSession.value?.code == session.code) {
+                        _pairingSession.value = session.copy(expiresAtMs = System.currentTimeMillis() - 1_000L)
+                    }
+                    break
+                } else if (poll.devices.isNotEmpty()) {
+                    refreshSyncFlows()
                 }
             }
         }
     }
 
     fun dismissPairingSession() {
-        val hadSession = _pairingSession.value != null
         cancelPairingOperations()
         _pairingSession.value = null
-        if (hadSession) {
-            syncNow(silent = true)
-        }
+        _showCodeModalOpen.value = false
+        refreshSyncFlows()
     }
 
     fun claimPairingCode(
@@ -998,27 +1063,28 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     ) {
         val digits = code.filter { it.isDigit() }
         if (digits.length != 6) {
-            showToast("请输入完整的 6 位数字接力码")
+            _claimPairError.value = "请输入完整的 6 位数字匹配码"
             return
         }
         generatePairJob?.cancel()
         generatePairJob = null
         claimPairJob?.cancel()
         _createPairError.value = null
+        _claimPairError.value = null
         _syncBusy.value = true
         val job = viewModelScope.launch {
             val thisJob = coroutineContext[Job]
             try {
-                val outcome = repo.claimPairingCode(digits)
+                val outcome = repo.claimPairingCode(digits, overwriteOnConflict = false)
                 if (claimPairJob == thisJob) {
                     when (outcome) {
-                        is ClaimPairingOutcome.AutoSynced -> {
-                            _syncStatus.value = repo.getSyncStatus()
+                        is ClaimPairingOutcome.Paired -> {
+                            refreshSyncFlows()
                             onCompleted?.invoke()
                             applySyncSummaryToUi(
                                 summary = outcome.summary,
                                 silent = false,
-                                toastOverride = "配对成功，数据已自动同步",
+                                toastOverride = "设备关联成功，数据已自动同步",
                             )
                         }
                         is ClaimPairingOutcome.RequiresOverwriteConfirm -> {
@@ -1031,8 +1097,9 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                 throw ce
             } catch (t: Throwable) {
                 if (claimPairJob == thisJob) {
+                    val errMsg = friendlyError(t, "匹配码无效或已过期，请核对后重试")
+                    _claimPairError.value = errMsg
                     onFailed?.invoke()
-                    showToast(friendlyError(t, "接力码无效或已过期"))
                 }
             } finally {
                 if (claimPairJob == thisJob) {
@@ -1053,47 +1120,65 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         _pendingPairingOverwrite.value = null
         viewModelScope.launch {
             _syncBusy.value = true
-            // Clear stale in-memory UI state before applying 100% remote overwrite
-            _subscription.value = null
-            _multiRepos.value = emptyList()
-            _liveSources.value = emptyList()
-            _liveGroups.value = emptyList()
-            _activeLiveChannel.value = null
-            _activeSiteKey.value = "__douban__"
-            runCatching { repo.confirmOverwriteWithRemotePairing(pending) }
-                .onSuccess { summary ->
-                    _syncStatus.value = repo.getSyncStatus()
-                    if (summary.vodUrlToReload == null) {
-                        refreshHealthySiteFlows()
-                        loadHome("__douban__", forceRefresh = true)
+            runCatching { repo.claimPairingCode(pending.code, overwriteOnConflict = true) }
+                .onSuccess { outcome ->
+                    if (outcome is ClaimPairingOutcome.Paired) {
+                        val summary = outcome.summary
+                        _subscription.value = null
+                        _multiRepos.value = emptyList()
+                        _liveSources.value = emptyList()
+                        _liveGroups.value = emptyList()
+                        _activeLiveChannel.value = null
+                        _activeSiteKey.value = "__douban__"
+                        refreshSyncFlows()
+                        if (summary.vodUrlToReload == null) {
+                            refreshHealthySiteFlows()
+                            loadHome("__douban__", forceRefresh = true)
+                        }
+                        applySyncSummaryToUi(
+                            summary = summary,
+                            silent = false,
+                            toastOverride = "已覆盖本机并完成设备关联",
+                        )
                     }
-                    applySyncSummaryToUi(
-                        summary = summary,
-                        silent = false,
-                        toastOverride = "配对成功，数据已自动同步",
-                    )
                 }
                 .onFailure {
-                    showToast(friendlyError(it, "覆盖同步失败，请稍后重试"))
+                    showToast(friendlyError(it, "覆盖关联失败，请稍后重试"))
                 }
             _syncBusy.value = false
+        }
+    }
+
+    fun removeLinkedDevice(deviceId: String) {
+        if (_removingDeviceId.value != null) return
+        viewModelScope.launch {
+            _removingDeviceId.value = deviceId
+            runCatching { repo.removeDevice(deviceId) }
+                .onSuccess {
+                    refreshSyncFlows()
+                    showToast("已取消关联该设备")
+                }
+                .onFailure {
+                    showToast(friendlyError(it, "取消关联失败，请稍后重试"))
+                }
+            _removingDeviceId.value = null
         }
     }
 
     fun syncNow(silent: Boolean = false) {
         viewModelScope.launch {
             if (!silent) _syncBusy.value = true
-            runCatching { repo.syncPullAndMergeIfDue(force = true) }
+            runCatching { repo.syncNow(forcePush = !silent) }
                 .onSuccess { summary ->
-                    _syncStatus.value = repo.getSyncStatus()
+                    refreshSyncFlows()
                     if (summary != null) {
                         applySyncSummaryToUi(summary, silent = silent)
                     } else if (!silent) {
-                        showToast("请先生成或输入 6 位接力码开启同步")
+                        showToast("请先在「我的设备」选择网盘并关联设备")
                     }
                 }
                 .onFailure {
-                    if (!silent) showToast(friendlyError(it, "同步服务暂时繁忙，稍后自动重试"))
+                    if (!silent) showToast(friendlyError(it, "网盘同步暂时繁忙，稍后自动重试"))
                 }
             if (!silent) _syncBusy.value = false
         }
@@ -1101,10 +1186,11 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
 
     fun disconnectSync() {
         cancelPairingOperations()
-        repo.disconnectSync()
+        repo.disconnectSync(clearDriveSelection = false)
         _pairingSession.value = null
-        _syncStatus.value = repo.getSyncStatus()
-        showToast("已断开本机多端同步，本地数据已保留")
+        _showCodeModalOpen.value = false
+        refreshSyncFlows()
+        showToast("已断开本机设备关联，本地数据已保留")
     }
 
     private fun applySyncSummaryToUi(
@@ -1112,6 +1198,13 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         silent: Boolean,
         toastOverride: String? = null,
     ) {
+        if (summary.removedFromGroup) {
+            refreshSyncFlows()
+            if (!silent) {
+                showToast("本机已从设备组移除，本地数据已保留")
+            }
+            return
+        }
         refreshHistoryAndFollowFlows()
         summary.vodUrlToReload?.let { applyVodSubscription(it, fromSync = true) }
         summary.liveUrlToReload?.let { applyLiveSubscription(it, fromSync = true) }
@@ -1122,7 +1215,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         if (!silent) {
             showToast(
                 toastOverride
-                    ?: "多端加密同步成功（历史 ${summary.historyCount} 条 · 追更 ${summary.followCount} 部）",
+                    ?: "多端同步完成（历史 ${summary.historyCount} 条 · 追更 ${summary.followCount} 部）",
             )
         }
     }
@@ -1132,7 +1225,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
             runCatching { repo.syncPullAndMergeIfDue(force = false) }
                 .getOrNull()
                 ?.let { applySyncSummaryToUi(it, silent = true) }
-            _syncStatus.value = repo.getSyncStatus()
+            refreshSyncFlows()
         }
     }
 
@@ -1140,24 +1233,26 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         syncPushDebounceJob?.cancel()
         viewModelScope.launch {
             repo.syncPushQuietly()
-            _syncStatus.value = repo.getSyncStatus()
+            refreshSyncFlows()
         }
     }
 
     fun scheduleDebouncedSyncPush() {
         repo.store.syncDirty = true
+        if (!repo.getSyncStatus().isLinked) return
         syncPushDebounceJob?.cancel()
         syncPushDebounceJob = viewModelScope.launch {
             delay(1500L)
             repo.syncPushQuietly()
-            _syncStatus.value = repo.getSyncStatus()
+            refreshSyncFlows()
         }
     }
 
     // --- Cloud auth & files ---
 
-    fun startCloudQr(provider: String) {
+    fun startCloudQr(provider: String, autoSelectAsSyncDrive: Boolean = false) {
         qrPollJob?.cancel()
+        pendingAutoSelectSyncDrive = if (autoSelectAsSyncDrive) provider else null
         viewModelScope.launch {
             _qrStatusText.value = "正在生成二维码..."
             runCatching { repo.cloudQrStart(provider) }
@@ -1167,7 +1262,9 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                     startQrPolling(session)
                 }
                 .onFailure {
-                    _qrStatusText.value = friendlyError(it, "获取二维码失败")
+                    pendingAutoSelectSyncDrive = null
+                    _qrStatusText.value = ""
+                    showToast(friendlyError(it, "获取二维码失败"))
                 }
         }
     }
@@ -1180,9 +1277,20 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                 _qrStatusText.value = res.message
                 when (res.status) {
                     "confirmed" -> {
-                        _credentials.value = repo.getCredentials()
-                        _qrSession.value = null
-                        showToast(res.message)
+                        val autoProv = pendingAutoSelectSyncDrive
+                        pendingAutoSelectSyncDrive = null
+                        val sessionProv = session.provider?.trim()?.lowercase()
+                        if (!autoProv.isNullOrBlank() && (sessionProv.isNullOrBlank() || sessionProv == autoProv)) {
+                            repo.selectSyncDrive(autoProv)
+                            refreshSyncFlows()
+                            _qrSession.value = null
+                            val name = SyncDriveProvider.fromKey(autoProv)?.displayName ?: "网盘"
+                            showToast("已登录「$name」并设为同步网盘")
+                        } else {
+                            refreshSyncFlows()
+                            _qrSession.value = null
+                            showToast(res.message)
+                        }
                         return@launch
                     }
                     "expired", "error" -> return@launch
@@ -1193,13 +1301,50 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
 
     fun cancelCloudQr() {
         qrPollJob?.cancel()
+        pendingAutoSelectSyncDrive = null
         _qrSession.value = null
         _qrStatusText.value = ""
     }
 
+    fun loginPan123(
+        passport: String,
+        password: String,
+        autoSelectAsSyncDrive: Boolean = false,
+        onSuccess: () -> Unit = {},
+    ) {
+        val cleanPassport = passport.trim()
+        if (cleanPassport.isEmpty() || password.isEmpty()) {
+            _pan123LoginError.value = "请输入 123 云盘账号和密码"
+            return
+        }
+        viewModelScope.launch {
+            _pan123LoginBusy.value = true
+            _pan123LoginError.value = null
+            runCatching { repo.cloudPan123Login(cleanPassport, password) }
+                .onSuccess {
+                    if (autoSelectAsSyncDrive) {
+                        repo.selectSyncDrive(SyncDriveProvider.PAN123.key)
+                    }
+                    refreshSyncFlows()
+                    showToast(
+                        if (autoSelectAsSyncDrive) "已登录「123 云盘」并设为同步网盘" else "123 云盘登录成功",
+                    )
+                    onSuccess()
+                }
+                .onFailure {
+                    _pan123LoginError.value = friendlyError(it, "123 云盘登录失败，请检查账号密码")
+                }
+            _pan123LoginBusy.value = false
+        }
+    }
+
+    fun clearPan123LoginError() {
+        _pan123LoginError.value = null
+    }
+
     fun saveCloudCredentials(creds: CloudCredentials) {
         repo.saveCredentials(creds)
-        _credentials.value = repo.getCredentials()
+        refreshSyncFlows()
         showToast("网盘凭证已保存")
     }
 

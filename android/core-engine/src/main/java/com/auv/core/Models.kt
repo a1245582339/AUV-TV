@@ -384,56 +384,124 @@ data class FollowUpdateCheckItem(
 )
 
 // =========================================================================
-// Zero-Account 6-Digit Pairing & AES-256-GCM E2EE Sync Protocol (SyncStateV1)
+// Personal Netdisk Multi-Device Sync Protocol v2 (Zero Third-Party Server)
 // =========================================================================
 
+enum class SyncDriveProvider(
+    val key: String,
+    val displayName: String,
+    val shortName: String,
+    val usesAccountPassword: Boolean = false,
+) {
+    QUARK("quark", "夸克网盘", "夸克"),
+    UC("uc", "UC 网盘", "UC"),
+    ALI("ali", "阿里云盘", "阿里"),
+    BAIDU("baidu", "百度网盘", "百度"),
+    PAN123("pan123", "123 云盘", "123", usesAccountPassword = true);
+
+    companion object {
+        fun fromKey(raw: String?): SyncDriveProvider? =
+            entries.firstOrNull { it.key.equals(raw?.trim(), ignoreCase = true) }
+    }
+}
+
+data class LoggedInSyncDrive(
+    val provider: SyncDriveProvider,
+    val nickname: String? = null,
+)
+
 @Serializable
-data class NativeSyncStatus(
-    val configured: Boolean = false,
-    val apiBase: String = "https://sync.auvtv.ccwu.cc",
-    val boxId: String? = null,
+data class SyncedDeviceInfo(
+    val deviceId: String = "",
+    val name: String = "",
+    val platform: String = "mobile", // "web" | "desktop" | "mobile" | "tv"
+    val pairedAt: Long = 0L,
+    val lastSeenAt: Long = 0L,
+)
+
+@Serializable
+data class NetdiskSyncStatus(
+    val deviceId: String = "",
+    val deviceName: String = "",
+    val platform: String = "mobile",
+    val syncDriveProvider: String? = null,
+    val syncGroupId: String? = null,
+    val linkedDevices: List<SyncedDeviceInfo> = emptyList(),
     val lastVersion: Long = 0L,
     val lastSyncedAtMs: Long = 0L,
-)
+) {
+    val providerEnum: SyncDriveProvider?
+        get() = SyncDriveProvider.fromKey(syncDriveProvider)
+
+    val hasSelectedDrive: Boolean
+        get() = providerEnum != null
+
+    val isLinked: Boolean
+        get() = hasSelectedDrive && !syncGroupId.isNullOrBlank()
+
+    val otherDevices: List<SyncedDeviceInfo>
+        get() = linkedDevices.filter { it.deviceId.isNotBlank() && it.deviceId != deviceId }
+
+    val hasOtherDevices: Boolean
+        get() = otherDevices.isNotEmpty()
+}
 
 @Serializable
 data class PairingCodeSession(
     val code: String = "",
-    val qrPayload: String = "",
+    val groupId: String = "",
     val expiresAtMs: Long = 0L,
-    val boxId: String = "",
-    val initialVersion: Long = 0L,
+    val stateVersion: Long = 0L,
+    val devices: List<SyncedDeviceInfo> = emptyList(),
+    val state: SyncStateV2? = null,
 )
 
 @Serializable
-data class ClaimedSyncCredentials(
-    val boxId: String = "",
-    val masterKey: String = "",
+data class NetdiskPairingPollResult(
+    val status: String = "waiting", // "waiting" | "claimed" | "expired"
+    val claimed: Boolean = false,
+    val expired: Boolean = false,
+    val claimedByDeviceId: String? = null,
+    val claimedAt: Long? = null,
+    val groupId: String = "",
+    val stateVersion: Long = 0L,
+    val devices: List<SyncedDeviceInfo> = emptyList(),
+    val state: SyncStateV2? = null,
 )
 
 @Serializable
-data class SyncPushAck(
-    val version: Long = 0L,
-    val updatedAt: Long = 0L,
-    val boxId: String = "",
+data class NetdiskPairingClaimResult(
+    val status: String = "paired", // "paired" | "conflict"
+    val groupId: String = "",
+    val localVodUrl: String? = null,
+    val remoteVodUrl: String? = null,
+    val localLiveUrl: String? = null,
+    val remoteLiveUrl: String? = null,
+    val remoteState: SyncStateV2? = null,
+    val mergedState: SyncStateV2? = null,
+    val stateVersion: Long = 0L,
+    val devices: List<SyncedDeviceInfo> = emptyList(),
+    val overwroteLocal: Boolean = false,
 )
 
 @Serializable
-data class SyncPullOutcome(
-    val found: Boolean = false,
-    val notModified: Boolean = false,
-    val version: Long = 0L,
-    val updatedAt: Long = 0L,
-    val state: SyncStateV1? = null,
-)
-
-@Serializable
-data class SyncPullAndMergeOutcome(
-    val mergedState: SyncStateV1,
+data class NetdiskSyncResult(
+    val removed: Boolean = false,
+    val pushed: Boolean = false,
     val remoteFound: Boolean = false,
-    val notModified: Boolean = false,
+    val groupId: String = "",
     val version: Long = 0L,
     val updatedAt: Long = 0L,
+    val devices: List<SyncedDeviceInfo> = emptyList(),
+    val mergedState: SyncStateV2 = SyncStateV2(),
+)
+
+@Serializable
+data class NetdiskRemoveDeviceResult(
+    val removed: Boolean = false,
+    val groupId: String = "",
+    val version: Long = 0L,
+    val devices: List<SyncedDeviceInfo> = emptyList(),
 )
 
 @Serializable
@@ -488,10 +556,13 @@ data class SyncedSiteHealth(
 )
 
 @Serializable
-data class SyncStateV1(
-    val schemaVersion: Int = 1,
+data class SyncStateV2(
+    val schemaVersion: Int = 2,
+    val groupId: String = "",
+    val version: Long = 0L,
     val updatedAt: Long = 0L,
     val subscriptions: SyncedSubscriptions? = null,
+    val devices: List<SyncedDeviceInfo> = emptyList(),
     val history: List<SyncedHistoryItem> = emptyList(),
     val follows: List<SyncedFollowItem> = emptyList(),
     val siteHealth: Map<String, SyncedSiteHealth> = emptyMap(),
@@ -504,6 +575,9 @@ data class SyncApplySummary(
     val followCount: Int = 0,
     val version: Long = 0L,
     val syncedAtMs: Long = 0L,
+    val groupId: String = "",
+    val devices: List<SyncedDeviceInfo> = emptyList(),
+    val removedFromGroup: Boolean = false,
 )
 
 enum class PairingConflictBranch {
@@ -513,15 +587,40 @@ enum class PairingConflictBranch {
 }
 
 data class PendingPairingOverwriteSession(
-    val stagedSyncConfigRaw: String,
-    val remoteState: SyncStateV1,
-    val remoteVersion: Long,
-    val remoteUpdatedAt: Long,
+    val code: String,
+    val provider: String,
+    val groupId: String,
+    val localVodUrl: String,
+    val remoteVodUrl: String,
+    val localLiveUrl: String,
+    val remoteLiveUrl: String,
+    val remoteState: SyncStateV2,
+    val stateVersion: Long,
+    val devices: List<SyncedDeviceInfo>,
 )
 
 sealed interface ClaimPairingOutcome {
-    data class AutoSynced(val summary: SyncApplySummary) : ClaimPairingOutcome
+    data class Paired(val summary: SyncApplySummary) : ClaimPairingOutcome
     data class RequiresOverwriteConfirm(val pending: PendingPairingOverwriteSession) : ClaimPairingOutcome
+}
+
+object SyncClockAnchor {
+    const val PAIR_TTL_SECONDS: Long = 300L
+    const val PAIR_TTL_MS: Long = PAIR_TTL_SECONDS * 1000L
+    private const val SKEW_TOLERANCE_MS: Long = 30_000L
+
+    fun anchorExpiresAtMs(rawExpiresAtMs: Long, localNowMs: Long = System.currentTimeMillis()): Long {
+        val localExpected = localNowMs + PAIR_TTL_MS
+        val candidate = if (rawExpiresAtMs > 0L && kotlin.math.abs(rawExpiresAtMs - localExpected) <= SKEW_TOLERANCE_MS) {
+            rawExpiresAtMs
+        } else {
+            localExpected
+        }
+        return candidate.coerceIn(localNowMs + 1_000L, localExpected)
+    }
+
+    fun remainingSeconds(expiresAtMs: Long, localNowMs: Long = System.currentTimeMillis()): Long =
+        ((expiresAtMs - localNowMs) / 1000L).coerceIn(0L, PAIR_TTL_SECONDS)
 }
 
 object SyncSourceMatcher {

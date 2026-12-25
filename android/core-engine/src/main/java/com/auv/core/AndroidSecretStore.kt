@@ -5,11 +5,12 @@ import android.content.SharedPreferences
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import uniffi.auv_core_ffi.NativeSecretStoreCallback
+import java.util.UUID
 
 /**
  * Persistent SharedPreferences store implementing Rust `auv-core`'s `NativeSecretStoreCallback`,
  * plus SWR page caching (home/detail/live), tombstone-aware watch history & follows persistence,
- * site health ledger storage, and E2EE sync metadata.
+ * site health ledger storage, and personal netdisk multi-device sync metadata.
  */
 class AndroidSecretStore(context: Context) : NativeSecretStoreCallback {
     private val prefs: SharedPreferences =
@@ -76,7 +77,73 @@ class AndroidSecretStore(context: Context) : NativeSecretStoreCallback {
         get() = prefs.getString(KEY_SKIPPED_VERSION, "") ?: ""
         set(value) = prefs.edit().putString(KEY_SKIPPED_VERSION, value).apply()
 
-    // --- E2EE Sync Preferences & Metadata ---
+    // --- Personal Netdisk Multi-Device Sync Metadata ---
+
+    @Synchronized
+    fun getOrCreateDeviceId(): String {
+        val existing = prefs.getString(KEY_SYNC_DEVICE_ID, null)?.trim()
+        if (!existing.isNullOrEmpty()) return existing
+        val created = "and-${UUID.randomUUID().toString().replace("-", "").take(16)}"
+        prefs.edit().putString(KEY_SYNC_DEVICE_ID, created).apply()
+        return created
+    }
+
+    var syncDeviceName: String
+        get() = prefs.getString(KEY_SYNC_DEVICE_NAME, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_SYNC_DEVICE_NAME, value.trim()).apply()
+
+    var syncDriveProvider: String?
+        get() = prefs.getString(KEY_SYNC_DRIVE_PROVIDER, null)?.trim()?.takeIf { it.isNotEmpty() }
+        set(value) {
+            val clean = value?.trim()?.takeIf { it.isNotEmpty() }
+            val ed = prefs.edit()
+            if (clean != null) ed.putString(KEY_SYNC_DRIVE_PROVIDER, clean) else ed.remove(KEY_SYNC_DRIVE_PROVIDER)
+            ed.apply()
+        }
+
+    var syncGroupId: String?
+        get() = prefs.getString(KEY_SYNC_GROUP_ID, null)?.trim()?.takeIf { it.isNotEmpty() }
+        set(value) {
+            val clean = value?.trim()?.takeIf { it.isNotEmpty() }
+            val ed = prefs.edit()
+            if (clean != null) ed.putString(KEY_SYNC_GROUP_ID, clean) else ed.remove(KEY_SYNC_GROUP_ID)
+            ed.apply()
+        }
+
+    var syncLastVersion: Long
+        get() = prefs.getLong(KEY_SYNC_LAST_VERSION, 0L)
+        set(value) = prefs.edit().putLong(KEY_SYNC_LAST_VERSION, value).apply()
+
+    fun loadLinkedDevices(): List<SyncedDeviceInfo> {
+        val raw = prefs.getString(KEY_SYNC_LINKED_DEVICES, null) ?: return emptyList()
+        return runCatching { json.decodeFromString<List<SyncedDeviceInfo>>(raw) }
+            .getOrDefault(emptyList())
+    }
+
+    fun saveLinkedDevices(devices: List<SyncedDeviceInfo>) {
+        prefs.edit().putString(KEY_SYNC_LINKED_DEVICES, json.encodeToString(devices)).apply()
+    }
+
+    fun clearSyncGroupMetadata(clearDriveSelection: Boolean = false) {
+        val ed = prefs.edit()
+            .remove(KEY_SYNC_GROUP_ID)
+            .remove(KEY_SYNC_LINKED_DEVICES)
+            .remove(KEY_SYNC_LAST_VERSION)
+            .remove(KEY_SYNC_LAST_SYNCED_AT)
+            .remove(KEY_SYNC_LAST_PULL_AT)
+            .remove(LEGACY_SYNC_CONFIG_KEY)
+            .putBoolean(KEY_SYNC_DIRTY, false)
+        if (clearDriveSelection) {
+            ed.remove(KEY_SYNC_DRIVE_PROVIDER)
+        }
+        ed.apply()
+    }
+
+    fun removeLegacyCloudflareSyncConfig() {
+        if (prefs.contains(LEGACY_SYNC_CONFIG_KEY)) {
+            prefs.edit().remove(LEGACY_SYNC_CONFIG_KEY).apply()
+        }
+    }
 
     var syncSourcesEnabled: Boolean
         get() = prefs.getBoolean(KEY_SYNC_SOURCES_ENABLED, true)
@@ -316,6 +383,13 @@ class AndroidSecretStore(context: Context) : NativeSecretStoreCallback {
         private const val KEY_CACHED_SUB = "auv_cached_subscription_v1"
         private const val KEY_WATCH_HISTORY = "auv_watch_history_v1"
         private const val KEY_FOLLOW_SERIES = "auv_follow_series_v1"
+        private const val KEY_SYNC_DEVICE_ID = "auv_sync_device_id_v2"
+        private const val KEY_SYNC_DEVICE_NAME = "auv_sync_device_name_v2"
+        private const val KEY_SYNC_DRIVE_PROVIDER = "auv_sync_drive_provider_v2"
+        private const val KEY_SYNC_GROUP_ID = "auv_sync_group_id_v2"
+        private const val KEY_SYNC_LINKED_DEVICES = "auv_sync_linked_devices_v2"
+        private const val KEY_SYNC_LAST_VERSION = "auv_sync_last_version_v2"
+        private const val LEGACY_SYNC_CONFIG_KEY = "auv_e2ee_sync_config_v1"
         private const val KEY_SYNC_SOURCES_ENABLED = "auv_sync_sources_enabled_v1"
         private const val KEY_SYNC_DIRTY = "auv_sync_dirty_v1"
         private const val KEY_SYNC_LAST_PULL_AT = "auv_sync_last_pull_ms_v1"

@@ -113,16 +113,34 @@ class CoreModelsAndUpdaterTest {
     }
 
     @Test
-    fun decodesAndEncodesSyncStateV1WithIntegerAndFloatSeconds() {
+    fun decodesAndEncodesSyncStateV2WithDevicesAndIntegerOrFloatSeconds() {
         val webPayload = """
             {
-              "schemaVersion": 1,
+              "schemaVersion": 2,
+              "groupId": "grp-0123456789abcdef",
+              "version": 4,
               "updatedAt": 1735100000000,
               "subscriptions": {
                 "vodUrl": "https://example.invalid/vod.json",
                 "liveUrl": "https://example.invalid/live.m3u",
                 "updatedAt": 1735099000000
               },
+              "devices": [
+                {
+                  "deviceId": "and-pixel7",
+                  "name": "Pixel 7",
+                  "platform": "mobile",
+                  "pairedAt": 1735090000000,
+                  "lastSeenAt": 1735100000000
+                },
+                {
+                  "deviceId": "tv-shield",
+                  "name": "Android TV",
+                  "platform": "tv",
+                  "pairedAt": 1735095000000,
+                  "lastSeenAt": 1735100000000
+                }
+              ],
               "history": [
                 {
                   "normKey": "庆余年第二季",
@@ -164,8 +182,12 @@ class CoreModelsAndUpdaterTest {
               }
             }
         """.trimIndent()
-        val state = json.decodeFromString<SyncStateV1>(webPayload)
-        assertEquals(1, state.schemaVersion)
+        val state = json.decodeFromString<SyncStateV2>(webPayload)
+        assertEquals(2, state.schemaVersion)
+        assertEquals("grp-0123456789abcdef", state.groupId)
+        assertEquals(4L, state.version)
+        assertEquals(2, state.devices.size)
+        assertEquals("tv", state.devices[1].platform)
         assertEquals("https://example.invalid/vod.json", state.subscriptions?.vodUrl)
         assertEquals(842.0, state.history.first().positionSec, 0.01)
         assertEquals(2700.5, state.history.first().durationSec, 0.01)
@@ -173,8 +195,9 @@ class CoreModelsAndUpdaterTest {
         assertEquals(8, state.follows.first().latestEpisodeCount)
 
         val encoded = json.encodeToString(state)
-        val roundTrip = json.decodeFromString<SyncStateV1>(encoded)
+        val roundTrip = json.decodeFromString<SyncStateV2>(encoded)
         assertEquals(state.follows.first().normKey, roundTrip.follows.first().normKey)
+        assertEquals(state.devices.map { it.deviceId }, roundTrip.devices.map { it.deviceId })
     }
 
     @Test
@@ -194,15 +217,58 @@ class CoreModelsAndUpdaterTest {
     }
 
     @Test
-    fun decodesPairingSessionAndMultiRepoEnvelopeForSeamlessAutoSync() {
+    fun decodesNetdiskPairingSessionPollClaimAndMultiRepoEnvelope() {
         val rawSession = """
-            {"code":"583921","qrPayload":"auvsync://pair?code=583921","expiresAtMs":1735100600000,"boxId":"0123456789abcdef0123456789abcdef"}
+            {
+              "code": "087309",
+              "groupId": "grp-abcdef0123456789",
+              "expiresAtMs": 1735100300000,
+              "stateVersion": 2,
+              "devices": [
+                {"deviceId": "and-host", "name": "Pixel 7", "platform": "mobile", "pairedAt": 1735100000000, "lastSeenAt": 1735100000000}
+              ]
+            }
         """.trimIndent()
         val parsed = json.decodeFromString<PairingCodeSession>(rawSession)
-        assertEquals("583921", parsed.code)
-        assertEquals(0L, parsed.initialVersion)
-        val tracked = parsed.copy(initialVersion = 1L)
-        assertEquals(1L, tracked.initialVersion)
+        assertEquals("087309", parsed.code)
+        assertEquals("grp-abcdef0123456789", parsed.groupId)
+        assertEquals(2L, parsed.stateVersion)
+        assertEquals(1, parsed.devices.size)
+
+        val rawPoll = """
+            {
+              "status": "claimed",
+              "claimed": true,
+              "expired": false,
+              "claimedByDeviceId": "tv-2",
+              "claimedAt": 1735100050000,
+              "groupId": "grp-abcdef0123456789",
+              "stateVersion": 3,
+              "devices": [
+                {"deviceId": "and-host", "name": "Pixel 7", "platform": "mobile"},
+                {"deviceId": "tv-2", "name": "Android TV", "platform": "tv"}
+              ]
+            }
+        """.trimIndent()
+        val poll = json.decodeFromString<NetdiskPairingPollResult>(rawPoll)
+        assertTrue(poll.claimed)
+        assertFalse(poll.expired)
+        assertEquals(2, poll.devices.size)
+
+        val rawConflict = """
+            {
+              "status": "conflict",
+              "groupId": "grp-abcdef0123456789",
+              "localVodUrl": "https://a.example/vod.json",
+              "remoteVodUrl": "https://b.example/vod.json",
+              "stateVersion": 3,
+              "devices": [],
+              "overwroteLocal": false
+            }
+        """.trimIndent()
+        val claim = json.decodeFromString<NetdiskPairingClaimResult>(rawConflict)
+        assertEquals("conflict", claim.status)
+        assertEquals("https://b.example/vod.json", claim.remoteVodUrl)
 
         val rawMulti = """
             {
@@ -266,20 +332,51 @@ class CoreModelsAndUpdaterTest {
     }
 
     @Test
-    fun generatesRustCompatibleSyncCredentialsForParallelPairing() {
-        val sample16 = ByteArray(16) { it.toByte() }
-        assertEquals("AAECAwQFBgcICQoLDA0ODw", AuvRepository.encodeBase64UrlNoPad(sample16))
+    fun anchorsFiveMinutePairingCountdownAgainstClockSkewAndFormatsDeviceNames() {
+        val localNow = 1_735_100_000_000L
+        // Remote clock 2 hours fast -> anchored strictly to localNow + 300s
+        val fastRemote = localNow + 2 * 3_600_000L + 300_000L
+        assertEquals(localNow + 300_000L, SyncClockAnchor.anchorExpiresAtMs(fastRemote, localNow))
+        assertEquals(300L, SyncClockAnchor.remainingSeconds(fastRemote, localNow))
 
-        val creds = AuvRepository.generateFreshSyncCredentials()
-        assertEquals(32, creds.boxId.length)
-        assertTrue(creds.boxId.all { it in '0'..'9' || it in 'a'..'f' })
-        assertEquals(43, creds.masterKey.length)
-        assertFalse(creds.masterKey.contains('='))
+        // Remote clock 2 hours slow -> anchored strictly to localNow + 300s
+        val slowRemote = localNow - 2 * 3_600_000L
+        assertEquals(localNow + 300_000L, SyncClockAnchor.anchorExpiresAtMs(slowRemote, localNow))
 
-        val record = StoredSyncConfigRecord(credentials = creds)
-        val serialized = json.encodeToString(record)
-        val parsed = json.decodeFromString<StoredSyncConfigRecord>(serialized)
-        assertEquals(creds, parsed.credentials)
-        assertEquals(AuvRepository.DEFAULT_SYNC_API_BASE, parsed.apiBase)
+        // Within 30s tolerance -> preserves remote within [1s, 300s]
+        val slightlyBehind = localNow + 290_000L
+        assertEquals(slightlyBehind, SyncClockAnchor.anchorExpiresAtMs(slightlyBehind, localNow))
+        assertEquals(290L, SyncClockAnchor.remainingSeconds(slightlyBehind, localNow))
+
+        // Past expiry clamps cleanly to 0
+        assertEquals(0L, SyncClockAnchor.remainingSeconds(localNow - 5_000L, localNow))
+
+        // 5 supported sync drives + status helpers
+        assertEquals(5, SyncDriveProvider.entries.size)
+        assertEquals(SyncDriveProvider.QUARK, SyncDriveProvider.fromKey("quark"))
+        assertEquals(SyncDriveProvider.PAN123, SyncDriveProvider.fromKey("PAN123"))
+        assertTrue(SyncDriveProvider.PAN123.usesAccountPassword)
+        assertFalse(SyncDriveProvider.QUARK.usesAccountPassword)
+
+        val status = NetdiskSyncStatus(
+            deviceId = "dev-self",
+            deviceName = "Pixel 7",
+            platform = "mobile",
+            syncDriveProvider = "quark",
+            syncGroupId = "grp-1",
+            linkedDevices = listOf(
+                SyncedDeviceInfo(deviceId = "dev-self", name = "Pixel 7", platform = "mobile"),
+                SyncedDeviceInfo(deviceId = "dev-tv", name = "Android TV", platform = "tv"),
+            ),
+        )
+        assertTrue(status.hasSelectedDrive)
+        assertTrue(status.isLinked)
+        assertTrue(status.hasOtherDevices)
+        assertEquals(1, status.otherDevices.size)
+        assertEquals("dev-tv", status.otherDevices.first().deviceId)
+
+        assertEquals("Google Pixel 7", AuvRepository.formatReadableDeviceName("Google", "Pixel 7", "mobile"))
+        assertEquals("Android TV", AuvRepository.formatReadableDeviceName("", "", "tv"))
+        assertEquals("Android 手机", AuvRepository.formatReadableDeviceName(null, null, "mobile"))
     }
 }
