@@ -876,12 +876,6 @@ internal open class UniffiVTableCallbackInterfaceNativeSpiderCallback(
 
 
 
-
-
-
-
-
-
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -966,24 +960,18 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_auv_core_ffi_fn_method_auvnativecore_stop_lan_config_push(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
-    fun uniffi_auv_core_ffi_fn_method_auvnativecore_sync_claim_pairing_code_json(`ptr`: Pointer,`code`: RustBuffer.ByValue,`apiBase`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    fun uniffi_auv_core_ffi_fn_method_auvnativecore_sync_claim_netdisk_pairing_json(`ptr`: Pointer,`provider`: RustBuffer.ByValue,`code`: RustBuffer.ByValue,`deviceJson`: RustBuffer.ByValue,`localStateJson`: RustBuffer.ByValue,`overwriteSourceConflict`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    fun uniffi_auv_core_ffi_fn_method_auvnativecore_sync_create_pairing_code_json(`ptr`: Pointer,`apiBase`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    fun uniffi_auv_core_ffi_fn_method_auvnativecore_sync_create_netdisk_pairing_json(`ptr`: Pointer,`provider`: RustBuffer.ByValue,`deviceJson`: RustBuffer.ByValue,`localStateJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    fun uniffi_auv_core_ffi_fn_method_auvnativecore_sync_disconnect(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
-    ): Unit
-    fun uniffi_auv_core_ffi_fn_method_auvnativecore_sync_get_status_json(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    fun uniffi_auv_core_ffi_fn_method_auvnativecore_sync_merge_states_json(`ptr`: Pointer,`localStateJson`: RustBuffer.ByValue,`remoteStateJson`: RustBuffer.ByValue,`syncSources`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    fun uniffi_auv_core_ffi_fn_method_auvnativecore_sync_merge_states_json(`ptr`: Pointer,`localJson`: RustBuffer.ByValue,`remoteJson`: RustBuffer.ByValue,`syncSources`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    fun uniffi_auv_core_ffi_fn_method_auvnativecore_sync_netdisk_now_json(`ptr`: Pointer,`provider`: RustBuffer.ByValue,`deviceJson`: RustBuffer.ByValue,`localStateJson`: RustBuffer.ByValue,`forcePush`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    fun uniffi_auv_core_ffi_fn_method_auvnativecore_sync_pull_and_merge_json(`ptr`: Pointer,`localJson`: RustBuffer.ByValue,`syncSources`: Byte,`pushBack`: Byte,`apiBase`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    fun uniffi_auv_core_ffi_fn_method_auvnativecore_sync_poll_netdisk_pairing_json(`ptr`: Pointer,`provider`: RustBuffer.ByValue,`code`: RustBuffer.ByValue,`groupId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    fun uniffi_auv_core_ffi_fn_method_auvnativecore_sync_pull_state_json(`ptr`: Pointer,`sinceVersion`: RustBuffer.ByValue,`apiBase`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    fun uniffi_auv_core_ffi_fn_method_auvnativecore_sync_remove_netdisk_device_json(`ptr`: Pointer,`provider`: RustBuffer.ByValue,`groupId`: RustBuffer.ByValue,`targetDeviceId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    fun uniffi_auv_core_ffi_fn_method_auvnativecore_sync_push_state_json(`ptr`: Pointer,`stateJson`: RustBuffer.ByValue,`apiBase`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_auv_core_ffi_fn_method_auvnativecore_sync_set_api_base(`ptr`: Pointer,`apiBase`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): Unit
     fun uniffi_auv_core_ffi_fn_method_auvnativecore_vod_category_json(`ptr`: Pointer,`siteKey`: RustBuffer.ByValue,`typeId`: RustBuffer.ByValue,`page`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_auv_core_ffi_fn_method_auvnativecore_vod_detail_json(`ptr`: Pointer,`siteKey`: RustBuffer.ByValue,`vodId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1166,23 +1154,17 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_auv_core_ffi_checksum_method_auvnativecore_stop_lan_config_push(
     ): Short
-    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_claim_pairing_code_json(
+    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_claim_netdisk_pairing_json(
     ): Short
-    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_create_pairing_code_json(
-    ): Short
-    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_disconnect(
-    ): Short
-    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_get_status_json(
+    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_create_netdisk_pairing_json(
     ): Short
     fun uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_merge_states_json(
     ): Short
-    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_pull_and_merge_json(
+    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_netdisk_now_json(
     ): Short
-    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_pull_state_json(
+    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_poll_netdisk_pairing_json(
     ): Short
-    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_push_state_json(
-    ): Short
-    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_set_api_base(
+    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_remove_netdisk_device_json(
     ): Short
     fun uniffi_auv_core_ffi_checksum_method_auvnativecore_vod_category_json(
     ): Short
@@ -1307,31 +1289,22 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_stop_lan_config_push() != 30888.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_claim_pairing_code_json() != 46006.toShort()) {
+    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_claim_netdisk_pairing_json() != 39898.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_create_pairing_code_json() != 61713.toShort()) {
+    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_create_netdisk_pairing_json() != 32617.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_disconnect() != 11774.toShort()) {
+    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_merge_states_json() != 43287.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_get_status_json() != 11662.toShort()) {
+    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_netdisk_now_json() != 48087.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_merge_states_json() != 41676.toShort()) {
+    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_poll_netdisk_pairing_json() != 26976.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_pull_and_merge_json() != 8401.toShort()) {
-        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    }
-    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_pull_state_json() != 19433.toShort()) {
-        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    }
-    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_push_state_json() != 63266.toShort()) {
-        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    }
-    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_set_api_base() != 60307.toShort()) {
+    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_remove_netdisk_device_json() != 13749.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_vod_category_json() != 6274.toShort()) {
@@ -1783,23 +1756,17 @@ public interface AuvNativeCoreInterface {
     
     fun `stopLanConfigPush`()
     
-    fun `syncClaimPairingCodeJson`(`code`: kotlin.String, `apiBase`: kotlin.String?): kotlin.String
+    fun `syncClaimNetdiskPairingJson`(`provider`: kotlin.String, `code`: kotlin.String, `deviceJson`: kotlin.String, `localStateJson`: kotlin.String, `overwriteSourceConflict`: kotlin.Boolean): kotlin.String
     
-    fun `syncCreatePairingCodeJson`(`apiBase`: kotlin.String?): kotlin.String
+    fun `syncCreateNetdiskPairingJson`(`provider`: kotlin.String, `deviceJson`: kotlin.String, `localStateJson`: kotlin.String): kotlin.String
     
-    fun `syncDisconnect`()
+    fun `syncMergeStatesJson`(`localStateJson`: kotlin.String, `remoteStateJson`: kotlin.String, `syncSources`: kotlin.Boolean): kotlin.String
     
-    fun `syncGetStatusJson`(): kotlin.String
+    fun `syncNetdiskNowJson`(`provider`: kotlin.String, `deviceJson`: kotlin.String, `localStateJson`: kotlin.String, `forcePush`: kotlin.Boolean): kotlin.String
     
-    fun `syncMergeStatesJson`(`localJson`: kotlin.String, `remoteJson`: kotlin.String, `syncSources`: kotlin.Boolean): kotlin.String
+    fun `syncPollNetdiskPairingJson`(`provider`: kotlin.String, `code`: kotlin.String, `groupId`: kotlin.String): kotlin.String
     
-    fun `syncPullAndMergeJson`(`localJson`: kotlin.String, `syncSources`: kotlin.Boolean, `pushBack`: kotlin.Boolean, `apiBase`: kotlin.String?): kotlin.String
-    
-    fun `syncPullStateJson`(`sinceVersion`: kotlin.ULong?, `apiBase`: kotlin.String?): kotlin.String
-    
-    fun `syncPushStateJson`(`stateJson`: kotlin.String, `apiBase`: kotlin.String?): kotlin.String
-    
-    fun `syncSetApiBase`(`apiBase`: kotlin.String)
+    fun `syncRemoveNetdiskDeviceJson`(`provider`: kotlin.String, `groupId`: kotlin.String, `targetDeviceId`: kotlin.String): kotlin.String
     
     fun `vodCategoryJson`(`siteKey`: kotlin.String, `typeId`: kotlin.String, `page`: kotlin.UInt): kotlin.String
     
@@ -2254,12 +2221,12 @@ open class AuvNativeCore: Disposable, AutoCloseable, AuvNativeCoreInterface {
     
 
     
-    @Throws(NativeCoreException::class)override fun `syncClaimPairingCodeJson`(`code`: kotlin.String, `apiBase`: kotlin.String?): kotlin.String {
+    @Throws(NativeCoreException::class)override fun `syncClaimNetdiskPairingJson`(`provider`: kotlin.String, `code`: kotlin.String, `deviceJson`: kotlin.String, `localStateJson`: kotlin.String, `overwriteSourceConflict`: kotlin.Boolean): kotlin.String {
             return FfiConverterString.lift(
     callWithPointer {
     uniffiRustCallWithError(NativeCoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_sync_claim_pairing_code_json(
-        it, FfiConverterString.lower(`code`),FfiConverterOptionalString.lower(`apiBase`),_status)
+    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_sync_claim_netdisk_pairing_json(
+        it, FfiConverterString.lower(`provider`),FfiConverterString.lower(`code`),FfiConverterString.lower(`deviceJson`),FfiConverterString.lower(`localStateJson`),FfiConverterBoolean.lower(`overwriteSourceConflict`),_status)
 }
     }
     )
@@ -2267,36 +2234,12 @@ open class AuvNativeCore: Disposable, AutoCloseable, AuvNativeCoreInterface {
     
 
     
-    @Throws(NativeCoreException::class)override fun `syncCreatePairingCodeJson`(`apiBase`: kotlin.String?): kotlin.String {
+    @Throws(NativeCoreException::class)override fun `syncCreateNetdiskPairingJson`(`provider`: kotlin.String, `deviceJson`: kotlin.String, `localStateJson`: kotlin.String): kotlin.String {
             return FfiConverterString.lift(
     callWithPointer {
     uniffiRustCallWithError(NativeCoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_sync_create_pairing_code_json(
-        it, FfiConverterOptionalString.lower(`apiBase`),_status)
-}
-    }
-    )
-    }
-    
-
-    override fun `syncDisconnect`()
-        = 
-    callWithPointer {
-    uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_sync_disconnect(
-        it, _status)
-}
-    }
-    
-    
-
-    
-    @Throws(NativeCoreException::class)override fun `syncGetStatusJson`(): kotlin.String {
-            return FfiConverterString.lift(
-    callWithPointer {
-    uniffiRustCallWithError(NativeCoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_sync_get_status_json(
-        it, _status)
+    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_sync_create_netdisk_pairing_json(
+        it, FfiConverterString.lower(`provider`),FfiConverterString.lower(`deviceJson`),FfiConverterString.lower(`localStateJson`),_status)
 }
     }
     )
@@ -2304,12 +2247,12 @@ open class AuvNativeCore: Disposable, AutoCloseable, AuvNativeCoreInterface {
     
 
     
-    @Throws(NativeCoreException::class)override fun `syncMergeStatesJson`(`localJson`: kotlin.String, `remoteJson`: kotlin.String, `syncSources`: kotlin.Boolean): kotlin.String {
+    @Throws(NativeCoreException::class)override fun `syncMergeStatesJson`(`localStateJson`: kotlin.String, `remoteStateJson`: kotlin.String, `syncSources`: kotlin.Boolean): kotlin.String {
             return FfiConverterString.lift(
     callWithPointer {
     uniffiRustCallWithError(NativeCoreException) { _status ->
     UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_sync_merge_states_json(
-        it, FfiConverterString.lower(`localJson`),FfiConverterString.lower(`remoteJson`),FfiConverterBoolean.lower(`syncSources`),_status)
+        it, FfiConverterString.lower(`localStateJson`),FfiConverterString.lower(`remoteStateJson`),FfiConverterBoolean.lower(`syncSources`),_status)
 }
     }
     )
@@ -2317,12 +2260,12 @@ open class AuvNativeCore: Disposable, AutoCloseable, AuvNativeCoreInterface {
     
 
     
-    @Throws(NativeCoreException::class)override fun `syncPullAndMergeJson`(`localJson`: kotlin.String, `syncSources`: kotlin.Boolean, `pushBack`: kotlin.Boolean, `apiBase`: kotlin.String?): kotlin.String {
+    @Throws(NativeCoreException::class)override fun `syncNetdiskNowJson`(`provider`: kotlin.String, `deviceJson`: kotlin.String, `localStateJson`: kotlin.String, `forcePush`: kotlin.Boolean): kotlin.String {
             return FfiConverterString.lift(
     callWithPointer {
     uniffiRustCallWithError(NativeCoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_sync_pull_and_merge_json(
-        it, FfiConverterString.lower(`localJson`),FfiConverterBoolean.lower(`syncSources`),FfiConverterBoolean.lower(`pushBack`),FfiConverterOptionalString.lower(`apiBase`),_status)
+    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_sync_netdisk_now_json(
+        it, FfiConverterString.lower(`provider`),FfiConverterString.lower(`deviceJson`),FfiConverterString.lower(`localStateJson`),FfiConverterBoolean.lower(`forcePush`),_status)
 }
     }
     )
@@ -2330,12 +2273,12 @@ open class AuvNativeCore: Disposable, AutoCloseable, AuvNativeCoreInterface {
     
 
     
-    @Throws(NativeCoreException::class)override fun `syncPullStateJson`(`sinceVersion`: kotlin.ULong?, `apiBase`: kotlin.String?): kotlin.String {
+    @Throws(NativeCoreException::class)override fun `syncPollNetdiskPairingJson`(`provider`: kotlin.String, `code`: kotlin.String, `groupId`: kotlin.String): kotlin.String {
             return FfiConverterString.lift(
     callWithPointer {
     uniffiRustCallWithError(NativeCoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_sync_pull_state_json(
-        it, FfiConverterOptionalULong.lower(`sinceVersion`),FfiConverterOptionalString.lower(`apiBase`),_status)
+    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_sync_poll_netdisk_pairing_json(
+        it, FfiConverterString.lower(`provider`),FfiConverterString.lower(`code`),FfiConverterString.lower(`groupId`),_status)
 }
     }
     )
@@ -2343,27 +2286,16 @@ open class AuvNativeCore: Disposable, AutoCloseable, AuvNativeCoreInterface {
     
 
     
-    @Throws(NativeCoreException::class)override fun `syncPushStateJson`(`stateJson`: kotlin.String, `apiBase`: kotlin.String?): kotlin.String {
+    @Throws(NativeCoreException::class)override fun `syncRemoveNetdiskDeviceJson`(`provider`: kotlin.String, `groupId`: kotlin.String, `targetDeviceId`: kotlin.String): kotlin.String {
             return FfiConverterString.lift(
     callWithPointer {
     uniffiRustCallWithError(NativeCoreException) { _status ->
-    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_sync_push_state_json(
-        it, FfiConverterString.lower(`stateJson`),FfiConverterOptionalString.lower(`apiBase`),_status)
+    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_sync_remove_netdisk_device_json(
+        it, FfiConverterString.lower(`provider`),FfiConverterString.lower(`groupId`),FfiConverterString.lower(`targetDeviceId`),_status)
 }
     }
     )
     }
-    
-
-    override fun `syncSetApiBase`(`apiBase`: kotlin.String)
-        = 
-    callWithPointer {
-    uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_sync_set_api_base(
-        it, FfiConverterString.lower(`apiBase`),_status)
-}
-    }
-    
     
 
     
@@ -2935,38 +2867,6 @@ internal object uniffiCallbackInterfaceNativeSpiderCallback {
  * @suppress
  */
 public object FfiConverterTypeNativeSpiderCallback: FfiConverterCallbackInterface<NativeSpiderCallback>()
-
-
-
-
-/**
- * @suppress
- */
-public object FfiConverterOptionalULong: FfiConverterRustBuffer<kotlin.ULong?> {
-    override fun read(buf: ByteBuffer): kotlin.ULong? {
-        if (buf.get().toInt() == 0) {
-            return null
-        }
-        return FfiConverterULong.read(buf)
-    }
-
-    override fun allocationSize(value: kotlin.ULong?): ULong {
-        if (value == null) {
-            return 1UL
-        } else {
-            return 1UL + FfiConverterULong.allocationSize(value)
-        }
-    }
-
-    override fun write(value: kotlin.ULong?, buf: ByteBuffer) {
-        if (value == null) {
-            buf.put(0)
-        } else {
-            buf.put(1)
-            FfiConverterULong.write(value, buf)
-        }
-    }
-}
 
 
 

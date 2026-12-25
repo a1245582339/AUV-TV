@@ -1,12 +1,12 @@
 package com.auv.core
 
 import android.content.Context
+import android.os.Build
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -17,7 +17,6 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
-import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import uniffi.auv_core_ffi.AuvNativeCore
@@ -25,7 +24,6 @@ import uniffi.auv_core_ffi.NativeLanPushCallback
 import uniffi.auv_core_ffi.NativeLanPushInfo
 import uniffi.auv_core_ffi.NativeProxyProfile
 import uniffi.auv_core_ffi.NativeProxyStats
-import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
@@ -39,17 +37,10 @@ data class RelayPlaybackTarget(
     val switchedSite: Boolean,
 )
 
-@Serializable
-internal data class StoredSyncConfigRecord(
-    val apiBase: String = AuvRepository.DEFAULT_SYNC_API_BASE,
-    val credentials: ClaimedSyncCredentials? = null,
-    val lastVersion: Long = 0L,
-    val lastSyncedAtMs: Long = 0L,
-)
-
 /**
  * Shared coroutine repository wrapping Rust `AuvNativeCore` + local proxy + SWR caching +
- * site health circuit-breaking + 256KB stream probing + series follow check + E2EE 6-digit sync.
+ * site health circuit-breaking + 256KB stream probing + series follow check +
+ * personal netdisk multi-device sync protocol v2.
  * Both `app-mobile` (including `FollowUpdateWorker`) and `app-tv` share this exact engine.
  */
 class AuvRepository(
@@ -62,12 +53,11 @@ class AuvRepository(
     private val syncMutex = Mutex()
     private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activePairAttemptId = AtomicLong(0L)
+    private val devicePlatform: String =
+        if (proxyProfile == NativeProxyProfile.TV_LOW_MEM) "tv" else "mobile"
 
     @Volatile
-    private var snapshotPushJob: Job? = null
-
-    @Volatile
-    private var lastSelfPushedVersion: Long = 0L
+    private var activePairingCode: String? = null
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -80,6 +70,7 @@ class AuvRepository(
         private set
 
     init {
+        store.removeLegacyCloudflareSyncConfig()
         store.readCachedSubscription()?.let { cached ->
             runCatching { core.setActiveSubscriptionJson(json.encodeToString(cached)) }
         }
@@ -598,23 +589,112 @@ class AuvRepository(
         }
 
     // =========================================================================
-    // 3. 6-Digit Pairing, E2EE Sync (`https://sync.auvtv.ccwu.cc`) & Seamless Relay
+    // 3. Personal Netdisk Multi-Device Sync (Protocol v2) & Seamless Resume
     // =========================================================================
 
-    fun getSyncStatus(): NativeSyncStatus =
-        runCatching { json.decodeFromString<NativeSyncStatus>(core.syncGetStatusJson()) }
-            .getOrDefault(NativeSyncStatus(lastSyncedAtMs = store.syncLastSyncedAtMs))
-
-    fun disconnectSync() {
-        activePairAttemptId.incrementAndGet()
-        snapshotPushJob?.cancel()
-        snapshotPushJob = null
-        lastSelfPushedVersion = 0L
-        runCatching { core.syncDisconnect() }
-        store.syncDirty = false
+    fun getSelfDeviceInfo(): SyncedDeviceInfo {
+        val deviceId = store.getOrCreateDeviceId()
+        val storedName = store.syncDeviceName
+        val name = storedName.ifBlank {
+            formatReadableDeviceName(
+                manufacturer = runCatching { Build.MANUFACTURER }.getOrNull(),
+                model = runCatching { Build.MODEL }.getOrNull(),
+                platform = devicePlatform,
+            ).also { store.syncDeviceName = it }
+        }
+        val now = System.currentTimeMillis()
+        val existing = store.loadLinkedDevices().firstOrNull { it.deviceId == deviceId }
+        return SyncedDeviceInfo(
+            deviceId = deviceId,
+            name = name,
+            platform = devicePlatform,
+            pairedAt = existing?.pairedAt?.takeIf { it > 0L } ?: now,
+            lastSeenAt = now,
+        )
     }
 
-    fun buildLocalSyncState(): SyncStateV1 {
+    fun loggedInSyncDrives(): List<LoggedInSyncDrive> {
+        val creds = getCredentials()
+        return buildList {
+            if (creds.quarkCookie.isNotBlank()) {
+                add(LoggedInSyncDrive(SyncDriveProvider.QUARK, creds.quarkNickname))
+            }
+            if (creds.ucCookie.isNotBlank()) {
+                add(LoggedInSyncDrive(SyncDriveProvider.UC, creds.ucNickname))
+            }
+            if (creds.aliRefreshToken.isNotBlank()) {
+                add(LoggedInSyncDrive(SyncDriveProvider.ALI, creds.aliNickname))
+            }
+            if (creds.baiduCookie.isNotBlank()) {
+                add(LoggedInSyncDrive(SyncDriveProvider.BAIDU, creds.baiduNickname))
+            }
+            if (creds.pan123Token.isNotBlank()) {
+                add(LoggedInSyncDrive(SyncDriveProvider.PAN123, creds.pan123Nickname))
+            }
+        }
+    }
+
+    fun getSyncStatus(): NetdiskSyncStatus {
+        val self = getSelfDeviceInfo()
+        val loggedKeys = loggedInSyncDrives().map { it.provider.key }.toSet()
+        val rawProvider = store.syncDriveProvider?.takeIf { SyncDriveProvider.fromKey(it) != null }
+        val activeProvider = rawProvider?.takeIf { it in loggedKeys }
+        val activeGroup = if (activeProvider != null) store.syncGroupId else null
+        val devices = if (activeProvider != null) store.loadLinkedDevices() else emptyList()
+        return NetdiskSyncStatus(
+            deviceId = self.deviceId,
+            deviceName = self.name,
+            platform = self.platform,
+            syncDriveProvider = activeProvider,
+            syncGroupId = activeGroup,
+            linkedDevices = devices,
+            lastVersion = if (activeGroup != null) store.syncLastVersion else 0L,
+            lastSyncedAtMs = if (activeGroup != null) store.syncLastSyncedAtMs else 0L,
+        )
+    }
+
+    fun selectSyncDrive(provider: String?): NetdiskSyncStatus {
+        val normalized = SyncDriveProvider.fromKey(provider)?.key
+        val prevProvider = store.syncDriveProvider
+        val prevGroup = store.syncGroupId
+        if (prevProvider != null && prevProvider != normalized) {
+            val selfId = getSelfDeviceInfo().deviceId
+            activePairAttemptId.incrementAndGet()
+            activePairingCode = null
+            store.clearSyncGroupMetadata(clearDriveSelection = false)
+            if (!prevGroup.isNullOrBlank()) {
+                repoScope.launch {
+                    runCatching {
+                        withTimeout(8_000L) {
+                            core.syncRemoveNetdiskDeviceJson(prevProvider, prevGroup, selfId)
+                        }
+                    }
+                }
+            }
+        }
+        store.syncDriveProvider = normalized
+        return getSyncStatus()
+    }
+
+    fun disconnectSync(clearDriveSelection: Boolean = false) {
+        activePairAttemptId.incrementAndGet()
+        activePairingCode = null
+        val prevProvider = store.syncDriveProvider
+        val prevGroup = store.syncGroupId
+        val selfId = getSelfDeviceInfo().deviceId
+        store.clearSyncGroupMetadata(clearDriveSelection = clearDriveSelection)
+        if (!prevProvider.isNullOrBlank() && !prevGroup.isNullOrBlank()) {
+            repoScope.launch {
+                runCatching {
+                    withTimeout(8_000L) {
+                        core.syncRemoveNetdiskDeviceJson(prevProvider, prevGroup, selfId)
+                    }
+                }
+            }
+        }
+    }
+
+    fun buildLocalSyncState(): SyncStateV2 {
         val now = System.currentTimeMillis()
         val subs = if (store.vodSubUrl.isNotBlank() || store.liveSubUrl.isNotBlank()) {
             SyncedSubscriptions(
@@ -677,10 +757,13 @@ class AuvRepository(
                 )
             }
 
-        return SyncStateV1(
-            schemaVersion = 1,
+        return SyncStateV2(
+            schemaVersion = 2,
+            groupId = store.syncGroupId.orEmpty(),
+            version = store.syncLastVersion,
             updatedAt = now,
             subscriptions = subs,
+            devices = store.loadLinkedDevices(),
             history = history,
             follows = follows,
             siteHealth = healthMap,
@@ -688,9 +771,11 @@ class AuvRepository(
     }
 
     private fun applyMergedSyncState(
-        merged: SyncStateV1,
+        merged: SyncStateV2,
         version: Long,
         syncedAtMs: Long,
+        groupIdOverride: String? = null,
+        devicesOverride: List<SyncedDeviceInfo>? = null,
     ): SyncApplySummary {
         val localRawByNorm = store.loadAllWatchHistoryRaw().associateBy {
             it.normKey.ifBlank { normalizeTitle(it.vodName) }
@@ -773,6 +858,18 @@ class AuvRepository(
             }
         }
 
+        val effectiveGroupId = (groupIdOverride?.takeIf { it.isNotBlank() } ?: merged.groupId).trim()
+        if (effectiveGroupId.isNotBlank()) {
+            store.syncGroupId = effectiveGroupId
+        }
+        val effectiveDevices = devicesOverride ?: merged.devices
+        if (effectiveDevices.isNotEmpty() || effectiveGroupId.isNotBlank()) {
+            store.saveLinkedDevices(effectiveDevices)
+        }
+        if (version > 0L) {
+            store.syncLastVersion = version
+        }
+
         val now = System.currentTimeMillis()
         store.syncLastPullAtMs = now
         store.syncLastSyncedAtMs = if (syncedAtMs > 0L) syncedAtMs else now
@@ -782,8 +879,10 @@ class AuvRepository(
             liveUrlToReload = liveToReload,
             historyCount = store.loadWatchHistory().size,
             followCount = store.loadFollows().size,
-            version = version,
+            version = store.syncLastVersion,
             syncedAtMs = store.syncLastSyncedAtMs,
+            groupId = effectiveGroupId,
+            devices = effectiveDevices,
         )
     }
 
@@ -805,262 +904,238 @@ class AuvRepository(
             }
         }
 
-    @Synchronized
-    private fun ensureLocalSyncCredentialsReady(): Pair<Boolean, String?> {
-        val prevRaw = store.getString(SYNC_CONFIG_STORAGE_KEY)
-        if (getSyncStatus().configured) {
-            return true to prevRaw
-        }
-        val existingBase = prevRaw?.let {
-            runCatching { json.decodeFromString<StoredSyncConfigRecord>(it).apiBase }.getOrNull()
-        }?.takeIf { it.isNotBlank() } ?: DEFAULT_SYNC_API_BASE
-        val freshCfg = StoredSyncConfigRecord(
-            apiBase = existingBase,
-            credentials = generateFreshSyncCredentials(),
-            lastVersion = 0L,
-            lastSyncedAtMs = 0L,
-        )
-        store.setString(SYNC_CONFIG_STORAGE_KEY, json.encodeToString(freshCfg))
-        return false to prevRaw
-    }
-
+    /**
+     * Generates a 5-minute 6-digit pairing code directly in the selected personal netdisk.
+     * Never queues behind background [syncMutex] and supports 0ms coroutine cancellation.
+     */
     suspend fun createPairingCode(): PairingCodeSession = withContext(Dispatchers.IO) {
+        val provider = getSyncStatus().syncDriveProvider
+            ?: throw IllegalStateException("请先在「我的设备」中选择并登录一个同步网盘")
         val attemptId = activePairAttemptId.incrementAndGet()
-        val (wasConfigured, previousConfigRaw) = ensureLocalSyncCredentialsReady()
-        val preVersion = getSyncStatus().lastVersion
-        val localStateJson = runCatching { json.encodeToString(buildLocalSyncState()) }.getOrNull()
-        val abortedUnconfigured = AtomicBoolean(false)
+        val callerCancelled = AtomicBoolean(false)
+        val selfJson = json.encodeToString(getSelfDeviceInfo())
+        val localStateJson = json.encodeToString(buildLocalSyncState())
 
-        // Launch snapshot push in parallel without waiting on syncMutex or blocking 6-digit code UI display
-        snapshotPushJob?.cancel()
-        val pushJob = if (localStateJson != null) {
-            repoScope.launch {
-                runCatching {
-                    withTimeout(PAIR_SNAPSHOT_PUSH_TIMEOUT_MS) {
-                        val ackRaw = core.syncPushStateJson(localStateJson, DEFAULT_SYNC_API_BASE)
-                        if (abortedUnconfigured.get() && activePairAttemptId.get() == attemptId) {
-                            restorePreviousSyncConfigOnly(previousConfigRaw)
-                            return@withTimeout
-                        }
-                        val ack = json.decodeFromString<SyncPushAck>(ackRaw)
-                        if (ack.version > 0L && ack.version <= preVersion + 1L) {
-                            lastSelfPushedVersion = maxOf(lastSelfPushedVersion, ack.version)
-                        }
-                        store.syncDirty = false
-                        store.syncLastSyncedAtMs = if (ack.updatedAt > 0L) ack.updatedAt else System.currentTimeMillis()
-                    }
-                }.onFailure { err ->
-                    if (abortedUnconfigured.get() && activePairAttemptId.get() == attemptId) {
-                        restorePreviousSyncConfigOnly(previousConfigRaw)
-                    } else if (err !is CancellationException) {
-                        store.syncDirty = true
-                    }
-                }
-            }.also { snapshotPushJob = it }
-        } else {
-            null
+        val createDeferred = repoScope.async(Dispatchers.IO) {
+            core.syncCreateNetdiskPairingJson(provider, selfJson, localStateJson)
         }
+        val raw = withTimeout(NETDISK_PAIR_TIMEOUT_MS) {
+            createDeferred.awaitCancellable(onCancelled = { callerCancelled.set(true) })
+        }
+        if (callerCancelled.get() || activePairAttemptId.get() != attemptId) {
+            throw CancellationException()
+        }
+        val parsed = json.decodeFromString<PairingCodeSession>(raw)
+        val anchoredExpiresAt = SyncClockAnchor.anchorExpiresAtMs(parsed.expiresAtMs)
+        val session = parsed.copy(expiresAtMs = anchoredExpiresAt)
+        activePairingCode = session.code
 
-        try {
-            val createDeferred = repoScope.async(Dispatchers.IO) {
-                core.syncCreatePairingCodeJson(DEFAULT_SYNC_API_BASE)
-            }
-            val rawSession = withTimeout(PAIR_CREATE_TIMEOUT_MS) {
-                createDeferred.awaitCancellable()
-            }
-            val session = json.decodeFromString<PairingCodeSession>(rawSession)
-            val baselineVersion = maxOf(preVersion, getSyncStatus().lastVersion, lastSelfPushedVersion)
-            session.copy(initialVersion = baselineVersion)
-        } catch (t: Throwable) {
-            if (!wasConfigured) {
-                abortedUnconfigured.set(true)
-                if (activePairAttemptId.get() == attemptId) {
-                    restorePreviousSyncConfigOnly(previousConfigRaw)
-                }
-            }
-            pushJob?.cancel()
-            throw t
+        val now = System.currentTimeMillis()
+        if (session.groupId.isNotBlank()) {
+            store.syncGroupId = session.groupId
         }
-    }
-
-    private fun restorePreviousSyncConfigOnly(previousSyncConfigRaw: String?) {
-        if (previousSyncConfigRaw != null) {
-            store.setString(SYNC_CONFIG_STORAGE_KEY, previousSyncConfigRaw)
-        } else {
-            store.remove(SYNC_CONFIG_STORAGE_KEY)
+        if (session.devices.isNotEmpty()) {
+            store.saveLinkedDevices(session.devices)
         }
+        if (session.stateVersion > 0L) {
+            store.syncLastVersion = session.stateVersion
+        }
+        store.syncDirty = false
+        store.syncLastSyncedAtMs = now
+        session
     }
 
     /**
-     * Lightweight `?sinceVersion=` poll used while the generated 6-digit pairing code modal is open.
-     * Returns a non-null [SyncApplySummary] as soon as a peer device claims the code and advances the box version.
+     * Polls `/地道影视同步/auv_sync_pair.json` & `auv_sync_state.json` while the pairing code modal is open.
+     * Never blocks behind [syncMutex] and supports 0ms cancellation.
      */
-    suspend fun pollPairingPeerSync(sinceVersion: Long): SyncApplySummary? =
-        withContext(Dispatchers.IO) {
-            val status = getSyncStatus()
-            if (!status.configured) return@withContext null
-            if (!syncMutex.tryLock()) return@withContext null
-            try {
-                val effectiveSince = maxOf(sinceVersion, lastSelfPushedVersion)
-                val sinceArg = effectiveSince.takeIf { it > 0L }?.toULong()
-                val pulledRaw = core.syncPullStateJson(sinceArg, DEFAULT_SYNC_API_BASE)
-                val pulled = json.decodeFromString<SyncPullOutcome>(pulledRaw)
-                if (!pulled.found || pulled.notModified || pulled.version <= effectiveSince) {
-                    return@withContext null
-                }
-                val remoteState = pulled.state
-                if (remoteState != null) {
-                    val localJson = json.encodeToString(buildLocalSyncState())
-                    val remoteJson = json.encodeToString(remoteState)
-                    val mergedRaw = core.syncMergeStatesJson(
-                        localJson,
-                        remoteJson,
-                        true,
-                    )
-                    val merged = json.decodeFromString<SyncStateV1>(mergedRaw)
-                    var finalVer = pulled.version
-                    var finalTs = pulled.updatedAt
-                    if (store.syncDirty) {
-                        runCatching {
-                            val ackRaw = core.syncPushStateJson(json.encodeToString(merged), DEFAULT_SYNC_API_BASE)
-                            val ack = json.decodeFromString<SyncPushAck>(ackRaw)
-                            finalVer = ack.version
-                            finalTs = ack.updatedAt
-                            store.syncDirty = false
-                        }
-                    }
-                    return@withContext applyMergedSyncState(merged, finalVer, finalTs)
-                }
-                val localJson = json.encodeToString(buildLocalSyncState())
-                val raw = core.syncPullAndMergeJson(
-                    localJson,
-                    true,
-                    false,
-                    DEFAULT_SYNC_API_BASE,
-                )
-                val out = json.decodeFromString<SyncPullAndMergeOutcome>(raw)
-                applyMergedSyncState(out.mergedState, out.version, out.updatedAt)
-            } finally {
-                syncMutex.unlock()
-            }
-        }
-
-    private fun restoreSyncConfigAndLedger(
-        previousSyncConfigRaw: String?,
-        previousHealthLedgerRaw: String,
-    ) {
-        if (previousSyncConfigRaw != null) {
-            store.setString(SYNC_CONFIG_STORAGE_KEY, previousSyncConfigRaw)
-        } else {
-            store.remove(SYNC_CONFIG_STORAGE_KEY)
-        }
-        if (previousHealthLedgerRaw.isNotBlank()) {
-            runCatching { core.importSiteHealthLedgerJson(previousHealthLedgerRaw) }
-            store.siteHealthLedgerJson = previousHealthLedgerRaw
-        }
-    }
-
-    suspend fun claimPairingCode(rawCode: String): ClaimPairingOutcome = withContext(Dispatchers.IO) {
-        val clean = rawCode.filter { it.isDigit() }
-        require(clean.length == 6) { "请输入完整的 6 位数字接力码" }
+    suspend fun pollPairingStatus(
+        expectedCode: String = activePairingCode.orEmpty(),
+        groupId: String? = store.syncGroupId,
+    ): Pair<NetdiskPairingPollResult, SyncApplySummary?>? = withContext(Dispatchers.IO) {
+        val provider = getSyncStatus().syncDriveProvider ?: return@withContext null
+        val cleanCode = expectedCode.filter { it.isDigit() }
+        if (cleanCode.length != 6) return@withContext null
+        val gid = groupId.orEmpty()
         val callerCancelled = AtomicBoolean(false)
-        val claimDeferred = repoScope.async(Dispatchers.IO) {
-            syncMutex.withLock {
-                if (callerCancelled.get()) throw CancellationException()
-                val previousSyncConfigRaw = store.getString(SYNC_CONFIG_STORAGE_KEY)
-                val previousHealthLedgerRaw = runCatching { core.getSiteHealthLedgerJson() }.getOrDefault("")
 
-                core.syncClaimPairingCodeJson(clean, DEFAULT_SYNC_API_BASE)
-                if (callerCancelled.get()) {
-                    restoreSyncConfigAndLedger(previousSyncConfigRaw, previousHealthLedgerRaw)
-                    throw CancellationException()
-                }
-                val claimedSyncConfigRaw = store.getString(SYNC_CONFIG_STORAGE_KEY)
-                    ?: error("配对凭证解析失败")
-
-                val pulled = try {
-                    val pulledRaw = core.syncPullStateJson(null, DEFAULT_SYNC_API_BASE)
-                    json.decodeFromString<SyncPullOutcome>(pulledRaw)
-                } catch (t: Throwable) {
-                    restoreSyncConfigAndLedger(previousSyncConfigRaw, previousHealthLedgerRaw)
-                    throw t
-                }
-
-                if (callerCancelled.get()) {
-                    restoreSyncConfigAndLedger(previousSyncConfigRaw, previousHealthLedgerRaw)
-                    throw CancellationException()
-                }
-
-                val remoteState = pulled.state
-                val branch = SyncSourceMatcher.classifyPairing(
-                    localVodUrl = store.vodSubUrl,
-                    localLiveUrl = store.liveSubUrl,
-                    remoteSubs = remoteState?.subscriptions,
-                )
-
-                if (branch == PairingConflictBranch.CONFLICT_PROMPT_OVERWRITE && remoteState != null) {
-                    // Keep credentials & remote snapshot strictly in memory; restore disk state untouched!
-                    restoreSyncConfigAndLedger(previousSyncConfigRaw, previousHealthLedgerRaw)
-                    return@withLock ClaimPairingOutcome.RequiresOverwriteConfirm(
-                        PendingPairingOverwriteSession(
-                            stagedSyncConfigRaw = claimedSyncConfigRaw,
-                            remoteState = remoteState,
-                            remoteVersion = pulled.version,
-                            remoteUpdatedAt = pulled.updatedAt,
-                        ),
-                    )
-                }
-
-                val localJson = json.encodeToString(buildLocalSyncState())
-                val merged = if (remoteState != null) {
-                    val mergedRaw = core.syncMergeStatesJson(
-                        localJson,
-                        json.encodeToString(remoteState),
-                        true,
-                    )
-                    json.decodeFromString<SyncStateV1>(mergedRaw)
-                } else {
-                    json.decodeFromString<SyncStateV1>(localJson)
-                }
-
-                val ackRaw = core.syncPushStateJson(json.encodeToString(merged), DEFAULT_SYNC_API_BASE)
-                val ack = json.decodeFromString<SyncPushAck>(ackRaw)
-                store.syncDirty = false
-                val summary = applyMergedSyncState(merged, ack.version, ack.updatedAt)
-                ClaimPairingOutcome.AutoSynced(summary)
-            }
+        val pollDeferred = repoScope.async(Dispatchers.IO) {
+            core.syncPollNetdiskPairingJson(provider, cleanCode, gid)
         }
-        claimDeferred.awaitCancellable(onCancelled = { callerCancelled.set(true) })
+        val raw = withTimeout(NETDISK_POLL_TIMEOUT_MS) {
+            pollDeferred.awaitCancellable(onCancelled = { callerCancelled.set(true) })
+        }
+        if (callerCancelled.get()) throw CancellationException()
+
+        val result = json.decodeFromString<NetdiskPairingPollResult>(raw)
+        var summary: SyncApplySummary? = null
+        if (result.claimed) {
+            val remoteState = result.state
+            if (remoteState != null) {
+                summary = applyMergedSyncState(
+                    merged = remoteState,
+                    version = result.stateVersion.takeIf { it > 0L } ?: remoteState.version,
+                    syncedAtMs = System.currentTimeMillis(),
+                    groupIdOverride = result.groupId,
+                    devicesOverride = result.devices.ifEmpty { remoteState.devices },
+                )
+            } else {
+                if (result.groupId.isNotBlank()) store.syncGroupId = result.groupId
+                if (result.devices.isNotEmpty()) store.saveLinkedDevices(result.devices)
+                if (result.stateVersion > 0L) store.syncLastVersion = result.stateVersion
+                store.syncLastSyncedAtMs = System.currentTimeMillis()
+                summary = SyncApplySummary(
+                    historyCount = store.loadWatchHistory().size,
+                    followCount = store.loadFollows().size,
+                    version = store.syncLastVersion,
+                    syncedAtMs = store.syncLastSyncedAtMs,
+                    groupId = store.syncGroupId.orEmpty(),
+                    devices = store.loadLinkedDevices(),
+                )
+            }
+            activePairingCode = null
+        } else if (result.devices.isNotEmpty()) {
+            store.saveLinkedDevices(result.devices)
+        }
+        result to summary
     }
 
-    suspend fun confirmOverwriteWithRemotePairing(
-        pending: PendingPairingOverwriteSession,
-    ): SyncApplySummary = withContext(Dispatchers.IO) {
-        syncMutex.withLock {
+    /**
+     * Claims a 6-digit pairing code on the selected personal netdisk.
+     * Never queues behind background [syncMutex] and supports 0ms coroutine cancellation.
+     * Preserves 3-branch source conflict confirmation (does not touch local data when conflicting).
+     */
+    suspend fun claimPairingCode(
+        code: String,
+        overwriteOnConflict: Boolean = false,
+    ): ClaimPairingOutcome = withContext(Dispatchers.IO) {
+        val clean = code.filter { it.isDigit() }
+        require(clean.length == 6) { "请输入完整的 6 位数字匹配码" }
+        val provider = getSyncStatus().syncDriveProvider
+            ?: throw IllegalStateException("请先在「我的设备」中选择并登录一个同步网盘")
+
+        val attemptId = activePairAttemptId.incrementAndGet()
+        val callerCancelled = AtomicBoolean(false)
+        val selfJson = json.encodeToString(getSelfDeviceInfo())
+        val localStateJson = json.encodeToString(buildLocalSyncState())
+
+        val claimDeferred = repoScope.async(Dispatchers.IO) {
+            core.syncClaimNetdiskPairingJson(
+                provider,
+                clean,
+                selfJson,
+                localStateJson,
+                overwriteOnConflict,
+            )
+        }
+        val raw = withTimeout(NETDISK_PAIR_TIMEOUT_MS) {
+            claimDeferred.awaitCancellable(onCancelled = { callerCancelled.set(true) })
+        }
+        if (callerCancelled.get() || activePairAttemptId.get() != attemptId) {
+            throw CancellationException()
+        }
+
+        val res = json.decodeFromString<NetdiskPairingClaimResult>(raw)
+        if (res.status == "conflict" && res.remoteState != null) {
+            return@withContext ClaimPairingOutcome.RequiresOverwriteConfirm(
+                PendingPairingOverwriteSession(
+                    code = clean,
+                    provider = provider,
+                    groupId = res.groupId,
+                    localVodUrl = res.localVodUrl.orEmpty(),
+                    remoteVodUrl = res.remoteVodUrl.orEmpty(),
+                    localLiveUrl = res.localLiveUrl.orEmpty(),
+                    remoteLiveUrl = res.remoteLiveUrl.orEmpty(),
+                    remoteState = res.remoteState,
+                    stateVersion = res.stateVersion,
+                    devices = res.devices,
+                ),
+            )
+        }
+
+        val merged = res.mergedState ?: error("同步数据解析失败，请重试")
+        if (res.overwroteLocal || overwriteOnConflict) {
             store.purgeLocalDataWithoutTombstones()
             runCatching { core.resetSiteHealth(null) }
-            store.setString(SYNC_CONFIG_STORAGE_KEY, pending.stagedSyncConfigRaw)
-
-            var finalVersion = pending.remoteVersion
-            var finalUpdatedAt = pending.remoteUpdatedAt
-            runCatching {
-                val ackRaw = core.syncPushStateJson(
-                    json.encodeToString(pending.remoteState),
-                    DEFAULT_SYNC_API_BASE,
-                )
-                val ack = json.decodeFromString<SyncPushAck>(ackRaw)
-                finalVersion = ack.version
-                finalUpdatedAt = ack.updatedAt
-            }
-            store.syncDirty = false
-            applyMergedSyncState(pending.remoteState, finalVersion, finalUpdatedAt)
         }
+        store.syncDirty = false
+        val summary = applyMergedSyncState(
+            merged = merged,
+            version = res.stateVersion.takeIf { it > 0L } ?: merged.version,
+            syncedAtMs = System.currentTimeMillis(),
+            groupIdOverride = res.groupId,
+            devicesOverride = res.devices.ifEmpty { merged.devices },
+        )
+        ClaimPairingOutcome.Paired(summary)
+    }
+
+    /**
+     * Synchronizes local state with the selected netdisk (`auv_sync_state.json`).
+     * Only runs automatically when already joined to a sync group (or when [forcePush] is true).
+     */
+    suspend fun syncNow(forcePush: Boolean = false): SyncApplySummary? = withContext(Dispatchers.IO) {
+        val status = getSyncStatus()
+        val provider = status.syncDriveProvider ?: return@withContext null
+        if (!status.isLinked && !forcePush) return@withContext null
+
+        syncMutex.withLock {
+            val selfJson = json.encodeToString(getSelfDeviceInfo())
+            val localStateJson = json.encodeToString(buildLocalSyncState())
+            val effectiveForcePush = forcePush || store.syncDirty
+            val syncDeferred = repoScope.async(Dispatchers.IO) {
+                core.syncNetdiskNowJson(provider, selfJson, localStateJson, effectiveForcePush)
+            }
+            val raw = withTimeout(NETDISK_SYNC_TIMEOUT_MS) {
+                syncDeferred.awaitCancellable()
+            }
+            val res = json.decodeFromString<NetdiskSyncResult>(raw)
+            if (res.removed) {
+                store.clearSyncGroupMetadata(clearDriveSelection = false)
+                return@withLock SyncApplySummary(removedFromGroup = true)
+            }
+            if (res.pushed || effectiveForcePush) {
+                store.syncDirty = false
+            }
+            applyMergedSyncState(
+                merged = res.mergedState,
+                version = res.version,
+                syncedAtMs = res.updatedAt.takeIf { it > 0L } ?: System.currentTimeMillis(),
+                groupIdOverride = res.groupId,
+                devicesOverride = res.devices.ifEmpty { res.mergedState.devices },
+            )
+        }
+    }
+
+    suspend fun removeDevice(targetDeviceId: String): NetdiskRemoveDeviceResult = withContext(Dispatchers.IO) {
+        val status = getSyncStatus()
+        val provider = status.syncDriveProvider
+            ?: throw IllegalStateException("尚未选择同步网盘")
+        val groupId = status.syncGroupId
+            ?: throw IllegalStateException("当前未加入同步设备组")
+        val cleanTarget = targetDeviceId.trim()
+        require(cleanTarget.isNotEmpty()) { "无效的设备标识" }
+
+        val removeDeferred = repoScope.async(Dispatchers.IO) {
+            core.syncRemoveNetdiskDeviceJson(provider, groupId, cleanTarget)
+        }
+        val raw = withTimeout(NETDISK_SYNC_TIMEOUT_MS) {
+            removeDeferred.awaitCancellable()
+        }
+        val res = json.decodeFromString<NetdiskRemoveDeviceResult>(raw)
+        if (cleanTarget == status.deviceId) {
+            store.clearSyncGroupMetadata(clearDriveSelection = false)
+        } else {
+            store.saveLinkedDevices(res.devices)
+            if (res.version > 0L) store.syncLastVersion = res.version
+            store.syncLastSyncedAtMs = System.currentTimeMillis()
+        }
+        res
     }
 
     suspend fun syncPullAndMergeIfDue(force: Boolean = false): SyncApplySummary? =
         withContext(Dispatchers.IO) {
             val status = getSyncStatus()
-            if (!status.configured) return@withContext null
+            if (!status.isLinked) return@withContext null
             val now = System.currentTimeMillis()
             if (!force && (now - store.syncLastPullAtMs) < AndroidSecretStore.FOREGROUND_SYNC_PULL_INTERVAL_MS) {
                 if (store.syncDirty) {
@@ -1068,36 +1143,20 @@ class AuvRepository(
                 }
                 return@withContext null
             }
-            syncMutex.withLock {
-                val localJson = json.encodeToString(buildLocalSyncState())
-                val pushBack = force || store.syncDirty
-                val raw = core.syncPullAndMergeJson(
-                    localJson,
-                    true,
-                    pushBack,
-                    DEFAULT_SYNC_API_BASE,
-                )
-                val out = json.decodeFromString<SyncPullAndMergeOutcome>(raw)
-                if (pushBack) store.syncDirty = false
-                applyMergedSyncState(out.mergedState, out.version, out.updatedAt)
-            }
+            syncNow(forcePush = force || store.syncDirty)
         }
 
     suspend fun syncPushQuietly(): Boolean = withContext(Dispatchers.IO) {
         val status = getSyncStatus()
-        if (!status.configured) return@withContext false
-        syncMutex.withLock {
-            runCatching {
-                val localJson = json.encodeToString(buildLocalSyncState())
-                val ackRaw = core.syncPushStateJson(localJson, DEFAULT_SYNC_API_BASE)
-                val ack = json.decodeFromString<SyncPushAck>(ackRaw)
-                store.syncDirty = false
-                store.syncLastSyncedAtMs = if (ack.updatedAt > 0L) ack.updatedAt else System.currentTimeMillis()
-                true
-            }.onFailure {
+        if (!status.isLinked) return@withContext false
+        runCatching {
+            val summary = syncNow(forcePush = true)
+            summary != null && !summary.removedFromGroup
+        }.onFailure {
+            if (it !is CancellationException) {
                 store.syncDirty = true
-            }.getOrDefault(false)
-        }
+            }
+        }.getOrDefault(false)
     }
 
     /**
@@ -1202,7 +1261,7 @@ class AuvRepository(
                 )
             }
 
-            throw IllegalStateException("未找到可用的接力播放源，请先同步或配置有效点播订阅源")
+            throw IllegalStateException("未找到可用的续播播放源，请先配置有效点播订阅源")
         }
 
     // =========================================================================
@@ -1272,58 +1331,27 @@ class AuvRepository(
     }
 
     companion object {
-        const val DEFAULT_SYNC_API_BASE = "https://sync.auvtv.ccwu.cc"
-        private const val SYNC_CONFIG_STORAGE_KEY = "auv_e2ee_sync_config_v1"
-        private const val PAIR_CREATE_TIMEOUT_MS = 7_500L
-        private const val PAIR_SNAPSHOT_PUSH_TIMEOUT_MS = 7_500L
-        private const val URL_SAFE_B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+        private const val NETDISK_PAIR_TIMEOUT_MS = 25_000L
+        private const val NETDISK_POLL_TIMEOUT_MS = 12_000L
+        private const val NETDISK_SYNC_TIMEOUT_MS = 25_000L
         private val CLOUD_PROVIDER_KEYS = setOf("quark", "uc", "baidu", "ali", "pan123", "bili")
-        private val secureRandom = SecureRandom()
 
-        internal fun encodeBase64UrlNoPad(bytes: ByteArray): String {
-            if (bytes.isEmpty()) return ""
-            val out = StringBuilder((bytes.size * 4 + 2) / 3)
-            var i = 0
-            while (i + 3 <= bytes.size) {
-                val n = ((bytes[i].toInt() and 0xFF) shl 16) or
-                    ((bytes[i + 1].toInt() and 0xFF) shl 8) or
-                    (bytes[i + 2].toInt() and 0xFF)
-                out.append(URL_SAFE_B64_ALPHABET[(n ushr 18) and 0x3F])
-                out.append(URL_SAFE_B64_ALPHABET[(n ushr 12) and 0x3F])
-                out.append(URL_SAFE_B64_ALPHABET[(n ushr 6) and 0x3F])
-                out.append(URL_SAFE_B64_ALPHABET[n and 0x3F])
-                i += 3
+        internal fun formatReadableDeviceName(
+            manufacturer: String?,
+            model: String?,
+            platform: String,
+        ): String {
+            val cleanModel = model?.trim().orEmpty()
+            val cleanMfg = manufacturer?.trim().orEmpty()
+            val combined = when {
+                cleanModel.isBlank() -> if (platform == "tv") "Android TV" else "Android 手机"
+                cleanMfg.isNotBlank() &&
+                    !cleanModel.startsWith(cleanMfg, ignoreCase = true) &&
+                    !cleanModel.contains("Android", ignoreCase = true) &&
+                    !cleanModel.startsWith("sdk_", ignoreCase = true) -> "$cleanMfg $cleanModel"
+                else -> cleanModel
             }
-            val rem = bytes.size - i
-            if (rem == 1) {
-                val n = (bytes[i].toInt() and 0xFF) shl 16
-                out.append(URL_SAFE_B64_ALPHABET[(n ushr 18) and 0x3F])
-                out.append(URL_SAFE_B64_ALPHABET[(n ushr 12) and 0x3F])
-            } else if (rem == 2) {
-                val n = ((bytes[i].toInt() and 0xFF) shl 16) or ((bytes[i + 1].toInt() and 0xFF) shl 8)
-                out.append(URL_SAFE_B64_ALPHABET[(n ushr 18) and 0x3F])
-                out.append(URL_SAFE_B64_ALPHABET[(n ushr 12) and 0x3F])
-                out.append(URL_SAFE_B64_ALPHABET[(n ushr 6) and 0x3F])
-            }
-            return out.toString()
-        }
-
-        internal fun generateFreshSyncCredentials(): ClaimedSyncCredentials {
-            val boxBytes = ByteArray(16)
-            val keyBytes = ByteArray(32)
-            secureRandom.nextBytes(boxBytes)
-            secureRandom.nextBytes(keyBytes)
-            val boxHex = buildString(32) {
-                for (b in boxBytes) {
-                    val v = b.toInt() and 0xFF
-                    append("0123456789abcdef"[v ushr 4])
-                    append("0123456789abcdef"[v and 0x0F])
-                }
-            }
-            return ClaimedSyncCredentials(
-                boxId = boxHex,
-                masterKey = encodeBase64UrlNoPad(keyBytes),
-            )
+            return combined.take(36)
         }
 
         @Volatile
