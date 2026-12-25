@@ -2896,14 +2896,14 @@ body,
     order: unset;
     display: grid;
     grid-template-columns: repeat(6, minmax(0, 1fr));
-    gap: 2px;
-    padding: 6px 4px calc(6px + env(safe-area-inset-bottom));
+    gap: 4px;
+    padding: 8px 6px calc(8px + env(safe-area-inset-bottom));
     border-radius: 0;
     border: none;
     background: linear-gradient(
       180deg,
-      rgba(22, 28, 44, 0.42) 0%,
-      rgba(12, 16, 28, 0.54) 100%
+      rgba(22, 28, 44, 0.48) 0%,
+      rgba(12, 16, 28, 0.62) 100%
     ) !important;
     backdrop-filter: blur(30px) saturate(195%) !important;
     -webkit-backdrop-filter: blur(30px) saturate(195%) !important;
@@ -2918,28 +2918,34 @@ body,
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 3px;
-    padding: 5px 2px;
-    border-radius: 10px;
+    gap: 4px;
+    padding: 6px 4px;
+    border-radius: 12px;
+    border: 1px solid transparent;
     font-size: 11px;
-    line-height: 1.1;
-    min-height: 46px;
-    color: var(--tv-text-muted);
+    line-height: 1.15;
+    min-height: 48px;
+    color: rgba(212, 222, 240, 0.68);
   }
 
   .tv-nav-pill-icon {
     display: block;
+    flex-shrink: 0;
   }
 
   .tv-nav-pill.is-active {
-    background: rgba(255, 255, 255, 0.14);
+    background: rgba(255, 255, 255, 0.16);
+    border-color: rgba(255, 255, 255, 0.28);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.22),
+      0 4px 14px rgba(0, 0, 0, 0.24);
     color: #ffffff;
     font-weight: 600;
   }
 
   /* Main Scrollable Viewport clears Fixed Top Header & Fixed Bottom Tab Bar while scrolling underneath both */
   .tv-main-viewport {
-    padding: calc(60px + env(safe-area-inset-top)) 14px calc(78px + env(safe-area-inset-bottom));
+    padding: calc(60px + env(safe-area-inset-top)) 14px calc(84px + env(safe-area-inset-bottom));
   }
 
   /* Category Strip */
@@ -6057,10 +6063,11 @@ body,
   }
   .tv-nav-pills {
     border-radius: 0;
+    padding: 8px 6px calc(8px + env(safe-area-inset-bottom));
     background: linear-gradient(
       180deg,
-      rgba(22, 28, 44, 0.42) 0%,
-      rgba(12, 16, 28, 0.54) 100%
+      rgba(22, 28, 44, 0.48) 0%,
+      rgba(12, 16, 28, 0.62) 100%
     ) !important;
     backdrop-filter: blur(30px) saturate(195%) !important;
     -webkit-backdrop-filter: blur(30px) saturate(195%) !important;
@@ -6070,9 +6077,13 @@ body,
       0 -10px 32px rgba(0, 0, 0, 0.3) !important;
   }
   .tv-nav-pill.is-active {
-    background: #ffffff !important;
-    color: #090a0f !important;
-    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.16) !important;
+    border: 1px solid rgba(255, 255, 255, 0.28) !important;
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.22),
+      0 4px 14px rgba(0, 0, 0, 0.24) !important;
+    color: #ffffff !important;
+    border-radius: 12px;
   }
 }
 
