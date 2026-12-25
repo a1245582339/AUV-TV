@@ -18,6 +18,7 @@ use std::collections::HashMap;
 pub const DEFAULT_SYNC_API_BASE: &str = "https://sync.auvtv.ccwu.cc";
 pub const PBKDF2_ITERATIONS: u32 = 100_000;
 pub const PAIR_TTL_SEC: u32 = 600;
+pub const PAIR_CLOCK_SKEW_TOLERANCE_MS: i64 = 30_000;
 pub const SYNC_HTTP_TIMEOUT_MS: u64 = 7_000;
 pub const MAX_SYNC_HISTORY_ITEMS: usize = 80;
 pub const MAX_SYNC_FOLLOW_ITEMS: usize = 50;
@@ -734,6 +735,16 @@ fn clean_api_base(api_base: Option<&str>) -> String {
     base.trim_end_matches('/').to_string()
 }
 
+fn resolve_pairing_expires_at_ms(server_expires_at_ms: Option<i64>, local_now_ms: i64) -> i64 {
+    let ttl_ms = PAIR_TTL_SEC as i64 * 1000;
+    let local_expected = local_now_ms + ttl_ms;
+    let candidate = match server_expires_at_ms {
+        Some(srv) if srv.saturating_sub(local_expected).abs() <= PAIR_CLOCK_SKEW_TOLERANCE_MS => srv,
+        _ => local_expected,
+    };
+    candidate.clamp(local_now_ms + 1_000, local_expected)
+}
+
 pub async fn create_pairing_code_remote(
     transport: &dyn HttpTransport,
     api_base: Option<&str>,
@@ -775,11 +786,12 @@ pub async fn create_pairing_code_remote(
         }
 
         let val: Value = res.json().unwrap_or_else(|_| json!({}));
-        let expires_at_ms = val
+        let local_now = now_unix_ms();
+        let server_expires = val
             .get("expiresAt")
             .or_else(|| val.get("expiresAtMs"))
-            .and_then(|v| v.as_i64())
-            .unwrap_or_else(|| now_unix_ms() + (PAIR_TTL_SEC as i64 * 1000));
+            .and_then(|v| v.as_i64());
+        let expires_at_ms = resolve_pairing_expires_at_ms(server_expires, local_now);
 
         return Ok(PairingCodeSession {
             qr_payload: format!("auvsync://pair?code={}", code),
@@ -1509,5 +1521,68 @@ mod tests {
             .unwrap();
         assert!(not_mod.not_modified);
         assert!(not_mod.state.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_pairing_expires_at_anchors_on_local_clock_skew_2h_fast_or_slow() {
+        let base_now: i64 = 1_766_000_000_000;
+        let ttl_ms = PAIR_TTL_SEC as i64 * 1000;
+        let two_hours_ms: i64 = 2 * 3_600 * 1_000;
+
+        // 1) Local clock 2 hours slower than server UTC -> must anchor to local_now + 600s (not 130m)
+        let slow_clock_srv = base_now + two_hours_ms + ttl_ms;
+        assert_eq!(
+            resolve_pairing_expires_at_ms(Some(slow_clock_srv), base_now),
+            base_now + ttl_ms
+        );
+
+        // 2) Local clock 2 hours faster than server UTC -> must anchor to local_now + 600s (not expired)
+        let fast_clock_srv = base_now - two_hours_ms + ttl_ms;
+        assert_eq!(
+            resolve_pairing_expires_at_ms(Some(fast_clock_srv), base_now),
+            base_now + ttl_ms
+        );
+
+        // 3) Synchronized clock within 30s tolerance -> preserves valid server expiry and clamps upper bound
+        assert_eq!(
+            resolve_pairing_expires_at_ms(Some(base_now + ttl_ms - 1_500), base_now),
+            base_now + ttl_ms - 1_500
+        );
+        assert_eq!(
+            resolve_pairing_expires_at_ms(Some(base_now + ttl_ms + 5_000), base_now),
+            base_now + ttl_ms
+        );
+        assert_eq!(
+            resolve_pairing_expires_at_ms(None, base_now),
+            base_now + ttl_ms
+        );
+
+        // 4) End-to-end remote pairing creation with +2h and -2h skewed server timestamps
+        struct SkewedTransport(i64);
+
+        #[async_trait]
+        impl HttpTransport for SkewedTransport {
+            async fn send(&self, _req: HttpRequest) -> AuvResult<HttpResponse> {
+                let skewed_expires = now_unix_ms() + self.0 + (PAIR_TTL_SEC as i64 * 1000);
+                Ok(HttpResponse {
+                    status: 200,
+                    body: json!({ "ok": true, "expiresAt": skewed_expires })
+                        .to_string()
+                        .into_bytes(),
+                    ..Default::default()
+                })
+            }
+        }
+
+        let creds = generate_sync_credentials();
+        for offset_ms in [two_hours_ms, -two_hours_ms] {
+            let before = now_unix_ms();
+            let session = create_pairing_code_remote(&SkewedTransport(offset_ms), None, &creds)
+                .await
+                .unwrap();
+            let after = now_unix_ms();
+            assert!(session.expires_at_ms >= before + ttl_ms);
+            assert!(session.expires_at_ms <= after + ttl_ms);
+        }
     }
 }
