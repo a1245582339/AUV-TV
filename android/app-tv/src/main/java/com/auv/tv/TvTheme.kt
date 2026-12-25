@@ -10,6 +10,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -21,8 +24,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathFillType
@@ -41,48 +47,209 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 
 /**
- * Translucent Frosted Glass (visionOS × Apple TV+) Cinema Design Tokens for 10ft Android TV.
- * Zero golden/amber tint — pure bright white focus rings & primary actions, cool silver-ice
- * metadata, translucent frosted glass surfaces (0x14FFFFFF~0x26FFFFFF) and specular borders.
+ * AUV Cinema Teal & Orange design tokens for 10ft Android TV living-room viewing.
+ * Deep obsidian-navy canvas with warm coral-orange primary actions, aurora ice-cyan
+ * focus rings & active highlights, and blue-obsidian frosted glass surfaces.
  */
 object TvCinema {
-    val BgCanvas = Color(0xFF07080C)
-    val BgDeep = Color(0xFF040508)
-    val SurfaceCard = Color(0xE011141E)
-    val SurfaceElevated = Color(0x28FFFFFF)
-    val GlassIdle = Color(0x1CFFFFFF)
-    val GlassSubtle = Color(0x14FFFFFF)
-    val GlassDark = Color(0xCC0A0D15)
-    val GlassBorder = Color(0x2CFFFFFF)
+    // Obsidian-navy canvas & dual cinema ambient glows
+    val BgCanvas = Color(0xFF0B0F19)
+    val BgDeep = Color(0xFF070B14)
+    val AmbientWarmOrange = Color(0x20FF5F03)
+    val AmbientAuroraCyan = Color(0x1C05D5F0)
 
-    val GlassStrokeTop = Color(0x38FFFFFF)
-    val GlassStrokeBottom = Color(0x12FFFFFF)
+    // Coral-orange primary CTA gradient
+    val PrimaryCtaStart = Color(0xFFFF6B2B)
+    val PrimaryCtaEnd = Color(0xFFFF4818)
+    val PrimaryCtaFocusStart = Color(0xFFFF7E42)
+    val PrimaryCtaFocusEnd = Color(0xFFFF5929)
+    val OnPrimaryCta = Color(0xFFFFFFFF)
 
-    // Primary focus & active states: crisp pure white with obsidian ink
-    val FocusWhite = Color(0xFFFFFFFF)
-    val OnFocusWhite = Color(0xFF08090E)
+    // Aurora ice-cyan focus rings, selected states & live indicators
+    val AccentCyan = Color(0xFF22D3EE)
+    val AccentCyanSoft = Color(0x2B22D3EE)
+    val AccentCyanBorder = Color(0x8C22D3EE)
 
-    val TextPrimary = Color(0xFFFFFFFF)
-    val TextSecondary = Color(0xCCFFFFFF)
-    val TextMuted = Color(0x85FFFFFF)
-    val IceCrystal = Color(0xFFE2E8F0)
-    val SilverMist = Color(0xFFCBD5E1)
+    // Warm coral-orange badges (ratings, 4K/HDR, follow updates)
+    val WarmBadgeBg = Color(0x38FF6B2B)
+    val WarmBadgeText = Color(0xFFFF925E)
+    val WarmBadgeBorder = Color(0x66FF6B2B)
+
+    // Blue-obsidian frosted glass surfaces
+    val GlassFill = Color(0xBA12192A)
+    val GlassElevated = Color(0xCF1A243A)
+    val GlassBorder = Color(0x2E94E2FF)
+    val GlassSubtle = Color(0x8A101727)
+    val GlassDark = Color(0xE00B0F19)
+    val SurfaceCard = Color(0xF212192A)
+    val PosterBg = Color(0xFF101726)
+    val PosterFocusBg = Color(0xFF162238)
+    val ModalScrim = Color(0xCC060A14)
+
+    val GlassStrokeTop = Color(0x4294E2FF)
+    val GlassStrokeBottom = Color(0x1694E2FF)
+
+    // Typography hierarchy
+    val TextPrimary = Color(0xFFF4F7FC)
+    val TextSecondary = Color(0xFFB6C2D9)
+    val TextMuted = Color(0xFF7C8AA6)
+
+    // Semantic status colors
     val LiveRed = Color(0xFFEF4444)
     val Danger = Color(0xFFF87171)
-    val Success = Color(0xFF4ADE80)
+    val Success = Color(0xFF34D399)
 
+    // Gradients & luminous focus strokes
+    val PrimaryCtaBrush = Brush.horizontalGradient(
+        listOf(PrimaryCtaStart, PrimaryCtaEnd),
+    )
+    val PrimaryCtaFocusedBrush = Brush.horizontalGradient(
+        listOf(PrimaryCtaFocusStart, PrimaryCtaFocusEnd),
+    )
     val GlassSurfaceBrush = Brush.verticalGradient(
-        listOf(Color(0x24FFFFFF), Color(0x14FFFFFF)),
+        listOf(Color(0xC4162036), Color(0xB30F1625)),
     )
     val GlassElevatedBrush = Brush.verticalGradient(
-        listOf(Color(0x30FFFFFF), Color(0x1AFFFFFF)),
+        listOf(Color(0xD91E2A44), Color(0xC7141D30)),
     )
     val GlassModalBrush = Brush.verticalGradient(
-        listOf(Color(0xEE151926), Color(0xF50C0F18)),
+        listOf(Color(0xF5151E32), Color(0xFA0C1220)),
     )
     val GlassBorderBrush = Brush.verticalGradient(
         listOf(GlassStrokeTop, GlassStrokeBottom),
     )
+    val FocusCyanBorderBrush = Brush.linearGradient(
+        listOf(Color(0xFF67E8F9), AccentCyan, Color(0xFF06B6D4), Color(0xFF38BDF8)),
+    )
+    val FocusedGlassBrush = Brush.verticalGradient(
+        listOf(Color(0xEB1B2E4B), Color(0xE0112036)),
+    )
+    val FocusedSelectedGlassBrush = Brush.verticalGradient(
+        listOf(Color(0xEE183854), Color(0xE3102740)),
+    )
+    val SelectedCyanGlassBrush = Brush.verticalGradient(
+        listOf(Color(0xD617314B), Color(0xCC112338)),
+    )
+    val ProgressStreamBrush = Brush.horizontalGradient(
+        listOf(PrimaryCtaStart, Color(0xFFFF884D), AccentCyan),
+    )
+}
+
+enum class TvFocusStyle {
+    /** Blue-obsidian frosted glass surface with 2.5dp aurora-cyan focus border & soft blue backlight. */
+    Glass,
+    /** Media poster / artwork tile preserving artwork contrast with 2.5dp aurora-cyan focus ring & glow. */
+    Poster,
+    /** Coral-orange gradient primary CTA with white bold text and aurora-cyan outer focus ring. */
+    PrimaryCta,
+    /** Top floating navigation capsule: coral-orange gradient when selected, 2dp aurora-cyan ring on focus. */
+    NavItem,
+}
+
+/**
+ * Dual-tone cinema ambient lighting over deep obsidian-navy canvas:
+ * warm orange glow top-left and aurora cyan glow top-right.
+ */
+@Composable
+fun TvCinemaAmbientBackdrop(modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier.fillMaxSize()) {
+        val w = size.width
+        val h = size.height
+        if (w <= 0f || h <= 0f) return@Canvas
+        drawRect(color = TvCinema.BgCanvas)
+        drawRect(
+            brush = Brush.radialGradient(
+                colorStops = arrayOf(
+                    0.00f to TvCinema.AmbientWarmOrange,
+                    0.48f to Color(0x0AFF5F03),
+                    1.00f to Color.Transparent,
+                ),
+                center = Offset(w * 0.08f, h * 0.05f),
+                radius = w * 0.62f,
+            ),
+        )
+        drawRect(
+            brush = Brush.radialGradient(
+                colorStops = arrayOf(
+                    0.00f to TvCinema.AmbientAuroraCyan,
+                    0.50f to Color(0x0905D5F0),
+                    1.00f to Color.Transparent,
+                ),
+                center = Offset(w * 0.92f, h * 0.08f),
+                radius = w * 0.60f,
+            ),
+        )
+    }
+}
+
+/**
+ * Coral-orange to aurora-cyan flowing gradient progress bar for TV OSD and shelves.
+ */
+@Composable
+fun TvStreamProgressBar(
+    progress: Float,
+    modifier: Modifier = Modifier,
+    bufferedProgress: Float = 0f,
+    height: Dp = 6.dp,
+    showThumb: Boolean = false,
+) {
+    val clampedProgress = progress.coerceIn(0f, 1f)
+    val clampedBuffer = bufferedProgress.coerceIn(clampedProgress, 1f)
+    val canvasHeight = if (showThumb) (height + 8.dp) else height
+    Canvas(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(canvasHeight),
+    ) {
+        val trackH = height.toPx()
+        val trackTop = (size.height - trackH) / 2f
+        val radius = CornerRadius(trackH / 2f, trackH / 2f)
+
+        drawRoundRect(
+            color = Color(0x2E94E2FF),
+            topLeft = Offset(0f, trackTop),
+            size = Size(size.width, trackH),
+            cornerRadius = radius,
+        )
+
+        val bufW = size.width * clampedBuffer
+        if (bufW > 0f && clampedBuffer > clampedProgress) {
+            drawRoundRect(
+                color = Color(0x3D94E2FF),
+                topLeft = Offset(0f, trackTop),
+                size = Size(bufW, trackH),
+                cornerRadius = radius,
+            )
+        }
+
+        val fillW = size.width * clampedProgress
+        if (fillW > 0f) {
+            val gradientEnd = fillW.coerceAtLeast(size.width * 0.22f)
+            drawRoundRect(
+                brush = Brush.horizontalGradient(
+                    colors = listOf(TvCinema.PrimaryCtaStart, Color(0xFFFF884D), TvCinema.AccentCyan),
+                    startX = 0f,
+                    endX = gradientEnd,
+                ),
+                topLeft = Offset(0f, trackTop),
+                size = Size(fillW, trackH),
+                cornerRadius = radius,
+            )
+            if (showThumb) {
+                val center = Offset(fillW.coerceIn(trackH / 2f, size.width - trackH / 2f), size.height / 2f)
+                drawCircle(
+                    color = Color(0x5522D3EE),
+                    radius = trackH * 1.15f,
+                    center = center,
+                )
+                drawCircle(
+                    color = TvCinema.TextPrimary,
+                    radius = trackH * 0.62f,
+                    center = center,
+                )
+            }
+        }
+    }
 }
 
 fun Modifier.tvFrostedGlass(
@@ -102,10 +269,10 @@ fun Modifier.tvFrostedModal(
     .border(1.1.dp, TvCinema.GlassBorderBrush, shape)
 
 private val TvCinemaColors = darkColorScheme(
-    primary = TvCinema.FocusWhite,
-    onPrimary = TvCinema.OnFocusWhite,
-    secondary = TvCinema.SurfaceElevated,
-    onSecondary = TvCinema.TextPrimary,
+    primary = TvCinema.PrimaryCtaStart,
+    onPrimary = TvCinema.OnPrimaryCta,
+    secondary = TvCinema.AccentCyan,
+    onSecondary = TvCinema.BgCanvas,
     background = TvCinema.BgCanvas,
     onBackground = TvCinema.TextPrimary,
     surface = TvCinema.SurfaceCard,
@@ -119,20 +286,18 @@ fun AuvTvTheme(content: @Composable () -> Unit) {
 }
 
 /**
- * Hardware-accelerated (`graphicsLayer`), 10ft D-Pad focusable frosted glass surface.
- * Uses pure crisp white ring + dark ink inversion on focus and gradient glass sheen when idle.
+ * Hardware-accelerated (`graphicsLayer`) 10ft D-Pad focusable surface.
+ * Uses aurora ice-cyan focus rings, soft deep-blue backlight, and coral-orange primary CTAs.
  */
 @Composable
 fun TvFocusCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    style: TvFocusStyle = TvFocusStyle.Glass,
     cornerRadius: Dp = 14.dp,
     scaleOnFocus: Float = 1.05f,
-    idleBg: Color = TvCinema.GlassIdle,
-    focusedBg: Color = TvCinema.SurfaceElevated,
+    idleBg: Color = TvCinema.GlassFill,
     selected: Boolean = false,
-    invertOnFocus: Boolean = false,
-    useFrostedSelection: Boolean = false,
     showIdleBorder: Boolean = true,
     onFocused: (() -> Unit)? = null,
     content: @Composable BoxScope.(focused: Boolean) -> Unit,
@@ -144,34 +309,91 @@ fun TvFocusCard(
         label = "tvFocusPop",
     )
     val shape = RoundedCornerShape(cornerRadius)
-    val fillBrush: Brush = when {
-        focused && invertOnFocus -> SolidColor(TvCinema.FocusWhite)
-        focused -> SolidColor(focusedBg)
-        selected && useFrostedSelection -> SolidColor(Color(0x2AFFFFFF))
-        selected && invertOnFocus -> SolidColor(Color(0xEBFFFFFF))
-        selected -> TvCinema.GlassElevatedBrush
-        idleBg == Color.Transparent -> SolidColor(Color.Transparent)
-        idleBg == TvCinema.FocusWhite -> SolidColor(TvCinema.FocusWhite)
-        else -> Brush.verticalGradient(
-            listOf(
-                idleBg.copy(alpha = (idleBg.alpha * 1.15f).coerceIn(0.14f, 0.92f)),
-                idleBg.copy(alpha = (idleBg.alpha * 0.78f).coerceIn(0.10f, 0.88f)),
-            ),
-        )
+
+    val fillBrush: Brush = when (style) {
+        TvFocusStyle.PrimaryCta -> {
+            if (focused) TvCinema.PrimaryCtaFocusedBrush else TvCinema.PrimaryCtaBrush
+        }
+        TvFocusStyle.NavItem -> when {
+            selected && focused -> TvCinema.PrimaryCtaFocusedBrush
+            selected -> TvCinema.PrimaryCtaBrush
+            focused -> TvCinema.FocusedGlassBrush
+            else -> SolidColor(Color.Transparent)
+        }
+        TvFocusStyle.Poster -> {
+            SolidColor(if (focused) TvCinema.PosterFocusBg else idleBg)
+        }
+        TvFocusStyle.Glass -> when {
+            focused && selected -> TvCinema.FocusedSelectedGlassBrush
+            focused -> TvCinema.FocusedGlassBrush
+            selected -> TvCinema.SelectedCyanGlassBrush
+            idleBg == Color.Transparent -> SolidColor(Color.Transparent)
+            idleBg == TvCinema.GlassFill -> TvCinema.GlassSurfaceBrush
+            idleBg == TvCinema.GlassElevated -> TvCinema.GlassElevatedBrush
+            else -> Brush.verticalGradient(
+                listOf(
+                    idleBg.copy(alpha = (idleBg.alpha * 1.08f).coerceIn(0.18f, 0.94f)),
+                    idleBg.copy(alpha = (idleBg.alpha * 0.86f).coerceIn(0.14f, 0.90f)),
+                ),
+            )
+        }
     }
-    val borderBrush: Brush = when {
-        focused -> SolidColor(Color(0xF2FFFFFF))
-        selected && useFrostedSelection -> SolidColor(Color(0x66FFFFFF))
-        selected -> SolidColor(Color(0x75FFFFFF))
-        showIdleBorder -> TvCinema.GlassBorderBrush
-        else -> SolidColor(Color.Transparent)
+
+    val shadowElevation = when (style) {
+        TvFocusStyle.Poster -> if (focused) 18.dp else 0.dp
+        TvFocusStyle.PrimaryCta -> if (focused) 16.dp else 6.dp
+        TvFocusStyle.NavItem -> when {
+            focused -> 12.dp
+            selected -> 6.dp
+            else -> 0.dp
+        }
+        TvFocusStyle.Glass -> if (focused) 14.dp else 0.dp
     }
-    val borderWidth = when {
-        focused -> 2.dp
-        selected && useFrostedSelection -> 1.dp
-        showIdleBorder || selected -> 0.85.dp
-        else -> 0.dp
+    val shadowColor = when {
+        focused -> TvCinema.AccentCyan
+        style == TvFocusStyle.PrimaryCta || (style == TvFocusStyle.NavItem && selected) -> TvCinema.PrimaryCtaStart
+        else -> TvCinema.AccentCyan
     }
+
+    val borderWidth = when (style) {
+        TvFocusStyle.PrimaryCta -> if (focused) 2.4.dp else 0.9.dp
+        TvFocusStyle.NavItem -> when {
+            focused -> 2.dp
+            selected -> 0.9.dp
+            else -> 0.dp
+        }
+        TvFocusStyle.Poster -> if (focused) 2.5.dp else if (showIdleBorder) 0.9.dp else 0.dp
+        TvFocusStyle.Glass -> when {
+            focused -> 2.5.dp
+            selected -> 1.4.dp
+            showIdleBorder -> 0.9.dp
+            else -> 0.dp
+        }
+    }
+
+    val borderBrush: Brush = when (style) {
+        TvFocusStyle.PrimaryCta -> {
+            if (focused) TvCinema.FocusCyanBorderBrush
+            else Brush.verticalGradient(listOf(Color(0x66FFD4BA), Color(0x18FF4818)))
+        }
+        TvFocusStyle.NavItem -> when {
+            focused -> TvCinema.FocusCyanBorderBrush
+            selected -> Brush.verticalGradient(listOf(Color(0x55FFD4BA), Color(0x18FF4818)))
+            else -> SolidColor(Color.Transparent)
+        }
+        TvFocusStyle.Poster -> {
+            if (focused) TvCinema.FocusCyanBorderBrush
+            else TvCinema.GlassBorderBrush
+        }
+        TvFocusStyle.Glass -> when {
+            focused -> TvCinema.FocusCyanBorderBrush
+            selected -> SolidColor(TvCinema.AccentCyanBorder)
+            showIdleBorder -> TvCinema.GlassBorderBrush
+            else -> SolidColor(Color.Transparent)
+        }
+    }
+
+    val needsDarkRingSeparator = focused && (style == TvFocusStyle.PrimaryCta || (style == TvFocusStyle.NavItem && selected))
 
     Box(
         modifier = modifier
@@ -180,6 +402,19 @@ fun TvFocusCard(
                 scaleX = scale
                 scaleY = scale
             }
+            .then(
+                if (shadowElevation > 0.dp) {
+                    Modifier.shadow(
+                        elevation = shadowElevation,
+                        shape = shape,
+                        clip = false,
+                        ambientColor = shadowColor,
+                        spotColor = shadowColor,
+                    )
+                } else {
+                    Modifier
+                },
+            )
             .clip(shape)
             .background(fillBrush)
             .onFocusChanged {
@@ -200,10 +435,33 @@ fun TvFocusCard(
             .clickable(onClick = onClick),
     ) {
         content(focused)
+
+        // Subtle luminous cyan top sheen on focused glass/poster tiles
+        if (focused && (style == TvFocusStyle.Glass || style == TvFocusStyle.Poster)) {
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .background(
+                        Brush.verticalGradient(
+                            0f to Color(0x2222D3EE),
+                            0.42f to Color.Transparent,
+                            1f to Color(0x1022D3EE),
+                        ),
+                    ),
+            )
+        }
+
         if (borderWidth > 0.dp) {
             Box(
                 modifier = Modifier
                     .matchParentSize()
+                    .then(
+                        if (needsDarkRingSeparator) {
+                            Modifier.border(borderWidth + 1.2.dp, Color(0xCC0B0F19), shape)
+                        } else {
+                            Modifier
+                        },
+                    )
                     .border(borderWidth, borderBrush, shape),
             )
         }

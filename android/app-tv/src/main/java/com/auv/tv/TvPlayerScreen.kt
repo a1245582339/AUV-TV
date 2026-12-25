@@ -7,6 +7,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,7 +24,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -48,6 +48,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -284,7 +285,11 @@ fun TvPlayerScreen(
                     .padding(horizontal = 28.dp, vertical = 20.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                CircularProgressIndicator(color = TvCinema.FocusWhite, strokeWidth = 3.dp, modifier = Modifier.size(34.dp))
+                CircularProgressIndicator(
+                    color = TvCinema.AccentCyan,
+                    strokeWidth = 3.dp,
+                    modifier = Modifier.size(34.dp),
+                )
                 Spacer(Modifier.height(12.dp))
                 Text(
                     text = if (resolve.loading) "正在解析高清直链..." else "缓冲中 $throughputText",
@@ -300,9 +305,10 @@ fun TvPlayerScreen(
                     .align(Alignment.TopCenter)
                     .padding(top = 34.dp)
                     .tvFrostedModal(RoundedCornerShape(999.dp))
+                    .border(1.dp, TvCinema.AccentCyanBorder, RoundedCornerShape(999.dp))
                     .padding(horizontal = 24.dp, vertical = 10.dp),
             ) {
-                Text(msg, color = TvCinema.TextPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
+                Text(msg, color = TvCinema.AccentCyan, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
             }
         }
 
@@ -311,7 +317,7 @@ fun TvPlayerScreen(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color(0xE0050609)),
+                    .background(TvCinema.ModalScrim),
                 contentAlignment = Alignment.Center,
             ) {
                 Column(
@@ -326,12 +332,12 @@ fun TvPlayerScreen(
                         if (resolve.authProvider != null) {
                             TvFocusCard(
                                 onClick = { vm.startCloudQr(resolve.authProvider!!) },
-                                invertOnFocus = true,
+                                style = TvFocusStyle.PrimaryCta,
                                 cornerRadius = 999.dp,
-                            ) { focused ->
+                            ) {
                                 Text(
                                     "扫码登录网盘",
-                                    color = if (focused) TvCinema.OnFocusWhite else TvCinema.TextPrimary,
+                                    color = TvCinema.OnPrimaryCta,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 15.sp,
                                     modifier = Modifier.padding(horizontal = 24.dp, vertical = 12.dp),
@@ -343,12 +349,12 @@ fun TvPlayerScreen(
                                     pendingResumeMs = player.state.value.positionMs
                                     vm.resolveEpisode(activeDetail, lineIndex, episodeIndex)
                                 },
-                                invertOnFocus = true,
+                                style = TvFocusStyle.PrimaryCta,
                                 cornerRadius = 999.dp,
-                            ) { focused ->
+                            ) {
                                 Text(
                                     "重试播放",
-                                    color = if (focused) TvCinema.OnFocusWhite else TvCinema.TextPrimary,
+                                    color = TvCinema.OnPrimaryCta,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 15.sp,
                                     modifier = Modifier.padding(horizontal = 24.dp, vertical = 12.dp),
@@ -366,22 +372,23 @@ fun TvPlayerScreen(
                                         vm.resolveEpisode(activeDetail, lineIndex, episodeIndex)
                                     }
                                 },
-                                invertOnFocus = true,
                                 cornerRadius = 999.dp,
                             ) { focused ->
                                 Text(
                                     "切换线路",
-                                    color = if (focused) TvCinema.OnFocusWhite else TvCinema.TextPrimary,
+                                    color = if (focused) TvCinema.AccentCyan else TvCinema.TextPrimary,
                                     fontSize = 15.sp,
+                                    fontWeight = FontWeight.Medium,
                                     modifier = Modifier.padding(horizontal = 22.dp, vertical = 12.dp),
                                 )
                             }
                         }
-                        TvFocusCard(onClick = onBack, invertOnFocus = true, cornerRadius = 999.dp) { focused ->
+                        TvFocusCard(onClick = onBack, cornerRadius = 999.dp) { focused ->
                             Text(
                                 "返回",
-                                color = if (focused) TvCinema.OnFocusWhite else TvCinema.TextPrimary,
+                                color = if (focused) TvCinema.AccentCyan else TvCinema.TextPrimary,
                                 fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium,
                                 modifier = Modifier.padding(horizontal = 22.dp, vertical = 12.dp),
                             )
                         }
@@ -390,7 +397,7 @@ fun TvPlayerScreen(
             }
         }
 
-        // Frosted Silver-White Bottom & Top OSD
+        // Deep-blue frosted glass Top & Bottom OSD with coral-orange -> aurora-cyan progress bar
         AnimatedVisibility(
             visible = osdVisible && drawer == TvPlayerDrawer.NONE && errMsg == null,
             enter = fadeIn(),
@@ -398,98 +405,163 @@ fun TvPlayerScreen(
             modifier = Modifier.fillMaxSize(),
         ) {
             Box(modifier = Modifier.fillMaxSize()) {
-                Row(
+                Box(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .fillMaxWidth()
-                        .background(Brush.verticalGradient(listOf(Color(0xD4040508), Color.Transparent)))
-                        .padding(horizontal = 44.dp, vertical = 26.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
+                        .background(Brush.verticalGradient(listOf(Color(0xC0070B14), Color.Transparent)))
+                        .padding(horizontal = 36.dp, vertical = 22.dp),
                 ) {
-                    Column {
-                        Text(
-                            text = "${activeDetail.vodName} · ${currentEp?.name.orEmpty()}",
-                            color = TvCinema.TextPrimary,
-                            fontSize = 24.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Text(currentLine?.name.orEmpty(), color = TvCinema.TextSecondary, fontSize = 14.sp)
-                            resolve.stream?.resolutionLabel?.let {
-                                Text(it, color = TvCinema.IceCrystal, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .tvFrostedGlass(shape = RoundedCornerShape(18.dp), elevated = true, borderWidth = 1.dp)
+                            .padding(horizontal = 24.dp, vertical = 16.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "${activeDetail.vodName} · ${currentEp?.name.orEmpty()}",
+                                color = TvCinema.TextPrimary,
+                                fontSize = 22.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(currentLine?.name.orEmpty(), color = TvCinema.TextSecondary, fontSize = 13.5.sp)
+                                resolve.stream?.resolutionLabel?.takeIf { it.isNotBlank() }?.let { resLabel ->
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(TvCinema.WarmBadgeBg)
+                                            .border(0.8.dp, TvCinema.WarmBadgeBorder, RoundedCornerShape(6.dp))
+                                            .padding(horizontal = 8.dp, vertical = 2.dp),
+                                    ) {
+                                        Text(
+                                            resLabel,
+                                            color = TvCinema.WarmBadgeText,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                        )
+                                    }
+                                }
+                                if (throughputText.isNotEmpty()) {
+                                    Text(
+                                        throughputText,
+                                        color = TvCinema.AccentCyan,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                }
                             }
-                            if (throughputText.isNotEmpty()) {
-                                Text(throughputText, color = TvCinema.TextSecondary, fontSize = 14.sp)
-                            }
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(if (pState.isPlaying) TvCinema.AccentCyanSoft else TvCinema.WarmBadgeBg)
+                                .border(
+                                    width = 0.9.dp,
+                                    color = if (pState.isPlaying) TvCinema.AccentCyanBorder else TvCinema.WarmBadgeBorder,
+                                    shape = RoundedCornerShape(999.dp),
+                                )
+                                .padding(horizontal = 14.dp, vertical = 6.dp),
+                        ) {
+                            Text(
+                                text = if (pState.isPlaying) "正在播放" else "已暂停",
+                                color = if (pState.isPlaying) TvCinema.AccentCyan else TvCinema.WarmBadgeText,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
                         }
                     }
                 }
 
-                Column(
+                Box(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
-                        .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xE0040508))))
-                        .padding(horizontal = 44.dp, vertical = 28.dp),
+                        .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xD6070B14))))
+                        .padding(horizontal = 36.dp, vertical = 22.dp),
                 ) {
-                    val dur = pState.durationMs.coerceAtLeast(1L)
-                    val progress = (pState.positionMs.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
-                    LinearProgressIndicator(
-                        progress = { progress },
-                        color = TvCinema.FocusWhite,
-                        trackColor = Color(0x36FFFFFF),
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(5.dp)
-                            .clip(RoundedCornerShape(999.dp)),
-                    )
-                    Spacer(Modifier.height(10.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                            .tvFrostedGlass(shape = RoundedCornerShape(20.dp), elevated = true, borderWidth = 1.dp)
+                            .padding(horizontal = 24.dp, vertical = 18.dp),
                     ) {
-                        Text(
-                            "${formatTvClock(pState.positionMs)} / ${formatTvClock(pState.durationMs)}",
-                            color = TvCinema.TextPrimary,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Medium,
+                        val dur = pState.durationMs.coerceAtLeast(1L)
+                        val progress = (pState.positionMs.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
+                        val buffered = (pState.bufferedMs.toFloat() / dur.toFloat()).coerceIn(progress, 1f)
+                        TvStreamProgressBar(
+                            progress = progress,
+                            bufferedProgress = buffered,
+                            height = 6.dp,
+                            showThumb = true,
                         )
-                        Text(
-                            "确认键 暂停/播放  ·  左右 快退/快进  ·  下键 选集  ·  上键 设置",
-                            color = TvCinema.TextMuted,
-                            fontSize = 13.5.sp,
-                        )
+                        Spacer(Modifier.height(10.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "${formatTvClock(pState.positionMs)} / ${formatTvClock(pState.durationMs)}",
+                                color = TvCinema.TextPrimary,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                "确认键 暂停/播放  ·  左右 快退/快进  ·  下键 选集  ·  上键 设置",
+                                color = TvCinema.TextSecondary,
+                                fontSize = 13.sp,
+                            )
+                        }
                     }
                 }
             }
         }
 
-        // Right frosted glass drawer for Episodes / Lines / Settings
+        // Right blue-obsidian frosted glass drawer for Episodes / Lines / Settings
         if (drawer != TvPlayerDrawer.NONE) {
             Box(
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
-                    .width(400.dp)
+                    .width(410.dp)
                     .fillMaxHeight()
                     .tvFrostedModal(RoundedCornerShape(topStart = 24.dp, bottomStart = 24.dp))
                     .padding(26.dp),
             ) {
                 Column(modifier = Modifier.fillMaxSize()) {
-                    Text(
-                        text = when (drawer) {
-                            TvPlayerDrawer.EPISODES -> "选择剧集"
-                            TvPlayerDrawer.LINES -> "切换线路"
-                            TvPlayerDrawer.SETTINGS -> "播放设置"
-                            TvPlayerDrawer.NONE -> ""
-                        },
-                        color = TvCinema.TextPrimary,
-                        fontSize = 22.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .width(4.dp)
+                                .height(22.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(TvCinema.ProgressStreamBrush),
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            text = when (drawer) {
+                                TvPlayerDrawer.EPISODES -> "选择剧集"
+                                TvPlayerDrawer.LINES -> "切换线路"
+                                TvPlayerDrawer.SETTINGS -> "播放设置"
+                                TvPlayerDrawer.NONE -> ""
+                            },
+                            color = TvCinema.TextPrimary,
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
                     Spacer(Modifier.height(18.dp))
 
                     when (drawer) {
@@ -497,6 +569,7 @@ fun TvPlayerScreen(
                             val eps = currentLine?.episodes.orEmpty()
                             LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 itemsIndexed(eps) { idx, ep ->
+                                    val isSelected = idx == episodeIndex
                                     TvFocusCard(
                                         onClick = {
                                             episodeIndex = idx
@@ -505,24 +578,29 @@ fun TvPlayerScreen(
                                             vm.resolveEpisode(activeDetail, lineIndex, episodeIndex)
                                             drawer = TvPlayerDrawer.NONE
                                         },
-                                        selected = idx == episodeIndex,
-                                        invertOnFocus = true,
+                                        selected = isSelected,
                                         cornerRadius = 12.dp,
+                                        scaleOnFocus = 1.03f,
                                         modifier = Modifier.fillMaxWidth(),
                                     ) { focused ->
-                                        val active = focused || idx == episodeIndex
                                         Row(
                                             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
                                             horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically,
                                         ) {
                                             Text(
                                                 ep.name,
-                                                color = if (active) TvCinema.OnFocusWhite else TvCinema.TextPrimary,
+                                                color = if (focused || isSelected) TvCinema.AccentCyan else TvCinema.TextPrimary,
                                                 fontSize = 15.sp,
-                                                fontWeight = FontWeight.Medium,
+                                                fontWeight = if (focused || isSelected) FontWeight.Bold else FontWeight.Medium,
                                             )
-                                            ep.subLabel?.let {
-                                                Text(it, color = if (active) TvCinema.OnFocusWhite else TvCinema.SilverMist, fontSize = 12.sp)
+                                            ep.subLabel?.takeIf { it.isNotBlank() }?.let {
+                                                Text(
+                                                    it,
+                                                    color = TvCinema.WarmBadgeText,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                )
                                             }
                                         }
                                     }
@@ -534,6 +612,7 @@ fun TvPlayerScreen(
                                 itemsIndexed(activeDetail.playLines) { idx, line ->
                                     val probe = lineProbes[idx]
                                     val isDead = probe != null && !probe.alive
+                                    val isSelected = idx == lineIndex
                                     TvFocusCard(
                                         onClick = {
                                             val savedPos = player.state.value.positionMs.takeIf { it > 2_000L } ?: 0L
@@ -548,12 +627,11 @@ fun TvPlayerScreen(
                                             vm.resolveEpisode(activeDetail, lineIndex, episodeIndex)
                                             drawer = TvPlayerDrawer.NONE
                                         },
-                                        selected = idx == lineIndex,
-                                        invertOnFocus = true,
+                                        selected = isSelected,
                                         cornerRadius = 12.dp,
+                                        scaleOnFocus = 1.03f,
                                         modifier = Modifier.fillMaxWidth().alpha(if (isDead) 0.5f else 1f),
                                     ) { focused ->
-                                        val active = focused || idx == lineIndex
                                         val tag = when {
                                             probe == null -> "${line.episodes.size} 集"
                                             probe.alive && probe.speedKbps > 0L -> "⚡ ${probe.speedLabel}"
@@ -562,19 +640,33 @@ fun TvPlayerScreen(
                                         Row(
                                             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
                                             horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically,
                                         ) {
-                                            Text(line.name, color = if (active) TvCinema.OnFocusWhite else TvCinema.TextPrimary, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                            Text(
+                                                line.name,
+                                                color = if (focused || isSelected) TvCinema.AccentCyan else TvCinema.TextPrimary,
+                                                fontSize = 15.sp,
+                                                fontWeight = if (focused || isSelected) FontWeight.Bold else FontWeight.Medium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f),
+                                            )
                                             Spacer(Modifier.width(8.dp))
-                                            Text(tag, color = if (active) TvCinema.OnFocusWhite else if (isDead) TvCinema.Danger else TvCinema.IceCrystal, fontSize = 13.sp)
+                                            Text(
+                                                tag,
+                                                color = if (isDead) TvCinema.Danger else if (focused || isSelected) TvCinema.TextPrimary else TvCinema.AccentCyan,
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
                                         }
                                     }
                                 }
                             }
                         }
                         TvPlayerDrawer.SETTINGS -> {
-                            LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            LazyColumn(verticalArrangement = Arrangement.spacedBy(14.dp)) {
                                 item {
-                                    Text("播放倍速", color = TvCinema.TextMuted, fontSize = 13.sp)
+                                    Text("播放倍速", color = TvCinema.TextMuted, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                                     Spacer(Modifier.height(8.dp))
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         listOf(1.0f, 1.25f, 1.5f, 2.0f).forEach { spd ->
@@ -582,15 +674,13 @@ fun TvPlayerScreen(
                                             TvFocusCard(
                                                 onClick = { player.setSpeed(spd) },
                                                 selected = sel,
-                                                invertOnFocus = true,
                                                 cornerRadius = 999.dp,
                                             ) { focused ->
-                                                val active = focused || sel
                                                 Text(
                                                     "${spd}x",
-                                                    color = if (active) TvCinema.OnFocusWhite else TvCinema.TextPrimary,
+                                                    color = if (sel || focused) TvCinema.AccentCyan else TvCinema.TextPrimary,
                                                     fontSize = 14.sp,
-                                                    fontWeight = FontWeight.SemiBold,
+                                                    fontWeight = if (sel || focused) FontWeight.Bold else FontWeight.SemiBold,
                                                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
                                                 )
                                             }
@@ -598,7 +688,7 @@ fun TvPlayerScreen(
                                     }
                                 }
                                 item {
-                                    Text("画面比例", color = TvCinema.TextMuted, fontSize = 13.sp)
+                                    Text("画面比例", color = TvCinema.TextMuted, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                                     Spacer(Modifier.height(8.dp))
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         listOf(
@@ -610,14 +700,13 @@ fun TvPlayerScreen(
                                             TvFocusCard(
                                                 onClick = { resizeMode = mode },
                                                 selected = sel,
-                                                invertOnFocus = true,
                                                 cornerRadius = 999.dp,
                                             ) { focused ->
-                                                val active = focused || sel
                                                 Text(
                                                     label,
-                                                    color = if (active) TvCinema.OnFocusWhite else TvCinema.TextPrimary,
+                                                    color = if (sel || focused) TvCinema.AccentCyan else TvCinema.TextPrimary,
                                                     fontSize = 14.sp,
+                                                    fontWeight = if (sel || focused) FontWeight.Bold else FontWeight.Medium,
                                                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                                                 )
                                             }
@@ -627,36 +716,37 @@ fun TvPlayerScreen(
                                 item {
                                     TvFocusCard(
                                         onClick = { drawer = TvPlayerDrawer.LINES },
-                                        invertOnFocus = true,
                                         cornerRadius = 12.dp,
+                                        scaleOnFocus = 1.03f,
                                         modifier = Modifier.fillMaxWidth(),
                                     ) { focused ->
                                         Text(
                                             "切换播放线路 (${activeDetail.playLines.size} 条)",
-                                            color = if (focused) TvCinema.OnFocusWhite else TvCinema.TextPrimary,
+                                            color = if (focused) TvCinema.AccentCyan else TvCinema.TextPrimary,
                                             fontSize = 15.sp,
+                                            fontWeight = FontWeight.Medium,
                                             modifier = Modifier.padding(14.dp),
                                         )
                                     }
                                 }
                                 if (pState.audioTracks.size > 1) {
                                     item {
-                                        Text("音轨选择", color = TvCinema.TextMuted, fontSize = 13.sp)
+                                        Text("音轨选择", color = TvCinema.TextMuted, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                                         Spacer(Modifier.height(8.dp))
                                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                             pState.audioTracks.forEach { trk ->
                                                 TvFocusCard(
                                                     onClick = { player.selectTrack(C.TRACK_TYPE_AUDIO, trk) },
                                                     selected = trk.selected,
-                                                    invertOnFocus = true,
                                                     cornerRadius = 10.dp,
+                                                    scaleOnFocus = 1.03f,
                                                     modifier = Modifier.fillMaxWidth(),
                                                 ) { focused ->
-                                                    val active = focused || trk.selected
                                                     Text(
                                                         trk.label,
-                                                        color = if (active) TvCinema.OnFocusWhite else TvCinema.TextPrimary,
+                                                        color = if (focused || trk.selected) TvCinema.AccentCyan else TvCinema.TextPrimary,
                                                         fontSize = 14.sp,
+                                                        fontWeight = if (focused || trk.selected) FontWeight.Bold else FontWeight.Normal,
                                                         modifier = Modifier.padding(12.dp),
                                                     )
                                                 }
@@ -666,22 +756,22 @@ fun TvPlayerScreen(
                                 }
                                 if (pState.subtitleTracks.isNotEmpty()) {
                                     item {
-                                        Text("内封字幕", color = TvCinema.TextMuted, fontSize = 13.sp)
+                                        Text("内封字幕", color = TvCinema.TextMuted, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                                         Spacer(Modifier.height(8.dp))
                                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                             pState.subtitleTracks.forEach { sub ->
                                                 TvFocusCard(
                                                     onClick = { player.selectTrack(C.TRACK_TYPE_TEXT, sub) },
                                                     selected = sub.selected,
-                                                    invertOnFocus = true,
                                                     cornerRadius = 10.dp,
+                                                    scaleOnFocus = 1.03f,
                                                     modifier = Modifier.fillMaxWidth(),
                                                 ) { focused ->
-                                                    val active = focused || sub.selected
                                                     Text(
                                                         sub.label,
-                                                        color = if (active) TvCinema.OnFocusWhite else TvCinema.TextPrimary,
+                                                        color = if (focused || sub.selected) TvCinema.AccentCyan else TvCinema.TextPrimary,
                                                         fontSize = 14.sp,
+                                                        fontWeight = if (focused || sub.selected) FontWeight.Bold else FontWeight.Normal,
                                                         modifier = Modifier.padding(12.dp),
                                                     )
                                                 }
