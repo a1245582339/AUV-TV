@@ -978,12 +978,12 @@ private fun TvGeneratedPairCodeModal(
                     QrCodeBitmap.generate(session.qrPayload.ifBlank { "auvsync://pair?code=$clean" }, 520)
                 }
                 var remainSec by remember(session.expiresAtMs) {
-                    mutableLongStateOf(((session.expiresAtMs - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L))
+                    mutableLongStateOf(((session.expiresAtMs - System.currentTimeMillis()) / 1000L).coerceIn(0L, 600L))
                 }
                 LaunchedEffect(session.expiresAtMs) {
                     while (remainSec > 0L) {
                         delay(1000L)
-                        remainSec = ((session.expiresAtMs - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L)
+                        remainSec = ((session.expiresAtMs - System.currentTimeMillis()) / 1000L).coerceIn(0L, 600L)
                     }
                 }
 
