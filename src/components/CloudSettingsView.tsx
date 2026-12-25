@@ -47,6 +47,7 @@ import {
   type DesktopUpdaterState,
 } from '../updater/desktopUpdater';
 import { AppDownloadGateCard } from './AppDownloadGateModal';
+import { MultiDeviceSyncCard } from './MultiDeviceSyncCard';
 import { DOCS_SITE_URL } from './TopNavBar';
 import { getJavaSpiderStatus, type JavaSpiderStatus } from '../engine/javaSpiderBridge';
 import { checkNativeMpvAvailability, type MpvAvailability } from '../player/nativeMpvBridge';
@@ -841,7 +842,9 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
 
   return (
     <section className="tv-settings-stage" data-testid="settings-view">
-      <div className="tv-settings-card">
+      <MultiDeviceSyncCard variant="settings" />
+
+      <div className="tv-settings-card tv-settings-section-gap">
         <div className="tv-section-topbar">
           <h2>数据源配置</h2>
           {savedBanner && <span className="tv-save-toast">{savedBanner}</span>}

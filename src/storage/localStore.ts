@@ -8,22 +8,42 @@ import type {
   VodDetail,
   WatchHistoryItem,
 } from '../types/tvbox';
+import { normalizeMediaTitle } from '../utils/mediaTitle';
 
 const KEYS = {
   ACTIVE_SUB_URL: 'tvbox.active_sub_url.v1',
   SAVED_SUBS: 'tvbox.saved_subs.v1',
   ACTIVE_LIVE_URL: 'tvbox.active_live_url.v1',
   SAVED_LIVE_URLS: 'tvbox.saved_live_urls.v1',
+  SUBS_UPDATED_AT: 'tvbox.subs_updated_at.v1',
   CACHED_LIVE_SOURCES_PREFIX: 'tvbox.live_sources_cache.v1::',
   LAST_LIVE_CHANNEL: 'tvbox.last_live_channel.v1',
   CACHED_SUB_PREFIX: 'tvbox.sub_cache.v1::',
   ACTIVE_SITE_KEY: 'tvbox.active_site.v1',
   HISTORY: 'tvbox.watch_history.v1',
+  HISTORY_TOMBSTONES: 'tvbox.watch_history_tombstones.v1',
   CLOUD_CREDS: 'tvbox.cloud_creds.v1',
   PLAYER_SETTINGS: 'tvbox.player_settings.v1',
   SEARCH_HISTORY: 'tvbox.search_history.v1',
   DETAIL_SNAPSHOT_PREFIX: 'tvbox.detail_snap.v1::',
 };
+
+export interface WatchHistoryTombstone {
+  normKey: string;
+  title: string;
+  poster: string;
+  siteKey: string;
+  siteName: string;
+  vodId: string;
+  lineIndex: number;
+  lineName: string;
+  episodeIndex: number;
+  episodeName: string;
+  positionSec: number;
+  durationSec: number;
+  updatedAt: number;
+  deleted: true;
+}
 
 const DEFAULT_SETTINGS: PlayerSettings = {
   preferredCore: 'auto',
@@ -70,17 +90,44 @@ function writeJson(key: string, val: unknown): void {
   }
 }
 
+export function getSubscriptionsUpdatedAt(): number {
+  const raw = localStorage.getItem(KEYS.SUBS_UPDATED_AT);
+  const parsed = raw ? Number(raw) : 0;
+  return Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed) : 0;
+}
+
+export function setSubscriptionsUpdatedAt(ts: number): void {
+  if (Number.isFinite(ts) && ts > 0) {
+    localStorage.setItem(KEYS.SUBS_UPDATED_AT, String(Math.round(ts)));
+  }
+}
+
+function notifySubscriptionMutationForSync(): void {
+  setSubscriptionsUpdatedAt(Date.now());
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent('tvbox-local-sync-mutation', { detail: { reason: 'subscription' } })
+    );
+  }
+}
+
 export function getActiveSubUrl(): string {
   return localStorage.getItem(KEYS.ACTIVE_SUB_URL) || '';
 }
 
-export function setActiveSubUrl(url: string): void {
+export function setActiveSubUrl(url: string, options: { fromSync?: boolean; updatedAt?: number } = {}): void {
   const clean = url.trim();
+  const prev = getActiveSubUrl();
   if (!clean) {
     localStorage.removeItem(KEYS.ACTIVE_SUB_URL);
-    return;
+  } else {
+    localStorage.setItem(KEYS.ACTIVE_SUB_URL, clean);
   }
-  localStorage.setItem(KEYS.ACTIVE_SUB_URL, clean);
+  if (options.fromSync) {
+    if (options.updatedAt) setSubscriptionsUpdatedAt(options.updatedAt);
+  } else if (clean !== prev) {
+    notifySubscriptionMutationForSync();
+  }
 }
 
 export function getSavedSubscriptions(): SavedSubRecord[] {
@@ -123,13 +170,19 @@ export function getActiveLiveUrl(): string {
   return localStorage.getItem(KEYS.ACTIVE_LIVE_URL) || '';
 }
 
-export function setActiveLiveUrl(url: string): void {
+export function setActiveLiveUrl(url: string, options: { fromSync?: boolean; updatedAt?: number } = {}): void {
   const clean = url.trim();
+  const prev = getActiveLiveUrl();
   if (!clean) {
     localStorage.removeItem(KEYS.ACTIVE_LIVE_URL);
-    return;
+  } else {
+    localStorage.setItem(KEYS.ACTIVE_LIVE_URL, clean);
   }
-  localStorage.setItem(KEYS.ACTIVE_LIVE_URL, clean);
+  if (options.fromSync) {
+    if (options.updatedAt) setSubscriptionsUpdatedAt(options.updatedAt);
+  } else if (clean !== prev) {
+    notifySubscriptionMutationForSync();
+  }
 }
 
 export function getSavedLiveUrls(): SavedSubRecord[] {
@@ -237,11 +290,52 @@ export function getWatchHistory(): WatchHistoryItem[] {
   return readJson<WatchHistoryItem[]>(KEYS.HISTORY, []);
 }
 
+export function getWatchHistoryTombstones(): WatchHistoryTombstone[] {
+  return readJson<WatchHistoryTombstone[]>(KEYS.HISTORY_TOMBSTONES, []);
+}
+
+function recordHistoryTombstones(removed: WatchHistoryItem[], now = Date.now()): void {
+  if (removed.length === 0) return;
+  const map = new Map<string, WatchHistoryTombstone>();
+  for (const t of getWatchHistoryTombstones()) {
+    if (t.normKey) map.set(t.normKey, t);
+  }
+  for (const item of removed) {
+    const normKey = normalizeMediaTitle(item.vod_name) || item.vod_name.trim();
+    if (!normKey) continue;
+    map.set(normKey, {
+      normKey,
+      title: item.vod_name,
+      poster: item.vod_pic || '',
+      siteKey: item.siteKey,
+      siteName: item.siteName,
+      vodId: item.vod_id,
+      lineIndex: Math.max(0, Math.round(item.lineIndex || 0)),
+      lineName: item.lineName || '',
+      episodeIndex: Math.max(0, Math.round(item.episodeIndex || 0)),
+      episodeName: item.episodeName || '',
+      positionSec: Math.max(0, Math.round(item.positionSec || 0)),
+      durationSec: Math.max(0, Math.round(item.durationSec || 0)),
+      updatedAt: Math.round(now),
+      deleted: true,
+    });
+  }
+  const next = Array.from(map.values())
+    .sort((a, b) => b.updatedAt - a.updatedAt)
+    .slice(0, 80);
+  writeJson(KEYS.HISTORY_TOMBSTONES, next);
+}
+
 export function saveWatchProgress(
   item: Omit<WatchHistoryItem, 'id' | 'updatedAt'>
 ): WatchHistoryItem[] {
   const id = `${item.siteKey}::${item.vod_id}`;
-  const list = getWatchHistory().filter((x) => x.id !== id && x.vod_name !== item.vod_name);
+  const normKey = normalizeMediaTitle(item.vod_name) || item.vod_name.trim();
+  const list = getWatchHistory().filter((x) => {
+    if (x.id === id || x.vod_name === item.vod_name) return false;
+    if (normKey && normalizeMediaTitle(x.vod_name) === normKey) return false;
+    return true;
+  });
   const next: WatchHistoryItem[] = [
     {
       ...item,
@@ -251,6 +345,16 @@ export function saveWatchProgress(
     ...list,
   ].slice(0, 80);
   writeJson(KEYS.HISTORY, next);
+
+  if (normKey) {
+    const tombstones = getWatchHistoryTombstones();
+    if (tombstones.some((t) => t.normKey === normKey)) {
+      writeJson(
+        KEYS.HISTORY_TOMBSTONES,
+        tombstones.filter((t) => t.normKey !== normKey)
+      );
+    }
+  }
   return next;
 }
 
@@ -261,17 +365,49 @@ export function findWatchHistory(
 ): WatchHistoryItem | undefined {
   const id = `${siteKey}::${vodId}`;
   const list = getWatchHistory();
-  return list.find((x) => x.id === id) || list.find((x) => x.vod_name === vodName);
+  const exact = list.find((x) => x.id === id) || list.find((x) => x.vod_name === vodName);
+  if (exact) return exact;
+  const normTarget = normalizeMediaTitle(vodName);
+  if (!normTarget) return undefined;
+  return list.find((x) => normalizeMediaTitle(x.vod_name) === normTarget);
 }
 
 export function removeWatchHistoryItem(id: string): WatchHistoryItem[] {
-  const next = getWatchHistory().filter((x) => x.id !== id);
+  const current = getWatchHistory();
+  const removed = current.filter((x) => x.id === id);
+  const next = current.filter((x) => x.id !== id);
+  recordHistoryTombstones(removed);
   writeJson(KEYS.HISTORY, next);
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('tvbox-history-updated'));
+    window.dispatchEvent(
+      new CustomEvent('tvbox-local-sync-mutation', { detail: { reason: 'history_delete' } })
+    );
+  }
   return next;
 }
 
 export function clearWatchHistory(): void {
+  const current = getWatchHistory();
+  recordHistoryTombstones(current);
   localStorage.removeItem(KEYS.HISTORY);
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('tvbox-history-updated'));
+    window.dispatchEvent(
+      new CustomEvent('tvbox-local-sync-mutation', { detail: { reason: 'history_clear' } })
+    );
+  }
+}
+
+export function replaceWatchHistoryFromSync(
+  activeItems: WatchHistoryItem[],
+  tombstones: WatchHistoryTombstone[]
+): void {
+  writeJson(KEYS.HISTORY, activeItems.slice(0, 80));
+  writeJson(KEYS.HISTORY_TOMBSTONES, tombstones.slice(0, 80));
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('tvbox-history-updated'));
+  }
 }
 
 export function getCloudCredentials(): CloudDriveCredentials {

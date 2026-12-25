@@ -68,17 +68,17 @@ function isCompleteTitle(title: string): boolean {
   return /全\s*\d+\s*[集话期]|全集|完结|全[一二三四两\d]+季|合集/i.test(title);
 }
 
-function extractResourceBadges(item: AggregatePanResourceItem): Array<{ label: string; gold?: boolean }> {
-  const badges: Array<{ label: string; gold?: boolean }> = [];
+function extractResourceBadges(item: AggregatePanResourceItem): Array<{ label: string; highlight?: boolean }> {
+  const badges: Array<{ label: string; highlight?: boolean }> = [];
   if (is4KTitle(item.title)) {
-    badges.push({ label: '4K', gold: true });
+    badges.push({ label: '4K', highlight: true });
   } else if (/1080[pP]|蓝光|bluray/i.test(item.title)) {
     badges.push({ label: '1080P' });
   }
   if (/杜比视界|dovi/i.test(item.title)) {
-    badges.push({ label: '杜比视界', gold: true });
+    badges.push({ label: '杜比视界', highlight: true });
   } else if (/hdr\d*\+?|臻彩/i.test(item.title)) {
-    badges.push({ label: 'HDR', gold: true });
+    badges.push({ label: 'HDR', highlight: true });
   }
   if (/60帧|60fps/i.test(item.title)) {
     badges.push({ label: '60帧' });
@@ -436,12 +436,12 @@ export const AggregatePanView: React.FC<AggregatePanViewProps> = ({
                       </div>
                       <div className="tv-pan-drive-meta-row">
                         {fourKCount > 0 && (
-                          <span className="tv-pan-spec-chip is-gold">
+                          <span className="tv-pan-spec-chip is-crystal">
                             <Sparkles size={11} /> 4K ×{fourKCount}
                           </span>
                         )}
                         {hdrCount > 0 && (
-                          <span className="tv-pan-spec-chip is-gold">HDR / 杜比 ×{hdrCount}</span>
+                          <span className="tv-pan-spec-chip is-crystal">HDR / 杜比 ×{hdrCount}</span>
                         )}
                         {sampleTitle && (
                           <span className="tv-pan-drive-preview" title={sampleTitle}>
@@ -598,7 +598,7 @@ export const AggregatePanView: React.FC<AggregatePanViewProps> = ({
                           {badges.map((b) => (
                             <span
                               key={b.label}
-                              className={`tv-pan-spec-chip ${b.gold ? 'is-gold' : ''}`}
+                              className={`tv-pan-spec-chip ${b.highlight ? 'is-crystal' : ''}`}
                             >
                               {b.label}
                             </span>

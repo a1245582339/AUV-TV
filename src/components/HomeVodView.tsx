@@ -1,7 +1,9 @@
 import React, { useMemo, useState } from 'react';
 import {
+  BellRing,
   Compass,
   FolderSearch,
+  History,
   Link2,
   Play,
   RefreshCw,
@@ -10,8 +12,17 @@ import {
 } from 'lucide-react';
 import type { WebAccessState } from '../auth/webAccess';
 import { isAggregatePanSite } from '../engine/adapters/netdiskAdapter';
+import { isSiteInCooldown } from '../engine/siteHealth';
+import { formatDurationClock } from '../player/DualCorePlayer';
+import type { FollowSeriesItem } from '../storage/followStore';
 import { formatPosterUrl } from '../transport/proxyClient';
-import type { CloudProviderKey, TvBoxSite, VodCategory, VodItem } from '../types/tvbox';
+import type {
+  CloudProviderKey,
+  TvBoxSite,
+  VodCategory,
+  VodItem,
+  WatchHistoryItem,
+} from '../types/tvbox';
 import { cleanSiteDisplayName } from '../utils/displayClean';
 import { AppDownloadGateCard } from './AppDownloadGateModal';
 import { PosterCard } from './PosterCard';
@@ -28,10 +39,15 @@ interface HomeVodViewProps {
   hasMore: boolean;
   errorMsg: string | null;
   webAccess?: WebAccessState;
+  relayHistoryList?: WatchHistoryItem[];
+  followedList?: FollowSeriesItem[];
+  availableSiteKeys?: ReadonlySet<string>;
   onSelectCategory: (catId: string) => void;
   onRefresh?: () => void;
   onLoadMore: () => void;
   onSelectVod: (item: VodItem) => void;
+  onRelayHistoryItem?: (item: WatchHistoryItem) => void;
+  onSelectFollowedItem?: (item: FollowSeriesItem) => void;
   onSearchAggregatePan?: (keyword: string) => void;
   onOpenConfig: () => void;
   onOpenLiveConfig: () => void;
@@ -40,14 +56,15 @@ interface HomeVodViewProps {
   onOpenQrLogin: (provider: CloudProviderKey) => void;
 }
 
+// Cool frosted-glass cinema ambient studio palette
 const AMBIENT_STUDIO_PALETTE = [
-  '159, 59, 9', // Fire TV warm burnt amber/terracotta
-  '26, 63, 120', // Cinema royal cobalt
-  '131, 29, 45', // Velvet crimson
-  '17, 82, 71', // Deep emerald teal
-  '77, 36, 110', // Twilight plum
-  '125, 70, 20', // Smoked warm bronze
-  '30, 76, 99', // Nordic slate blue
+  '28, 66, 128', // Deep Arctic Cobalt
+  '18, 86, 98', // Glacial Teal
+  '74, 42, 122', // Aurora Violet
+  '34, 72, 108', // Nordic Ice Slate
+  '22, 92, 78', // Boreal Emerald
+  '58, 52, 114', // Midnight Indigo
+  '38, 64, 92', // Frosted Titanium Blue
 ];
 
 function pickAmbientRgb(seed: string): string {
@@ -71,10 +88,15 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
   hasMore,
   errorMsg,
   webAccess,
+  relayHistoryList = [],
+  followedList = [],
+  availableSiteKeys,
   onSelectCategory,
   onRefresh,
   onLoadMore,
   onSelectVod,
+  onRelayHistoryItem,
+  onSelectFollowedItem,
   onSearchAggregatePan,
   onOpenConfig,
   onOpenLiveConfig,
@@ -87,7 +109,10 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
 
   const heroItem = useMemo(() => {
     if (items.length === 0) return null;
-    if (focusedHero && items.some((x) => x.vod_id === focusedHero.vod_id && x.siteKey === focusedHero.siteKey)) {
+    if (
+      focusedHero &&
+      items.some((x) => x.vod_id === focusedHero.vod_id && x.siteKey === focusedHero.siteKey)
+    ) {
       return focusedHero;
     }
     return items[0];
@@ -101,6 +126,9 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
   const heroPosterSrc = heroItem?.vod_pic ? formatPosterUrl(heroItem.vod_pic) : '';
   const showHero = activeCategoryId === '__recommend__' && !isAggPan && heroItem !== null;
   const spotlightItems = useMemo(() => (showHero ? items.slice(0, 6) : []), [showHero, items]);
+  const showPersonalShelves =
+    activeCategoryId === '__recommend__' &&
+    (relayHistoryList.length > 0 || followedList.length > 0);
 
   if (!site) {
     return (
@@ -151,7 +179,7 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
       data-testid="home-vod-view"
       style={{ ['--cinema-ambient-rgb' as string]: heroAmbientRgb }}
     >
-      {/* Fire TV 2026 × Apple TV+ Dynamic Ambient Hero Billboard */}
+      {/* Dynamic Frosted-Glass Hero Billboard */}
       {showHero && heroItem && (
         <div className="tv-cinema-hero" data-testid="cinema-hero-billboard">
           <div className="tv-cinema-hero-wash" aria-hidden="true" />
@@ -217,7 +245,9 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
                   <button
                     type="button"
                     className="tv-cinema-btn-glass"
-                    onClick={() => (onOpenSourcePicker ? onOpenSourcePicker() : onSelectVod(heroItem))}
+                    onClick={() =>
+                      onOpenSourcePicker ? onOpenSourcePicker() : onSelectVod(heroItem)
+                    }
                   >
                     <Compass size={15} />
                     <span>切换片源</span>
@@ -228,11 +258,7 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
 
             {heroPosterSrc && (
               <div className="tv-cinema-hero-art" onClick={() => onSelectVod(heroItem)}>
-                <img
-                  src={heroPosterSrc}
-                  alt={heroItem.vod_name}
-                  referrerPolicy="no-referrer"
-                />
+                <img src={heroPosterSrc} alt={heroItem.vod_name} referrerPolicy="no-referrer" />
               </div>
             )}
           </div>
@@ -254,13 +280,161 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
                 onFocus={() => setFocusedHero(item)}
                 onClick={() => onSelectVod(item)}
               >
-                {pic && <img src={pic} alt={item.vod_name} loading="lazy" referrerPolicy="no-referrer" />}
+                {pic && (
+                  <img
+                    src={pic}
+                    alt={item.vod_name}
+                    loading="lazy"
+                    referrerPolicy="no-referrer"
+                  />
+                )}
                 <div className="tv-cinema-spot-scrim" />
-                {item.vod_score && <span className="tv-cinema-spot-score">★ {item.vod_score}</span>}
+                {item.vod_score && (
+                  <span className="tv-cinema-spot-score">★ {item.vod_score}</span>
+                )}
                 <span className="tv-cinema-spot-title">{item.vod_name}</span>
               </button>
             );
           })}
+        </div>
+      )}
+
+      {/* Continue Watching / Cross-Device Relay & Followed Series Horizontal Shelves */}
+      {showPersonalShelves && (
+        <div className="tv-personal-shelves-wrap">
+          {relayHistoryList.length > 0 && (
+            <div className="tv-shelf-block" data-testid="home-continue-relay-shelf">
+              <div className="tv-shelf-header">
+                <div className="tv-shelf-title-row">
+                  <History size={16} />
+                  <h3>继续观看 · 多端接力</h3>
+                </div>
+                <span className="tv-shelf-sub">点击自动匹配最快活源无缝续播</span>
+              </div>
+
+              <div className="tv-horizontal-shelf">
+                {relayHistoryList.slice(0, 14).map((h) => {
+                  const pic = h.vod_pic ? formatPosterUrl(h.vod_pic) : '';
+                  const isCrossRelay =
+                    Boolean(availableSiteKeys && !availableSiteKeys.has(h.siteKey)) ||
+                    isSiteInCooldown(h.siteKey);
+                  const pct =
+                    h.durationSec > 10
+                      ? Math.min(98, Math.max(4, Math.round((h.positionSec / h.durationSec) * 100)))
+                      : 0;
+                  return (
+                    <button
+                      key={`relay-${h.id}`}
+                      type="button"
+                      className="tv-relay-shelf-card"
+                      data-testid={`relay-history-card-${h.vod_id}`}
+                      onClick={() => {
+                        if (onRelayHistoryItem) {
+                          onRelayHistoryItem(h);
+                        } else {
+                          onSelectVod({
+                            vod_id: h.vod_id,
+                            vod_name: h.vod_name,
+                            vod_pic: h.vod_pic,
+                            siteKey: h.siteKey,
+                            siteName: h.siteName,
+                          });
+                        }
+                      }}
+                    >
+                      <div className="tv-relay-thumb">
+                        {pic ? (
+                          <img src={pic} alt={h.vod_name} loading="lazy" referrerPolicy="no-referrer" />
+                        ) : (
+                          <div className="tv-poster-placeholder">
+                            <span>{h.vod_name.slice(0, 2)}</span>
+                          </div>
+                        )}
+                        <div className="tv-relay-scrim" />
+                        <span className="tv-relay-chip">
+                          {isCrossRelay
+                            ? '接力观看'
+                            : cleanSiteDisplayName(h.siteName, { compact: true }) || '继续观看'}
+                        </span>
+                        <span className="tv-relay-play-icon" aria-hidden="true">
+                          <Play size={14} fill="currentColor" />
+                        </span>
+                        {pct > 0 && (
+                          <div className="tv-relay-progress-track">
+                            <div
+                              className="tv-relay-progress-fill"
+                              style={{ width: `${pct}%` }}
+                            />
+                          </div>
+                        )}
+                      </div>
+                      <div className="tv-relay-card-meta">
+                        <strong className="tv-relay-card-title">{h.vod_name}</strong>
+                        <span className="tv-relay-card-sub">
+                          {h.episodeName || `第${h.episodeIndex + 1}集`} ·{' '}
+                          {formatDurationClock(h.positionSec)}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {followedList.length > 0 && (
+            <div className="tv-shelf-block" data-testid="home-followed-shelf">
+              <div className="tv-shelf-header">
+                <div className="tv-shelf-title-row">
+                  <BellRing size={16} />
+                  <h3>我的追更</h3>
+                </div>
+                <span className="tv-shelf-sub">自动剔除预告花絮，新集上线即时提醒</span>
+              </div>
+
+              <div className="tv-horizontal-poster-shelf">
+                {followedList.slice(0, 14).map((f) => {
+                  const updateBadge =
+                    f.hasUnreadUpdate && f.latestEpisodeCount > 0
+                      ? `更新至第${f.latestEpisodeCount}集`
+                      : undefined;
+                  const remarkText =
+                    f.latestEpisodeCount > 0
+                      ? f.latestEpisodeName || `第${f.latestEpisodeCount}集`
+                      : '追更中';
+                  return (
+                    <div key={`follow-${f.normKey}`} className="tv-shelf-poster-slot">
+                      <PosterCard
+                        item={{
+                          vod_id: f.lastBestVodId || `msearch::${f.title}`,
+                          vod_name: f.title,
+                          vod_pic: f.poster,
+                          vod_remarks: remarkText,
+                          siteKey: f.lastBestSiteKey || site.key,
+                          siteName: f.lastBestSiteName || site.name,
+                        }}
+                        updateBadgeText={updateBadge}
+                        showSiteBadge={!updateBadge && Boolean(f.lastBestSiteName)}
+                        onSelect={() => {
+                          if (onSelectFollowedItem) {
+                            onSelectFollowedItem(f);
+                          } else {
+                            onSelectVod({
+                              vod_id: f.lastBestVodId || `msearch::${f.title}`,
+                              vod_name: f.title,
+                              vod_pic: f.poster,
+                              siteKey: f.lastBestSiteKey || site.key,
+                              siteName: f.lastBestSiteName || site.name,
+                            });
+                          }
+                        }}
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -277,7 +451,9 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
           <div className="tv-pan-home-search-info">
             <FolderSearch size={18} />
             <div>
-              <strong>{cleanSiteDisplayName(site.name, { compact: true })} · 多网盘聚合检索</strong>
+              <strong>
+                {cleanSiteDisplayName(site.name, { compact: true })} · 多网盘聚合检索
+              </strong>
               <span>点开任意影片或直接输入片名，按「网盘列表 → 资源列表 → 播放详情」逐级筛选</span>
             </div>
           </div>
