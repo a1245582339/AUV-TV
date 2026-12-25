@@ -1,0 +1,14 @@
+{
+  "name": "auv-sync",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-knowledge E2EE multi-device pairing and sync service for AUV-TV (Cloudflare Workers + D1)",
+  "scripts": {
+    "test": "node --no-warnings --experimental-strip-types --test test/worker.test.ts",
+    "typecheck": "npx tsc --noEmit -p tsconfig.json",
+    "db:migrate:remote": "CI=true npx wrangler d1 migrations apply auv-sync-db --remote",
+    "deploy": "npx wrangler deploy",
+    "smoke:live": "node scripts/smoke-live.mjs"
+  }
+}
