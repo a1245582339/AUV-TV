@@ -228,17 +228,18 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
           {!isDesktopClient && (
             <button
               type="button"
-              className="tv-topbar-action-btn"
+              className="tv-topbar-action-btn tv-domains-btn"
               data-testid="backup-domains-btn"
               onClick={() => {
                 setSponsorModalOpen(false);
                 setDomainsModalOpen(true);
                 trackEvent('backup_domains_opened');
               }}
+              aria-label="备用域名"
               title="查看全部备用域名"
             >
               <Globe size={14} strokeWidth={2} />
-              <span>备用域名</span>
+              <span className="tv-domains-btn-label">备用域名</span>
             </button>
           )}
 
