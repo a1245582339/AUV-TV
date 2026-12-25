@@ -1,89 +1,44 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
   <defs>
-    <linearGradient id="silverBezel" x1="8%" y1="4%" x2="92%" y2="96%">
-      <stop offset="0%" stop-color="#ffffff"/>
-      <stop offset="24%" stop-color="#e4ecf8"/>
-      <stop offset="52%" stop-color="#b9c8df"/>
-      <stop offset="78%" stop-color="#7f91ad"/>
-      <stop offset="100%" stop-color="#d5e1f2"/>
+    <linearGradient id="auv-mark-grad" gradientUnits="userSpaceOnUse" x1="40" y1="184" x2="472" y2="328">
+      <stop offset="0%" stop-color="#FF5F03"/>
+      <stop offset="28%" stop-color="#FA5E1B"/>
+      <stop offset="42%" stop-color="#F4663B"/>
+      <stop offset="55%" stop-color="#918070"/>
+      <stop offset="70%" stop-color="#35C8E4"/>
+      <stop offset="100%" stop-color="#05D5F0"/>
     </linearGradient>
-    <linearGradient id="bezelSpec" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.82"/>
-      <stop offset="38%" stop-color="#dbe7f8" stop-opacity="0.22"/>
-      <stop offset="72%" stop-color="#3a475c" stop-opacity="0.28"/>
-      <stop offset="100%" stop-color="#eef4fd" stop-opacity="0.52"/>
-    </linearGradient>
-    <linearGradient id="obsidianBase" x1="12%" y1="6%" x2="88%" y2="96%">
-      <stop offset="0%" stop-color="#1c2232"/>
-      <stop offset="32%" stop-color="#111520"/>
-      <stop offset="68%" stop-color="#090b12"/>
-      <stop offset="100%" stop-color="#050609"/>
-    </linearGradient>
-    <radialGradient id="glassAura" cx="48%" cy="44%" r="56%">
-      <stop offset="0%" stop-color="#dbe8ff" stop-opacity="0.24"/>
-      <stop offset="48%" stop-color="#7ca4ec" stop-opacity="0.08"/>
-      <stop offset="100%" stop-color="#060608" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="topSheen" x1="18%" y1="0%" x2="62%" y2="62%">
-      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.13"/>
-      <stop offset="55%" stop-color="#dce8fb" stop-opacity="0.03"/>
-      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
-    </linearGradient>
-    <linearGradient id="innerRing" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.34"/>
-      <stop offset="50%" stop-color="#a8bad6" stop-opacity="0.10"/>
-      <stop offset="100%" stop-color="#e4ecf8" stop-opacity="0.24"/>
-    </linearGradient>
-    <linearGradient id="facetTop" x1="12%" y1="6%" x2="96%" y2="82%">
-      <stop offset="0%" stop-color="#ffffff"/>
-      <stop offset="40%" stop-color="#eef4fd"/>
-      <stop offset="80%" stop-color="#d0ddef"/>
-      <stop offset="100%" stop-color="#b8c8e0"/>
-    </linearGradient>
-    <linearGradient id="facetLeft" x1="8%" y1="4%" x2="96%" y2="96%">
-      <stop offset="0%" stop-color="#eef4fd"/>
-      <stop offset="50%" stop-color="#c3d2e8"/>
-      <stop offset="100%" stop-color="#8fa2bf"/>
-    </linearGradient>
-    <linearGradient id="facetBottom" x1="18%" y1="10%" x2="88%" y2="96%">
-      <stop offset="0%" stop-color="#bccbe2"/>
-      <stop offset="52%" stop-color="#8d9fbd"/>
-      <stop offset="100%" stop-color="#697b99"/>
-    </linearGradient>
-    <linearGradient id="playRim" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.95"/>
-      <stop offset="48%" stop-color="#d8e4f6" stop-opacity="0.40"/>
-      <stop offset="100%" stop-color="#485873" stop-opacity="0.48"/>
-    </linearGradient>
-    <clipPath id="obsidianClip">
-      <rect x="32" y="32" width="448" height="448" rx="92"/>
-    </clipPath>
-    <clipPath id="playClip">
-      <path d="M 201.19 138 L 379.59 241 Q 405.58 256 379.59 271 L 201.19 374 Q 175.21 389 175.21 359 L 175.21 153 Q 175.21 123 201.19 138 Z"/>
-    </clipPath>
-    <filter id="playDropShadow" x="-22%" y="-22%" width="144%" height="144%">
-      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#000000" flood-opacity="0.78"/>
-    </filter>
   </defs>
-  <rect x="10" y="10" width="492" height="492" rx="114" fill="url(#silverBezel)"/>
-  <rect x="11.5" y="11.5" width="489" height="489" rx="112.5" fill="none" stroke="url(#bezelSpec)" stroke-width="3"/>
-  <rect x="32" y="32" width="448" height="448" rx="92" fill="url(#obsidianBase)"/>
-  <g clip-path="url(#obsidianClip)">
-    <rect x="32" y="32" width="448" height="448" fill="url(#glassAura)"/>
-    <path d="M 32 32 L 480 32 L 480 200 Q 256 262 32 298 Z" fill="url(#topSheen)"/>
-  </g>
-  <rect x="33" y="33" width="446" height="446" rx="91" fill="none" stroke="#000000" stroke-opacity="0.65" stroke-width="3"/>
-  <rect x="46" y="46" width="420" height="420" rx="78" fill="none" stroke="url(#innerRing)" stroke-width="2.2"/>
-  <g filter="url(#playDropShadow)">
-    <g clip-path="url(#playClip)">
-      <path d="M 201.19 138 L 379.59 241 Q 405.58 256 379.59 271 L 201.19 374 Q 175.21 389 175.21 359 L 175.21 153 Q 175.21 123 201.19 138 Z" fill="url(#facetTop)"/>
-      <polygon points="159.21,107 421.58,256 252,256" fill="url(#facetTop)"/>
-      <polygon points="159.21,107 252,256 159.21,405" fill="url(#facetLeft)"/>
-      <polygon points="159.21,405 252,256 421.58,256" fill="url(#facetBottom)"/>
-      <line x1="182.21" y1="135.12" x2="252" y2="256" stroke="#ffffff" stroke-opacity="0.68" stroke-width="2.4" stroke-linecap="round"/>
-      <line x1="252" y1="256" x2="391.58" y2="256" stroke="#f0f6ff" stroke-opacity="0.54" stroke-width="2.4" stroke-linecap="round"/>
-      <line x1="182.21" y1="376.88" x2="252" y2="256" stroke="#3c4b63" stroke-opacity="0.44" stroke-width="2.4" stroke-linecap="round"/>
-    </g>
-    <path d="M 201.19 138 L 379.59 241 Q 405.58 256 379.59 271 L 201.19 374 Q 175.21 389 175.21 359 L 175.21 153 Q 175.21 123 201.19 138 Z" fill="none" stroke="url(#playRim)" stroke-width="3.2"/>
-  </g>
+  <path fill="url(#auv-mark-grad)" fill-rule="evenodd" d="
+    M 111.0 103.5
+    C 195.0 79.4, 317.0 79.4, 401.0 103.5
+    C 425.0 110.4, 436.2 129.6, 441.2 148.0
+    C 458.4 210.0, 458.4 302.0, 441.2 364.0
+    C 436.2 382.4, 425.0 401.6, 401.0 408.5
+    C 317.0 432.6, 195.0 432.6, 111.0 408.5
+    C 87.0 401.6, 75.8 382.4, 70.8 364.0
+    C 53.6 302.0, 53.6 210.0, 70.8 148.0
+    C 75.8 129.6, 87.0 110.4, 111.0 103.5 Z
+    M 91.6 332.6
+    L 146.6 200.6 L 172.6 200.6 L 216.1 313.6 L 190.6 313.6
+    L 183.8 295.8 L 150.1 295.8 L 158.8 274.8 L 175.9 274.8
+    L 159.6 231.8 L 101.7 372.4
+    C 105.5 378.8, 114.5 382.3, 127.6 385.6
+    C 202.0 405.5, 310.0 405.5, 384.4 385.6
+    C 403.5 380.5, 413.5 365.5, 418.2 344.0
+    C 430.5 292.0, 430.8 224.0, 420.3 176.4
+    L 365.3 313.6 L 339.1 313.6 L 294.9 200.6 L 321.4 200.6
+    L 352.6 282.1 L 409.1 137.4
+    C 405.5 131.8, 396.8 129.5, 384.4 126.4
+    C 310.0 106.5, 202.0 106.5, 127.6 126.4
+    C 108.5 131.5, 98.5 146.5, 93.8 168.0
+    C 81.5 220.0, 81.2 286.0, 91.6 332.6 Z
+    M 279.5 205.9
+    L 303.5 260.1 L 303.5 270.6
+    C 303.5 295.7, 283.1 316.1, 258.0 316.1
+    C 232.9 316.1, 212.5 295.7, 212.5 270.6
+    L 212.5 200.6 L 237.5 200.6 L 237.5 270.3
+    C 237.5 282.4, 246.9 292.2, 258.5 292.2
+    C 270.1 292.2, 279.5 282.4, 279.5 270.3 Z
+  "/>
 </svg>

@@ -4,7 +4,8 @@
 
     <application
         android:allowBackup="true"
-        android:icon="@drawable/ic_auv_launcher"
+        android:icon="@mipmap/ic_auv_launcher"
+        android:roundIcon="@mipmap/ic_auv_launcher"
         android:label="地道影视"
         android:supportsRtl="true"
         android:theme="@style/Theme.AuvMobile"

@@ -236,7 +236,15 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
             onClick={() => onSelectTab('vod')}
             title="返回首页"
           >
-            <span className="tv-brand-icon">▶</span>
+            <img
+              src="/favicon.svg"
+              alt=""
+              width={22}
+              height={22}
+              className="tv-brand-icon-img"
+              aria-hidden="true"
+              style={{ width: 22, height: 22, display: 'block', flexShrink: 0 }}
+            />
             <span className="tv-brand-text">地道影视</span>
             <span className="tv-brand-sep" aria-hidden="true" />
             <span className="tv-brand-slogan" data-testid="brand-free-badge">
