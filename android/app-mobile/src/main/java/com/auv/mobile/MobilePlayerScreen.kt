@@ -9,6 +9,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -51,10 +53,10 @@ import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -72,6 +74,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -99,6 +102,7 @@ import kotlinx.coroutines.delay
 
 private enum class PlayerSheet { NONE, EPISODES, LINES, SPEED, TRACKS }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @androidx.annotation.OptIn(UnstableApi::class)
 @Composable
 fun MobilePlayerScreen(
@@ -290,7 +294,7 @@ fun MobilePlayerScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(CinemaTheme.BgCanvas),
+            .cinemaAmbientCanvas(),
     ) {
         if (!isFullscreen && activeDetail.vodPic.isNotBlank()) {
             AsyncImage(
@@ -307,7 +311,7 @@ fun MobilePlayerScreen(
                     .fillMaxSize()
                     .background(
                         Brush.verticalGradient(
-                            listOf(Color(0xCC07080C), Color(0xF007080C)),
+                            listOf(Color(0xCC0B0F19), Color(0xF20B0F19)),
                         ),
                     ),
             )
@@ -364,7 +368,7 @@ fun MobilePlayerScreen(
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         CircularProgressIndicator(
-                            color = CinemaTheme.PureWhite,
+                            color = CinemaTheme.AccentCyan,
                             strokeWidth = 2.5.dp,
                             modifier = Modifier.size(28.dp),
                         )
@@ -394,7 +398,7 @@ fun MobilePlayerScreen(
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .background(Color(0xDC06070B)),
+                            .background(Color(0xE0080C15)),
                         contentAlignment = Alignment.Center,
                     ) {
                         Column(
@@ -445,7 +449,7 @@ fun MobilePlayerScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .align(Alignment.TopCenter)
-                                .background(Brush.verticalGradient(listOf(Color(0xD0040508), Color.Transparent)))
+                                .background(Brush.verticalGradient(listOf(Color(0xD4070B14), Color.Transparent)))
                                 .padding(horizontal = 8.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -466,16 +470,16 @@ fun MobilePlayerScreen(
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     resolveState.stream?.resolutionLabel?.let { lbl ->
-                                        Text(lbl, color = CinemaTheme.IceCrystal, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                        Text(lbl, color = CinemaTheme.WarmBadgeText, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                                     }
                                     if (throughputText.isNotEmpty()) {
-                                        Text(throughputText, color = CinemaTheme.TextSecondary, fontSize = 11.sp)
+                                        Text(throughputText, color = CinemaTheme.AccentCyan, fontSize = 11.sp)
                                     }
                                 }
                             }
                             if (isFullscreen) {
                                 IconButton(onClick = { activeSheet = PlayerSheet.EPISODES }) {
-                                    Icon(Icons.AutoMirrored.Rounded.ViewList, "选集", tint = CinemaTheme.TextPrimary)
+                                    Icon(Icons.AutoMirrored.Rounded.ViewList, "选集", tint = CinemaTheme.AccentCyan)
                                 }
                             }
                         }
@@ -496,16 +500,22 @@ fun MobilePlayerScreen(
                             }
                             Box(
                                 modifier = Modifier
-                                    .size(54.dp)
+                                    .size(56.dp)
+                                    .shadow(
+                                        elevation = 14.dp,
+                                        shape = CircleShape,
+                                        ambientColor = CinemaTheme.PrimaryCtaGlow,
+                                        spotColor = CinemaTheme.PrimaryCtaGlow,
+                                    )
                                     .clip(CircleShape)
-                                    .background(CinemaTheme.PureWhite)
+                                    .background(CinemaTheme.PrimaryCtaBrush)
                                     .clickable { togglePauseWithSync() },
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Icon(
                                     imageVector = if (playbackState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                                     contentDescription = "播放暂停",
-                                    tint = CinemaTheme.OnWhite,
+                                    tint = CinemaTheme.PureWhite,
                                     modifier = Modifier.size(30.dp),
                                 )
                             }
@@ -524,25 +534,68 @@ fun MobilePlayerScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .align(Alignment.BottomCenter)
-                                .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xE0040508))))
+                                .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xE6070B14))))
                                 .padding(horizontal = 12.dp, vertical = 6.dp),
                         ) {
                             val dur = playbackState.durationMs.coerceAtLeast(1L)
                             val progress = (playbackState.positionMs.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
+                            val bufferedFrac = (playbackState.bufferedMs.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
                             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                                 Text(formatClock(playbackState.positionMs), color = CinemaTheme.TextPrimary, fontSize = 11.sp)
                                 Slider(
                                     value = progress,
                                     onValueChange = { frac -> player.seekTo((frac * dur).toLong()) },
-                                    colors = SliderDefaults.colors(
-                                        thumbColor = CinemaTheme.PureWhite,
-                                        activeTrackColor = CinemaTheme.PureWhite,
-                                        inactiveTrackColor = Color(0x36FFFFFF),
-                                    ),
                                     modifier = Modifier
                                         .weight(1f)
                                         .height(28.dp)
                                         .padding(horizontal = 6.dp),
+                                    thumb = {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(14.dp)
+                                                .shadow(
+                                                    elevation = 6.dp,
+                                                    shape = CircleShape,
+                                                    ambientColor = CinemaTheme.AccentCyan,
+                                                    spotColor = CinemaTheme.AccentCyan,
+                                                )
+                                                .clip(CircleShape)
+                                                .background(CinemaTheme.PureWhite)
+                                                .border(2.dp, CinemaTheme.AccentCyan, CircleShape),
+                                        )
+                                    },
+                                    track = { sliderState ->
+                                        val rangeSpan = (sliderState.valueRange.endInclusive - sliderState.valueRange.start)
+                                            .coerceAtLeast(0.0001f)
+                                        val fraction = ((sliderState.value - sliderState.valueRange.start) / rangeSpan)
+                                            .coerceIn(0f, 1f)
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(4.dp)
+                                                .clip(RoundedCornerShape(999.dp))
+                                                .background(Color(0x3694E2FF)),
+                                        ) {
+                                            if (bufferedFrac > 0f) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth(bufferedFrac)
+                                                        .fillMaxHeight()
+                                                        .clip(RoundedCornerShape(999.dp))
+                                                        .background(Color(0x4D94E2FF)),
+                                                )
+                                            }
+                                            if (fraction > 0f) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth(fraction)
+                                                        .fillMaxHeight()
+                                                        .clip(RoundedCornerShape(999.dp))
+                                                        .background(CinemaTheme.ProgressGradientBrush),
+                                                )
+                                            }
+                                        }
+                                    },
                                 )
                                 Text(formatClock(playbackState.durationMs), color = CinemaTheme.TextMuted, fontSize = 11.sp)
                             }
@@ -556,8 +609,8 @@ fun MobilePlayerScreen(
                                         Icon(
                                             if (playbackState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                                             null,
-                                            tint = CinemaTheme.TextPrimary,
-                                            modifier = Modifier.size(20.dp),
+                                            tint = if (playbackState.isPlaying) CinemaTheme.AccentCyan else CinemaTheme.PrimaryCtaStart,
+                                            modifier = Modifier.size(21.dp),
                                         )
                                     }
                                     val hasNext = currentLine != null && episodeIndex + 1 < currentLine.episodes.size
@@ -576,13 +629,25 @@ fun MobilePlayerScreen(
                                     }
                                 }
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    CompactPlayerAction(Icons.Rounded.SwapHoriz, currentLine?.name?.take(5) ?: "线路") {
+                                    CompactPlayerAction(
+                                        Icons.Rounded.SwapHoriz,
+                                        currentLine?.name?.take(5) ?: "线路",
+                                        highlighted = activeSheet == PlayerSheet.LINES,
+                                    ) {
                                         activeSheet = PlayerSheet.LINES
                                     }
-                                    CompactPlayerAction(Icons.Rounded.Speed, "${playbackState.speed}x") {
+                                    CompactPlayerAction(
+                                        Icons.Rounded.Speed,
+                                        "${playbackState.speed}x",
+                                        highlighted = playbackState.speed != 1.0f || activeSheet == PlayerSheet.SPEED,
+                                    ) {
                                         activeSheet = PlayerSheet.SPEED
                                     }
-                                    CompactPlayerAction(Icons.Rounded.AspectRatio, aspectLabel) {
+                                    CompactPlayerAction(
+                                        Icons.Rounded.AspectRatio,
+                                        aspectLabel,
+                                        highlighted = resizeMode != AspectRatioFrameLayout.RESIZE_MODE_FIT,
+                                    ) {
                                         resizeMode = when (resizeMode) {
                                             AspectRatioFrameLayout.RESIZE_MODE_FIT -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
                                             AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> AspectRatioFrameLayout.RESIZE_MODE_FILL
@@ -590,7 +655,11 @@ fun MobilePlayerScreen(
                                         }
                                     }
                                     if (playbackState.audioTracks.size > 1 || playbackState.subtitleTracks.isNotEmpty()) {
-                                        CompactPlayerAction(Icons.Rounded.Subtitles, "音字") {
+                                        CompactPlayerAction(
+                                            Icons.Rounded.Subtitles,
+                                            "音字",
+                                            highlighted = activeSheet == PlayerSheet.TRACKS,
+                                        ) {
                                             activeSheet = PlayerSheet.TRACKS
                                         }
                                     }
@@ -598,7 +667,7 @@ fun MobilePlayerScreen(
                                         Icon(
                                             if (isFullscreen) Icons.Rounded.FullscreenExit else Icons.Rounded.Fullscreen,
                                             "全屏",
-                                            tint = CinemaTheme.TextPrimary,
+                                            tint = if (isFullscreen) CinemaTheme.AccentCyan else CinemaTheme.TextPrimary,
                                             modifier = Modifier.size(20.dp),
                                         )
                                     }
@@ -644,10 +713,12 @@ fun MobilePlayerScreen(
                         resolveState.stream?.resolutionLabel?.let { lbl ->
                             Box(
                                 modifier = Modifier
-                                    .frostedGlass(RoundedCornerShape(999.dp), elevated = true)
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(CinemaTheme.WarmBadgeBg)
+                                    .border(0.75.dp, CinemaTheme.WarmBadgeBorder, RoundedCornerShape(999.dp))
                                     .padding(horizontal = 10.dp, vertical = 4.dp),
                             ) {
-                                Text(lbl, color = CinemaTheme.IceCrystal, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                Text(lbl, color = CinemaTheme.WarmBadgeText, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                             }
                         }
                     }
@@ -700,9 +771,7 @@ fun MobilePlayerScreen(
                         itemsIndexed(episodes) { idx, ep ->
                             val active = idx == episodeIndex
                             val epModifier = if (active) {
-                                Modifier
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(CinemaTheme.PureWhite)
+                                Modifier.cyanSelectedGlass(RoundedCornerShape(12.dp))
                             } else {
                                 Modifier.frostedGlass(RoundedCornerShape(12.dp))
                             }
@@ -719,14 +788,14 @@ fun MobilePlayerScreen(
                             ) {
                                 Text(
                                     text = ep.name,
-                                    color = if (active) CinemaTheme.OnWhite else CinemaTheme.TextPrimary,
+                                    color = if (active) CinemaTheme.AccentCyan else CinemaTheme.TextPrimary,
                                     fontSize = 12.sp,
                                     fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 ep.subLabel?.takeIf { it.isNotBlank() }?.let { sub ->
-                                    Text(sub, color = if (active) CinemaTheme.OnWhite else CinemaTheme.SilverMist, fontSize = 10.sp, maxLines = 1)
+                                    Text(sub, color = if (active) CinemaTheme.IceCrystal else CinemaTheme.SilverMist, fontSize = 10.sp, maxLines = 1)
                                 }
                             }
                         }
@@ -758,7 +827,7 @@ fun MobilePlayerScreen(
                         .width(36.dp)
                         .height(4.dp)
                         .clip(RoundedCornerShape(999.dp))
-                        .background(Color(0x38FFFFFF)),
+                        .background(CinemaTheme.DockDivider),
                 )
                 Spacer(Modifier.height(14.dp))
                 when (activeSheet) {
@@ -784,7 +853,7 @@ fun MobilePlayerScreen(
                                 val probe = lineProbes[idx]
                                 val isDead = probe != null && !probe.alive
                                 val rowMod = if (active) {
-                                    Modifier.clip(RoundedCornerShape(12.dp)).background(CinemaTheme.PureWhite)
+                                    Modifier.cyanSelectedGlass(RoundedCornerShape(12.dp))
                                 } else {
                                     Modifier.frostedGlass(RoundedCornerShape(12.dp))
                                 }
@@ -810,7 +879,12 @@ fun MobilePlayerScreen(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Text(line.name, color = if (active) CinemaTheme.OnWhite else CinemaTheme.TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                    Text(
+                                        line.name,
+                                        color = if (active) CinemaTheme.AccentCyan else CinemaTheme.TextPrimary,
+                                        fontSize = 14.sp,
+                                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                    )
                                     val rightTag = when {
                                         probe == null -> "${line.episodes.size} 集"
                                         probe.alive && probe.speedKbps > 0 -> "⚡ ${probe.speedLabel} · ${line.episodes.size} 集"
@@ -818,7 +892,7 @@ fun MobilePlayerScreen(
                                     }
                                     Text(
                                         rightTag,
-                                        color = if (active) Color(0xAA08090E) else if (isDead) CinemaTheme.Danger else CinemaTheme.IceCrystal,
+                                        color = if (isDead) CinemaTheme.Danger else CinemaTheme.IceCrystal,
                                         fontSize = 12.sp,
                                     )
                                 }
@@ -838,7 +912,7 @@ fun MobilePlayerScreen(
                             itemsIndexed(eps) { idx, ep ->
                                 val active = idx == episodeIndex
                                 val cellMod = if (active) {
-                                    Modifier.clip(RoundedCornerShape(10.dp)).background(CinemaTheme.PureWhite)
+                                    Modifier.cyanSelectedGlass(RoundedCornerShape(10.dp))
                                 } else {
                                     Modifier.frostedGlass(RoundedCornerShape(10.dp))
                                 }
@@ -854,7 +928,13 @@ fun MobilePlayerScreen(
                                         .padding(10.dp),
                                     contentAlignment = Alignment.Center,
                                 ) {
-                                    Text(ep.name, color = if (active) CinemaTheme.OnWhite else CinemaTheme.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                                    Text(
+                                        ep.name,
+                                        color = if (active) CinemaTheme.AccentCyan else CinemaTheme.TextPrimary,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                        maxLines = 1,
+                                    )
                                 }
                             }
                         }
@@ -864,7 +944,7 @@ fun MobilePlayerScreen(
                         Spacer(Modifier.height(12.dp))
                         if (playbackState.audioTracks.isNotEmpty()) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Rounded.Audiotrack, null, tint = CinemaTheme.TextSecondary, modifier = Modifier.size(16.dp))
+                                Icon(Icons.Rounded.Audiotrack, null, tint = CinemaTheme.AccentCyan, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
                                 Text("音轨", color = CinemaTheme.TextSecondary, fontSize = 13.sp)
                             }
@@ -881,7 +961,7 @@ fun MobilePlayerScreen(
                         }
                         if (playbackState.subtitleTracks.isNotEmpty()) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Rounded.Subtitles, null, tint = CinemaTheme.TextSecondary, modifier = Modifier.size(16.dp))
+                                Icon(Icons.Rounded.Subtitles, null, tint = CinemaTheme.AccentCyan, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
                                 Text("字幕", color = CinemaTheme.TextSecondary, fontSize = 13.sp)
                             }
@@ -910,17 +990,35 @@ internal fun formatLineSpeedLabel(lineName: String, probe: StreamProbeResult?): 
 }
 
 @Composable
-private fun CompactPlayerAction(icon: ImageVector, label: String, onClick: () -> Unit) {
+private fun CompactPlayerAction(
+    icon: ImageVector,
+    label: String,
+    highlighted: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val contentColor = if (highlighted) CinemaTheme.AccentCyan else CinemaTheme.TextPrimary
     Row(
         modifier = Modifier
             .clip(RoundedCornerShape(999.dp))
+            .then(
+                if (highlighted) {
+                    Modifier.background(CinemaTheme.AccentCyanSoft)
+                } else {
+                    Modifier
+                },
+            )
             .clickable(onClick = onClick)
             .padding(horizontal = 7.dp, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(icon, label, tint = CinemaTheme.TextPrimary, modifier = Modifier.size(16.dp))
+        Icon(icon, label, tint = contentColor, modifier = Modifier.size(16.dp))
         Spacer(Modifier.width(3.dp))
-        Text(label, color = CinemaTheme.TextPrimary, fontSize = 11.sp)
+        Text(
+            label,
+            color = contentColor,
+            fontSize = 11.sp,
+            fontWeight = if (highlighted) FontWeight.SemiBold else FontWeight.Normal,
+        )
     }
 }
 

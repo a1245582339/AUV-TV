@@ -87,7 +87,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
@@ -116,6 +115,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -180,8 +180,8 @@ private val DOCK_TABS = listOf(
     MobileTab.SETTINGS,
 )
 
-private val PosterCanvasBg = Color(0xFF0E111A)
-private val DockInactiveTint = Color(0xFF8E97AB)
+private val PosterCanvasBg = Color(0xFF111827)
+private val DockInactiveTint = CinemaTheme.TextMuted
 
 @Composable
 fun MobileRootScreen(vm: MobileViewModel) {
@@ -249,7 +249,7 @@ fun MobileRootScreen(vm: MobileViewModel) {
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(CinemaTheme.BgCanvas),
+            .cinemaAmbientCanvas(),
     ) {
         when (val route = overlay) {
             is MobileOverlayRoute.Player -> {
@@ -335,7 +335,7 @@ fun MobileRootScreen(vm: MobileViewModel) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color(0x99040508))
+                    .background(Color(0xA6070A12))
                     .clickable(enabled = false) {},
                 contentAlignment = Alignment.Center,
             ) {
@@ -346,11 +346,11 @@ fun MobileRootScreen(vm: MobileViewModel) {
                         .padding(horizontal = 26.dp, vertical = 22.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    CircularProgressIndicator(color = CinemaTheme.PureWhite, strokeWidth = 2.5.dp, modifier = Modifier.size(32.dp))
+                    CircularProgressIndicator(color = CinemaTheme.AccentCyan, strokeWidth = 2.5.dp, modifier = Modifier.size(32.dp))
                     Spacer(Modifier.height(14.dp))
                     Text("正在为您匹配最佳线路续播", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                     Spacer(Modifier.height(4.dp))
-                    Text("《$title》", color = CinemaTheme.IceCrystal, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("《$title》", color = CinemaTheme.AccentCyan, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
@@ -364,7 +364,7 @@ fun MobileRootScreen(vm: MobileViewModel) {
         ) { data ->
             Snackbar(
                 snackbarData = data,
-                containerColor = Color(0xEB181C28),
+                containerColor = CinemaTheme.SurfacePanel,
                 contentColor = CinemaTheme.TextPrimary,
                 shape = RoundedCornerShape(16.dp),
             )
@@ -538,7 +538,7 @@ fun MobileRootScreen(vm: MobileViewModel) {
                                 Image(bitmap = qrBitmap.asImageBitmap(), contentDescription = "网盘二维码", modifier = Modifier.size(210.dp))
                             }
                         } else {
-                            CircularProgressIndicator(color = CinemaTheme.PureWhite)
+                            CircularProgressIndicator(color = CinemaTheme.AccentCyan)
                         }
                         Spacer(Modifier.height(14.dp))
                         Text(qrStatus.ifBlank { session.hint }, color = CinemaTheme.TextSecondary, fontSize = 13.sp, textAlign = TextAlign.Center)
@@ -563,14 +563,23 @@ fun MobileRootScreen(vm: MobileViewModel) {
                         Text(upd.notes.ifBlank { "包含最新播放与界面优化，建议更新。" }, color = CinemaTheme.TextSecondary, fontSize = 13.sp)
                         downloadProgress?.let { p ->
                             Spacer(Modifier.height(14.dp))
-                            LinearProgressIndicator(
-                                progress = { p },
-                                color = CinemaTheme.PureWhite,
-                                trackColor = CinemaTheme.SurfaceElevated,
-                                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(999.dp)),
-                            )
-                            Spacer(Modifier.height(4.dp))
-                            Text("正在下载 ${(p * 100).toInt()}%", color = CinemaTheme.TextPrimary, fontSize = 12.sp)
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(5.dp)
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(Color(0x2E94E2FF)),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(p.coerceIn(0f, 1f))
+                                        .fillMaxHeight()
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(CinemaTheme.ProgressGradientBrush),
+                                )
+                            }
+                            Spacer(Modifier.height(5.dp))
+                            Text("正在下载 ${(p * 100).toInt()}%", color = CinemaTheme.AccentCyan, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                         }
                     }
                 },
@@ -665,7 +674,7 @@ private fun MobileShowCodeDialog(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color(0x99040508))
+                .background(Color(0xA6070A12))
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
@@ -693,7 +702,8 @@ private fun MobileShowCodeDialog(
                             .align(Alignment.CenterEnd)
                             .size(30.dp)
                             .clip(CircleShape)
-                            .background(Color(0x1CFFFFFF))
+                            .background(CinemaTheme.GlassFill)
+                            .border(0.75.dp, CinemaTheme.GlassBorder, CircleShape)
                             .clickable(onClick = onDismiss),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -720,7 +730,7 @@ private fun MobileShowCodeDialog(
                     Spacer(Modifier.height(24.dp))
                     if (busy) {
                         CircularProgressIndicator(
-                            color = CinemaTheme.PureWhite,
+                            color = CinemaTheme.AccentCyan,
                             strokeWidth = 2.4.dp,
                             modifier = Modifier.size(30.dp),
                         )
@@ -786,7 +796,7 @@ private fun MobileShowCodeDialog(
 
                     Spacer(Modifier.height(22.dp))
 
-                    // 6 independent rounded frosted glass digit boxes
+                    // 6 independent rounded aurora-cyan digit boxes
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
@@ -794,20 +804,30 @@ private fun MobileShowCodeDialog(
                     ) {
                         repeat(6) { idx ->
                             val digit = clean.getOrNull(idx)?.toString() ?: "0"
+                            val digitShape = RoundedCornerShape(12.dp)
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(54.dp)
-                                    .frostedGlass(
-                                        shape = RoundedCornerShape(12.dp),
-                                        elevated = remainSec > 0L,
-                                        borderWidth = 1.dp,
+                                    .then(
+                                        if (remainSec > 0L) {
+                                            Modifier
+                                                .clip(digitShape)
+                                                .background(CinemaTheme.CyanDigitBoxBrush)
+                                                .border(1.1.dp, CinemaTheme.AccentCyanBorder, digitShape)
+                                        } else {
+                                            Modifier.frostedGlass(
+                                                shape = digitShape,
+                                                elevated = false,
+                                                borderWidth = 0.9.dp,
+                                            )
+                                        },
                                     ),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Text(
                                     text = digit,
-                                    color = if (remainSec > 0L) CinemaTheme.PureWhite else CinemaTheme.TextMuted,
+                                    color = if (remainSec > 0L) CinemaTheme.AccentCyan else CinemaTheme.TextMuted,
                                     fontFamily = FontFamily.Monospace,
                                     fontWeight = FontWeight.ExtraBold,
                                     fontSize = 24.sp,
@@ -880,7 +900,7 @@ private fun MobileInputCodeDialog(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color(0x99040508))
+                .background(Color(0xA6070A12))
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
@@ -908,7 +928,8 @@ private fun MobileInputCodeDialog(
                             .align(Alignment.CenterEnd)
                             .size(30.dp)
                             .clip(CircleShape)
-                            .background(Color(0x1CFFFFFF))
+                            .background(CinemaTheme.GlassFill)
+                            .border(0.75.dp, CinemaTheme.GlassBorder, CircleShape)
                             .clickable(onClick = onDismiss),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -932,7 +953,7 @@ private fun MobileInputCodeDialog(
                 )
                 Spacer(Modifier.height(22.dp))
 
-                // 6 independent rounded frosted input boxes (auto-submits on 6th digit)
+                // 6 independent rounded aurora-cyan input boxes (auto-submits on 6th digit)
                 Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxWidth()) {
                     BasicTextField(
                         value = codeInput,
@@ -971,22 +992,28 @@ private fun MobileInputCodeDialog(
                                     val ch = codeInput.getOrNull(idx)?.toString().orEmpty()
                                     val isCurrent = idx == codeInput.length && !busy
                                     val boxShape = RoundedCornerShape(12.dp)
+                                    val boxBgMod = when {
+                                        isCurrent -> Modifier
+                                            .background(CinemaTheme.AccentCyanSoft)
+                                            .border(1.5.dp, SolidColor(CinemaTheme.AccentCyan), boxShape)
+                                        ch.isNotEmpty() -> Modifier
+                                            .background(CinemaTheme.CyanDigitBoxBrush)
+                                            .border(1.1.dp, SolidColor(CinemaTheme.AccentCyanBorder), boxShape)
+                                        else -> Modifier
+                                            .background(CinemaTheme.GlassSurfaceBrush)
+                                            .border(0.9.dp, CinemaTheme.GlassBorderBrush, boxShape)
+                                    }
                                     Box(
                                         modifier = Modifier
                                             .weight(1f)
                                             .height(54.dp)
                                             .clip(boxShape)
-                                            .background(if (ch.isNotEmpty() || isCurrent) CinemaTheme.GlassElevatedBrush else CinemaTheme.GlassSurfaceBrush)
-                                            .border(
-                                                width = if (isCurrent) 1.5.dp else 0.9.dp,
-                                                brush = if (isCurrent) SolidColor(CinemaTheme.PureWhite) else CinemaTheme.GlassBorderBrush,
-                                                shape = boxShape,
-                                            ),
+                                            .then(boxBgMod),
                                         contentAlignment = Alignment.Center,
                                     ) {
                                         Text(
                                             text = ch,
-                                            color = CinemaTheme.PureWhite,
+                                            color = CinemaTheme.AccentCyan,
                                             fontFamily = FontFamily.Monospace,
                                             fontWeight = FontWeight.ExtraBold,
                                             fontSize = 24.sp,
@@ -1007,7 +1034,7 @@ private fun MobileInputCodeDialog(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         CircularProgressIndicator(
-                            color = CinemaTheme.PureWhite,
+                            color = CinemaTheme.AccentCyan,
                             strokeWidth = 2.dp,
                             modifier = Modifier.size(16.dp),
                         )
@@ -1030,7 +1057,7 @@ private fun MobileInputCodeDialog(
 
                 Text(
                     text = "如何找到设备匹配码",
-                    color = CinemaTheme.IceCrystal,
+                    color = CinemaTheme.AccentCyan,
                     fontSize = 12.5.sp,
                     textDecoration = TextDecoration.Underline,
                     modifier = Modifier
@@ -1092,10 +1119,17 @@ private fun MobileSyncDrivePickerDialog(
                 SyncDriveProvider.entries.forEach { provider ->
                     val logged = loggedMap[provider]
                     val isCurrent = provider.key == activeProviderKey && logged != null
+                    val rowShape = RoundedCornerShape(14.dp)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .frostedGlass(RoundedCornerShape(14.dp), elevated = isCurrent)
+                            .then(
+                                if (isCurrent) {
+                                    Modifier.cyanSelectedGlass(rowShape)
+                                } else {
+                                    Modifier.frostedGlass(rowShape)
+                                },
+                            )
                             .clickable {
                                 if (logged != null) onSelectLoggedDrive(provider) else onLoginDrive(provider)
                             }
@@ -1110,7 +1144,12 @@ private fun MobileSyncDrivePickerDialog(
                         )
                         Spacer(Modifier.width(10.dp))
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(provider.displayName, color = CinemaTheme.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                            Text(
+                                provider.displayName,
+                                color = if (isCurrent) CinemaTheme.AccentCyan else CinemaTheme.TextPrimary,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 14.sp,
+                            )
                             Text(
                                 text = when {
                                     isCurrent -> logged?.nickname?.takeIf { it.isNotBlank() }?.let { "当前使用 · $it" } ?: "当前使用"
@@ -1125,15 +1164,14 @@ private fun MobileSyncDrivePickerDialog(
                             )
                         }
                         if (isCurrent) {
-                            Icon(Icons.Rounded.Check, null, tint = CinemaTheme.PureWhite, modifier = Modifier.size(18.dp))
+                            Icon(Icons.Rounded.Check, null, tint = CinemaTheme.AccentCyan, modifier = Modifier.size(18.dp))
                         } else if (logged == null) {
                             Box(
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .background(Color(0x22FFFFFF))
+                                    .cyanSelectedGlass(RoundedCornerShape(999.dp), borderWidth = 0.85.dp)
                                     .padding(horizontal = 10.dp, vertical = 4.dp),
                             ) {
-                                Text("去登录", color = CinemaTheme.IceCrystal, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
+                                Text("去登录", color = CinemaTheme.AccentCyan, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
                             }
                         }
                     }
@@ -1157,6 +1195,7 @@ private fun MobilePan123LoginDialog(
 ) {
     var passport by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
+    var pwdFocused by remember { mutableStateOf(false) }
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = CinemaTheme.SurfacePanel,
@@ -1166,11 +1205,21 @@ private fun MobilePan123LoginDialog(
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("使用 123 云盘手机号/邮箱与密码登录", color = CinemaTheme.TextMuted, fontSize = 12.sp)
                 SleekUrlInput(passport, { passport = it }, "手机号或邮箱") {}
+                val pwdShape = RoundedCornerShape(12.dp)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(44.dp)
-                        .frostedGlass(RoundedCornerShape(12.dp))
+                        .then(
+                            if (pwdFocused) {
+                                Modifier
+                                    .clip(pwdShape)
+                                    .background(CinemaTheme.GlassElevatedBrush)
+                                    .border(1.1.dp, CinemaTheme.AccentCyanBorder, pwdShape)
+                            } else {
+                                Modifier.frostedGlass(pwdShape)
+                            },
+                        )
                         .padding(horizontal = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -1181,11 +1230,13 @@ private fun MobilePan123LoginDialog(
                             onValueChange = { password = it },
                             singleLine = true,
                             visualTransformation = PasswordVisualTransformation(),
-                            cursorBrush = SolidColor(CinemaTheme.PureWhite),
+                            cursorBrush = SolidColor(CinemaTheme.AccentCyan),
                             textStyle = TextStyle(color = CinemaTheme.TextPrimary, fontSize = 13.sp),
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
                             keyboardActions = KeyboardActions(onDone = { if (!busy) onSubmit(passport, password) }),
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onFocusChanged { pwdFocused = it.isFocused },
                         )
                     }
                 }
@@ -1231,14 +1282,14 @@ private fun PhoneBottomDock(
             .hazeChild(
                 state = hazeState,
                 style = HazeStyle(
-                    backgroundColor = Color(0xFF0A0D16),
-                    tint = HazeTint(Color(0x52121726)),
+                    backgroundColor = Color(0xFF0B0F19),
+                    tint = HazeTint(Color(0x660C1220)),
                     blurRadius = 26.dp,
                     noiseFactor = 0.08f,
                 ),
             ),
     ) {
-        HorizontalDivider(thickness = 0.75.dp, color = Color(0x3DFFFFFF))
+        HorizontalDivider(thickness = 0.75.dp, color = CinemaTheme.DockDivider)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1264,8 +1315,8 @@ private fun PhoneBottomDock(
                             .then(
                                 if (selected) {
                                     Modifier
-                                        .background(Color(0x2EFFFFFF))
-                                        .border(0.85.dp, Color(0x52FFFFFF), CircleShape)
+                                        .background(CinemaTheme.AccentCyanSoft)
+                                        .border(0.9.dp, CinemaTheme.AccentCyanBorder, CircleShape)
                                 } else {
                                     Modifier
                                 },
@@ -1275,14 +1326,14 @@ private fun PhoneBottomDock(
                         Icon(
                             imageVector = tabIcon(tab),
                             contentDescription = tab.label,
-                            tint = if (selected) CinemaTheme.PureWhite else DockInactiveTint,
+                            tint = if (selected) CinemaTheme.AccentCyan else DockInactiveTint,
                             modifier = Modifier.size(21.dp),
                         )
                     }
                     Spacer(Modifier.height(4.dp))
                     Text(
                         text = tab.label,
-                        color = if (selected) CinemaTheme.PureWhite else DockInactiveTint,
+                        color = if (selected) CinemaTheme.AccentCyan else DockInactiveTint,
                         fontSize = 10.5.sp,
                         lineHeight = 13.sp,
                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
@@ -1319,8 +1370,8 @@ private fun TabletSideDock(activeTab: MobileTab, onSelect: (MobileTab) -> Unit) 
                         .then(
                             if (selected) {
                                 Modifier
-                                    .background(Color(0x28FFFFFF))
-                                    .border(0.8.dp, Color(0x45FFFFFF), RoundedCornerShape(16.dp))
+                                    .background(CinemaTheme.AccentCyanSoft)
+                                    .border(0.9.dp, CinemaTheme.AccentCyanBorder, RoundedCornerShape(16.dp))
                             } else {
                                 Modifier
                             },
@@ -1332,13 +1383,13 @@ private fun TabletSideDock(activeTab: MobileTab, onSelect: (MobileTab) -> Unit) 
                     Icon(
                         imageVector = tabIcon(tab),
                         contentDescription = tab.label,
-                        tint = if (selected) CinemaTheme.PureWhite else DockInactiveTint,
+                        tint = if (selected) CinemaTheme.AccentCyan else DockInactiveTint,
                         modifier = Modifier.size(21.dp),
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
                         text = tab.label,
-                        color = if (selected) CinemaTheme.PureWhite else DockInactiveTint,
+                        color = if (selected) CinemaTheme.AccentCyan else DockInactiveTint,
                         fontSize = 10.5.sp,
                         lineHeight = 13.sp,
                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
@@ -1346,7 +1397,7 @@ private fun TabletSideDock(activeTab: MobileTab, onSelect: (MobileTab) -> Unit) 
                 }
             }
         }
-        Box(modifier = Modifier.width(0.75.dp).fillMaxHeight().background(CinemaTheme.GlassStrokeTop))
+        Box(modifier = Modifier.width(0.75.dp).fillMaxHeight().background(CinemaTheme.DockDivider))
     }
 }
 
@@ -1408,7 +1459,7 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
 
     if (loading && allItems.isEmpty() && history.isEmpty() && follows.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            CircularProgressIndicator(color = CinemaTheme.PureWhite, strokeWidth = 2.5.dp)
+            CircularProgressIndicator(color = CinemaTheme.AccentCyan, strokeWidth = 2.5.dp)
         }
     } else if (error != null && allItems.isEmpty() && history.isEmpty() && follows.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -1424,7 +1475,7 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
             verticalArrangement = Arrangement.spacedBy(16.dp),
             modifier = Modifier.fillMaxSize(),
         ) {
-            // FULL-BLEED FROSTED GLASS AMBIENT HERO
+            // FULL-BLEED CINEMA AMBIENT HERO
             item(key = "cinema_hero") {
                 Box(
                     modifier = Modifier
@@ -1436,11 +1487,12 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
                             .fillMaxSize()
                             .background(
                                 Brush.verticalGradient(
-                                    0f to ambientColor.copy(alpha = 0.82f),
-                                    0.65f to ambientColor.copy(alpha = 0.32f),
+                                    0f to ambientColor.copy(alpha = 0.72f),
+                                    0.65f to ambientColor.copy(alpha = 0.26f),
                                     1f to CinemaTheme.BgCanvas,
                                 ),
-                            ),
+                            )
+                            .cinemaAmbientGlowOverlay(),
                     )
 
                     if (heroItem != null) {
@@ -1467,12 +1519,13 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
                                 .fillMaxSize()
                                 .background(
                                     Brush.verticalGradient(
-                                        0f to Color(0x8806070B),
+                                        0f to Color(0x880B0F19),
                                         0.32f to ambientColor.copy(alpha = 0.22f),
-                                        0.68f to Color(0xD407080C),
+                                        0.68f to Color(0xD90B0F19),
                                         1f to CinemaTheme.BgCanvas,
                                     ),
-                                ),
+                                )
+                                .cinemaAmbientGlowOverlay(),
                         )
 
                         Column(
@@ -1481,17 +1534,48 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
                                 .fillMaxWidth()
                                 .padding(horizontal = 18.dp, vertical = 16.dp),
                         ) {
-                            Text(
-                                text = buildString {
-                                    append(if (sub == null) "今日榜首" else "$activeSiteName · 精选")
-                                    if (score != null) append("  ·  ★ $score")
-                                },
-                                color = CinemaTheme.IceCrystal,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                letterSpacing = 0.6.sp,
-                            )
-                            Spacer(Modifier.height(5.dp))
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(Color(0x990B0F19))
+                                        .background(CinemaTheme.WarmBadgeBg)
+                                        .border(0.75.dp, CinemaTheme.WarmBadgeBorder, RoundedCornerShape(999.dp))
+                                        .padding(horizontal = 10.dp, vertical = 3.dp),
+                                ) {
+                                    Text(
+                                        text = if (sub == null) "今日榜首" else "$activeSiteName · 精选",
+                                        color = CinemaTheme.WarmBadgeText,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        letterSpacing = 0.5.sp,
+                                    )
+                                }
+                                if (score != null) {
+                                    Row(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(Color(0x990B0F19))
+                                            .background(CinemaTheme.WarmBadgeBg)
+                                            .border(0.75.dp, CinemaTheme.WarmBadgeBorder, RoundedCornerShape(999.dp))
+                                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Icon(Icons.Rounded.Star, null, tint = CinemaTheme.WarmBadgeText, modifier = Modifier.size(11.dp))
+                                        Spacer(Modifier.width(3.dp))
+                                        Text(
+                                            text = score,
+                                            color = CinemaTheme.WarmBadgeText,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                        )
+                                    }
+                                }
+                            }
+                            Spacer(Modifier.height(7.dp))
                             Text(
                                 text = heroItem.vodName,
                                 color = CinemaTheme.TextPrimary,
@@ -1546,7 +1630,7 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
                                     modifier = Modifier
                                         .size(6.dp)
                                         .clip(CircleShape)
-                                        .background(if (sub != null) CinemaTheme.Success else CinemaTheme.IceCrystal),
+                                        .background(if (sub != null) CinemaTheme.Success else CinemaTheme.AccentCyan),
                                 )
                                 Spacer(Modifier.width(6.dp))
                                 Text(
@@ -1581,14 +1665,17 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 16.dp)
-                            .frostedGlass(RoundedCornerShape(999.dp), elevated = true, borderWidth = 1.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(CinemaTheme.GlassElevatedBrush)
+                            .background(CinemaTheme.WarmBadgeBg)
+                            .border(1.dp, CinemaTheme.WarmBadgeBorder, RoundedCornerShape(999.dp))
                             .clickable { vm.jumpToFollowedLatestEpisode(topAlert) }
                             .padding(start = 14.dp, end = 8.dp, top = 9.dp, bottom = 9.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
                             text = "🔔《${topAlert.title}》已更新至第 ${topAlert.latestEpisodeCount} 集 · 立即观看",
-                            color = CinemaTheme.PureWhite,
+                            color = CinemaTheme.WarmBadgeText,
                             fontWeight = FontWeight.SemiBold,
                             fontSize = 12.5.sp,
                             maxLines = 1,
@@ -1600,11 +1687,11 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
                             modifier = Modifier
                                 .size(26.dp)
                                 .clip(CircleShape)
-                                .background(Color(0x22FFFFFF))
+                                .background(Color(0x28FF6B2B))
                                 .clickable { vm.dismissFollowUpdateAlert(topAlert.normKey) },
                             contentAlignment = Alignment.Center,
                         ) {
-                            Icon(Icons.Rounded.Close, "关闭提醒", tint = CinemaTheme.TextSecondary, modifier = Modifier.size(14.dp))
+                            Icon(Icons.Rounded.Close, "关闭提醒", tint = CinemaTheme.WarmBadgeText, modifier = Modifier.size(14.dp))
                         }
                     }
                 }
@@ -1714,7 +1801,7 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
                         .width(38.dp)
                         .height(4.dp)
                         .clip(RoundedCornerShape(999.dp))
-                        .background(Color(0x38FFFFFF)),
+                        .background(CinemaTheme.DockDivider),
                 )
             },
         ) {
@@ -1786,8 +1873,7 @@ private fun SiteSheetRow(title: String, subtitle: String, selected: Boolean, bad
     val mod = if (selected) {
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(CinemaTheme.PureWhite)
+            .cyanSelectedGlass(RoundedCornerShape(14.dp))
     } else {
         Modifier
             .fillMaxWidth()
@@ -1800,17 +1886,17 @@ private fun SiteSheetRow(title: String, subtitle: String, selected: Boolean, bad
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(modifier = Modifier.weight(1f)) {
-            Text(title, color = if (selected) CinemaTheme.OnWhite else CinemaTheme.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(subtitle, color = if (selected) Color(0x9908090E) else CinemaTheme.TextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(title, color = if (selected) CinemaTheme.AccentCyan else CinemaTheme.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(subtitle, color = if (selected) CinemaTheme.TextSecondary else CinemaTheme.TextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         Spacer(Modifier.width(10.dp))
         Box(
             modifier = Modifier
                 .clip(RoundedCornerShape(6.dp))
-                .background(if (selected) Color(0x2008090E) else CinemaTheme.GlassFill)
+                .background(if (selected) CinemaTheme.AccentCyanSoft else CinemaTheme.GlassFill)
                 .padding(horizontal = 8.dp, vertical = 3.dp),
         ) {
-            Text(badge, color = if (selected) CinemaTheme.OnWhite else CinemaTheme.IceCrystal, fontSize = 10.5.sp, fontWeight = FontWeight.Medium)
+            Text(badge, color = if (selected) CinemaTheme.AccentCyan else CinemaTheme.IceCrystal, fontSize = 10.5.sp, fontWeight = FontWeight.Medium)
         }
     }
 }
@@ -1829,7 +1915,7 @@ private fun ContinueWatchingShelf(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text("继续观看", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-            Text("全部", color = CinemaTheme.TextMuted, fontSize = 12.sp, modifier = Modifier.clickable(onClick = onSeeAll))
+            Text("全部", color = CinemaTheme.AccentCyan, fontSize = 12.sp, fontWeight = FontWeight.Medium, modifier = Modifier.clickable(onClick = onSeeAll))
         }
         Spacer(Modifier.height(8.dp))
         LazyRow(
@@ -1860,7 +1946,7 @@ private fun ContinueWatchingShelf(
                         .clickable(interactionSource = interactionSource, indication = null) { onResume(h) },
                 ) {
                     AsyncImage(model = posterMapper(h.vodPic), contentDescription = h.vodName, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-                    Box(modifier = Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0x28000000), Color(0xE606070B)))))
+                    Box(modifier = Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0x240B0F19), Color(0xEB0B0F19)))))
                     Column(modifier = Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(10.dp)) {
                         Text(h.vodName, color = CinemaTheme.TextPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         val sub = buildString {
@@ -1871,8 +1957,8 @@ private fun ContinueWatchingShelf(
                         }
                         Text(sub, color = CinemaTheme.IceCrystal, fontSize = 10.5.sp, maxLines = 1)
                         Spacer(Modifier.height(6.dp))
-                        Box(modifier = Modifier.fillMaxWidth().height(2.5.dp).clip(RoundedCornerShape(999.dp)).background(Color(0x38FFFFFF))) {
-                            Box(modifier = Modifier.fillMaxWidth(progress).fillMaxHeight().background(CinemaTheme.PureWhite))
+                        Box(modifier = Modifier.fillMaxWidth().height(2.5.dp).clip(RoundedCornerShape(999.dp)).background(Color(0x3694E2FF))) {
+                            Box(modifier = Modifier.fillMaxWidth(progress).fillMaxHeight().background(CinemaTheme.ProgressGradientBrush))
                         }
                     }
                     Box(
@@ -1880,7 +1966,7 @@ private fun ContinueWatchingShelf(
                             .matchParentSize()
                             .border(
                                 width = 0.75.dp,
-                                brush = if (isPressed) SolidColor(Color(0x40FFFFFF)) else CinemaTheme.GlassBorderBrush,
+                                brush = if (isPressed) SolidColor(CinemaTheme.AccentCyanBorder) else CinemaTheme.GlassBorderBrush,
                                 shape = cardShape,
                             ),
                     )
@@ -1943,15 +2029,18 @@ private fun FollowedSeriesShelf(
                             modifier = Modifier.fillMaxSize(),
                         )
                         if (f.latestEpisodeCount > 0) {
+                            val badgeShape = RoundedCornerShape(6.dp)
                             val badgeMod = if (f.hasUnreadUpdate) {
                                 Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(CinemaTheme.PureWhite)
+                                    .clip(badgeShape)
+                                    .background(Color(0xBA0B0F19))
+                                    .background(CinemaTheme.WarmBadgeBg)
+                                    .border(0.75.dp, CinemaTheme.WarmBadgeBorder, badgeShape)
                             } else {
                                 Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(Color(0xCC0A0C14))
-                                    .border(0.6.dp, CinemaTheme.GlassBorderBrush, RoundedCornerShape(6.dp))
+                                    .clip(badgeShape)
+                                    .background(Color(0xCC0B0F19))
+                                    .border(0.6.dp, CinemaTheme.GlassBorderBrush, badgeShape)
                             }
                             Box(
                                 modifier = Modifier
@@ -1962,7 +2051,7 @@ private fun FollowedSeriesShelf(
                             ) {
                                 Text(
                                     text = "更新至第${f.latestEpisodeCount}集",
-                                    color = if (f.hasUnreadUpdate) CinemaTheme.OnWhite else CinemaTheme.IceCrystal,
+                                    color = if (f.hasUnreadUpdate) CinemaTheme.WarmBadgeText else CinemaTheme.IceCrystal,
                                     fontSize = 9.5.sp,
                                     fontWeight = FontWeight.Bold,
                                 )
@@ -1973,7 +2062,7 @@ private fun FollowedSeriesShelf(
                                 .matchParentSize()
                                 .border(
                                     width = 0.75.dp,
-                                    brush = if (isPressed) SolidColor(Color(0x40FFFFFF)) else CinemaTheme.GlassBorderBrush,
+                                    brush = if (isPressed) SolidColor(CinemaTheme.AccentCyanBorder) else CinemaTheme.GlassBorderBrush,
                                     shape = posterShape,
                                 ),
                         )
@@ -2038,14 +2127,15 @@ private fun CinemaPosterCard(
                         .align(Alignment.TopEnd)
                         .padding(6.dp)
                         .clip(RoundedCornerShape(6.dp))
-                        .background(Color(0xC8090B12))
-                        .border(0.5.dp, CinemaTheme.GlassBorderBrush, RoundedCornerShape(6.dp))
+                        .background(Color(0xBA0B0F19))
+                        .background(CinemaTheme.WarmBadgeBg)
+                        .border(0.6.dp, CinemaTheme.WarmBadgeBorder, RoundedCornerShape(6.dp))
                         .padding(horizontal = 6.dp, vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(Icons.Rounded.Star, null, tint = CinemaTheme.PureWhite, modifier = Modifier.size(10.dp))
+                    Icon(Icons.Rounded.Star, null, tint = CinemaTheme.WarmBadgeText, modifier = Modifier.size(10.dp))
                     Spacer(Modifier.width(2.dp))
-                    Text(score, color = CinemaTheme.IceCrystal, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                    Text(score, color = CinemaTheme.WarmBadgeText, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                 }
             }
             item.vodRemarks?.takeIf { it.isNotBlank() }?.let { rem ->
@@ -2053,7 +2143,7 @@ private fun CinemaPosterCard(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
-                        .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xDC050609))))
+                        .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xE00B0F19))))
                         .padding(horizontal = 7.dp, vertical = 5.dp),
                 ) {
                     Text(rem, color = CinemaTheme.TextSecondary, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -2064,7 +2154,7 @@ private fun CinemaPosterCard(
                     .matchParentSize()
                     .border(
                         width = 0.75.dp,
-                        brush = if (isPressed) SolidColor(Color(0x40FFFFFF)) else CinemaTheme.GlassBorderBrush,
+                        brush = if (isPressed) SolidColor(CinemaTheme.AccentCyanBorder) else CinemaTheme.GlassBorderBrush,
                         shape = posterShape,
                     ),
             )
@@ -2145,10 +2235,10 @@ private fun MobileLiveScreen(vm: MobileViewModel) {
                     Box(
                         modifier = Modifier
                             .size(58.dp)
-                            .frostedGlass(RoundedCornerShape(16.dp), elevated = true),
+                            .cyanSelectedGlass(RoundedCornerShape(16.dp)),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Icon(Icons.Rounded.LiveTv, null, tint = CinemaTheme.TextPrimary, modifier = Modifier.size(28.dp))
+                        Icon(Icons.Rounded.LiveTv, null, tint = CinemaTheme.AccentCyan, modifier = Modifier.size(28.dp))
                     }
                     Spacer(Modifier.height(14.dp))
                     Text("尚未配置电视直播源", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 17.sp)
@@ -2172,13 +2262,13 @@ private fun MobileLiveScreen(vm: MobileViewModel) {
                 modifier = Modifier.fillMaxSize(),
             )
             if (liveState.isBuffering || loading) {
-                CircularProgressIndicator(color = CinemaTheme.PureWhite, strokeWidth = 2.5.dp, modifier = Modifier.align(Alignment.Center).size(30.dp))
+                CircularProgressIndicator(color = CinemaTheme.AccentCyan, strokeWidth = 2.5.dp, modifier = Modifier.align(Alignment.Center).size(30.dp))
             }
             Row(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .fillMaxWidth()
-                    .background(Brush.verticalGradient(listOf(Color(0xC8050609), Color.Transparent)))
+                    .background(Brush.verticalGradient(listOf(Color(0xCC0B0F19), Color.Transparent)))
                     .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -2203,7 +2293,7 @@ private fun MobileLiveScreen(vm: MobileViewModel) {
                 }
             }
             liveState.errorMessage?.let { msg ->
-                Box(modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(Color(0xCC06070B)).padding(12.dp)) {
+                Box(modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(Color(0xD90B0F19)).padding(12.dp)) {
                     Text(msg, color = CinemaTheme.Danger, fontSize = 12.sp)
                 }
             }
@@ -2234,7 +2324,7 @@ private fun MobileLiveScreen(vm: MobileViewModel) {
                     itemsIndexed(channels) { idx, ch ->
                         val active = activeChannel?.id == ch.id
                         val rowMod = if (active) {
-                            Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(CinemaTheme.PureWhite)
+                            Modifier.fillMaxWidth().cyanSelectedGlass(RoundedCornerShape(12.dp))
                         } else {
                             Modifier.fillMaxWidth().frostedGlass(RoundedCornerShape(12.dp))
                         }
@@ -2244,10 +2334,10 @@ private fun MobileLiveScreen(vm: MobileViewModel) {
                                 .padding(horizontal = 14.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text("%03d".format(idx + 1), color = if (active) Color(0x9908090E) else CinemaTheme.TextMuted, fontFamily = FontFamily.Monospace, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            Text("%03d".format(idx + 1), color = if (active) CinemaTheme.AccentCyan else CinemaTheme.TextMuted, fontFamily = FontFamily.Monospace, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                             Spacer(Modifier.width(12.dp))
-                            Text(ch.name, color = if (active) CinemaTheme.OnWhite else CinemaTheme.TextPrimary, fontSize = 14.sp, fontWeight = if (active) FontWeight.Bold else FontWeight.Normal, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text("${ch.lines.size} 线路", color = if (active) Color(0x9908090E) else CinemaTheme.IceCrystal, fontSize = 11.sp)
+                            Text(ch.name, color = if (active) CinemaTheme.AccentCyan else CinemaTheme.TextPrimary, fontSize = 14.sp, fontWeight = if (active) FontWeight.Bold else FontWeight.Normal, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text("${ch.lines.size} 线路", color = if (active) CinemaTheme.IceCrystal else CinemaTheme.TextMuted, fontSize = 11.sp)
                         }
                     }
                 }
@@ -2266,6 +2356,7 @@ private fun MobileSearchScreen(vm: MobileViewModel) {
     val results by vm.searchResults.collectAsState()
     val loading by vm.searchLoading.collectAsState()
     var input by remember(query) { mutableStateOf(query) }
+    var searchFocused by remember { mutableStateOf(false) }
     val hotKeywords = remember { listOf("洛基", "庆余年", "漫威", "黑神话", "鬼灭之刃", "沙丘") }
 
     Column(modifier = Modifier.fillMaxSize().statusBarsPadding().padding(horizontal = 16.dp)) {
@@ -2273,15 +2364,30 @@ private fun MobileSearchScreen(vm: MobileViewModel) {
         Text("探索与搜索", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 22.sp)
         Spacer(Modifier.height(14.dp))
 
+        val searchShape = RoundedCornerShape(999.dp)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(46.dp)
-                .frostedGlass(RoundedCornerShape(999.dp), elevated = true)
-                .padding(horizontal = 14.dp),
+                .then(
+                    if (searchFocused) {
+                        Modifier
+                            .clip(searchShape)
+                            .background(CinemaTheme.GlassElevatedBrush)
+                            .border(1.15.dp, CinemaTheme.AccentCyanBorder, searchShape)
+                    } else {
+                        Modifier.frostedGlass(searchShape, elevated = true)
+                    },
+                )
+                .padding(start = 14.dp, end = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(Icons.Rounded.Search, null, tint = CinemaTheme.TextSecondary, modifier = Modifier.size(20.dp))
+            Icon(
+                Icons.Rounded.Search,
+                null,
+                tint = if (searchFocused) CinemaTheme.AccentCyan else CinemaTheme.TextSecondary,
+                modifier = Modifier.size(20.dp),
+            )
             Spacer(Modifier.width(10.dp))
             Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                 if (input.isEmpty()) Text("搜索影片、剧集、演员或网盘分享", color = CinemaTheme.TextMuted, fontSize = 13.5.sp)
@@ -2289,33 +2395,50 @@ private fun MobileSearchScreen(vm: MobileViewModel) {
                     value = input,
                     onValueChange = { input = it },
                     singleLine = true,
-                    cursorBrush = SolidColor(CinemaTheme.PureWhite),
+                    cursorBrush = SolidColor(CinemaTheme.AccentCyan),
                     textStyle = TextStyle(color = CinemaTheme.TextPrimary, fontSize = 14.sp),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                     keyboardActions = KeyboardActions(onSearch = { vm.searchVod(input) }),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onFocusChanged { searchFocused = it.isFocused },
                 )
             }
             if (input.isNotEmpty()) {
                 Icon(Icons.Rounded.Close, "清除", tint = CinemaTheme.TextMuted, modifier = Modifier.size(18.dp).clickable { input = "" })
                 Spacer(Modifier.width(8.dp))
             }
-                Box(
-                    modifier = Modifier
-                        .size(34.dp)
-                        .clip(CircleShape)
-                        .background(if (input.isNotBlank()) Color(0x36FFFFFF) else Color(0x14FFFFFF))
-                        .border(0.8.dp, if (input.isNotBlank()) Color(0x66FFFFFF) else Color(0x28FFFFFF), CircleShape)
-                        .clickable { vm.searchVod(input) },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Search,
-                        contentDescription = "搜索",
-                        tint = if (input.isNotBlank()) CinemaTheme.PureWhite else CinemaTheme.TextMuted,
-                        modifier = Modifier.size(17.dp),
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .then(
+                        if (input.isNotBlank()) {
+                            Modifier
+                                .shadow(
+                                    elevation = 10.dp,
+                                    shape = CircleShape,
+                                    ambientColor = CinemaTheme.PrimaryCtaGlow,
+                                    spotColor = CinemaTheme.PrimaryCtaGlow,
+                                )
+                                .clip(CircleShape)
+                                .background(CinemaTheme.PrimaryCtaBrush)
+                        } else {
+                            Modifier
+                                .clip(CircleShape)
+                                .background(CinemaTheme.AccentCyanSoft)
+                                .border(0.85.dp, CinemaTheme.AccentCyanBorder, CircleShape)
+                        },
                     )
-                }
+                    .clickable { vm.searchVod(input) },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Search,
+                    contentDescription = "搜索",
+                    tint = if (input.isNotBlank()) CinemaTheme.PureWhite else CinemaTheme.AccentCyan,
+                    modifier = Modifier.size(17.dp),
+                )
+            }
         }
 
         Spacer(Modifier.height(14.dp))
@@ -2323,7 +2446,7 @@ private fun MobileSearchScreen(vm: MobileViewModel) {
         if (loading) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    CircularProgressIndicator(color = CinemaTheme.PureWhite, strokeWidth = 2.5.dp)
+                    CircularProgressIndicator(color = CinemaTheme.AccentCyan, strokeWidth = 2.5.dp)
                     Spacer(Modifier.height(10.dp))
                     Text("正在并发检索高分活源与聚合盘...", color = CinemaTheme.TextMuted, fontSize = 12.5.sp)
                 }
@@ -2388,21 +2511,34 @@ private fun MobileAggregatePanScreen(
         }
 
         if (selectedDriveIdx < 0) {
+            var aggFocused by remember { mutableStateOf(false) }
+            val aggShape = RoundedCornerShape(999.dp)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(44.dp)
-                    .frostedGlass(RoundedCornerShape(999.dp))
-                    .padding(horizontal = 14.dp),
+                    .then(
+                        if (aggFocused) {
+                            Modifier
+                                .clip(aggShape)
+                                .background(CinemaTheme.GlassElevatedBrush)
+                                .border(1.1.dp, CinemaTheme.AccentCyanBorder, aggShape)
+                        } else {
+                            Modifier.frostedGlass(aggShape)
+                        },
+                    )
+                    .padding(start = 14.dp, end = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 BasicTextField(
                     value = searchKw,
                     onValueChange = { searchKw = it },
                     singleLine = true,
-                    cursorBrush = SolidColor(CinemaTheme.PureWhite),
+                    cursorBrush = SolidColor(CinemaTheme.AccentCyan),
                     textStyle = TextStyle(color = CinemaTheme.TextPrimary, fontSize = 13.5.sp),
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .onFocusChanged { aggFocused = it.isFocused },
                     decorationBox = { inner ->
                         if (searchKw.isEmpty()) Text("输入影片名检索全网网盘分享", color = CinemaTheme.TextMuted, fontSize = 13.sp)
                         inner()
@@ -2410,19 +2546,20 @@ private fun MobileAggregatePanScreen(
                 )
                 Box(
                     modifier = Modifier
+                        .shadow(8.dp, RoundedCornerShape(999.dp), ambientColor = CinemaTheme.PrimaryCtaGlow, spotColor = CinemaTheme.PrimaryCtaGlow)
                         .clip(RoundedCornerShape(999.dp))
-                        .background(CinemaTheme.PureWhite)
+                        .background(CinemaTheme.PrimaryCtaBrush)
                         .clickable { vm.openAggregatePan(siteKey, siteName, searchKw) }
                         .padding(horizontal = 14.dp, vertical = 5.dp),
                 ) {
-                    Text("检索", color = CinemaTheme.OnWhite, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Text("检索", color = CinemaTheme.PureWhite, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                 }
             }
             Spacer(Modifier.height(14.dp))
         }
 
         if (loading) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = CinemaTheme.PureWhite) }
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = CinemaTheme.AccentCyan) }
         } else if (selectedDriveIdx < 0) {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 itemsIndexed(groups) { idx, grp ->
@@ -2436,8 +2573,8 @@ private fun MobileAggregatePanScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(modifier = Modifier.size(40.dp).frostedGlass(RoundedCornerShape(12.dp), elevated = true), contentAlignment = Alignment.Center) {
-                                Icon(Icons.Rounded.Cloud, null, tint = CinemaTheme.TextPrimary, modifier = Modifier.size(22.dp))
+                            Box(modifier = Modifier.size(40.dp).cyanSelectedGlass(RoundedCornerShape(12.dp)), contentAlignment = Alignment.Center) {
+                                Icon(Icons.Rounded.Cloud, null, tint = CinemaTheme.AccentCyan, modifier = Modifier.size(22.dp))
                             }
                             Spacer(Modifier.width(12.dp))
                             Column {
@@ -2505,9 +2642,9 @@ private fun MobileDetailScreen(vm: MobileViewModel, titleHint: String, onBack: (
         }
     }
 
-    Box(modifier = Modifier.fillMaxSize().background(CinemaTheme.BgCanvas)) {
+    Box(modifier = Modifier.fillMaxSize().cinemaAmbientCanvas()) {
         if (loading) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = CinemaTheme.PureWhite) }
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = CinemaTheme.AccentCyan) }
         } else if (error != null || detail == null) {
             Column(modifier = Modifier.fillMaxSize().statusBarsPadding().padding(20.dp)) {
                 CircularBackButton(onBack)
@@ -2531,13 +2668,13 @@ private fun MobileDetailScreen(vm: MobileViewModel, titleHint: String, onBack: (
                 model = posterUrl,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize().blur(36.dp).alpha(0.45f),
+                modifier = Modifier.fillMaxSize().blur(36.dp).alpha(0.42f),
             )
             Box(
                 modifier = Modifier.fillMaxSize().background(
                     Brush.verticalGradient(
-                        0f to ambient.copy(alpha = 0.62f),
-                        0.48f to Color(0xD607080C),
+                        0f to ambient.copy(alpha = 0.56f),
+                        0.48f to Color(0xDB0B0F19),
                         1f to CinemaTheme.BgCanvas,
                     ),
                 ),
@@ -2578,14 +2715,42 @@ private fun MobileDetailScreen(vm: MobileViewModel, titleHint: String, onBack: (
                         Column(modifier = Modifier.weight(1f)) {
                             Text(det.vodName.ifBlank { titleHint }, color = CinemaTheme.TextPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 20.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                             Spacer(Modifier.height(6.dp))
-                            val tags = listOfNotNull(
-                                det.vodScore?.takeIf { it.isNotBlank() && it != "0" }?.let { "★ $it" },
+                            val detailScore = det.vodScore?.takeIf { it.isNotBlank() && it != "0" && it != "0.0" }
+                            val metaTags = listOfNotNull(
                                 det.vodYear?.takeIf { it.isNotBlank() },
                                 det.vodArea?.takeIf { it.isNotBlank() },
                                 det.siteName.takeIf { it.isNotBlank() },
                             )
-                            if (tags.isNotEmpty()) {
-                                Text(tags.joinToString(" · "), color = CinemaTheme.IceCrystal, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                            if (detailScore != null || metaTags.isNotEmpty()) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    if (detailScore != null) {
+                                        Row(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(CinemaTheme.WarmBadgeBg)
+                                                .border(0.6.dp, CinemaTheme.WarmBadgeBorder, RoundedCornerShape(6.dp))
+                                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Icon(Icons.Rounded.Star, null, tint = CinemaTheme.WarmBadgeText, modifier = Modifier.size(11.dp))
+                                            Spacer(Modifier.width(2.dp))
+                                            Text(detailScore, color = CinemaTheme.WarmBadgeText, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                        }
+                                    }
+                                    if (metaTags.isNotEmpty()) {
+                                        Text(
+                                            metaTags.joinToString(" · "),
+                                            color = CinemaTheme.IceCrystal,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
                             }
                             det.vodRemarks?.takeIf { it.isNotBlank() }?.let {
                                 Spacer(Modifier.height(4.dp))
@@ -2643,9 +2808,9 @@ private fun MobileDetailScreen(vm: MobileViewModel, titleHint: String, onBack: (
                             Text("播放线路", color = CinemaTheme.TextSecondary, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
                             if (lineProbing) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    CircularProgressIndicator(color = CinemaTheme.IceCrystal, strokeWidth = 1.6.dp, modifier = Modifier.size(11.dp))
+                                    CircularProgressIndicator(color = CinemaTheme.AccentCyan, strokeWidth = 1.6.dp, modifier = Modifier.size(11.dp))
                                     Spacer(Modifier.width(5.dp))
-                                    Text("线路测速中...", color = CinemaTheme.IceCrystal, fontSize = 11.sp)
+                                    Text("线路测速中...", color = CinemaTheme.AccentCyan, fontSize = 11.sp)
                                 }
                             } else if (lineProbes.isNotEmpty()) {
                                 Text("已按实测速度优选最快线路", color = CinemaTheme.TextMuted, fontSize = 11.sp)
@@ -2778,7 +2943,7 @@ private fun MobileHistoryScreen(
                                 Text("上次看到 ${item.positionMs / 60000} 分 ${(item.positionMs / 1000) % 60} 秒", color = CinemaTheme.TextMuted, fontSize = 11.5.sp)
                             }
                         }
-                        Icon(Icons.Rounded.PlayArrow, "续播", tint = CinemaTheme.TextPrimary, modifier = Modifier.size(22.dp))
+                        Icon(Icons.Rounded.PlayArrow, "续播", tint = CinemaTheme.AccentCyan, modifier = Modifier.size(22.dp))
                     }
                 }
             }
@@ -2831,7 +2996,7 @@ private fun MobileCloudScreen(
             items(providers) { (key, label, authed) ->
                 val selected = activeProvider == key
                 val pillMod = if (selected) {
-                    Modifier.clip(RoundedCornerShape(999.dp)).background(CinemaTheme.PureWhite)
+                    Modifier.cyanSelectedGlass(RoundedCornerShape(999.dp))
                 } else {
                     Modifier.frostedGlass(RoundedCornerShape(999.dp))
                 }
@@ -2846,7 +3011,7 @@ private fun MobileCloudScreen(
                 ) {
                     Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(if (authed) CinemaTheme.Success else CinemaTheme.TextSubtle))
                     Spacer(Modifier.width(6.dp))
-                    Text(label, color = if (selected) CinemaTheme.OnWhite else CinemaTheme.TextPrimary, fontSize = 12.5.sp, fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium)
+                    Text(label, color = if (selected) CinemaTheme.AccentCyan else CinemaTheme.TextSecondary, fontSize = 12.5.sp, fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium)
                 }
             }
         }
@@ -2865,7 +3030,7 @@ private fun MobileCloudScreen(
         Spacer(Modifier.height(14.dp))
 
         if (loading) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = CinemaTheme.PureWhite) }
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = CinemaTheme.AccentCyan) }
         } else if (files.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text("绑定网盘后，可直接高速点播原画文件", color = CinemaTheme.TextMuted, fontSize = 13.sp)
@@ -2901,7 +3066,12 @@ private fun MobileCloudScreen(
                             .padding(14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Icon(if (file.isDir) Icons.Rounded.Folder else Icons.Rounded.Movie, null, tint = CinemaTheme.IceCrystal, modifier = Modifier.size(22.dp))
+                        Icon(
+                            if (file.isDir) Icons.Rounded.Folder else Icons.Rounded.Movie,
+                            null,
+                            tint = if (file.isDir) CinemaTheme.AccentCyan else CinemaTheme.WarmBadgeText,
+                            modifier = Modifier.size(22.dp),
+                        )
                         Spacer(Modifier.width(12.dp))
                         Text(file.fileName, color = CinemaTheme.TextPrimary, fontSize = 13.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                     }
@@ -3053,11 +3223,11 @@ private fun MobileSettingsScreen(
                     checked = autoUpdate,
                     onCheckedChange = { autoUpdate = it; vm.setAutoCheckUpdates(it) },
                     colors = SwitchDefaults.colors(
-                        checkedThumbColor = CinemaTheme.OnWhite,
-                        checkedTrackColor = CinemaTheme.PureWhite,
+                        checkedThumbColor = CinemaTheme.BgCanvas,
+                        checkedTrackColor = CinemaTheme.AccentCyan,
                         uncheckedThumbColor = CinemaTheme.TextMuted,
-                        uncheckedTrackColor = CinemaTheme.SurfaceElevated,
-                        uncheckedBorderColor = CinemaTheme.Hairline,
+                        uncheckedTrackColor = CinemaTheme.GlassElevated,
+                        uncheckedBorderColor = CinemaTheme.GlassBorder,
                     ),
                 )
             }
@@ -3153,7 +3323,7 @@ private fun MobileMyDevicesSection(
             syncStatus.providerEnum?.let { activeDrive ->
                 Row(
                     modifier = Modifier
-                        .frostedGlass(RoundedCornerShape(999.dp), elevated = true)
+                        .cyanSelectedGlass(RoundedCornerShape(999.dp), borderWidth = 0.9.dp)
                         .clickable(onClick = onOpenDrivePicker)
                         .padding(horizontal = 11.dp, vertical = 5.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -3167,9 +3337,9 @@ private fun MobileMyDevicesSection(
                     Spacer(Modifier.width(6.dp))
                     Text(
                         text = "${activeDrive.displayName} · 切换",
-                        color = CinemaTheme.TextPrimary,
+                        color = CinemaTheme.AccentCyan,
                         fontSize = 11.5.sp,
-                        fontWeight = FontWeight.Medium,
+                        fontWeight = FontWeight.SemiBold,
                     )
                 }
             }
@@ -3186,7 +3356,7 @@ private fun MobileMyDevicesSection(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        SettingsIconBadge(Icons.Rounded.Cloud)
+                        SettingsIconBadge(Icons.Rounded.Cloud, accentCyan = true)
                         Spacer(Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
@@ -3217,7 +3387,7 @@ private fun MobileMyDevicesSection(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(Icons.Rounded.Cloud, null, tint = CinemaTheme.IceCrystal, modifier = Modifier.size(18.dp))
+                                    Icon(Icons.Rounded.Cloud, null, tint = CinemaTheme.AccentCyan, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(10.dp))
                                     Text(
                                         text = provider.displayName,
@@ -3229,11 +3399,12 @@ private fun MobileMyDevicesSection(
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Text(
                                         text = if (provider.usesAccountPassword) "账号登录" else "扫码登录",
-                                        color = CinemaTheme.IceCrystal,
+                                        color = CinemaTheme.AccentCyan,
                                         fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
                                     )
                                     Spacer(Modifier.width(2.dp))
-                                    Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null, tint = CinemaTheme.TextMuted, modifier = Modifier.size(16.dp))
+                                    Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null, tint = CinemaTheme.AccentCyan, modifier = Modifier.size(16.dp))
                                 }
                             }
                         }
@@ -3277,11 +3448,12 @@ private fun MobileMyDevicesSection(
                             }
                             Box(
                                 modifier = Modifier
+                                    .shadow(8.dp, RoundedCornerShape(999.dp), ambientColor = CinemaTheme.PrimaryCtaGlow, spotColor = CinemaTheme.PrimaryCtaGlow)
                                     .clip(RoundedCornerShape(999.dp))
-                                    .background(CinemaTheme.PureWhite)
+                                    .background(CinemaTheme.PrimaryCtaBrush)
                                     .padding(horizontal = 12.dp, vertical = 5.dp),
                             ) {
-                                Text("选用", color = CinemaTheme.OnWhite, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                Text("选用", color = CinemaTheme.PureWhite, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                             }
                         }
                     }
@@ -3294,9 +3466,9 @@ private fun MobileMyDevicesSection(
                         horizontalArrangement = Arrangement.Center,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text("登录其他网盘", color = CinemaTheme.IceCrystal, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+                        Text("登录其他网盘", color = CinemaTheme.AccentCyan, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
                         Spacer(Modifier.width(2.dp))
-                        Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null, tint = CinemaTheme.IceCrystal, modifier = Modifier.size(16.dp))
+                        Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null, tint = CinemaTheme.AccentCyan, modifier = Modifier.size(16.dp))
                     }
                 }
             }
@@ -3310,14 +3482,14 @@ private fun MobileMyDevicesSection(
                             .fillMaxWidth()
                             .frostedGlass(RoundedCornerShape(18.dp), elevated = true),
                     ) {
-                        // Row 1: Current device + white primary "查看匹配码" button
+                        // Row 1: Current device + coral-orange gradient "查看匹配码" primary button
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 16.dp, vertical = 14.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            SettingsIconBadge(devicePlatformIcon(syncStatus.platform))
+                            SettingsIconBadge(devicePlatformIcon(syncStatus.platform), accentCyan = true)
                             Spacer(Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
@@ -3344,14 +3516,20 @@ private fun MobileMyDevicesSection(
                             Spacer(Modifier.width(10.dp))
                             Box(
                                 modifier = Modifier
+                                    .shadow(
+                                        elevation = 10.dp,
+                                        shape = RoundedCornerShape(999.dp),
+                                        ambientColor = CinemaTheme.PrimaryCtaGlow,
+                                        spotColor = CinemaTheme.PrimaryCtaGlow,
+                                    )
                                     .clip(RoundedCornerShape(999.dp))
-                                    .background(CinemaTheme.PureWhite)
+                                    .background(CinemaTheme.PrimaryCtaBrush)
                                     .clickable(onClick = onShowPairingCode)
                                     .padding(horizontal = 14.dp, vertical = 8.dp),
                             ) {
                                 Text(
                                     text = "查看匹配码",
-                                    color = CinemaTheme.OnWhite,
+                                    color = CinemaTheme.PureWhite,
                                     fontSize = 12.5.sp,
                                     fontWeight = FontWeight.Bold,
                                     maxLines = 1,
@@ -3408,18 +3586,21 @@ private fun MobileMyDevicesSection(
                         }
                     }
 
-                    // Card 2: Full-width frosted action button card「关联设备」
+                    // Card 2: Full-width aurora-cyan accented action card「关联设备」
+                    val linkCardShape = RoundedCornerShape(16.dp)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .frostedGlass(RoundedCornerShape(16.dp), elevated = true)
+                            .clip(linkCardShape)
+                            .background(CinemaTheme.GlassElevatedBrush)
+                            .border(1.dp, CinemaTheme.AccentCyanBorder, linkCardShape)
                             .clickable(onClick = onOpenLinkDevice)
                             .padding(horizontal = 16.dp, vertical = 14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            SettingsIconBadge(Icons.Rounded.Devices)
+                            SettingsIconBadge(Icons.Rounded.Devices, accentCyan = true)
                             Spacer(Modifier.width(12.dp))
                             Text(
                                 text = "关联设备",
@@ -3431,7 +3612,7 @@ private fun MobileMyDevicesSection(
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                             contentDescription = null,
-                            tint = CinemaTheme.TextSecondary,
+                            tint = CinemaTheme.AccentCyan,
                             modifier = Modifier.size(20.dp),
                         )
                     }
@@ -3464,16 +3645,36 @@ private fun SettingsGroupSection(title: String, content: @Composable () -> Unit)
 }
 
 @Composable
-private fun SettingsIconBadge(icon: ImageVector, danger: Boolean = false) {
+private fun SettingsIconBadge(icon: ImageVector, danger: Boolean = false, accentCyan: Boolean = false) {
+    val shape = RoundedCornerShape(10.dp)
     Box(
         modifier = Modifier
             .size(34.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .background(if (danger) CinemaTheme.DangerSoft else CinemaTheme.GlassFill)
-            .border(0.6.dp, CinemaTheme.GlassBorderBrush, RoundedCornerShape(10.dp)),
+            .clip(shape)
+            .background(
+                when {
+                    danger -> CinemaTheme.DangerSoft
+                    accentCyan -> CinemaTheme.AccentCyanSoft
+                    else -> CinemaTheme.GlassFill
+                },
+            )
+            .border(
+                width = if (accentCyan) 0.85.dp else 0.6.dp,
+                brush = if (accentCyan) SolidColor(CinemaTheme.AccentCyanBorder) else CinemaTheme.GlassBorderBrush,
+                shape = shape,
+            ),
         contentAlignment = Alignment.Center,
     ) {
-        Icon(icon, null, tint = if (danger) CinemaTheme.Danger else CinemaTheme.TextPrimary, modifier = Modifier.size(18.dp))
+        Icon(
+            icon,
+            null,
+            tint = when {
+                danger -> CinemaTheme.Danger
+                accentCyan -> CinemaTheme.AccentCyan
+                else -> CinemaTheme.IceCrystal
+            },
+            modifier = Modifier.size(18.dp),
+        )
     }
 }
 
@@ -3494,11 +3695,22 @@ private fun SettingsClickableRow(icon: ImageVector, title: String, trailing: Str
 
 @Composable
 private fun SleekUrlInput(value: String, onValueChange: (String) -> Unit, placeholder: String, onSubmit: () -> Unit) {
+    var focused by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(12.dp)
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .height(44.dp)
-            .frostedGlass(RoundedCornerShape(12.dp))
+            .then(
+                if (focused) {
+                    Modifier
+                        .clip(shape)
+                        .background(CinemaTheme.GlassElevatedBrush)
+                        .border(1.1.dp, CinemaTheme.AccentCyanBorder, shape)
+                } else {
+                    Modifier.frostedGlass(shape)
+                },
+            )
             .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -3508,11 +3720,13 @@ private fun SleekUrlInput(value: String, onValueChange: (String) -> Unit, placeh
                 value = value,
                 onValueChange = onValueChange,
                 singleLine = true,
-                cursorBrush = SolidColor(CinemaTheme.PureWhite),
+                cursorBrush = SolidColor(CinemaTheme.AccentCyan),
                 textStyle = TextStyle(color = CinemaTheme.TextPrimary, fontSize = 13.sp),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false, imeAction = ImeAction.Done),
                 keyboardActions = KeyboardActions(onDone = { onSubmit() }),
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onFocusChanged { focused = it.isFocused },
             )
         }
         if (value.isNotEmpty()) {
@@ -3523,15 +3737,13 @@ private fun SleekUrlInput(value: String, onValueChange: (String) -> Unit, placeh
 }
 
 // =========================================================================
-// REUSABLE PURE-WHITE & FROSTED-GLASS CINEMA CONTROLS
+// REUSABLE CINEMA CONTROLS
 // =========================================================================
 
 @Composable
 fun CinemaFilterPill(label: String, selected: Boolean, onClick: () -> Unit) {
     val mod = if (selected) {
-        Modifier
-            .clip(RoundedCornerShape(999.dp))
-            .background(CinemaTheme.PureWhite)
+        Modifier.cyanSelectedGlass(RoundedCornerShape(999.dp), borderWidth = 1.dp)
     } else {
         Modifier.frostedGlass(RoundedCornerShape(999.dp))
     }
@@ -3542,7 +3754,7 @@ fun CinemaFilterPill(label: String, selected: Boolean, onClick: () -> Unit) {
     ) {
         Text(
             text = label,
-            color = if (selected) CinemaTheme.OnWhite else CinemaTheme.TextSecondary,
+            color = if (selected) CinemaTheme.AccentCyan else CinemaTheme.TextSecondary,
             fontSize = 12.5.sp,
             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
             maxLines = 1,
@@ -3552,19 +3764,36 @@ fun CinemaFilterPill(label: String, selected: Boolean, onClick: () -> Unit) {
 
 @Composable
 fun WhitePrimaryPill(label: String, icon: ImageVector? = null, enabled: Boolean = true, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(999.dp)
     Row(
         modifier = Modifier
-            .clip(RoundedCornerShape(999.dp))
-            .background(if (enabled) CinemaTheme.PureWhite else CinemaTheme.SurfaceElevated)
+            .then(
+                if (enabled) {
+                    Modifier
+                        .shadow(
+                            elevation = 12.dp,
+                            shape = shape,
+                            ambientColor = CinemaTheme.PrimaryCtaGlow,
+                            spotColor = CinemaTheme.PrimaryCtaGlow,
+                        )
+                        .clip(shape)
+                        .background(CinemaTheme.PrimaryCtaBrush)
+                } else {
+                    Modifier
+                        .clip(shape)
+                        .background(CinemaTheme.GlassElevated)
+                        .border(0.8.dp, CinemaTheme.GlassBorder, shape)
+                },
+            )
             .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 17.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (icon != null) {
-            Icon(icon, null, tint = if (enabled) CinemaTheme.OnWhite else CinemaTheme.TextMuted, modifier = Modifier.size(17.dp))
+            Icon(icon, null, tint = if (enabled) CinemaTheme.PureWhite else CinemaTheme.TextMuted, modifier = Modifier.size(17.dp))
             Spacer(Modifier.width(5.dp))
         }
-        Text(label, color = if (enabled) CinemaTheme.OnWhite else CinemaTheme.TextMuted, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+        Text(label, color = if (enabled) CinemaTheme.PureWhite else CinemaTheme.TextMuted, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1)
     }
 }
 
@@ -3587,10 +3816,15 @@ fun FrostedIconPill(
     highlighted: Boolean = false,
     onClick: () -> Unit,
 ) {
+    val shape = RoundedCornerShape(999.dp)
     val mod = if (highlighted) {
-        Modifier.frostedGlass(RoundedCornerShape(999.dp), elevated = true, borderWidth = 1.2.dp)
+        Modifier
+            .clip(shape)
+            .background(Color(0x990B0F19))
+            .background(CinemaTheme.WarmBadgeBg)
+            .border(1.dp, CinemaTheme.WarmBadgeBorder, shape)
     } else {
-        Modifier.frostedGlass(RoundedCornerShape(999.dp), elevated = false)
+        Modifier.frostedGlass(shape, elevated = false)
     }
     Row(
         modifier = mod
@@ -3598,11 +3832,11 @@ fun FrostedIconPill(
             .padding(horizontal = 15.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(icon, null, tint = if (highlighted) CinemaTheme.PureWhite else CinemaTheme.IceCrystal, modifier = Modifier.size(16.dp))
+        Icon(icon, null, tint = if (highlighted) CinemaTheme.WarmBadgeText else CinemaTheme.IceCrystal, modifier = Modifier.size(16.dp))
         Spacer(Modifier.width(5.dp))
         Text(
             text = label,
-            color = if (highlighted) CinemaTheme.PureWhite else CinemaTheme.TextPrimary,
+            color = if (highlighted) CinemaTheme.WarmBadgeText else CinemaTheme.TextPrimary,
             fontSize = 13.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
