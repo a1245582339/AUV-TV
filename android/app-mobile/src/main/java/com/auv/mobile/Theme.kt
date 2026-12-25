@@ -3,10 +3,8 @@ package com.auv.mobile
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -18,6 +16,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -31,54 +30,108 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 /**
- * Translucent Frosted Glass (visionOS × Apple TV+) Cinema Design Tokens for Mobile & Tablet.
- * Zero golden/amber tint — pure bright white primary actions, silver-ice crystal metadata,
- * multi-layered translucent glass surfaces (0x14FFFFFF~0x26FFFFFF) and specular gradient borders.
+ * AUV Cinema Teal & Orange design tokens for Mobile & Tablet.
+ * Deep obsidian-blue canvas with ambient coral-orange & aurora-cyan cinema glow,
+ * blazing coral-orange primary actions, aurora ice-cyan selection highlights,
+ * and frosted obsidian-blue glass surfaces.
  */
 object CinemaTheme {
-    val BgCanvas = Color(0xFF07080C)
-    val BgDeep = Color(0xFF040508)
-    val SurfacePanel = Color(0xE010131C)
-    val SurfaceCard = Color(0x1AFFFFFF)
-    val SurfaceElevated = Color(0x26FFFFFF)
-    val SurfaceInput = Color(0x18FFFFFF)
-    val DockBg = Color(0xD90A0C14)
-    val GlassDark = Color(0xC8090B12)
-    val GlassFill = Color(0x1AFFFFFF)
-    val GlassFillStrong = Color(0x26FFFFFF)
-    val Hairline = Color(0x22FFFFFF)
-    val HairlineStrong = Color(0x38FFFFFF)
+    val BgCanvas = Color(0xFF0B0F19)
+    val BgDeep = Color(0xFF070A12)
+    val AmbientGlowWarm = Color(0x1FFF5F03)
+    val AmbientGlowCyan = Color(0x1A05D5F0)
 
-    val GlassStrokeTop = Color(0x38FFFFFF)
-    val GlassStrokeBottom = Color(0x12FFFFFF)
+    val PrimaryCtaStart = Color(0xFFFF6B2B)
+    val PrimaryCtaEnd = Color(0xFFFF4818)
+    val PrimaryCtaGlow = Color(0x59FF5A1F)
+
+    val AccentCyan = Color(0xFF22D3EE)
+    val AccentCyanSoft = Color(0x2922D3EE)
+    val AccentCyanBorder = Color(0x7A22D3EE)
+
+    val WarmBadgeBg = Color(0x38FF6B2B)
+    val WarmBadgeBorder = Color(0x6BFF6B2B)
+    val WarmBadgeText = Color(0xFFFF925E)
+
+    val GlassFill = Color(0xB812192A)
+    val GlassElevated = Color(0xCC1A243A)
+    val GlassBorder = Color(0x2994E2FF)
+    val GlassHighlight = Color(0x3694E2FF)
+
+    val SurfacePanel = Color(0xF0101726)
+    val SurfaceCard = GlassFill
+    val SurfaceElevated = GlassElevated
+    val SurfaceInput = GlassFill
+    val DockBg = Color(0xE80C1220)
+    val DockDivider = Color(0x4294E2FF)
+    val GlassDark = Color(0xD60B0F19)
+    val GlassFillStrong = GlassElevated
+    val Hairline = Color(0x2294E2FF)
+    val HairlineStrong = Color(0x3D94E2FF)
+
+    val GlassStrokeTop = GlassHighlight
+    val GlassStrokeBottom = Color(0x1494E2FF)
 
     val PureWhite = Color(0xFFFFFFFF)
-    val OnWhite = Color(0xFF08090E)
-    val TextPrimary = Color(0xFFFFFFFF)
-    val TextSecondary = Color(0xCCFFFFFF)
-    val TextMuted = Color(0x88FFFFFF)
-    val TextSubtle = Color(0x54FFFFFF)
+    val OnWhite = Color(0xFF0B0F19)
+    val TextPrimary = Color(0xFFF4F7FC)
+    val TextSecondary = Color(0xFFB6C2D9)
+    val TextMuted = Color(0xFF7C8AA6)
+    val TextSubtle = Color(0xFF56637D)
 
-    val IceCrystal = Color(0xFFE2E8F0)
-    val SilverMist = Color(0xFFCBD5E1)
+    val IceCrystal = Color(0xFF8BE2FA)
+    val SilverMist = Color(0xFF94A3B8)
     val Danger = Color(0xFFF87171)
-    val DangerSoft = Color(0x22F87171)
-    val Success = Color(0xFF4ADE80)
-    val LiveRed = Color(0xFFEF4444)
+    val DangerSoft = Color(0x26F87171)
+    val Success = Color(0xFF34D399)
+    val LiveRed = Color(0xFFFF4D4F)
 
+    val PrimaryCtaBrush = Brush.horizontalGradient(
+        listOf(PrimaryCtaStart, PrimaryCtaEnd),
+    )
+    val ProgressGradientBrush = Brush.horizontalGradient(
+        listOf(PrimaryCtaStart, Color(0xFFFF884D), AccentCyan),
+    )
     val GlassSurfaceBrush = Brush.verticalGradient(
-        listOf(Color(0x24FFFFFF), Color(0x14FFFFFF)),
+        listOf(Color(0xC4161F34), GlassFill),
     )
     val GlassElevatedBrush = Brush.verticalGradient(
-        listOf(Color(0x30FFFFFF), Color(0x1AFFFFFF)),
+        listOf(Color(0xD61F2B45), GlassElevated),
     )
     val GlassModalBrush = Brush.verticalGradient(
-        listOf(Color(0xEB151926), Color(0xF20D1018)),
+        listOf(Color(0xF5151E33), Color(0xFA0D1322)),
     )
     val GlassBorderBrush = Brush.verticalGradient(
-        listOf(GlassStrokeTop, GlassStrokeBottom),
+        listOf(GlassHighlight, GlassBorder),
+    )
+    val CyanDigitBoxBrush = Brush.verticalGradient(
+        listOf(Color(0x2622D3EE), Color(0xC212192A)),
     )
 }
+
+fun Modifier.cinemaAmbientGlowOverlay(): Modifier = this.drawBehind {
+    val w = size.width
+    val h = size.height
+    val maxDim = maxOf(w, h).coerceAtLeast(1f)
+    drawRect(
+        brush = Brush.radialGradient(
+            colors = listOf(CinemaTheme.AmbientGlowWarm, Color.Transparent),
+            center = Offset(w * 0.10f, h * 0.08f),
+            radius = maxDim * 0.62f,
+        ),
+    )
+    drawRect(
+        brush = Brush.radialGradient(
+            colors = listOf(CinemaTheme.AmbientGlowCyan, Color.Transparent),
+            center = Offset(w * 0.92f, h * 0.10f),
+            radius = maxDim * 0.58f,
+        ),
+    )
+}
+
+fun Modifier.cinemaAmbientCanvas(): Modifier = this
+    .background(CinemaTheme.BgCanvas)
+    .cinemaAmbientGlowOverlay()
 
 fun Modifier.frostedGlass(
     shape: Shape = RoundedCornerShape(16.dp),
@@ -89,6 +142,14 @@ fun Modifier.frostedGlass(
     .background(if (elevated) CinemaTheme.GlassElevatedBrush else CinemaTheme.GlassSurfaceBrush)
     .border(borderWidth, CinemaTheme.GlassBorderBrush, shape)
 
+fun Modifier.cyanSelectedGlass(
+    shape: Shape = RoundedCornerShape(14.dp),
+    borderWidth: Dp = 1.dp,
+): Modifier = this
+    .clip(shape)
+    .background(CinemaTheme.AccentCyanSoft)
+    .border(borderWidth, CinemaTheme.AccentCyanBorder, shape)
+
 fun Modifier.frostedModalSurface(
     shape: Shape = RoundedCornerShape(22.dp),
 ): Modifier = this
@@ -97,17 +158,17 @@ fun Modifier.frostedModalSurface(
     .border(1.dp, CinemaTheme.GlassBorderBrush, shape)
 
 private val MobileCinemaScheme = darkColorScheme(
-    primary = CinemaTheme.PureWhite,
-    onPrimary = CinemaTheme.OnWhite,
-    secondary = CinemaTheme.SurfaceElevated,
-    onSecondary = CinemaTheme.TextPrimary,
+    primary = CinemaTheme.PrimaryCtaStart,
+    onPrimary = CinemaTheme.PureWhite,
+    secondary = CinemaTheme.AccentCyan,
+    onSecondary = CinemaTheme.BgCanvas,
     background = CinemaTheme.BgCanvas,
     onBackground = CinemaTheme.TextPrimary,
     surface = CinemaTheme.SurfacePanel,
     onSurface = CinemaTheme.TextPrimary,
-    surfaceVariant = CinemaTheme.SurfaceElevated,
+    surfaceVariant = CinemaTheme.GlassElevated,
     onSurfaceVariant = CinemaTheme.TextMuted,
-    outline = CinemaTheme.Hairline,
+    outline = CinemaTheme.GlassBorder,
     error = CinemaTheme.Danger,
 )
 
