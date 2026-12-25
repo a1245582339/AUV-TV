@@ -22,7 +22,7 @@ export default defineConfig({
   head: [
     ['link', { rel: 'icon', type: 'image/svg+xml', href: '/favicon.svg' }],
     ['link', { rel: 'icon', href: '/favicon.ico', sizes: 'any' }],
-    ['meta', { name: 'theme-color', content: '#060608' }],
+    ['meta', { name: 'theme-color', content: '#0B0F19' }],
   ],
   transformHead: buildTransformHead,
   themeConfig: {
