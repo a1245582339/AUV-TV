@@ -554,7 +554,7 @@ fn cors_headers() -> HeaderMap {
     h.insert("access-control-allow-origin", HeaderValue::from_static("*"));
     h.insert(
         "access-control-allow-methods",
-        HeaderValue::from_static("GET, HEAD, POST, OPTIONS"),
+        HeaderValue::from_static("GET, HEAD, POST, PUT, OPTIONS"),
     );
     h.insert(
         "access-control-allow-headers",
@@ -565,7 +565,7 @@ fn cors_headers() -> HeaderMap {
     h.insert(
         "access-control-expose-headers",
         HeaderValue::from_static(
-            "Content-Length, Content-Range, Accept-Ranges, Content-Type, X-Final-Url, X-Upstream-Status, X-TVBox-Set-Cookie, X-TVBox-Accel",
+            "Content-Length, Content-Range, Accept-Ranges, Content-Type, ETag, X-Final-Url, X-Upstream-Status, X-TVBox-Set-Cookie, X-TVBox-Accel",
         ),
     );
     h
@@ -1692,6 +1692,7 @@ async fn proxy_handler(
     let mut current_method = match method.as_str() {
         "HEAD" => reqwest::Method::HEAD,
         "POST" => reqwest::Method::POST,
+        "PUT" => reqwest::Method::PUT,
         _ => reqwest::Method::GET,
     };
 
@@ -1738,9 +1739,14 @@ async fn proxy_handler(
                 builder = builder.header(hk.as_str(), hv.as_str());
             }
         }
-        if current_method == reqwest::Method::POST {
+        if matches!(current_method, reqwest::Method::POST | reqwest::Method::PUT) {
             if let Some(ref ct) = content_type_hdr {
-                builder = builder.header("Content-Type", ct);
+                let extra_has_ct = parsed_extra_headers
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case("content-type"));
+                if !extra_has_ct {
+                    builder = builder.header("Content-Type", ct);
+                }
             }
             builder = builder.body(body_bytes.to_vec());
         }
@@ -1819,6 +1825,7 @@ async fn proxy_handler(
         "content-length",
         "content-range",
         "accept-ranges",
+        "etag",
     ] {
         if let Some(val) = up_res.headers().get(key) {
             if let (Ok(hn), Ok(hv)) = (
@@ -1828,6 +1835,9 @@ async fn proxy_handler(
                 out_headers.insert(hn, hv);
             }
         }
+    }
+    if let Ok(hv) = HeaderValue::from_str(&status.as_u16().to_string()) {
+        out_headers.insert("x-upstream-status", hv);
     }
     if is_media {
         let upstream_ct = up_res
@@ -2543,5 +2553,126 @@ mod tests {
         assert!(url.contains("url=https%3A%2F%2Fdl.quark.cn%2Fmovie.mkv"));
         assert!(url.contains("media=1"));
         assert!(url.contains("referer=https%3A%2F%2Fpan.quark.cn%2F"));
+    }
+
+    #[tokio::test]
+    async fn test_proxy_put_body_forwarding_and_etag_passthrough() {
+        let seen_method = Arc::new(Mutex::new(String::new()));
+        let seen_ct = Arc::new(Mutex::new(String::new()));
+        let seen_auth = Arc::new(Mutex::new(String::new()));
+        let seen_body = Arc::new(Mutex::new(Vec::<u8>::new()));
+
+        let m_c = seen_method.clone();
+        let ct_c = seen_ct.clone();
+        let auth_c = seen_auth.clone();
+        let body_c = seen_body.clone();
+
+        let oss_app = Router::new().route(
+            "/oss-upload",
+            any(move |method: Method, headers: HeaderMap, body: Bytes| {
+                let m_c = m_c.clone();
+                let ct_c = ct_c.clone();
+                let auth_c = auth_c.clone();
+                let body_c = body_c.clone();
+                async move {
+                    *m_c.lock().unwrap() = method.as_str().to_string();
+                    *ct_c.lock().unwrap() = headers
+                        .get("content-type")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    *auth_c.lock().unwrap() = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    *body_c.lock().unwrap() = body.to_vec();
+
+                    let mut resp_h = HeaderMap::new();
+                    resp_h.insert(
+                        "etag",
+                        HeaderValue::from_static("\"D41D8CD98F00B204E9800998ECF8427E\""),
+                    );
+                    (StatusCode::OK, resp_h, Bytes::from_static(b"")).into_response()
+                }
+            }),
+        );
+
+        let up_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let up_port = up_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(up_listener, oss_app).await;
+        });
+
+        let (proxy_app, _) = create_proxy_router().unwrap();
+        let proxy_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(proxy_listener, proxy_app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let target = format!("http://127.0.0.1:{}/oss-upload?partNumber=1&uploadId=u1", up_port);
+        let proxy_url = format!(
+            "http://127.0.0.1:{}/api/proxy?url={}",
+            proxy_port,
+            url::form_urlencoded::byte_serialize(target.as_bytes()).collect::<String>()
+        );
+
+        // 1) OPTIONS preflight exposes PUT and ETag
+        let opt_res = client
+            .request(reqwest::Method::OPTIONS, &proxy_url)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(opt_res.status(), StatusCode::NO_CONTENT);
+        let allow_methods = opt_res
+            .headers()
+            .get("access-control-allow-methods")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(allow_methods.contains("PUT"), "allow_methods={}", allow_methods);
+        let expose_headers = opt_res
+            .headers()
+            .get("access-control-expose-headers")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(expose_headers.contains("ETag"), "expose_headers={}", expose_headers);
+
+        // 2) PUT forwards body, Content-Type, extra OSS headers, and passes ETag back
+        let payload = br#"{"schemaVersion":2,"groupId":"g1"}"#.to_vec();
+        let put_res = client
+            .put(&proxy_url)
+            .header("Content-Type", "application/json")
+            .header(
+                "X-TVBox-Extra-Headers",
+                r#"{"Authorization":"OSS key:sig","x-oss-date":"Fri, 25 Dec 2026 13:38:34 GMT"}"#,
+            )
+            .body(payload.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put_res.status(), StatusCode::OK);
+        assert_eq!(
+            put_res.headers().get("etag").and_then(|v| v.to_str().ok()),
+            Some("\"D41D8CD98F00B204E9800998ECF8427E\"")
+        );
+        assert_eq!(
+            put_res
+                .headers()
+                .get("x-upstream-status")
+                .and_then(|v| v.to_str().ok()),
+            Some("200")
+        );
+        assert_eq!(*seen_method.lock().unwrap(), "PUT");
+        assert_eq!(*seen_ct.lock().unwrap(), "application/json");
+        assert_eq!(*seen_auth.lock().unwrap(), "OSS key:sig");
+        assert_eq!(*seen_body.lock().unwrap(), payload);
     }
 }

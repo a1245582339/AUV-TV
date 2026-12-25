@@ -32,10 +32,10 @@ use crate::probe::{
 };
 use crate::search::filter_and_rank_vod_items;
 use crate::sync::{
-    claim_pairing_code_remote, create_pairing_code_remote, generate_sync_credentials,
-    load_sync_config, merge_sync_states, pull_sync_state_remote, push_sync_state_remote,
-    save_sync_config, PairingCodeSession, StoredSyncConfig, SyncConfigStatus, SyncCredentials,
-    SyncMergeOutcome, SyncPullResult, SyncPushResult, SyncStateV1, DEFAULT_SYNC_API_BASE,
+    claim_netdisk_pairing_code, create_netdisk_pairing_code, poll_netdisk_pairing_status,
+    remove_netdisk_device, sync_netdisk_now, NetdiskPairingClaimResult, NetdiskPairingCreateResult,
+    NetdiskPairingPollResult, NetdiskRemoveDeviceResult, NetdiskSyncResult, SyncStateV2,
+    SyncedDeviceInfo,
 };
 use auv_proxy::{
     build_proxied_url, spawn_lan_config_push, spawn_local_proxy_with_profile, LanConfigPushHandle,
@@ -1286,213 +1286,101 @@ impl AuvEngine {
     }
 
     // =========================================================================
-    // 3. Accountless 6-Digit Pairing + AES-256-GCM E2EE Sync Client
+    // 3. Personal Netdisk Multi-Device Sync Protocol v2 (Zero Third-Party Relay)
     // =========================================================================
 
-    pub fn sync_get_status(&self) -> SyncConfigStatus {
-        let cfg = load_sync_config(self.store.as_ref());
-        SyncConfigStatus {
-            configured: cfg.credentials.is_some(),
-            api_base: cfg.api_base,
-            box_id: cfg.credentials.map(|c| c.box_id),
-            last_version: cfg.last_version,
-            last_synced_at_ms: cfg.last_synced_at_ms,
-        }
-    }
-
-    pub fn sync_set_api_base(&self, api_base: &str) {
-        let mut cfg = load_sync_config(self.store.as_ref());
-        let trimmed = api_base.trim().trim_end_matches('/');
-        cfg.api_base = if trimmed.is_empty() {
-            DEFAULT_SYNC_API_BASE.to_string()
-        } else {
-            trimmed.to_string()
-        };
-        save_sync_config(self.store.as_ref(), &cfg);
-    }
-
-    pub fn sync_ensure_credentials(&self) -> SyncCredentials {
-        let mut cfg = load_sync_config(self.store.as_ref());
-        if let Some(creds) = cfg.credentials {
-            return creds;
-        }
-        let creds = generate_sync_credentials();
-        cfg.credentials = Some(creds.clone());
-        cfg.last_version = 0;
-        save_sync_config(self.store.as_ref(), &cfg);
-        creds
-    }
-
-    pub fn sync_set_credentials(&self, creds: SyncCredentials) {
-        let mut cfg = load_sync_config(self.store.as_ref());
-        cfg.credentials = Some(creds);
-        cfg.last_version = 0;
-        save_sync_config(self.store.as_ref(), &cfg);
-    }
-
-    pub fn sync_disconnect(&self) {
-        let current = load_sync_config(self.store.as_ref());
-        save_sync_config(
-            self.store.as_ref(),
-            &StoredSyncConfig {
-                api_base: current.api_base,
-                credentials: None,
-                last_version: 0,
-                last_synced_at_ms: 0,
-            },
-        );
-    }
-
-    pub async fn sync_create_pairing_code(
-        &self,
-        api_base: Option<&str>,
-    ) -> AuvResult<PairingCodeSession> {
-        if let Some(b) = api_base {
-            if !b.trim().is_empty() {
-                self.sync_set_api_base(b);
-            }
-        }
-        let cfg = load_sync_config(self.store.as_ref());
-        let creds = self.sync_ensure_credentials();
-        create_pairing_code_remote(self.transport.as_ref(), Some(&cfg.api_base), &creds).await
-    }
-
-    pub async fn sync_claim_pairing_code(
-        &self,
-        code: &str,
-        api_base: Option<&str>,
-    ) -> AuvResult<SyncCredentials> {
-        if let Some(b) = api_base {
-            if !b.trim().is_empty() {
-                self.sync_set_api_base(b);
-            }
-        }
-        let cfg = load_sync_config(self.store.as_ref());
-        let creds =
-            claim_pairing_code_remote(self.transport.as_ref(), Some(&cfg.api_base), code).await?;
-        self.sync_set_credentials(creds.clone());
-        Ok(creds)
-    }
-
-    pub async fn sync_push_state(
-        &self,
-        state: &SyncStateV1,
-        api_base: Option<&str>,
-    ) -> AuvResult<SyncPushResult> {
-        if let Some(b) = api_base {
-            if !b.trim().is_empty() {
-                self.sync_set_api_base(b);
-            }
-        }
-        let creds = self.sync_ensure_credentials();
-        let mut cfg = load_sync_config(self.store.as_ref());
-
+    fn enrich_state_with_local_health(&self, state: &SyncStateV2) -> SyncStateV2 {
         let mut enriched = state.clone();
         if enriched.site_health.is_empty() {
             enriched.site_health = self.get_site_health_ledger().to_synced_map();
         }
-        let res = push_sync_state_remote(
-            self.transport.as_ref(),
-            Some(&cfg.api_base),
-            &creds,
-            &enriched,
-        )
-        .await?;
-
-        cfg.last_version = res.version;
-        cfg.last_synced_at_ms = now_unix_ms();
-        save_sync_config(self.store.as_ref(), &cfg);
-        Ok(res)
+        enriched
     }
 
-    pub async fn sync_pull_state(
-        &self,
-        since_version: Option<u64>,
-        api_base: Option<&str>,
-    ) -> AuvResult<SyncPullResult> {
-        if let Some(b) = api_base {
-            if !b.trim().is_empty() {
-                self.sync_set_api_base(b);
-            }
-        }
-        let mut cfg = load_sync_config(self.store.as_ref());
-        let creds = cfg
-            .credentials
-            .clone()
-            .ok_or_else(|| AuvError::Other("尚未开启多端接力同步".to_string()))?;
-
-        let pulled = pull_sync_state_remote(
-            self.transport.as_ref(),
-            Some(&cfg.api_base),
-            &creds,
-            since_version,
-        )
-        .await?;
-
-        if let Some(ref remote_state) = pulled.state {
-            if !remote_state.site_health.is_empty() {
-                let now = now_unix_ms();
-                if let Ok(mut ledger) = self.health_ledger.lock() {
-                    ledger.absorb_synced_map(&remote_state.site_health, now);
-                    save_health_ledger(self.store.as_ref(), &ledger);
-                }
-            }
-        }
-        if pulled.found {
-            cfg.last_version = pulled.version;
-            cfg.last_synced_at_ms = now_unix_ms();
-            save_sync_config(self.store.as_ref(), &cfg);
-        }
-        Ok(pulled)
-    }
-
-    pub async fn sync_pull_and_merge(
-        &self,
-        local_state: &SyncStateV1,
-        sync_sources: bool,
-        push_back: bool,
-        api_base: Option<&str>,
-    ) -> AuvResult<SyncMergeOutcome> {
-        if let Some(b) = api_base {
-            if !b.trim().is_empty() {
-                self.sync_set_api_base(b);
-            }
-        }
-        let _ = self.sync_ensure_credentials();
-        let pulled = self.sync_pull_state(None, None).await?;
-
-        let mut local_with_health = local_state.clone();
-        if local_with_health.site_health.is_empty() {
-            local_with_health.site_health = self.get_site_health_ledger().to_synced_map();
-        }
-
-        let merged = match pulled.state {
-            Some(ref remote) => merge_sync_states(&local_with_health, remote, sync_sources),
-            None => local_with_health,
-        };
-
-        if !merged.site_health.is_empty() {
+    fn absorb_state_health(&self, state: &SyncStateV2) {
+        if !state.site_health.is_empty() {
             let now = now_unix_ms();
             if let Ok(mut ledger) = self.health_ledger.lock() {
-                ledger.absorb_synced_map(&merged.site_health, now);
+                ledger.absorb_synced_map(&state.site_health, now);
                 save_health_ledger(self.store.as_ref(), &ledger);
             }
         }
+    }
 
-        let (mut final_ver, mut final_ts) = (pulled.version, merged.updated_at);
-        if push_back {
-            let pushed = self.sync_push_state(&merged, None).await?;
-            final_ver = pushed.version;
-            final_ts = pushed.updated_at;
+    pub async fn sync_create_netdisk_pairing_code(
+        &self,
+        provider: CloudProvider,
+        self_device: &SyncedDeviceInfo,
+        local_state: &SyncStateV2,
+    ) -> AuvResult<NetdiskPairingCreateResult> {
+        let enriched = self.enrich_state_with_local_health(local_state);
+        let res =
+            create_netdisk_pairing_code(&self.netdisk, provider, self_device, &enriched).await?;
+        self.absorb_state_health(&res.state);
+        Ok(res)
+    }
+
+    pub async fn sync_poll_netdisk_pairing_status(
+        &self,
+        provider: CloudProvider,
+        expected_code: &str,
+        group_id: &str,
+    ) -> AuvResult<NetdiskPairingPollResult> {
+        let res =
+            poll_netdisk_pairing_status(&self.netdisk, provider, expected_code, group_id).await?;
+        if let Some(ref st) = res.state {
+            self.absorb_state_health(st);
         }
+        Ok(res)
+    }
 
-        Ok(SyncMergeOutcome {
-            merged_state: merged,
-            remote_found: pulled.found,
-            not_modified: pulled.not_modified,
-            version: final_ver,
-            updated_at: final_ts,
-        })
+    pub async fn sync_claim_netdisk_pairing_code(
+        &self,
+        provider: CloudProvider,
+        raw_code: &str,
+        self_device: &SyncedDeviceInfo,
+        local_state: &SyncStateV2,
+        overwrite_source_conflict: bool,
+    ) -> AuvResult<NetdiskPairingClaimResult> {
+        let enriched = self.enrich_state_with_local_health(local_state);
+        let res = claim_netdisk_pairing_code(
+            &self.netdisk,
+            provider,
+            raw_code,
+            self_device,
+            &enriched,
+            overwrite_source_conflict,
+        )
+        .await?;
+        if let Some(ref merged) = res.merged_state {
+            self.absorb_state_health(merged);
+        }
+        Ok(res)
+    }
+
+    pub async fn sync_netdisk_now(
+        &self,
+        provider: CloudProvider,
+        self_device: &SyncedDeviceInfo,
+        local_state: &SyncStateV2,
+        force_push: bool,
+    ) -> AuvResult<NetdiskSyncResult> {
+        let enriched = self.enrich_state_with_local_health(local_state);
+        let res =
+            sync_netdisk_now(&self.netdisk, provider, self_device, &enriched, force_push).await?;
+        if !res.removed {
+            self.absorb_state_health(&res.merged_state);
+        }
+        Ok(res)
+    }
+
+    pub async fn sync_remove_netdisk_device(
+        &self,
+        provider: CloudProvider,
+        group_id: &str,
+        target_device_id: &str,
+    ) -> AuvResult<NetdiskRemoveDeviceResult> {
+        remove_netdisk_device(&self.netdisk, provider, group_id, target_device_id).await
     }
 }
 
