@@ -305,10 +305,14 @@ fun MobileRootScreen(vm: MobileViewModel) {
                         contentBody(Modifier.weight(1f).fillMaxHeight())
                     }
                 } else {
-                    Column(modifier = Modifier.fillMaxSize()) {
-                        contentBody(Modifier.weight(1f).fillMaxWidth())
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        contentBody(Modifier.fillMaxSize())
                         if (activeTab != MobileTab.HISTORY) {
-                            PhoneBottomDock(activeTab = activeTab, onSelect = { vm.selectTab(it) })
+                            PhoneBottomDock(
+                                activeTab = activeTab,
+                                onSelect = { vm.selectTab(it) },
+                                modifier = Modifier.align(Alignment.BottomCenter),
+                            )
                         }
                     }
                 }
@@ -1204,17 +1208,23 @@ private fun tabIcon(tab: MobileTab): ImageVector = when (tab) {
 }
 
 @Composable
-private fun PhoneBottomDock(activeTab: MobileTab, onSelect: (MobileTab) -> Unit) {
+private fun PhoneBottomDock(
+    activeTab: MobileTab,
+    onSelect: (MobileTab) -> Unit,
+    modifier: Modifier = Modifier,
+) {
     Column(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .background(
                 Brush.verticalGradient(
-                    listOf(Color(0xDC111420), Color(0xF5090B12)),
+                    0f to Color(0x8C181D2B),
+                    0.5f to Color(0xA6101420),
+                    1f to Color(0xC2090B12),
                 ),
             ),
     ) {
-        HorizontalDivider(thickness = 0.75.dp, color = CinemaTheme.GlassStrokeTop)
+        HorizontalDivider(thickness = 0.75.dp, color = Color(0x3DFFFFFF))
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1240,8 +1250,8 @@ private fun PhoneBottomDock(activeTab: MobileTab, onSelect: (MobileTab) -> Unit)
                             .then(
                                 if (selected) {
                                     Modifier
-                                        .background(Color(0x28FFFFFF))
-                                        .border(0.8.dp, Color(0x45FFFFFF), CircleShape)
+                                        .background(Color(0x2EFFFFFF))
+                                        .border(0.85.dp, Color(0x52FFFFFF), CircleShape)
                                 } else {
                                     Modifier
                                 },
@@ -1396,7 +1406,7 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
         }
     } else {
         LazyColumn(
-            contentPadding = PaddingValues(bottom = 26.dp),
+            contentPadding = PaddingValues(bottom = 104.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
             modifier = Modifier.fillMaxSize(),
         ) {
@@ -2088,7 +2098,12 @@ private fun MobileLiveScreen(vm: MobileViewModel) {
         val ch = activeChannel ?: return@LaunchedEffect
         val line = ch.lines.getOrNull(activeLineIdx) ?: ch.lines.firstOrNull() ?: return@LaunchedEffect
         vm.repo.ensureProxyStarted()
-        livePlayer.open(vm.repo.buildLiveProxyUrl(line.url, line.ua, line.referer), 0L)
+        livePlayer.open(
+            url = vm.repo.buildLiveProxyUrl(line.url, line.ua, line.referer),
+            startPositionMs = 0L,
+            isLive = true,
+            fallbackDirectUrl = line.url,
+        )
     }
 
     LaunchedEffect(liveState.errorMessage, activeChannel?.id, activeLineIdx) {
@@ -2199,7 +2214,7 @@ private fun MobileLiveScreen(vm: MobileViewModel) {
                     }
                 }
                 val channels = groups.getOrNull(selectedGroupIdx)?.channels.orEmpty()
-                LazyColumn(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.weight(1f)) {
+                LazyColumn(contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 104.dp), verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.weight(1f)) {
                     itemsIndexed(channels) { idx, ch ->
                         val active = activeChannel?.id == ch.id
                         val rowMod = if (active) {
@@ -2269,15 +2284,22 @@ private fun MobileSearchScreen(vm: MobileViewModel) {
                 Icon(Icons.Rounded.Close, "清除", tint = CinemaTheme.TextMuted, modifier = Modifier.size(18.dp).clickable { input = "" })
                 Spacer(Modifier.width(8.dp))
             }
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(CinemaTheme.PureWhite)
-                    .clickable { vm.searchVod(input) }
-                    .padding(horizontal = 14.dp, vertical = 6.dp),
-            ) {
-                Text("搜索", color = CinemaTheme.OnWhite, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-            }
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(if (input.isNotBlank()) Color(0x36FFFFFF) else Color(0x14FFFFFF))
+                        .border(0.8.dp, if (input.isNotBlank()) Color(0x66FFFFFF) else Color(0x28FFFFFF), CircleShape)
+                        .clickable { vm.searchVod(input) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Search,
+                        contentDescription = "搜索",
+                        tint = if (input.isNotBlank()) CinemaTheme.PureWhite else CinemaTheme.TextMuted,
+                        modifier = Modifier.size(17.dp),
+                    )
+                }
         }
 
         Spacer(Modifier.height(14.dp))
@@ -2315,7 +2337,7 @@ private fun MobileSearchScreen(vm: MobileViewModel) {
                 columns = GridCells.Fixed(3),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
-                contentPadding = PaddingValues(bottom = 24.dp),
+                contentPadding = PaddingValues(bottom = 104.dp),
                 modifier = Modifier.fillMaxSize(),
             ) {
                 items(results, key = { "${it.siteKey}:${it.vodId}:${it.vodName}" }) { item ->
@@ -2701,7 +2723,7 @@ private fun MobileHistoryScreen(
                 Text("观看过的影视将自动记录在这里", color = CinemaTheme.TextMuted, fontSize = 13.5.sp)
             }
         } else {
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(bottom = 24.dp)) {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(bottom = 104.dp)) {
                 items(history, key = { it.id }) { item ->
                     Row(
                         modifier = Modifier
@@ -2833,7 +2855,7 @@ private fun MobileCloudScreen(
                 Text("绑定网盘后，可直接高速点播原画文件", color = CinemaTheme.TextMuted, fontSize = 13.sp)
             }
         } else {
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(bottom = 24.dp)) {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(bottom = 104.dp)) {
                 items(files) { file ->
                     Row(
                         modifier = Modifier

@@ -199,19 +199,6 @@ fun CinemaBrandWordmark(modifier: Modifier = Modifier) {
             fontSize = 17.sp,
             letterSpacing = 0.3.sp,
         )
-        Spacer(Modifier.width(8.dp))
-        Box(
-            modifier = Modifier
-                .frostedGlass(RoundedCornerShape(999.dp), elevated = true, borderWidth = 0.75.dp)
-                .padding(horizontal = 8.dp, vertical = 2.dp),
-        ) {
-            Text(
-                text = "永久免费",
-                color = CinemaTheme.IceCrystal,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Medium,
-            )
-        }
     }
 }
 

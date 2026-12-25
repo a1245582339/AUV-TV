@@ -374,22 +374,33 @@ impl AuvEngine {
             return Ok(Vec::new());
         }
         let target_sites: Vec<TvBoxSite> = if site_keys.is_empty() {
-            self.get_healthy_sites(false)
+            let mut picked: Vec<TvBoxSite> = self
+                .get_healthy_sites(false)
                 .into_iter()
                 .filter(|site| site.searchable)
-                .take(10)
-                .collect()
+                .collect();
+            if picked.is_empty() {
+                for site in self.get_healthy_sites(true) {
+                    if site.searchable {
+                        picked.push(site);
+                        if picked.len() >= 10 {
+                            break;
+                        }
+                    }
+                }
+            }
+            picked.into_iter().take(10).collect()
         } else {
             site_keys.iter().map(|k| self.find_site(k)).collect()
         };
 
-        let sem = Arc::new(Semaphore::new(6));
+        let sem = Arc::new(Semaphore::new(8));
         let futs = target_sites.into_iter().map(|site| {
             let sem_c = sem.clone();
             async move {
                 let _permit = sem_c.acquire().await.ok();
                 tokio::time::timeout(
-                    Duration::from_millis(6_000),
+                    Duration::from_millis(4_500),
                     self.search_single_site(&site, kw),
                 )
                 .await
@@ -398,10 +409,35 @@ impl AuvEngine {
         });
 
         let grouped = join_all(futs).await;
+        let mut seen_hits = std::collections::HashSet::new();
         let mut all_hits = Vec::new();
         for hits in grouped {
-            all_hits.extend(hits);
+            for hit in hits {
+                let dedup_key = format!("{}::{}", hit.site_key, hit.vod_id);
+                if seen_hits.insert(dedup_key) {
+                    all_hits.push(hit);
+                }
+            }
         }
+        all_hits.sort_by(|a, b| {
+            let sa = crate::search::score_vod_relevance(
+                &crate::search::SearchMeta {
+                    vod_name: &a.vod_name,
+                    vod_remarks: a.vod_remarks.as_deref(),
+                    ..Default::default()
+                },
+                kw,
+            );
+            let sb = crate::search::score_vod_relevance(
+                &crate::search::SearchMeta {
+                    vod_name: &b.vod_name,
+                    vod_remarks: b.vod_remarks.as_deref(),
+                    ..Default::default()
+                },
+                kw,
+            );
+            sb.cmp(&sa)
+        });
         Ok(all_hits)
     }
 

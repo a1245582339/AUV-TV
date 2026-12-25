@@ -94,15 +94,21 @@ class AuvRepository(
     fun buildPosterProxyUrl(rawPic: String): String {
         val clean = rawPic.trim()
         if (clean.isEmpty() || clean.startsWith("http://127.0.0.1")) return clean
-        if (proxyPort <= 0) return clean
+        val needsProxy = clean.contains("doubanio.com") || clean.startsWith("http://")
+        if (!needsProxy || proxyPort <= 0) return clean
         val referer = if (clean.contains("doubanio.com")) "https://movie.douban.com/" else null
-        return core.buildMediaProxyUrl(
+        val proxied = core.buildMediaProxyUrl(
             clean,
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
             referer,
             null,
             false,
         )
+        // Never route poster images through the 32x video Range accelerator (`&media=1`).
+        return proxied
+            .replace("&media=1", "")
+            .replace("?media=1&", "?")
+            .replace("?media=1", "")
     }
 
     private fun activateLoadedSingleSubscription(sub: TvBoxSubscription) {

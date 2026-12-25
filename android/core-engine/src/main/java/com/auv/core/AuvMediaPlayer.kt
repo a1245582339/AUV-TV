@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
@@ -63,9 +64,17 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
     private val _state = MutableStateFlow(PlaybackUiState())
     val state: StateFlow<PlaybackUiState> = _state.asStateFlow()
 
+    private var lastOpenUrl: String? = null
+    private var lastFallbackDirectUrl: String? = null
+    private var lastIsLive: Boolean = false
+    private var lastUsedMimeType: String? = null
+    private var retriedMimeFlip: Boolean = false
+    private var retriedDirectFallback: Boolean = false
+
     init {
         val dataSourceFactory = OkHttpDataSource.Factory(httpClient)
             .setUserAgent("okhttp/3.15")
+            .setDefaultRequestProperties(mapOf("Accept" to "*/*"))
 
         val renderersFactory = DefaultRenderersFactory(context.applicationContext)
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
@@ -106,24 +115,121 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                val currentUrl = lastOpenUrl
+                if (currentUrl != null && !retriedMimeFlip && isFormatOrSourceError(error)) {
+                    retriedMimeFlip = true
+                    val flippedMime = if (lastUsedMimeType == MimeTypes.APPLICATION_M3U8) {
+                        null
+                    } else {
+                        MimeTypes.APPLICATION_M3U8
+                    }
+                    prepareMediaItem(currentUrl, 0L, flippedMime)
+                    return
+                }
+                val direct = lastFallbackDirectUrl
+                if (!direct.isNullOrBlank() && !retriedDirectFallback && direct != currentUrl) {
+                    retriedDirectFallback = true
+                    val directMime = inferMimeType(direct, lastIsLive)
+                    prepareMediaItem(direct, 0L, directMime)
+                    return
+                }
                 _state.value = _state.value.copy(
                     isPlaying = false,
                     isBuffering = false,
-                    errorMessage = error.localizedMessage ?: "播放解码失败 (${error.errorCodeName})",
+                    errorMessage = formatFriendlyPlaybackError(error),
                 )
             }
         })
     }
 
-    fun open(url: String, startPositionMs: Long = 0L) {
-        _state.value = _state.value.copy(errorMessage = null, isBuffering = true)
-        val item = MediaItem.fromUri(Uri.parse(url))
-        exoPlayer.setMediaItem(item)
+    private fun extractTargetUrl(url: String): String {
+        return runCatching {
+            val uri = Uri.parse(url)
+            if (uri.path?.contains("/api/proxy") == true) {
+                uri.getQueryParameter("url")?.takeIf { it.isNotBlank() } ?: url
+            } else {
+                url
+            }
+        }.getOrDefault(url)
+    }
+
+    private fun inferMimeType(url: String, isLive: Boolean): String? {
+        val target = extractTargetUrl(url).lowercase()
+        return when {
+            target.contains(".m3u8") || target.contains("m3u8") || target.contains("/hls/") ->
+                MimeTypes.APPLICATION_M3U8
+            target.contains(".mpd") ->
+                MimeTypes.APPLICATION_MPD
+            target.contains(".flv") ->
+                "video/x-flv"
+            target.contains(".ts") && !target.contains(".m3u8") ->
+                MimeTypes.VIDEO_MP2T
+            isLive ->
+                MimeTypes.APPLICATION_M3U8
+            else -> null
+        }
+    }
+
+    private fun isFormatOrSourceError(error: PlaybackException): Boolean {
+        return error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
+            error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ||
+            error.errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED ||
+            error.errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED ||
+            error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED ||
+            error.localizedMessage?.contains("Source error", ignoreCase = true) == true
+    }
+
+    private fun formatFriendlyPlaybackError(error: PlaybackException): String {
+        return when (error.errorCode) {
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ->
+                "网络连接超时，请重试或切换线路"
+            PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ->
+                "源站拒绝访问或已失效，请切换其他线路"
+            PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+            PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+            PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED,
+            PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED ->
+                "当前直播流格式暂不支持，请切换线路"
+            else -> {
+                val raw = error.localizedMessage.orEmpty()
+                if (raw.isBlank() || raw.contains("Source error", ignoreCase = true)) {
+                    "当前线路无法播放，请切换其他线路重试"
+                } else {
+                    "播放失败：$raw"
+                }
+            }
+        }
+    }
+
+    private fun prepareMediaItem(url: String, startPositionMs: Long, mimeType: String?) {
+        lastUsedMimeType = mimeType
+        val builder = MediaItem.Builder().setUri(Uri.parse(url))
+        if (!mimeType.isNullOrBlank()) {
+            builder.setMimeType(mimeType)
+        }
+        exoPlayer.setMediaItem(builder.build())
         exoPlayer.prepare()
         if (startPositionMs > 2_000L) {
             exoPlayer.seekTo(startPositionMs)
         }
         exoPlayer.playWhenReady = true
+    }
+
+    fun open(
+        url: String,
+        startPositionMs: Long = 0L,
+        isLive: Boolean = false,
+        fallbackDirectUrl: String? = null,
+    ) {
+        _state.value = _state.value.copy(errorMessage = null, isBuffering = true)
+        lastOpenUrl = url
+        lastFallbackDirectUrl = fallbackDirectUrl
+        lastIsLive = isLive
+        retriedMimeFlip = false
+        retriedDirectFallback = false
+        val mimeType = inferMimeType(url, isLive)
+        prepareMediaItem(url, startPositionMs, mimeType)
     }
 
     fun togglePlayPause() {

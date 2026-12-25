@@ -626,7 +626,9 @@ pub async fn maccms_search(
         let Ok(url) = build_query_url(&site.api, &[("ac", ac), ("wd", kw)]) else {
             continue;
         };
-        let Ok(res) = transport.send(HttpRequest::get(url)).await else {
+        let mut req = HttpRequest::get(url);
+        req.timeout_ms = Some(3_500);
+        let Ok(res) = transport.send(req).await else {
             continue;
         };
         let text = res.text();

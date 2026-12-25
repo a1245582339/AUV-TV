@@ -2333,7 +2333,12 @@ private fun TvLiveStage(vm: TvViewModel, onExitLive: () -> Unit) {
         val line = ch.lines.getOrNull(lineIdx) ?: ch.lines.firstOrNull() ?: return@LaunchedEffect
         infoVisible = true
         vm.repo.ensureProxyStarted()
-        player.open(vm.repo.buildLiveProxyUrl(line.url, line.ua, line.referer), 0L)
+        player.open(
+            url = vm.repo.buildLiveProxyUrl(line.url, line.ua, line.referer),
+            startPositionMs = 0L,
+            isLive = true,
+            fallbackDirectUrl = line.url,
+        )
     }
 
     LaunchedEffect(infoVisible, currentChannel) {
