@@ -12,7 +12,6 @@ import {
 } from 'lucide-react';
 import type { WebAccessState } from '../auth/webAccess';
 import { isAggregatePanSite } from '../engine/adapters/netdiskAdapter';
-import { isSiteInCooldown } from '../engine/siteHealth';
 import { formatDurationClock } from '../player/DualCorePlayer';
 import type { FollowSeriesItem } from '../storage/followStore';
 import { formatPosterUrl } from '../transport/proxyClient';
@@ -90,7 +89,6 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
   webAccess,
   relayHistoryList = [],
   followedList = [],
-  availableSiteKeys,
   onSelectCategory,
   onRefresh,
   onLoadMore,
@@ -302,7 +300,7 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
         </div>
       )}
 
-      {/* Continue Watching / Cross-Device Relay & Followed Series Horizontal Shelves */}
+      {/* Continue Watching & Followed Series Horizontal Shelves */}
       {showPersonalShelves && (
         <div className="tv-personal-shelves-wrap">
           {relayHistoryList.length > 0 && (
@@ -310,17 +308,15 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
               <div className="tv-shelf-header">
                 <div className="tv-shelf-title-row">
                   <History size={16} />
-                  <h3>继续观看 · 多端接力</h3>
+                  <h3>继续观看</h3>
                 </div>
-                <span className="tv-shelf-sub">点击自动匹配最快活源无缝续播</span>
+                <span className="tv-shelf-sub">点击从上次观看进度继续播放</span>
               </div>
 
               <div className="tv-horizontal-shelf">
                 {relayHistoryList.slice(0, 14).map((h) => {
                   const pic = h.vod_pic ? formatPosterUrl(h.vod_pic) : '';
-                  const isCrossRelay =
-                    Boolean(availableSiteKeys && !availableSiteKeys.has(h.siteKey)) ||
-                    isSiteInCooldown(h.siteKey);
+                  const siteLabel = cleanSiteDisplayName(h.siteName, { compact: true });
                   const pct =
                     h.durationSec > 10
                       ? Math.min(98, Math.max(4, Math.round((h.positionSec / h.durationSec) * 100)))
@@ -354,11 +350,7 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
                           </div>
                         )}
                         <div className="tv-relay-scrim" />
-                        <span className="tv-relay-chip">
-                          {isCrossRelay
-                            ? '接力观看'
-                            : cleanSiteDisplayName(h.siteName, { compact: true }) || '继续观看'}
-                        </span>
+                        {siteLabel && <span className="tv-relay-chip">{siteLabel}</span>}
                         <span className="tv-relay-play-icon" aria-hidden="true">
                           <Play size={14} fill="currentColor" />
                         </span>

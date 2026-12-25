@@ -23,11 +23,11 @@ interface PagesContext {
 
 export const PROXY_CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, HEAD, POST, OPTIONS',
+  'Access-Control-Allow-Methods': 'GET, HEAD, POST, PUT, OPTIONS',
   'Access-Control-Allow-Headers':
     'Content-Type, Range, X-TVBox-UA, X-TVBox-Referer, X-TVBox-Origin, X-TVBox-Cookie, X-TVBox-Extra-Headers, X-TVBox-Hosts, X-TVBox-Target, X-TVBox-Capture-Cookies, X-TVBox-Netdisk',
   'Access-Control-Expose-Headers':
-    'Content-Length, Content-Range, Accept-Ranges, Content-Type, X-Final-Url, X-Upstream-Status, X-TVBox-Set-Cookie, X-TVBox-Accel',
+    'Content-Length, Content-Range, Accept-Ranges, Content-Type, ETag, X-Final-Url, X-Upstream-Status, X-TVBox-Set-Cookie, X-TVBox-Accel',
 };
 
 export function isRawIpv4Host(hostname: string): boolean {
@@ -203,14 +203,15 @@ async function fetchViaCloudflareSocket(
     });
     headerLines.push('Accept-Encoding: identity');
     headerLines.push('Connection: close');
-    if (body && body.byteLength > 0 && method === 'POST') {
+    const hasRequestBody = Boolean(body && body.byteLength > 0 && (method === 'POST' || method === 'PUT'));
+    if (hasRequestBody && body) {
       headerLines.push(`Content-Length: ${body.byteLength}`);
     }
     headerLines.push('', '');
 
     const writer = socket.writable.getWriter();
     await writer.write(new TextEncoder().encode(headerLines.join('\r\n')));
-    if (body && body.byteLength > 0 && method === 'POST') {
+    if (hasRequestBody && body) {
       await writer.write(new Uint8Array(body));
     }
     writer.releaseLock();
@@ -534,7 +535,8 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
 
   const range = request.headers.get('Range');
   const contentType = request.headers.get('Content-Type');
-  const postBody = request.method === 'POST' ? await request.arrayBuffer() : undefined;
+  const isBodyMethod = (m: string) => m === 'POST' || m === 'PUT';
+  const requestBody = isBodyMethod(request.method) ? await request.arrayBuffer() : undefined;
 
   try {
     const cookieJar = new Map<string, string>();
@@ -559,7 +561,7 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
       if (range && (currentMethod === 'GET' || currentMethod === 'HEAD')) {
         upstreamHeaders.set('Range', range);
       }
-      if (contentType && currentMethod === 'POST') upstreamHeaders.set('Content-Type', contentType);
+      if (contentType && isBodyMethod(currentMethod)) upstreamHeaders.set('Content-Type', contentType);
       for (const [hk, hv] of Object.entries(parsedExtraHeaders)) {
         if (hk && typeof hv === 'string' && !/^(host|content-length)$/i.test(hk)) {
           upstreamHeaders.set(hk, hv);
@@ -575,7 +577,7 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
           connectUrl,
           currentMethod,
           upstreamHeaders,
-          currentMethod === 'POST' ? postBody : undefined
+          isBodyMethod(currentMethod) ? requestBody : undefined
         );
         if (sockRes) {
           upstreamRes = sockRes;
@@ -583,7 +585,7 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
           upstreamRes = await fetch(connectUrl, {
             method: currentMethod,
             headers: upstreamHeaders,
-            body: currentMethod === 'POST' ? postBody : undefined,
+            body: isBodyMethod(currentMethod) ? requestBody : undefined,
             redirect: 'manual',
           });
         }
@@ -591,7 +593,7 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
         upstreamRes = await fetch(connectUrl, {
           method: currentMethod,
           headers: upstreamHeaders,
-          body: currentMethod === 'POST' ? postBody : undefined,
+          body: isBodyMethod(currentMethod) ? requestBody : undefined,
           redirect: 'manual',
         });
       }
@@ -691,7 +693,7 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
     }
 
     const outHeaders = new Headers(PROXY_CORS_HEADERS);
-    for (const key of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'cache-control']) {
+    for (const key of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'cache-control', 'etag']) {
       const val = upstreamRes.headers.get(key);
       if (val) outHeaders.set(key, val);
     }

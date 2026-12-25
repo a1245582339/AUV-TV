@@ -842,7 +842,11 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
 
   return (
     <section className="tv-settings-stage" data-testid="settings-view">
-      <MultiDeviceSyncCard variant="settings" />
+      <MultiDeviceSyncCard
+        creds={creds}
+        onOpenQrLogin={onOpenQrLogin}
+        webAccess={webAccess}
+      />
 
       <div className="tv-settings-card tv-settings-section-gap">
         <div className="tv-section-topbar">

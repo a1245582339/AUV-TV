@@ -13,7 +13,7 @@ export interface ProxyFetchOptions {
   cookie?: string;
   extraHeaders?: Record<string, string>;
   hosts?: string[];
-  method?: 'GET' | 'HEAD' | 'POST';
+  method?: 'GET' | 'HEAD' | 'POST' | 'PUT';
   body?: BodyInit | null;
   contentType?: string;
   cacheTtl?: number;
