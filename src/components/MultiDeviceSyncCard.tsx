@@ -9,6 +9,7 @@ import {
   disconnectLocalSync,
   getSyncCredentials,
   getSyncRuntimeMeta,
+  isAbortError,
   PAIR_WAIT_POLL_INTERVAL_MS,
   type PairingCodeSession,
   type PendingSyncConflictSession,
@@ -261,25 +262,91 @@ export const MultiDeviceSyncModal: React.FC<MultiDeviceSyncModalProps> = ({
   const initialVersionRef = useRef<number>(0);
   const pollInFlightRef = useRef<boolean>(false);
   const remotePairedDoneRef = useRef<boolean>(false);
+  const createAbortRef = useRef<AbortController | null>(null);
+  const claimAbortRef = useRef<AbortController | null>(null);
+  const overwriteAbortRef = useRef<AbortController | null>(null);
+  const pollAbortRef = useRef<AbortController | null>(null);
   const onPairedRef = useRef(onPaired);
   const onCloseRef = useRef(onClose);
   onPairedRef.current = onPaired;
   onCloseRef.current = onClose;
 
+  const abortActiveOperations = useCallback(() => {
+    if (createAbortRef.current) {
+      createAbortRef.current.abort();
+      createAbortRef.current = null;
+    }
+    if (claimAbortRef.current) {
+      claimAbortRef.current.abort();
+      claimAbortRef.current = null;
+    }
+    if (overwriteAbortRef.current) {
+      overwriteAbortRef.current.abort();
+      overwriteAbortRef.current = null;
+    }
+    if (pollAbortRef.current) {
+      pollAbortRef.current.abort();
+      pollAbortRef.current = null;
+    }
+    pollInFlightRef.current = false;
+    autoClaimTriggeredRef.current = '';
+    setCreating(false);
+    setClaiming(false);
+    setOverwritingConflict(false);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      createAbortRef.current?.abort();
+      createAbortRef.current = null;
+      claimAbortRef.current?.abort();
+      claimAbortRef.current = null;
+      overwriteAbortRef.current?.abort();
+      overwriteAbortRef.current = null;
+      pollAbortRef.current?.abort();
+      pollAbortRef.current = null;
+      pollInFlightRef.current = false;
+    };
+  }, []);
+
   const handleCancelModal = useCallback(() => {
+    abortActiveOperations();
     setPendingConflict(null);
     onCloseRef.current();
-  }, []);
+  }, [abortActiveOperations]);
+
+  const handleSelectTab = useCallback(
+    (nextTab: 'create' | 'claim') => {
+      if (nextTab === tab) return;
+      abortActiveOperations();
+      if (nextTab === 'claim') {
+        setCreateError('');
+      } else {
+        setClaimError('');
+      }
+      setTab(nextTab);
+    },
+    [abortActiveOperations, tab]
+  );
 
   const backdropProps = useBackdropClose(handleCancelModal);
 
   const startNewCode = useCallback(async () => {
+    if (createAbortRef.current) {
+      createAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    createAbortRef.current = controller;
+
     setCreating(true);
     setCreateError('');
     setCopied(false);
     remotePairedDoneRef.current = false;
     try {
-      const next = await createPairingCode();
+      const next = await createPairingCode({ signal: controller.signal });
+      if (controller.signal.aborted || createAbortRef.current !== controller) {
+        return;
+      }
       initialVersionRef.current =
         typeof next.initialVersion === 'number' && next.initialVersion > 0
           ? next.initialVersion
@@ -287,9 +354,19 @@ export const MultiDeviceSyncModal: React.FC<MultiDeviceSyncModalProps> = ({
       setSession(next);
       setRemainingMs(Math.max(0, next.expiresAtMs - Date.now()));
     } catch (err) {
+      if (
+        controller.signal.aborted ||
+        isAbortError(err) ||
+        createAbortRef.current !== controller
+      ) {
+        return;
+      }
       setCreateError(err instanceof Error ? err.message : '生成接力码失败，请检查网络后重试');
     } finally {
-      setCreating(false);
+      if (createAbortRef.current === controller) {
+        createAbortRef.current = null;
+        setCreating(false);
+      }
     }
   }, []);
 
@@ -300,14 +377,14 @@ export const MultiDeviceSyncModal: React.FC<MultiDeviceSyncModalProps> = ({
   }, [createError, creating, session, startNewCode, tab]);
 
   useEffect(() => {
-    if (!session) return;
+    if (!session || tab !== 'create') return;
     const tick = () => {
       setRemainingMs(Math.max(0, session.expiresAtMs - Date.now()));
     };
     tick();
     const timer = window.setInterval(tick, 1000);
     return () => window.clearInterval(timer);
-  }, [session]);
+  }, [session, tab]);
 
   // While displaying the 6-digit pairing code, quietly poll every 2.5s via lightweight `?sinceVersion=`.
   useEffect(() => {
@@ -319,16 +396,23 @@ export const MultiDeviceSyncModal: React.FC<MultiDeviceSyncModalProps> = ({
       if (cancelled || pollInFlightRef.current || remotePairedDoneRef.current) return;
       if (session.expiresAtMs <= Date.now()) return;
       pollInFlightRef.current = true;
+      const controller = new AbortController();
+      pollAbortRef.current = controller;
       try {
-        await syncNow({ forceFullPull: false });
-        if (cancelled || remotePairedDoneRef.current) return;
+        const res = await syncNow({ forceFullPull: false, signal: controller.signal });
+        if (cancelled || controller.signal.aborted || remotePairedDoneRef.current) return;
         const latestVer = getSyncRuntimeMeta().lastVersion;
-        if (latestVer > initialVersionRef.current) {
+        if (res.diff && latestVer > initialVersionRef.current) {
           remotePairedDoneRef.current = true;
           onPairedRef.current('remote_connected');
           onCloseRef.current();
+        } else if (!res.diff && latestVer > initialVersionRef.current) {
+          initialVersionRef.current = latestVer;
         }
       } finally {
+        if (pollAbortRef.current === controller) {
+          pollAbortRef.current = null;
+        }
         pollInFlightRef.current = false;
       }
     };
@@ -340,6 +424,11 @@ export const MultiDeviceSyncModal: React.FC<MultiDeviceSyncModalProps> = ({
     return () => {
       cancelled = true;
       window.clearInterval(timer);
+      if (pollAbortRef.current) {
+        pollAbortRef.current.abort();
+        pollAbortRef.current = null;
+      }
+      pollInFlightRef.current = false;
     };
   }, [creating, session, tab]);
 
@@ -354,52 +443,85 @@ export const MultiDeviceSyncModal: React.FC<MultiDeviceSyncModalProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [handleCancelModal]);
 
-  const handleClaim = useCallback(
-    async (targetCode: string) => {
-      const digits = extractHalfWidthDigits(targetCode);
-      if (digits.length !== 6 || claiming) return;
-      setClaiming(true);
-      setClaimError('');
-      try {
-        const res = await claimPairingCode(digits, { deferOnSourceConflict: true });
-        if (res.status === 'conflict' && res.conflict) {
-          setPendingConflict(res.conflict);
-          return;
-        }
-        onPairedRef.current('claimed');
-        onCloseRef.current();
-      } catch (err) {
-        autoClaimTriggeredRef.current = '';
-        setClaimError(err instanceof Error ? err.message : '配对失败，请确认接力码未过期');
-      } finally {
+  const handleClaim = useCallback(async (targetCode: string) => {
+    const digits = extractHalfWidthDigits(targetCode);
+    if (digits.length !== 6 || claimAbortRef.current) return;
+
+    const controller = new AbortController();
+    claimAbortRef.current = controller;
+    setClaiming(true);
+    setClaimError('');
+    try {
+      const res = await claimPairingCode(digits, {
+        deferOnSourceConflict: true,
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted || claimAbortRef.current !== controller) {
+        return;
+      }
+      if (res.status === 'conflict' && res.conflict) {
+        setPendingConflict(res.conflict);
+        return;
+      }
+      onPairedRef.current('claimed');
+      onCloseRef.current();
+    } catch (err) {
+      if (
+        controller.signal.aborted ||
+        isAbortError(err) ||
+        claimAbortRef.current !== controller
+      ) {
+        return;
+      }
+      autoClaimTriggeredRef.current = '';
+      setClaimError(err instanceof Error ? err.message : '配对失败，请确认接力码未过期');
+    } finally {
+      if (claimAbortRef.current === controller) {
+        claimAbortRef.current = null;
         setClaiming(false);
       }
-    },
-    [claiming]
-  );
+    }
+  }, []);
 
   const handleConfirmConflictOverwrite = async () => {
-    if (!pendingConflict || overwritingConflict) return;
+    if (!pendingConflict || overwriteAbortRef.current) return;
+    const controller = new AbortController();
+    overwriteAbortRef.current = controller;
     setOverwritingConflict(true);
     setClaimError('');
     try {
-      await confirmOverwriteWithRemoteSync(pendingConflict);
+      await confirmOverwriteWithRemoteSync(pendingConflict, {
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted || overwriteAbortRef.current !== controller) {
+        return;
+      }
       setPendingConflict(null);
       onPairedRef.current('claimed');
       onCloseRef.current();
     } catch (err) {
+      if (
+        controller.signal.aborted ||
+        isAbortError(err) ||
+        overwriteAbortRef.current !== controller
+      ) {
+        return;
+      }
       setClaimError(err instanceof Error ? err.message : '覆盖同步失败，请稍后重试');
     } finally {
-      setOverwritingConflict(false);
+      if (overwriteAbortRef.current === controller) {
+        overwriteAbortRef.current = null;
+        setOverwritingConflict(false);
+      }
     }
   };
 
   const handleCancelConflict = () => {
-    setPendingConflict(null);
-    onCloseRef.current();
+    handleCancelModal();
   };
 
   const handleCodeInputChange = (rawVal: string) => {
+    if (claiming || claimAbortRef.current) return;
     const digits = extractHalfWidthDigits(rawVal);
     setCodeInput(digits);
     setClaimError('');
@@ -461,7 +583,6 @@ export const MultiDeviceSyncModal: React.FC<MultiDeviceSyncModalProps> = ({
                 type="button"
                 className="tv-pill-btn"
                 data-testid="conflict-cancel-sync-btn"
-                disabled={overwritingConflict}
                 onClick={handleCancelConflict}
               >
                 取消同步
@@ -499,7 +620,7 @@ export const MultiDeviceSyncModal: React.FC<MultiDeviceSyncModalProps> = ({
                 aria-selected={tab === 'claim'}
                 data-testid="sync-tab-claim"
                 className={`tv-sync-seg-btn ${tab === 'claim' ? 'is-active' : ''}`}
-                onClick={() => setTab('claim')}
+                onClick={() => handleSelectTab('claim')}
               >
                 输入接力码
               </button>
@@ -509,7 +630,7 @@ export const MultiDeviceSyncModal: React.FC<MultiDeviceSyncModalProps> = ({
                 aria-selected={tab === 'create'}
                 data-testid="sync-tab-create"
                 className={`tv-sync-seg-btn ${tab === 'create' ? 'is-active' : ''}`}
-                onClick={() => setTab('create')}
+                onClick={() => handleSelectTab('create')}
               >
                 生成接力码
               </button>
@@ -521,7 +642,9 @@ export const MultiDeviceSyncModal: React.FC<MultiDeviceSyncModalProps> = ({
                 data-testid="sync-claim-pane"
                 onSubmit={(e) => {
                   e.preventDefault();
-                  void handleClaim(codeInput);
+                  if (!claiming) {
+                    void handleClaim(codeInput);
+                  }
                 }}
               >
                 <p className="tv-sync-pane-hint">输入另一台设备的 6 位接力码，输满自动同步</p>
@@ -543,6 +666,10 @@ export const MultiDeviceSyncModal: React.FC<MultiDeviceSyncModalProps> = ({
                     onChange={(e) => handleCodeInputChange(e.target.value)}
                     onCompositionEnd={(e) => handleCodeInputChange(e.currentTarget.value)}
                     onPaste={(e) => {
+                      if (claiming) {
+                        e.preventDefault();
+                        return;
+                      }
                       const pasted = e.clipboardData?.getData('text') || '';
                       const digits = extractHalfWidthDigits(pasted);
                       if (digits.length > 0) {
@@ -550,7 +677,8 @@ export const MultiDeviceSyncModal: React.FC<MultiDeviceSyncModalProps> = ({
                         handleCodeInputChange(digits);
                       }
                     }}
-                    disabled={claiming}
+                    readOnly={claiming}
+                    aria-readonly={claiming}
                   />
                 </div>
 
@@ -562,24 +690,41 @@ export const MultiDeviceSyncModal: React.FC<MultiDeviceSyncModalProps> = ({
                 )}
 
                 {claimError && (
-                  <div className="tv-inline-alert" data-testid="claim-pair-error">
-                    {claimError}
-                  </div>
+                  <>
+                    <div className="tv-inline-alert" data-testid="claim-pair-error">
+                      {claimError}
+                    </div>
+                    {!claiming && codeInput.length === 6 && (
+                      <div className="tv-sync-claim-actions">
+                        <button
+                          type="button"
+                          className="tv-pill-btn is-primary"
+                          data-testid="retry-claim-pair-btn"
+                          onClick={() => void handleClaim(codeInput)}
+                        >
+                          重试
+                        </button>
+                      </div>
+                    )}
+                  </>
                 )}
               </form>
             ) : (
               <div className="tv-sync-create-pane" data-testid="sync-create-pane">
                 {creating ? (
-                  <div className="tv-sync-loading-box">
+                  <div className="tv-sync-loading-box" data-testid="create-pair-loading">
                     <div className="tv-spinner" />
                     <span>正在生成接力码…</span>
                   </div>
                 ) : createError ? (
-                  <div className="tv-sync-error-box">
-                    <div className="tv-inline-alert">{createError}</div>
+                  <div className="tv-sync-error-box" data-testid="create-pair-error-box">
+                    <div className="tv-inline-alert" data-testid="create-pair-error">
+                      {createError}
+                    </div>
                     <button
                       type="button"
                       className="tv-pill-btn is-primary"
+                      data-testid="retry-create-pair-btn"
                       onClick={() => void startNewCode()}
                     >
                       重试
