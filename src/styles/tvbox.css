@@ -3797,6 +3797,123 @@ body,
   color: #f5ebd4;
 }
 
+/* Usage Guide / 使用说明 Modal */
+.tv-docs-dialog {
+  width: min(540px, calc(100vw - 28px));
+  max-height: calc(100dvh - 32px);
+  overflow-y: auto;
+  border-color: rgba(255, 255, 255, 0.14);
+  background:
+    radial-gradient(circle at 20% 0%, rgba(255, 184, 112, 0.08), transparent 48%),
+    rgba(11, 12, 16, 0.98);
+}
+
+.tv-docs-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: #ffffff;
+}
+
+.tv-docs-subtitle {
+  margin: 0 0 14px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: rgba(255, 255, 255, 0.7);
+}
+
+.tv-docs-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tv-docs-step-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+.tv-docs-step-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  height: 28px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.tv-docs-step-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.tv-docs-step-body strong {
+  font-size: 14px;
+  font-weight: 600;
+  color: #ffffff;
+}
+
+.tv-docs-step-body p {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: rgba(255, 255, 255, 0.68);
+}
+
+.tv-docs-footer {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.tv-docs-primary-cta {
+  width: 100%;
+  justify-content: center;
+  height: 40px;
+  border-radius: 999px;
+  font-size: 14px;
+  text-decoration: none;
+}
+
+.tv-docs-sublinks {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: rgba(255, 255, 255, 0.4);
+}
+
+.tv-docs-sublinks a {
+  color: rgba(255, 255, 255, 0.72);
+  text-decoration: none;
+  transition: color 0.15s ease;
+}
+
+.tv-docs-sublinks a:hover {
+  color: #ffffff;
+}
+
 /* Sponsor / 赞赏支持 Modal */
 .tv-sponsor-dialog {
   width: min(468px, calc(100vw - 28px));

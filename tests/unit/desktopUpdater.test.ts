@@ -851,8 +851,17 @@ describe('Desktop vs Web Settings & TopNavBar Separation + Bottom Web Admin Logi
     expect(container.querySelector('[data-testid="backup-domains-btn"]')).toBeNull();
     expect(container.querySelector('[data-testid="nav-settings-update-dot"]')).not.toBeNull();
 
-    // Clicking docs icon calls desktop external opener instead of default navigation
-    const docsLink = container.querySelector('[data-testid="topbar-docs-link"]') as HTMLAnchorElement;
+    // Clicking docs icon opens Usage Guide modal, and its official docs link invokes desktop external opener
+    const docsBtn = container.querySelector('[data-testid="topbar-docs-btn"]') as HTMLButtonElement;
+    act(() => {
+      docsBtn.click();
+    });
+    const docsModal = document.body.querySelector('[data-testid="docs-guide-modal"]') as HTMLElement;
+    expect(docsModal).not.toBeNull();
+    expect(docsModal.textContent).toContain('使用说明');
+    expect(docsModal.textContent).toContain('前往官网查看详细文档');
+
+    const docsLink = docsModal.querySelector('[data-testid="topbar-docs-link"]') as HTMLAnchorElement;
     act(() => {
       docsLink.click();
     });

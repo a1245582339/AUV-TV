@@ -102,11 +102,14 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
   const [clock, setClock] = useState('');
   const [domainsModalOpen, setDomainsModalOpen] = useState(false);
   const [sponsorModalOpen, setSponsorModalOpen] = useState(false);
+  const [docsModalOpen, setDocsModalOpen] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
   const closeDomainsModal = useCallback(() => setDomainsModalOpen(false), []);
   const closeSponsorModal = useCallback(() => setSponsorModalOpen(false), []);
+  const closeDocsModal = useCallback(() => setDocsModalOpen(false), []);
   const domainsBackdropProps = useBackdropClose(closeDomainsModal, domainsModalOpen);
   const sponsorBackdropProps = useBackdropClose(closeSponsorModal, sponsorModalOpen);
+  const docsBackdropProps = useBackdropClose(closeDocsModal, docsModalOpen);
 
   const koFiUrl = getKoFiUrl(sponsorOverrides?.koFiUrl);
   const wechatQr = getWechatRewardQr(sponsorOverrides?.wechatQr);
@@ -125,10 +128,12 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
   }, []);
 
   useEffect(() => {
-    if (!domainsModalOpen && !sponsorModalOpen) return;
+    if (!domainsModalOpen && !sponsorModalOpen && !docsModalOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
-      if (sponsorModalOpen) {
+      if (docsModalOpen) {
+        setDocsModalOpen(false);
+      } else if (sponsorModalOpen) {
         setSponsorModalOpen(false);
       } else if (domainsModalOpen) {
         setDomainsModalOpen(false);
@@ -136,7 +141,7 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [domainsModalOpen, sponsorModalOpen]);
+  }, [domainsModalOpen, sponsorModalOpen, docsModalOpen]);
 
   const handleCopyDomain = (url: string) => {
     void navigator.clipboard?.writeText(url).catch(() => {});
@@ -232,6 +237,7 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
               data-testid="backup-domains-btn"
               onClick={() => {
                 setSponsorModalOpen(false);
+                setDocsModalOpen(false);
                 setDomainsModalOpen(true);
                 trackEvent('backup_domains_opened');
               }}
@@ -250,6 +256,7 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
               data-testid="sponsor-btn"
               onClick={() => {
                 setDomainsModalOpen(false);
+                setDocsModalOpen(false);
                 setSponsorModalOpen(true);
                 trackEvent('sponsor_modal_opened');
               }}
@@ -261,21 +268,20 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
             </button>
           )}
 
-          <a
-            href={DOCS_SITE_URL}
-            target="_blank"
-            rel="noopener noreferrer"
+          <button
+            type="button"
             className="tv-topbar-icon-btn"
-            data-testid="topbar-docs-link"
-            aria-label="使用文档"
-            title="使用文档 (docs.auvtv.ccwu.cc)"
-            onClick={(e) => {
-              trackEvent('docs_link_clicked', { placement: 'topbar' });
-              handleExternalClick(DOCS_SITE_URL)(e);
+            data-testid="topbar-docs-btn"
+            aria-label="使用说明"
+            title="使用说明"
+            onClick={() => {
+              setDomainsModalOpen(false);
+              setSponsorModalOpen(false);
+              setDocsModalOpen(true);
             }}
           >
             <BookOpen size={16} strokeWidth={1.9} />
-          </a>
+          </button>
 
           <a
             href={GITHUB_REPO_URL}
@@ -401,6 +407,130 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
                   <span>使用文档中心 · docs.auvtv.ccwu.cc</span>
                   <ExternalLink size={12} />
                 </a>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {docsModalOpen &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="tv-modal-backdrop"
+            data-testid="docs-guide-modal"
+            {...docsBackdropProps}
+          >
+            <div
+              className="tv-modal-card tv-docs-dialog"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="tv-modal-header">
+                <h2 className="tv-modal-title tv-docs-title">
+                  <BookOpen size={18} />
+                  <span>使用说明</span>
+                </h2>
+                <button
+                  type="button"
+                  className="tv-icon-close-btn"
+                  onClick={() => setDocsModalOpen(false)}
+                  aria-label="关闭"
+                >
+                  ✕
+                </button>
+              </div>
+
+              <p className="tv-docs-subtitle">
+                地道影视 · AUV 是一款永久免费、零广告的纯空壳影视播放器，不内置任何影视片源。按以下几步即可开始观影：
+              </p>
+
+              <div className="tv-docs-steps">
+                <div className="tv-docs-step-card">
+                  <span className="tv-docs-step-num">01</span>
+                  <div className="tv-docs-step-body">
+                    <strong>配置点播源</strong>
+                    <p>
+                      点击顶部「配置点播源」或进入「设置」，粘贴你自备的 TVBox 单仓 / 多仓订阅链接，即可搜索并在线播放。
+                    </p>
+                  </div>
+                </div>
+
+                <div className="tv-docs-step-card">
+                  <span className="tv-docs-step-num">02</span>
+                  <div className="tv-docs-step-body">
+                    <strong>独立配置电视直播源</strong>
+                    <p>
+                      点播源与直播源分开管理，在「直播」或「设置」中填入 M3U / TXT 直播链接，即可观看频道并自由切换线路。
+                    </p>
+                  </div>
+                </div>
+
+                <div className="tv-docs-step-card">
+                  <span className="tv-docs-step-num">03</span>
+                  <div className="tv-docs-step-body">
+                    <strong>网盘 4K 流畅播放（推荐桌面客户端）</strong>
+                    <p>
+                      安装 Mac / Windows / Linux 桌面客户端后，在「网盘」扫码绑定夸克、UC、百度、阿里或 123 云盘，即可本地直连看 4K 原画。
+                    </p>
+                  </div>
+                </div>
+
+                <div className="tv-docs-step-card">
+                  <span className="tv-docs-step-num">04</span>
+                  <div className="tv-docs-step-body">
+                    <strong>纯空壳架构，配置仅存本地</strong>
+                    <p>
+                      所有订阅地址、观看记录与播放偏好都保存在你自己的设备本地，不托管、不上传任何内容。
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="tv-docs-footer">
+                <a
+                  href={DOCS_SITE_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="tv-pill-btn is-primary tv-docs-primary-cta"
+                  data-testid="topbar-docs-link"
+                  onClick={(e) => {
+                    trackEvent('docs_link_clicked', { placement: 'docs_modal' });
+                    handleExternalClick(DOCS_SITE_URL)(e);
+                  }}
+                >
+                  <BookOpen size={15} />
+                  <span>前往官网查看详细文档</span>
+                  <ExternalLink size={14} />
+                </a>
+
+                <div className="tv-docs-sublinks">
+                  <a
+                    href={`${DOCS_SITE_URL}/guide/getting-started`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={handleExternalClick(`${DOCS_SITE_URL}/guide/getting-started`)}
+                  >
+                    新手上手指南
+                  </a>
+                  <span aria-hidden="true">·</span>
+                  <a
+                    href={`${DOCS_SITE_URL}/download`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={handleExternalClick(`${DOCS_SITE_URL}/download`)}
+                  >
+                    下载客户端
+                  </a>
+                  <span aria-hidden="true">·</span>
+                  <a
+                    href={`${DOCS_SITE_URL}/guide/faq`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={handleExternalClick(`${DOCS_SITE_URL}/guide/faq`)}
+                  >
+                    常见问题
+                  </a>
+                </div>
               </div>
             </div>
           </div>,

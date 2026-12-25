@@ -239,34 +239,6 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
         </div>
       )}
 
-      {/* Keep test-accessible onboarding marker when hero isn't showing */}
-      {!hasSubscription && !showHero && (
-        <div className="tv-onboarding-banner" data-testid="cold-start-guide-banner">
-          <div className="tv-onboarding-text">
-            <strong>豆瓣热播片单</strong>
-            <span>配置你的点播源后即可点击海报全站搜索并在线播放，也可单独配置电视直播源</span>
-          </div>
-          <div className="tv-onboarding-actions">
-            <button
-              type="button"
-              className="tv-pill-btn is-primary is-subtle"
-              data-testid="guide-add-vod-btn"
-              onClick={onOpenConfig}
-            >
-              <Link2 size={14} /> 配置点播源
-            </button>
-            <button
-              type="button"
-              className="tv-pill-btn is-subtle"
-              data-testid="guide-add-live-btn"
-              onClick={onOpenLiveConfig}
-            >
-              <Tv size={14} /> 配置直播源
-            </button>
-          </div>
-        </div>
-      )}
-
       {/* Wide Spotlight Row */}
       {showHero && spotlightItems.length >= 3 && (
         <div className="tv-cinema-spotlight-row" aria-label="焦点推荐">

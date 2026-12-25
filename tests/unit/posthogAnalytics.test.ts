@@ -528,13 +528,19 @@ describe('Privacy Masking (ph-no-capture) & UI Product Events', () => {
     });
     expect(captureMock).toHaveBeenCalledWith('sponsor_kofi_clicked');
 
-    // Docs link in TopNavBar
-    const docsLink = container.querySelector('[data-testid="topbar-docs-link"]') as HTMLAnchorElement;
+    // Docs icon opens Usage Guide modal -> clicking official docs link tracks placement
+    const docsBtn = container.querySelector('[data-testid="topbar-docs-btn"]') as HTMLButtonElement;
+    act(() => {
+      docsBtn.click();
+    });
+    const docsLink = document.body.querySelector(
+      '[data-testid="topbar-docs-link"]'
+    ) as HTMLAnchorElement;
     act(() => {
       docsLink.addEventListener('click', (e) => e.preventDefault(), { once: true });
       docsLink.click();
     });
-    expect(captureMock).toHaveBeenCalledWith('docs_link_clicked', { placement: 'topbar' });
+    expect(captureMock).toHaveBeenCalledWith('docs_link_clicked', { placement: 'docs_modal' });
 
     // AppDownloadGateModal download link
     act(() => {

@@ -205,6 +205,11 @@
       }
     </script>
 
+    <!-- Mark JS-enabled browsers before first paint so crawlable static fallback never flashes -->
+    <script>
+      document.documentElement.classList.add('auv-js');
+    </script>
+
     <!-- Critical dark-shell fallback styling (replaced immediately when React mounts) -->
     <style>
       html,
@@ -214,6 +219,18 @@
         color: #f4f4f6;
         font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC',
           'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+      }
+      html.auv-js .auv-ssr-shell {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        padding: 0;
+        margin: -1px;
+        overflow: hidden;
+        clip: rect(0, 0, 0, 0);
+        white-space: nowrap;
+        border: 0;
+        pointer-events: none;
       }
       .auv-ssr-shell {
         min-height: 100vh;
