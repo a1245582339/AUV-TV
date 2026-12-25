@@ -27,6 +27,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
@@ -37,6 +38,7 @@ import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.LiveTv
+import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.NotificationsNone
@@ -114,6 +116,9 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+private val TvPosterCanvasBg = Color(0xFF0E111A)
+private val TvPosterFocusBg = Color(0xFF131724)
+
 @Composable
 fun TvRootScreen(vm: TvViewModel) {
     val activeTab by vm.activeTab.collectAsState()
@@ -126,6 +131,8 @@ fun TvRootScreen(vm: TvViewModel) {
     val focusedItem by vm.focusedPreviewItem.collectAsState()
     val payload by vm.homePayload.collectAsState()
     val pairingSession by vm.pairingSession.collectAsState()
+    val pendingPairingOverwrite by vm.pendingPairingOverwrite.collectAsState()
+    val pendingSourceChange by vm.pendingSourceChange.collectAsState()
     val syncBusy by vm.syncBusy.collectAsState()
     val relayTitle by vm.relayResolvingTitle.collectAsState()
 
@@ -135,6 +142,7 @@ fun TvRootScreen(vm: TvViewModel) {
     var lastBackMs by remember { mutableLongStateOf(0L) }
     var downloadProgress by remember { mutableStateOf<Float?>(null) }
     var showTvPairKeypad by remember { mutableStateOf(false) }
+    var tvClaimErrorEpoch by remember { mutableIntStateOf(0) }
 
     // Cool frosted cinema ambient hue extracted from focused/hero artwork (zero golden/amber tint)
     val heroCandidate = focusedItem ?: payload.recommend.firstOrNull()
@@ -150,7 +158,13 @@ fun TvRootScreen(vm: TvViewModel) {
         label = "tvAmbientWash",
     )
 
-    BackHandler(enabled = overlay == TvOverlay.None && !showTvPairKeypad && pairingSession == null) {
+    BackHandler(
+        enabled = overlay == TvOverlay.None &&
+            !showTvPairKeypad &&
+            pairingSession == null &&
+            pendingPairingOverwrite == null &&
+            pendingSourceChange == null,
+    ) {
         if (activeTab != TvTab.HOME) {
             vm.selectTab(TvTab.HOME)
         } else {
@@ -298,10 +312,13 @@ fun TvRootScreen(vm: TvViewModel) {
         if (showTvPairKeypad) {
             TvRemotePairKeypadModal(
                 busy = syncBusy,
+                resetEpoch = tvClaimErrorEpoch,
                 onSubmit = { digits ->
-                    vm.claimPairingCode(digits) {
-                        showTvPairKeypad = false
-                    }
+                    vm.claimPairingCode(
+                        code = digits,
+                        onCompleted = { showTvPairKeypad = false },
+                        onFailed = { tvClaimErrorEpoch += 1 },
+                    )
                 },
                 onDismiss = { if (!syncBusy) showTvPairKeypad = false },
             )
@@ -312,6 +329,30 @@ fun TvRootScreen(vm: TvViewModel) {
             TvGeneratedPairCodeModal(
                 session = session,
                 onDismiss = { vm.dismissPairingSession() },
+            )
+        }
+
+        // Branch 3: Source conflict confirmation modal when claiming a 6-digit code
+        if (pendingPairingOverwrite != null) {
+            TvFrostedConfirmModal(
+                title = "两端片源不一致，无法直接合并",
+                body = "当前设备配置的片源与对方设备不同。继续同步将使用对方设备的片源，并覆盖本机当前的片源、观看历史与追更记录。",
+                cancelLabel = "取消同步",
+                confirmLabel = "覆盖本机并同步",
+                onCancel = { vm.cancelPairingOverwrite() },
+                onConfirm = { vm.confirmPairingOverwrite() },
+            )
+        }
+
+        // Source-change auto-disconnect confirmation modal when sync is active
+        if (pendingSourceChange != null) {
+            TvFrostedConfirmModal(
+                title = "更换片源将断开本机同步",
+                body = "当前设备已开启多端接力同步。更换片源后，本机将自动断开多端同步（其他已同步设备的数据不受影响；如需同步新片源，换源后重新生成 6 位接力码配对即可）。",
+                cancelLabel = "取消",
+                confirmLabel = "断开同步并换源",
+                onCancel = { vm.cancelPendingSourceChange() },
+                onConfirm = { vm.confirmDisconnectAndChangeSource() },
             )
         }
 
@@ -471,17 +512,104 @@ fun TvRootScreen(vm: TvViewModel) {
 }
 
 // =========================================================================
-// 10FT D-PAD FRIENDLY 6-DIGIT PAIRING MODALS (TV REMOTE OPTIMIZED)
+// 10FT D-PAD FRIENDLY 6-DIGIT PAIRING & CONFIRMATION MODALS (TV REMOTE OPTIMIZED)
 // =========================================================================
+
+@Composable
+private fun TvFrostedConfirmModal(
+    title: String,
+    body: String,
+    cancelLabel: String,
+    confirmLabel: String,
+    onCancel: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    val cancelFocus = remember { FocusRequester() }
+    BackHandler { onCancel() }
+    LaunchedEffect(Unit) {
+        delay(80)
+        runCatching { cancelFocus.requestFocus() }
+    }
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xCC040508)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            modifier = Modifier
+                .width(560.dp)
+                .tvFrostedModal(RoundedCornerShape(24.dp))
+                .padding(horizontal = 32.dp, vertical = 28.dp),
+        ) {
+            Text(
+                text = title,
+                color = TvCinema.TextPrimary,
+                fontSize = 22.sp,
+                fontWeight = FontWeight.ExtraBold,
+            )
+            Spacer(Modifier.height(12.dp))
+            Text(
+                text = body,
+                color = TvCinema.TextSecondary,
+                fontSize = 14.5.sp,
+                lineHeight = 22.sp,
+            )
+            Spacer(Modifier.height(24.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TvFocusCard(
+                    onClick = onCancel,
+                    invertOnFocus = true,
+                    cornerRadius = 999.dp,
+                    modifier = Modifier.focusRequester(cancelFocus),
+                ) { focused ->
+                    Text(
+                        text = cancelLabel,
+                        color = if (focused) TvCinema.OnFocusWhite else TvCinema.TextPrimary,
+                        fontSize = 14.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 22.dp, vertical = 10.dp),
+                    )
+                }
+                TvFocusCard(
+                    onClick = onConfirm,
+                    invertOnFocus = true,
+                    idleBg = TvCinema.FocusWhite,
+                    focusedBg = TvCinema.FocusWhite,
+                    cornerRadius = 999.dp,
+                ) {
+                    Text(
+                        text = confirmLabel,
+                        color = TvCinema.OnFocusWhite,
+                        fontSize = 14.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 24.dp, vertical = 10.dp),
+                    )
+                }
+            }
+        }
+    }
+}
 
 @Composable
 private fun TvRemotePairKeypadModal(
     busy: Boolean,
+    resetEpoch: Int,
     onSubmit: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     var digits by remember { mutableStateOf("") }
     val centerKeyFocus = remember { FocusRequester() }
+
+    LaunchedEffect(resetEpoch) {
+        if (resetEpoch > 0) {
+            digits = ""
+        }
+    }
 
     fun appendDigit(d: Char) {
         if (busy || digits.length >= 6) return
@@ -539,19 +667,18 @@ private fun TvRemotePairKeypadModal(
                 horizontalAlignment = Alignment.Start,
             ) {
                 Text(
-                    text = "输入 6 位多端接力码",
+                    text = "输入接力码",
                     color = TvCinema.TextPrimary,
-                    fontSize = 24.sp,
+                    fontSize = 22.sp,
                     fontWeight = FontWeight.ExtraBold,
                 )
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = "用遥控器方向键点选右侧数字，输满 6 位自动完成端到端加密配对，一次同步点播源、直播源、观看进度与追更列表。",
+                    text = "用遥控器点选右侧数字，输满 6 位自动完成同步",
                     color = TvCinema.TextMuted,
-                    fontSize = 13.5.sp,
-                    lineHeight = 19.sp,
+                    fontSize = 13.sp,
                 )
-                Spacer(Modifier.height(22.dp))
+                Spacer(Modifier.height(18.dp))
 
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -714,34 +841,34 @@ private fun TvGeneratedPairCodeModal(
     ) {
         Row(
             modifier = Modifier
-                .width(680.dp)
-                .tvFrostedModal(RoundedCornerShape(26.dp))
-                .padding(horizontal = 36.dp, vertical = 32.dp),
-            horizontalArrangement = Arrangement.spacedBy(32.dp),
+                .width(610.dp)
+                .tvFrostedModal(RoundedCornerShape(24.dp))
+                .padding(horizontal = 30.dp, vertical = 26.dp),
+            horizontalArrangement = Arrangement.spacedBy(26.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (qrBitmap != null) {
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(18.dp))
+                        .clip(RoundedCornerShape(16.dp))
                         .background(Color.White)
-                        .padding(14.dp),
+                        .padding(10.dp),
                 ) {
                     Image(
                         bitmap = qrBitmap.asImageBitmap(),
                         contentDescription = "同步二维码",
-                        modifier = Modifier.size(196.dp),
+                        modifier = Modifier.size(160.dp),
                     )
                 }
             }
             Column(modifier = Modifier.weight(1f)) {
-                Text("6 位多端接力码", color = TvCinema.TextPrimary, fontSize = 24.sp, fontWeight = FontWeight.ExtraBold)
-                Spacer(Modifier.height(12.dp))
+                Text("生成接力码", color = TvCinema.TextPrimary, fontSize = 21.sp, fontWeight = FontWeight.ExtraBold)
+                Spacer(Modifier.height(10.dp))
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .tvFrostedGlass(RoundedCornerShape(16.dp), elevated = true)
-                        .padding(vertical = 14.dp, horizontal = 18.dp),
+                        .tvFrostedGlass(RoundedCornerShape(14.dp), elevated = true)
+                        .padding(vertical = 12.dp, horizontal = 16.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
@@ -749,30 +876,23 @@ private fun TvGeneratedPairCodeModal(
                         color = TvCinema.FocusWhite,
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.ExtraBold,
-                        fontSize = 42.sp,
+                        fontSize = 38.sp,
                         letterSpacing = 4.sp,
                     )
                 }
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(10.dp))
                 val mm = remainSec / 60L
                 val ss = remainSec % 60L
                 Text(
                     text = if (remainSec > 0L) {
-                        "10 分钟内有效（剩余 %02d:%02d）· 一次使用后自动失效".format(mm, ss)
+                        "在另一台设备输入此码（%02d:%02d 内有效），连接后自动同步".format(mm, ss)
                     } else {
-                        "该接力码已过期，请关闭后重新生成"
+                        "接力码已过期，请关闭后重新生成"
                     },
-                    color = if (remainSec > 0L) TvCinema.IceCrystal else TvCinema.Danger,
-                    fontSize = 13.5.sp,
+                    color = if (remainSec > 0L) TvCinema.TextMuted else TvCinema.Danger,
+                    fontSize = 12.5.sp,
                 )
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    text = "在手机或电脑端输入上方 6 位数字，即可将本机配置与观看记录端到端加密同步到位。",
-                    color = TvCinema.TextMuted,
-                    fontSize = 13.sp,
-                    lineHeight = 18.sp,
-                )
-                Spacer(Modifier.height(18.dp))
+                Spacer(Modifier.height(16.dp))
                 TvFocusCard(
                     onClick = onDismiss,
                     invertOnFocus = true,
@@ -781,11 +901,11 @@ private fun TvGeneratedPairCodeModal(
                     modifier = Modifier.focusRequester(closeFocus),
                 ) {
                     Text(
-                        text = "完成",
+                        text = "关闭",
                         color = TvCinema.OnFocusWhite,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 15.sp,
-                        modifier = Modifier.padding(horizontal = 28.dp, vertical = 11.dp),
+                        fontSize = 14.sp,
+                        modifier = Modifier.padding(horizontal = 24.dp, vertical = 9.dp),
                     )
                 }
             }
@@ -956,8 +1076,8 @@ private fun TvHomeStage(
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(bottom = 44.dp),
-        verticalArrangement = Arrangement.spacedBy(18.dp),
+        contentPadding = PaddingValues(top = 8.dp, bottom = 52.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         // TOP FOLLOW UPDATE REMINDER CAPSULE (10ft D-Pad One-Click Play!)
         if (unreadFollowAlerts.isNotEmpty()) {
@@ -1101,11 +1221,13 @@ private fun TvHomeStage(
                                 .fillMaxHeight(),
                             contentAlignment = Alignment.CenterEnd,
                         ) {
+                            val heroBackdropShape = RoundedCornerShape(18.dp)
                             Box(
                                 modifier = Modifier
                                     .width(340.dp)
                                     .height(194.dp)
-                                    .tvFrostedGlass(RoundedCornerShape(18.dp)),
+                                    .clip(heroBackdropShape)
+                                    .background(TvPosterCanvasBg),
                             ) {
                                 AsyncImage(
                                     model = ImageRequest.Builder(context)
@@ -1134,20 +1256,36 @@ private fun TvHomeStage(
                                             ),
                                         ),
                                 )
+                                Box(
+                                    modifier = Modifier
+                                        .matchParentSize()
+                                        .border(0.9.dp, TvCinema.GlassBorderBrush, heroBackdropShape),
+                                )
                             }
 
-                            AsyncImage(
-                                model = heroPosterUrl,
-                                contentDescription = heroItem.vodName,
-                                contentScale = ContentScale.Crop,
+                            val heroThumbShape = RoundedCornerShape(16.dp)
+                            Box(
                                 modifier = Modifier
                                     .align(Alignment.CenterStart)
                                     .padding(start = 16.dp)
                                     .width(132.dp)
                                     .height(194.dp)
-                                    .shadow(24.dp, RoundedCornerShape(16.dp))
-                                    .tvFrostedGlass(RoundedCornerShape(16.dp), elevated = true),
-                            )
+                                    .shadow(24.dp, heroThumbShape)
+                                    .clip(heroThumbShape)
+                                    .background(TvPosterCanvasBg),
+                            ) {
+                                AsyncImage(
+                                    model = heroPosterUrl,
+                                    contentDescription = heroItem.vodName,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .matchParentSize()
+                                        .border(0.9.dp, TvCinema.GlassBorderBrush, heroThumbShape),
+                                )
+                            }
                         }
                     }
                 } else if (loading) {
@@ -1171,9 +1309,9 @@ private fun TvHomeStage(
                         Text("接力观看", color = TvCinema.TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                         Text("自动匹配高分活源无缝续播", color = TvCinema.TextMuted, fontSize = 12.5.sp)
                     }
-                    Spacer(Modifier.height(10.dp))
+                    Spacer(Modifier.height(4.dp))
                     LazyRow(
-                        contentPadding = PaddingValues(horizontal = 44.dp),
+                        contentPadding = PaddingValues(horizontal = 44.dp, vertical = 12.dp),
                         horizontalArrangement = Arrangement.spacedBy(16.dp),
                     ) {
                         items(history.take(10), key = { "tv_hist_${it.id}" }) { h ->
@@ -1182,7 +1320,9 @@ private fun TvHomeStage(
                             TvFocusCard(
                                 onClick = { vm.openHistoryItem(h) },
                                 cornerRadius = 14.dp,
-                                scaleOnFocus = 1.06f,
+                                scaleOnFocus = 1.05f,
+                                idleBg = TvPosterCanvasBg,
+                                focusedBg = TvPosterFocusBg,
                                 modifier = Modifier.width(220.dp).height(124.dp),
                             ) {
                                 AsyncImage(
@@ -1251,9 +1391,9 @@ private fun TvHomeStage(
                         Text("我的追更", color = TvCinema.TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                         Text("${follows.size} 部在追", color = TvCinema.TextMuted, fontSize = 12.5.sp)
                     }
-                    Spacer(Modifier.height(10.dp))
+                    Spacer(Modifier.height(4.dp))
                     LazyRow(
-                        contentPadding = PaddingValues(horizontal = 44.dp),
+                        contentPadding = PaddingValues(horizontal = 44.dp, vertical = 14.dp),
                         horizontalArrangement = Arrangement.spacedBy(16.dp),
                     ) {
                         items(follows.take(12), key = { "tv_follow_${it.normKey}" }) { f ->
@@ -1261,7 +1401,9 @@ private fun TvHomeStage(
                                 TvFocusCard(
                                     onClick = { vm.openFollowedSeries(f) },
                                     cornerRadius = 14.dp,
-                                    scaleOnFocus = 1.06f,
+                                    scaleOnFocus = 1.05f,
+                                    idleBg = TvPosterCanvasBg,
+                                    focusedBg = TvPosterFocusBg,
                                     modifier = Modifier.fillMaxWidth().aspectRatio(2f / 3f),
                                 ) {
                                     AsyncImage(
@@ -1289,7 +1431,7 @@ private fun TvHomeStage(
                                         }
                                     }
                                 }
-                                Spacer(Modifier.height(7.dp))
+                                Spacer(Modifier.height(10.dp))
                                 Text(
                                     text = f.title,
                                     color = TvCinema.TextPrimary,
@@ -1309,7 +1451,7 @@ private fun TvHomeStage(
         if (displayItems.isNotEmpty()) {
             item(key = "spotlight_row") {
                 LazyRow(
-                    contentPadding = PaddingValues(horizontal = 44.dp),
+                    contentPadding = PaddingValues(horizontal = 44.dp, vertical = 12.dp),
                     horizontalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
                     items(displayItems.take(10), key = { "wide_${it.siteKey}_${it.vodId}" }) { item ->
@@ -1318,7 +1460,9 @@ private fun TvHomeStage(
                             onClick = { vm.openVodItem(item) },
                             onFocused = { vm.setFocusedPreview(item) },
                             cornerRadius = 14.dp,
-                            scaleOnFocus = 1.07f,
+                            scaleOnFocus = 1.055f,
+                            idleBg = TvPosterCanvasBg,
+                            focusedBg = TvPosterFocusBg,
                             modifier = Modifier
                                 .width(204.dp)
                                 .height(118.dp),
@@ -1372,7 +1516,7 @@ private fun TvHomeStage(
         if (payload.categories.isNotEmpty()) {
             item(key = "categories_row") {
                 LazyRow(
-                    contentPadding = PaddingValues(horizontal = 44.dp),
+                    contentPadding = PaddingValues(horizontal = 44.dp, vertical = 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     item {
@@ -1392,7 +1536,7 @@ private fun TvHomeStage(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 44.dp),
+                    .padding(horizontal = 44.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
             ) {
                 rowItems.forEach { vod ->
@@ -1555,7 +1699,9 @@ private fun TvPosterTile(
             onClick = onClick,
             onFocused = onFocus,
             cornerRadius = 14.dp,
-            scaleOnFocus = 1.06f,
+            scaleOnFocus = 1.05f,
+            idleBg = TvPosterCanvasBg,
+            focusedBg = TvPosterFocusBg,
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(2f / 3f),
@@ -1593,7 +1739,7 @@ private fun TvPosterTile(
                 }
             }
         }
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(10.dp))
         Text(
             text = item.vodName,
             color = TvCinema.TextPrimary,
@@ -1942,16 +2088,27 @@ private fun TvDetailStage(vm: TvViewModel, titleHint: String, onBack: () -> Unit
                     horizontalArrangement = Arrangement.spacedBy(28.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    AsyncImage(
-                        model = posterUrl,
-                        contentDescription = det.vodName,
-                        contentScale = ContentScale.Crop,
+                    val detailPosterShape = RoundedCornerShape(16.dp)
+                    Box(
                         modifier = Modifier
                             .width(180.dp)
                             .height(262.dp)
-                            .shadow(24.dp, RoundedCornerShape(16.dp))
-                            .tvFrostedGlass(RoundedCornerShape(16.dp), elevated = true),
-                    )
+                            .shadow(24.dp, detailPosterShape)
+                            .clip(detailPosterShape)
+                            .background(TvPosterCanvasBg),
+                    ) {
+                        AsyncImage(
+                            model = posterUrl,
+                            contentDescription = det.vodName,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                        Box(
+                            modifier = Modifier
+                                .matchParentSize()
+                                .border(0.9.dp, TvCinema.GlassBorderBrush, detailPosterShape),
+                        )
+                    }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             det.vodName.ifBlank { titleHint },
@@ -2060,7 +2217,10 @@ private fun TvDetailStage(vm: TvViewModel, titleHint: String, onBack: () -> Unit
                 }
                 Spacer(Modifier.height(8.dp))
 
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
                     itemsIndexed(det.playLines) { idx, line ->
                         val probe = lineProbes[idx]
                         val isDead = probe != null && !probe.alive
@@ -2087,7 +2247,11 @@ private fun TvDetailStage(vm: TvViewModel, titleHint: String, onBack: () -> Unit
 
                 val eps = det.playLines.getOrNull(safeLineIdx)?.episodes.orEmpty()
                 val epRows = eps.chunked(6)
-                LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.weight(1f)) {
+                LazyColumn(
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
                     itemsIndexed(epRows) { rowIdx, chunk ->
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                             chunk.forEachIndexed { colIdx, ep ->
@@ -2132,36 +2296,41 @@ private fun TvSearchStage(vm: TvViewModel) {
     var input by remember(query) { mutableStateOf(query) }
     val hotTerms = listOf("庆余年", "洛基", "流浪地球", "鬼灭之刃", "漫威", "沙丘")
 
-    Column(modifier = Modifier.fillMaxSize().padding(horizontal = 44.dp)) {
-        Text("全网聚合搜索", color = TvCinema.TextPrimary, fontSize = 26.sp, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(14.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-            OutlinedTextField(
-                value = input,
-                onValueChange = { input = it },
-                placeholder = { Text("输入片名关键词或使用遥控器语音", color = TvCinema.TextMuted) },
-                singleLine = true,
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = TvCinema.FocusWhite,
-                    unfocusedBorderColor = TvCinema.GlassBorder,
-                    focusedTextColor = TvCinema.TextPrimary,
-                    unfocusedTextColor = TvCinema.TextPrimary,
-                ),
-                shape = RoundedCornerShape(999.dp),
-                modifier = Modifier.weight(1f),
-            )
-            TvFocusCard(
-                onClick = { vm.searchVod(input) },
-                invertOnFocus = true,
-                idleBg = TvCinema.FocusWhite,
-                focusedBg = TvCinema.FocusWhite,
-                cornerRadius = 999.dp,
-            ) {
-                Text("搜索", color = TvCinema.OnFocusWhite, fontWeight = FontWeight.Bold, fontSize = 15.sp, modifier = Modifier.padding(horizontal = 28.dp, vertical = 14.dp))
+    Column(modifier = Modifier.fillMaxSize()) {
+        Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 44.dp)) {
+            Text("全网聚合搜索", color = TvCinema.TextPrimary, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.height(14.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = input,
+                    onValueChange = { input = it },
+                    placeholder = { Text("输入片名关键词或使用遥控器语音", color = TvCinema.TextMuted) },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = TvCinema.FocusWhite,
+                        unfocusedBorderColor = TvCinema.GlassBorder,
+                        focusedTextColor = TvCinema.TextPrimary,
+                        unfocusedTextColor = TvCinema.TextPrimary,
+                    ),
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier.weight(1f),
+                )
+                TvFocusCard(
+                    onClick = { vm.searchVod(input) },
+                    invertOnFocus = true,
+                    idleBg = TvCinema.FocusWhite,
+                    focusedBg = TvCinema.FocusWhite,
+                    cornerRadius = 999.dp,
+                ) {
+                    Text("搜索", color = TvCinema.OnFocusWhite, fontWeight = FontWeight.Bold, fontSize = 15.sp, modifier = Modifier.padding(horizontal = 28.dp, vertical = 14.dp))
+                }
             }
         }
-        Spacer(Modifier.height(14.dp))
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Spacer(Modifier.height(8.dp))
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = 44.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
             items(hotTerms) { term ->
                 TvCategoryPill(term, false) {
                     input = term
@@ -2169,7 +2338,7 @@ private fun TvSearchStage(vm: TvViewModel) {
                 }
             }
         }
-        Spacer(Modifier.height(20.dp))
+        Spacer(Modifier.height(12.dp))
 
         if (loading) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -2177,9 +2346,16 @@ private fun TvSearchStage(vm: TvViewModel) {
             }
         } else {
             val rows = results.chunked(5)
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(18.dp), modifier = Modifier.weight(1f)) {
+            LazyColumn(
+                contentPadding = PaddingValues(horizontal = 44.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+            ) {
                 itemsIndexed(rows) { _, chunk ->
-                    Row(horizontalArrangement = Arrangement.spacedBy(16.dp), modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                    ) {
                         chunk.forEach { item ->
                             TvPosterTile(
                                 item = item,
@@ -2260,7 +2436,10 @@ private fun TvAggregatePanStage(
                 CircularProgressIndicator(color = TvCinema.FocusWhite)
             }
         } else if (driveIdx < 0) {
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(18.dp),
+            ) {
                 itemsIndexed(groups) { idx, grp ->
                     TvFocusCard(
                         onClick = { driveIdx = idx },
@@ -2283,7 +2462,10 @@ private fun TvAggregatePanStage(
             }
         } else {
             val drive = groups.getOrNull(driveIdx)
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            LazyColumn(
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 items(drive?.items.orEmpty()) { res ->
                     TvFocusCard(
                         onClick = {
@@ -2321,19 +2503,24 @@ private fun TvHistoryStage(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Column {
-                Text("观看历史与多端接力", color = TvCinema.TextPrimary, fontSize = 26.sp, fontWeight = FontWeight.Bold)
-                Text(
-                    text = if (syncStatus.configured) {
-                        "已开启端到端加密同步 · ${formatTvSyncTime(syncStatus.lastSyncedAtMs)}"
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("观看历史", color = TvCinema.TextPrimary, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+                Row(
+                    modifier = Modifier
+                        .tvFrostedGlass(RoundedCornerShape(999.dp), elevated = true)
+                        .padding(horizontal = 11.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (syncStatus.configured) {
+                        Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(TvCinema.Success))
+                        Spacer(Modifier.width(6.dp))
+                        Text("多端接力 · 已连接", color = TvCinema.TextSecondary, fontSize = 12.sp)
                     } else {
-                        "使用遥控器输入 6 位接力码，即可将手机或网页端观看记录与订阅源一键同步到电视"
-                    },
-                    color = if (syncStatus.configured) TvCinema.Success else TvCinema.TextMuted,
-                    fontSize = 13.sp,
-                )
+                        Text("多端接力 · 未连接", color = TvCinema.TextMuted, fontSize = 12.sp)
+                    }
+                }
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TvFocusCard(
                     onClick = onOpenPairKeypad,
                     invertOnFocus = true,
@@ -2341,11 +2528,11 @@ private fun TvHistoryStage(
                     cornerRadius = 999.dp,
                 ) {
                     Text(
-                        "输入 6 位接力码",
+                        "输入接力码",
                         color = TvCinema.OnFocusWhite,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 14.sp,
-                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 9.dp),
+                        fontSize = 13.5.sp,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                     )
                 }
                 TvFocusCard(
@@ -2356,27 +2543,13 @@ private fun TvHistoryStage(
                     Text(
                         "生成接力码",
                         color = if (focused) TvCinema.OnFocusWhite else TvCinema.TextPrimary,
-                        fontSize = 14.sp,
-                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 9.dp),
+                        fontSize = 13.5.sp,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                     )
-                }
-                if (syncStatus.configured) {
-                    TvFocusCard(
-                        onClick = { if (!syncBusy) vm.syncNow(silent = false) },
-                        invertOnFocus = true,
-                        cornerRadius = 999.dp,
-                    ) { focused ->
-                        Text(
-                            "立即同步",
-                            color = if (focused) TvCinema.OnFocusWhite else TvCinema.IceCrystal,
-                            fontSize = 14.sp,
-                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 9.dp),
-                        )
-                    }
                 }
                 if (history.isNotEmpty()) {
                     TvFocusCard(onClick = { confirmClear = true }, invertOnFocus = true, cornerRadius = 999.dp) { focused ->
-                        Text("清空历史", color = if (focused) TvCinema.OnFocusWhite else TvCinema.Danger, fontSize = 14.sp, modifier = Modifier.padding(horizontal = 18.dp, vertical = 9.dp))
+                        Text("清空历史", color = if (focused) TvCinema.OnFocusWhite else TvCinema.Danger, fontSize = 13.5.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
                     }
                 }
             }
@@ -2387,7 +2560,10 @@ private fun TvHistoryStage(
                 Text("暂无观看记录，点击右上角「输入 6 位接力码」即可跨端无缝续播", color = TvCinema.TextMuted, fontSize = 16.sp)
             }
         } else {
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            LazyColumn(
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
                 items(history, key = { it.id }) { item ->
                     TvFocusCard(
                         onClick = { vm.openHistoryItem(item) },
@@ -2491,7 +2667,10 @@ private fun TvCloudStage(vm: TvViewModel) {
                 Text("选择上方网盘后点击「扫码登录」，绑定后即可大屏直连播放原画", color = TvCinema.TextMuted, fontSize = 16.sp)
             }
         } else {
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            LazyColumn(
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 items(files) { file ->
                     TvFocusCard(
                         onClick = {
@@ -2542,14 +2721,13 @@ private fun TvSettingsStage(
     val sub by vm.subscription.collectAsState()
     val liveSources by vm.liveSources.collectAsState()
     val syncStatus by vm.syncStatus.collectAsState()
-    val syncSourcesEnabled by vm.syncSourcesEnabled.collectAsState()
     val syncBusy by vm.syncBusy.collectAsState()
     val healthySites by vm.healthySites.collectAsState()
     val siteProbing by vm.siteProbing.collectAsState()
-    val history by vm.history.collectAsState()
     val follows by vm.follows.collectAsState()
 
     var confirmClearCache by remember { mutableStateOf(false) }
+    var showDisconnectMenu by remember { mutableStateOf(false) }
 
     DisposableEffect(Unit) {
         if (lanInfo == null) vm.startLanConfigPush()
@@ -2560,36 +2738,64 @@ private fun TvSettingsStage(
         modifier = Modifier.fillMaxSize().padding(horizontal = 44.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(24.dp),
     ) {
-        // Left Column: Multi-Device 6-Digit E2EE Sync + LAN QR Push
+        // Left Column: Compact Single-Row Multi-Device Relay Bar + LAN QR Push
         Column(
-            modifier = Modifier.weight(1.08f).fillMaxHeight(),
+            modifier = Modifier.weight(1.06f).fillMaxHeight(),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            // Card 1: 6-Digit Multi-Device Relay Sync (Primary TV Setup Hero!)
-            Column(
+            // Card 1: Compact Single-Row Frosted Multi-Device Relay Card
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .tvFrostedGlass(RoundedCornerShape(22.dp), elevated = true)
-                    .padding(22.dp),
+                    .tvFrostedGlass(RoundedCornerShape(18.dp), elevated = true)
+                    .padding(horizontal = 18.dp, vertical = 13.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Rounded.Devices, null, tint = TvCinema.IceCrystal, modifier = Modifier.size(24.dp))
-                    Spacer(Modifier.width(10.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("多端接力同步（6 位数字配对）", color = TvCinema.TextPrimary, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold)
+                Box(
+                    modifier = Modifier
+                        .size(30.dp)
+                        .clip(CircleShape)
+                        .background(Color(0x1EFFFFFF))
+                        .border(0.7.dp, TvCinema.GlassBorderBrush, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.Rounded.Devices, null, tint = TvCinema.IceCrystal, modifier = Modifier.size(16.dp))
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "多端接力",
+                        color = TvCinema.TextPrimary,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                    )
+                    if (syncStatus.configured) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(TvCinema.Success))
+                            Spacer(Modifier.width(5.dp))
+                            Text(
+                                text = "已连接 · ${formatTvSyncTime(syncStatus.lastSyncedAtMs)}",
+                                color = TvCinema.TextSecondary,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    } else {
                         Text(
-                            text = if (syncStatus.configured) {
-                                "已开启端到端加密同步 · ${formatTvSyncTime(syncStatus.lastSyncedAtMs)} · 历史 ${history.size} 条 · 追更 ${follows.size} 部"
-                            } else {
-                                "用遥控器输入手机或网页端的 6 位数字，点播源、直播源、观看记录与追更列表一次配齐"
-                            },
-                            color = if (syncStatus.configured) TvCinema.Success else TvCinema.TextMuted,
-                            fontSize = 12.5.sp,
+                            text = "未连接其他设备",
+                            color = TvCinema.TextMuted,
+                            fontSize = 12.sp,
+                            maxLines = 1,
                         )
                     }
                 }
-                Spacer(Modifier.height(14.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Spacer(Modifier.width(10.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     TvFocusCard(
                         onClick = onOpenPairKeypad,
                         invertOnFocus = true,
@@ -2598,13 +2804,13 @@ private fun TvSettingsStage(
                         cornerRadius = 999.dp,
                     ) {
                         Text(
-                            text = "输入 6 位接力码",
+                            text = "输入接力码",
                             color = TvCinema.OnFocusWhite,
                             fontWeight = FontWeight.Bold,
-                            fontSize = 14.sp,
+                            fontSize = 13.sp,
                             maxLines = 1,
                             softWrap = false,
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                            modifier = Modifier.padding(horizontal = 13.dp, vertical = 7.dp),
                         )
                     }
                     TvFocusCard(
@@ -2613,70 +2819,29 @@ private fun TvSettingsStage(
                         cornerRadius = 999.dp,
                     ) { focused ->
                         Text(
-                            text = if (syncBusy) "处理中..." else "生成 6 位接力码",
+                            text = if (syncBusy) "生成中" else "生成接力码",
                             color = if (focused) TvCinema.OnFocusWhite else TvCinema.TextPrimary,
                             fontWeight = FontWeight.SemiBold,
-                            fontSize = 14.sp,
+                            fontSize = 13.sp,
                             maxLines = 1,
                             softWrap = false,
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                            modifier = Modifier.padding(horizontal = 13.dp, vertical = 7.dp),
                         )
                     }
                     if (syncStatus.configured) {
                         TvFocusCard(
-                            onClick = { if (!syncBusy) vm.syncNow(silent = false) },
+                            onClick = { showDisconnectMenu = true },
                             invertOnFocus = true,
                             cornerRadius = 999.dp,
+                            modifier = Modifier.size(30.dp),
                         ) { focused ->
-                            Text(
-                                text = "立即同步",
-                                color = if (focused) TvCinema.OnFocusWhite else TvCinema.IceCrystal,
-                                fontSize = 13.5.sp,
-                                maxLines = 1,
-                                softWrap = false,
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            Icon(
+                                imageVector = Icons.Rounded.MoreHoriz,
+                                contentDescription = "同步选项",
+                                tint = if (focused) TvCinema.OnFocusWhite else TvCinema.TextSecondary,
+                                modifier = Modifier.align(Alignment.Center).size(16.dp),
                             )
                         }
-                        TvFocusCard(
-                            onClick = { vm.disconnectSync() },
-                            invertOnFocus = true,
-                            cornerRadius = 999.dp,
-                        ) { focused ->
-                            Text(
-                                text = "断开",
-                                color = if (focused) TvCinema.OnFocusWhite else TvCinema.TextMuted,
-                                fontSize = 13.5.sp,
-                                maxLines = 1,
-                                softWrap = false,
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                            )
-                        }
-                    }
-                }
-                Spacer(Modifier.height(10.dp))
-                TvFocusCard(
-                    onClick = { vm.setSyncSourcesEnabled(!syncSourcesEnabled) },
-                    invertOnFocus = true,
-                    cornerRadius = 12.dp,
-                    modifier = Modifier.fillMaxWidth(),
-                ) { focused ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = "同步点播源与直播源配置",
-                            color = if (focused) TvCinema.OnFocusWhite else TvCinema.TextPrimary,
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
-                        Text(
-                            text = if (syncSourcesEnabled) "已开启 ✓" else "已关闭",
-                            color = if (focused) TvCinema.OnFocusWhite else if (syncSourcesEnabled) TvCinema.Success else TvCinema.TextMuted,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
                     }
                 }
             }
@@ -2854,6 +3019,38 @@ private fun TvSettingsStage(
         }
     }
 
+    if (showDisconnectMenu) {
+        AlertDialog(
+            onDismissRequest = { showDisconnectMenu = false },
+            containerColor = TvCinema.SurfaceCard,
+            shape = RoundedCornerShape(20.dp),
+            title = { Text("多端接力", color = TvCinema.TextPrimary, fontWeight = FontWeight.Bold) },
+            text = { Text("断开后本机保留已有片源与观看历史，不再与其他设备同步。", color = TvCinema.TextSecondary) },
+            confirmButton = {
+                TvFocusCard(
+                    onClick = {
+                        showDisconnectMenu = false
+                        vm.disconnectSync()
+                    },
+                    invertOnFocus = true,
+                    cornerRadius = 999.dp,
+                ) { focused ->
+                    Text(
+                        "断开本机同步",
+                        color = if (focused) TvCinema.OnFocusWhite else TvCinema.Danger,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 9.dp),
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDisconnectMenu = false }) {
+                    Text("取消", color = TvCinema.TextSecondary)
+                }
+            },
+        )
+    }
+
     if (confirmClearCache) {
         AlertDialog(
             onDismissRequest = { confirmClearCache = false },
@@ -2876,10 +3073,10 @@ private fun TvSettingsStage(
 }
 
 private fun formatTvSyncTime(tsMs: Long): String {
-    if (tsMs <= 0L) return "已绑定"
+    if (tsMs <= 0L) return "刚刚同步"
     val diffSec = (System.currentTimeMillis() - tsMs) / 1000L
     return when {
-        diffSec < 60L -> "刚刚已同步"
+        diffSec < 60L -> "刚刚同步"
         diffSec < 3600L -> "${diffSec / 60L} 分钟前同步"
         else -> SimpleDateFormat("MM-dd HH:mm 同步", Locale.getDefault()).format(Date(tsMs))
     }

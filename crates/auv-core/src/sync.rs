@@ -486,6 +486,58 @@ fn resolve_norm_key(existing_key: &str, title: &str) -> String {
     }
 }
 
+/// Normalizes a subscription source URL for equality checks (`trim()` + strip trailing `'/'`).
+pub fn normalize_sync_source_url(raw: &str) -> &str {
+    raw.trim().trim_end_matches('/')
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PairingSourceResolution {
+    /// Branch 1: Either local or remote has neither VOD nor custom Live configured -> auto merge.
+    OneSideEmptyAutoMerge,
+    /// Branch 2: Both configured, same VOD URL, and custom Live URL matches or one side is empty -> auto merge.
+    SameSourceAutoMerge,
+    /// Branch 3: Both configured with conflicting sources -> prompt user before overwriting local with remote.
+    ConflictPromptOverwrite,
+}
+
+pub fn classify_pairing_source_conflict(
+    local_subs: Option<&SyncedSubscriptions>,
+    remote_subs: Option<&SyncedSubscriptions>,
+) -> PairingSourceResolution {
+    let (l_vod, l_live) = local_subs
+        .map(|s| {
+            (
+                normalize_sync_source_url(&s.vod_url),
+                normalize_sync_source_url(&s.live_url),
+            )
+        })
+        .unwrap_or(("", ""));
+    let (r_vod, r_live) = remote_subs
+        .map(|s| {
+            (
+                normalize_sync_source_url(&s.vod_url),
+                normalize_sync_source_url(&s.live_url),
+            )
+        })
+        .unwrap_or(("", ""));
+
+    let l_empty = l_vod.is_empty() && l_live.is_empty();
+    let r_empty = r_vod.is_empty() && r_live.is_empty();
+    if l_empty || r_empty {
+        return PairingSourceResolution::OneSideEmptyAutoMerge;
+    }
+
+    let vod_same = l_vod == r_vod;
+    let live_compatible = l_live == r_live || l_live.is_empty() || r_live.is_empty();
+    if vod_same && live_compatible {
+        PairingSourceResolution::SameSourceAutoMerge
+    } else {
+        PairingSourceResolution::ConflictPromptOverwrite
+    }
+}
+
 /// Conflict-free LWW + tombstone merge across local & remote `SyncStateV1`.
 /// - `history` (cap 80) and `follows` (cap 50) align by `normKey` (falling back to `normalize_media_title(&title)`).
 /// - Higher `updatedAt` wins; soft-delete tombstones (`deleted: true`) prevent resurrection of older records.
@@ -500,14 +552,33 @@ pub fn merge_sync_states(
     } else {
         match (&local.subscriptions, &remote.subscriptions) {
             (Some(l), Some(r)) => {
-                let l_empty = l.vod_url.trim().is_empty() && l.live_url.trim().is_empty();
-                let r_empty = r.vod_url.trim().is_empty() && r.live_url.trim().is_empty();
-                if l_empty && !r_empty && l.updated_at <= r.updated_at {
+                let l_vod = normalize_sync_source_url(&l.vod_url);
+                let l_live = normalize_sync_source_url(&l.live_url);
+                let r_vod = normalize_sync_source_url(&r.vod_url);
+                let r_live = normalize_sync_source_url(&r.live_url);
+                let l_empty = l_vod.is_empty() && l_live.is_empty();
+                let r_empty = r_vod.is_empty() && r_live.is_empty();
+                if l_empty && !r_empty {
                     Some(r.clone())
-                } else if r.updated_at > l.updated_at {
-                    Some(r.clone())
-                } else {
+                } else if !l_empty && r_empty {
                     Some(l.clone())
+                } else {
+                    let mut chosen = if r.updated_at > l.updated_at {
+                        r.clone()
+                    } else {
+                        l.clone()
+                    };
+                    if !l_vod.is_empty()
+                        && l_vod == r_vod
+                        && normalize_sync_source_url(&chosen.live_url).is_empty()
+                    {
+                        if !l_live.is_empty() {
+                            chosen.live_url = l.live_url.clone();
+                        } else if !r_live.is_empty() {
+                            chosen.live_url = r.live_url.clone();
+                        }
+                    }
+                    Some(chosen)
                 }
             }
             (None, Some(r)) => Some(r.clone()),
@@ -1071,6 +1142,127 @@ mod tests {
         let parsed: SyncStateV1 = serde_json::from_str(web_json).unwrap();
         assert_eq!(parsed.history[0].position_sec, 143);
         assert_eq!(parsed.history[0].duration_sec, 2700);
+    }
+
+    #[test]
+    fn test_merge_sync_states_preserves_non_empty_subscriptions_against_newer_empty() {
+        // Case 1: Fresh unconfigured device (empty subscriptions with brand-new `now` timestamp)
+        // claims a 6-digit code from an already-configured sender device (older timestamp).
+        let fresh_claiming_local = SyncStateV1 {
+            schema_version: 1,
+            updated_at: 2_000_000,
+            subscriptions: Some(SyncedSubscriptions {
+                vod_url: String::new(),
+                live_url: "   ".into(),
+                updated_at: 2_000_000,
+            }),
+            ..Default::default()
+        };
+        let configured_sender_remote = SyncStateV1 {
+            schema_version: 1,
+            updated_at: 1_000_000,
+            subscriptions: Some(SyncedSubscriptions {
+                vod_url: "https://sender.example.com/vod.json".into(),
+                live_url: "https://sender.example.com/live.m3u".into(),
+                updated_at: 1_000_000,
+            }),
+            ..Default::default()
+        };
+
+        let merged_on_fresh =
+            merge_sync_states(&fresh_claiming_local, &configured_sender_remote, true);
+        let subs1 = merged_on_fresh.subscriptions.expect("must keep sender subs");
+        assert_eq!(subs1.vod_url, "https://sender.example.com/vod.json");
+        assert_eq!(subs1.live_url, "https://sender.example.com/live.m3u");
+        assert_eq!(subs1.updated_at, 1_000_000);
+
+        // Case 2: Configured device (older subscription timestamp) claims a 6-digit code
+        // generated by a brand-new empty device (newer empty subscription timestamp).
+        let merged_on_configured =
+            merge_sync_states(&configured_sender_remote, &fresh_claiming_local, true);
+        let subs2 = merged_on_configured
+            .subscriptions
+            .expect("must keep local real subs");
+        assert_eq!(subs2.vod_url, "https://sender.example.com/vod.json");
+        assert_eq!(subs2.live_url, "https://sender.example.com/live.m3u");
+        assert_eq!(subs2.updated_at, 1_000_000);
+
+        // Case 3: Both non-empty still resolves by `updated_at` LWW.
+        let newer_configured = SyncStateV1 {
+            schema_version: 1,
+            updated_at: 3_000_000,
+            subscriptions: Some(SyncedSubscriptions {
+                vod_url: "https://newer.example.com/vod.json".into(),
+                live_url: String::new(),
+                updated_at: 3_000_000,
+            }),
+            ..Default::default()
+        };
+        let merged_both_non_empty =
+            merge_sync_states(&configured_sender_remote, &newer_configured, true);
+        assert_eq!(
+            merged_both_non_empty.subscriptions.unwrap().vod_url,
+            "https://newer.example.com/vod.json"
+        );
+    }
+
+    #[test]
+    fn test_classify_pairing_source_conflict_three_branches_and_trailing_slash() {
+        let empty_subs = SyncedSubscriptions {
+            vod_url: "  ".into(),
+            live_url: "".into(),
+            updated_at: 100,
+        };
+        let vod_a_with_live = SyncedSubscriptions {
+            vod_url: "https://example.com/vod.json/".into(),
+            live_url: "https://example.com/live.m3u/".into(),
+            updated_at: 100,
+        };
+        let vod_a_without_live = SyncedSubscriptions {
+            vod_url: "  https://example.com/vod.json  ".into(),
+            live_url: "".into(),
+            updated_at: 200,
+        };
+        let vod_a_diff_live = SyncedSubscriptions {
+            vod_url: "https://example.com/vod.json".into(),
+            live_url: "https://other.example.com/live.m3u".into(),
+            updated_at: 200,
+        };
+        let vod_b = SyncedSubscriptions {
+            vod_url: "https://another.example.com/vod.json".into(),
+            live_url: "".into(),
+            updated_at: 200,
+        };
+
+        // Branch 1: Either side has neither VOD nor custom Live
+        assert_eq!(
+            classify_pairing_source_conflict(None, Some(&vod_a_with_live)),
+            PairingSourceResolution::OneSideEmptyAutoMerge
+        );
+        assert_eq!(
+            classify_pairing_source_conflict(Some(&empty_subs), Some(&vod_a_with_live)),
+            PairingSourceResolution::OneSideEmptyAutoMerge
+        );
+        assert_eq!(
+            classify_pairing_source_conflict(Some(&vod_a_with_live), None),
+            PairingSourceResolution::OneSideEmptyAutoMerge
+        );
+
+        // Branch 2: Same VOD (ignoring trailing slash & whitespace) + same Live or one side empty Live
+        assert_eq!(
+            classify_pairing_source_conflict(Some(&vod_a_with_live), Some(&vod_a_without_live)),
+            PairingSourceResolution::SameSourceAutoMerge
+        );
+
+        // Branch 3: Different VOD or both have conflicting custom Live URLs
+        assert_eq!(
+            classify_pairing_source_conflict(Some(&vod_a_with_live), Some(&vod_b)),
+            PairingSourceResolution::ConflictPromptOverwrite
+        );
+        assert_eq!(
+            classify_pairing_source_conflict(Some(&vod_a_with_live), Some(&vod_a_diff_live)),
+            PairingSourceResolution::ConflictPromptOverwrite
+        );
     }
 
     #[tokio::test]

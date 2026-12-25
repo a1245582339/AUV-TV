@@ -402,6 +402,7 @@ data class PairingCodeSession(
     val qrPayload: String = "",
     val expiresAtMs: Long = 0L,
     val boxId: String = "",
+    val initialVersion: Long = 0L,
 )
 
 @Serializable
@@ -504,3 +505,53 @@ data class SyncApplySummary(
     val version: Long = 0L,
     val syncedAtMs: Long = 0L,
 )
+
+enum class PairingConflictBranch {
+    ONE_SIDE_EMPTY_AUTO_MERGE,
+    SAME_SOURCE_AUTO_MERGE,
+    CONFLICT_PROMPT_OVERWRITE,
+}
+
+data class PendingPairingOverwriteSession(
+    val stagedSyncConfigRaw: String,
+    val remoteState: SyncStateV1,
+    val remoteVersion: Long,
+    val remoteUpdatedAt: Long,
+)
+
+sealed interface ClaimPairingOutcome {
+    data class AutoSynced(val summary: SyncApplySummary) : ClaimPairingOutcome
+    data class RequiresOverwriteConfirm(val pending: PendingPairingOverwriteSession) : ClaimPairingOutcome
+}
+
+object SyncSourceMatcher {
+    fun normalizeSourceUrl(raw: String?): String =
+        raw.orEmpty().trim().trimEnd('/')
+
+    fun isSameSourceUrl(a: String?, b: String?): Boolean =
+        normalizeSourceUrl(a) == normalizeSourceUrl(b)
+
+    fun classifyPairing(
+        localVodUrl: String?,
+        localLiveUrl: String?,
+        remoteSubs: SyncedSubscriptions?,
+    ): PairingConflictBranch {
+        val lVod = normalizeSourceUrl(localVodUrl)
+        val lLive = normalizeSourceUrl(localLiveUrl)
+        val rVod = normalizeSourceUrl(remoteSubs?.vodUrl)
+        val rLive = normalizeSourceUrl(remoteSubs?.liveUrl)
+
+        val localEmpty = lVod.isEmpty() && lLive.isEmpty()
+        val remoteEmpty = rVod.isEmpty() && rLive.isEmpty()
+        if (localEmpty || remoteEmpty) {
+            return PairingConflictBranch.ONE_SIDE_EMPTY_AUTO_MERGE
+        }
+        val vodSame = lVod == rVod
+        val liveCompatible = (lLive == rLive) || lLive.isEmpty() || rLive.isEmpty()
+        return if (vodSame && liveCompatible) {
+            PairingConflictBranch.SAME_SOURCE_AUTO_MERGE
+        } else {
+            PairingConflictBranch.CONFLICT_PROMPT_OVERWRITE
+        }
+    }
+}

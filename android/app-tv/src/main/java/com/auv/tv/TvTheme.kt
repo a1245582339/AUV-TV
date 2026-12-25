@@ -32,6 +32,7 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 
 /**
  * Translucent Frosted Glass (visionOS × Apple TV+) Cinema Design Tokens for 10ft Android TV.
@@ -151,22 +152,22 @@ fun TvFocusCard(
         )
     }
     val borderBrush: Brush = when {
-        focused -> SolidColor(TvCinema.FocusWhite)
+        focused -> SolidColor(Color(0xF2FFFFFF))
         selected -> SolidColor(Color(0x75FFFFFF))
         showIdleBorder -> TvCinema.GlassBorderBrush
         else -> SolidColor(Color.Transparent)
     }
-    val borderWidth = if (focused) 2.4.dp else if (showIdleBorder || selected) 0.85.dp else 0.dp
+    val borderWidth = if (focused) 2.dp else if (showIdleBorder || selected) 0.85.dp else 0.dp
 
     Box(
         modifier = modifier
+            .zIndex(if (focused) 1f else 0f)
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
             }
             .clip(shape)
             .background(fillBrush)
-            .border(borderWidth, borderBrush, shape)
             .onFocusChanged {
                 focused = it.isFocused
                 if (it.isFocused) onFocused?.invoke()
@@ -185,6 +186,13 @@ fun TvFocusCard(
             .clickable(onClick = onClick),
     ) {
         content(focused)
+        if (borderWidth > 0.dp) {
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .border(borderWidth, borderBrush, shape),
+            )
+        }
     }
 }
 

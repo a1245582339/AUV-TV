@@ -8,6 +8,7 @@ import com.auv.core.AggregatePanDriveGroup
 import com.auv.core.ApkUpdater
 import com.auv.core.AuvRepository
 import com.auv.core.AvailableApkUpdate
+import com.auv.core.ClaimPairingOutcome
 import com.auv.core.CloudCredentials
 import com.auv.core.CloudFileItem
 import com.auv.core.CloudQrSession
@@ -19,10 +20,12 @@ import com.auv.core.LiveGroup
 import com.auv.core.MultiRepoEntry
 import com.auv.core.NativeSyncStatus
 import com.auv.core.PairingCodeSession
+import com.auv.core.PendingPairingOverwriteSession
 import com.auv.core.ResolvedStream
 import com.auv.core.SiteWithHealth
 import com.auv.core.StreamProbeResult
 import com.auv.core.SyncApplySummary
+import com.auv.core.SyncSourceMatcher
 import com.auv.core.TvBoxLiveSource
 import com.auv.core.TvBoxSubscription
 import com.auv.core.VodDetail
@@ -64,6 +67,11 @@ data class TvResolveState(
     val stream: ResolvedStream? = null,
     val error: String? = null,
     val authProvider: String? = null,
+)
+
+data class PendingTvSourceChange(
+    val newVodUrl: String? = null,
+    val newLiveUrl: String? = null,
 )
 
 class TvViewModel(app: Application) : AndroidViewModel(app) {
@@ -186,6 +194,12 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     private val _pairingSession = MutableStateFlow<PairingCodeSession?>(null)
     val pairingSession: StateFlow<PairingCodeSession?> = _pairingSession.asStateFlow()
 
+    private val _pendingPairingOverwrite = MutableStateFlow<PendingPairingOverwriteSession?>(null)
+    val pendingPairingOverwrite: StateFlow<PendingPairingOverwriteSession?> = _pendingPairingOverwrite.asStateFlow()
+
+    private val _pendingSourceChange = MutableStateFlow<PendingTvSourceChange?>(null)
+    val pendingSourceChange: StateFlow<PendingTvSourceChange?> = _pendingSourceChange.asStateFlow()
+
     private val _syncBusy = MutableStateFlow(false)
     val syncBusy: StateFlow<Boolean> = _syncBusy.asStateFlow()
 
@@ -223,6 +237,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     private var detailProbeJob: Job? = null
     private var sitePatrolJob: Job? = null
     private var syncPushDebounceJob: Job? = null
+    private var pairingPollJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -265,6 +280,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        pairingPollJob?.cancel()
         repo.stopLanConfigPush()
         super.onCleared()
     }
@@ -356,29 +372,62 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun applyVodSubscription(rawUrl: String, fromSync: Boolean = false) {
-        if (rawUrl.isBlank()) return
+    fun applyVodSubscription(
+        rawUrl: String,
+        fromSync: Boolean = false,
+        confirmedDisconnect: Boolean = false,
+    ) {
+        val cleanUrl = rawUrl.trim()
+        if (!fromSync && !confirmedDisconnect) {
+            val isChanging = !SyncSourceMatcher.isSameSourceUrl(cleanUrl, repo.store.vodSubUrl)
+            if (isChanging && repo.getSyncStatus().configured) {
+                _pendingSourceChange.value = PendingTvSourceChange(newVodUrl = cleanUrl)
+                return
+            }
+            if (!isChanging && cleanUrl.isEmpty()) return
+        }
+        if (cleanUrl.isEmpty()) {
+            if (fromSync) return
+            repo.clearVodSubscription()
+            _subscription.value = null
+            _multiRepos.value = emptyList()
+            if (repo.store.liveSubUrl.isBlank()) {
+                _liveSources.value = emptyList()
+                _liveGroups.value = emptyList()
+            }
+            refreshHealthySiteFlows()
+            selectSite("__douban__")
+            showBanner("已清空点播订阅源")
+            return
+        }
         viewModelScope.launch {
             _homeLoading.value = true
-            runCatching { repo.loadSubscription(rawUrl) }
+            runCatching { repo.loadSubscription(cleanUrl, autoSelectFirstMultiRepo = fromSync) }
                 .onSuccess { env ->
                     val sub = env.subscription
                     if (env.kind == "multi") {
-                        _multiRepos.value = env.repos
-                        if (!fromSync) showBanner("多仓订阅已加载，请用遥控器选择子仓库")
+                        if (!fromSync) {
+                            _multiRepos.value = env.repos
+                            showBanner("多仓订阅已加载，请用遥控器选择子仓库")
+                        }
                     } else if (sub != null) {
                         _multiRepos.value = emptyList()
                         _subscription.value = sub
                         refreshHealthySiteFlows()
                         if (repo.store.liveSubUrl.isBlank() && sub.lives.isNotEmpty()) {
                             _liveSources.value = sub.lives
+                            if (_activeTab.value == TvTab.LIVE && _liveGroups.value.isEmpty()) {
+                                loadLiveSource(0)
+                            }
                         }
                         val first = _healthySites.value.firstOrNull()?.site
                             ?: sub.sites.firstOrNull { it.capability != "config" && it.capability != "notice" }
                         selectSite(first?.key ?: "__douban__")
                         if (!fromSync) {
                             showBanner("已同步点播源（${sub.sites.size} 个站点）")
-                            scheduleDebouncedSyncPush()
+                            if (repo.getSyncStatus().configured) {
+                                scheduleDebouncedSyncPush()
+                            }
                         }
                         triggerSiteHealthPatrol(forceRefresh = true, manual = false)
                     }
@@ -394,18 +443,44 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
         _multiRepos.value = emptyList()
     }
 
-    fun applyLiveSubscription(rawUrl: String, fromSync: Boolean = false) {
-        if (rawUrl.isBlank()) return
+    fun applyLiveSubscription(
+        rawUrl: String,
+        fromSync: Boolean = false,
+        confirmedDisconnect: Boolean = false,
+    ) {
+        val cleanUrl = rawUrl.trim()
+        if (!fromSync && !confirmedDisconnect) {
+            val isChanging = !SyncSourceMatcher.isSameSourceUrl(cleanUrl, repo.store.liveSubUrl)
+            if (isChanging && repo.getSyncStatus().configured) {
+                _pendingSourceChange.value = PendingTvSourceChange(newLiveUrl = cleanUrl)
+                return
+            }
+            if (!isChanging && cleanUrl.isEmpty()) return
+        }
+        if (cleanUrl.isEmpty()) {
+            if (fromSync) return
+            repo.clearLiveSubscription()
+            val fallbackLives = _subscription.value?.lives.orEmpty()
+            _liveSources.value = fallbackLives
+            _liveGroups.value = emptyList()
+            if (fallbackLives.isNotEmpty()) {
+                loadLiveSource(0, forceRefresh = true)
+            }
+            showBanner("已清空独立直播源")
+            return
+        }
         viewModelScope.launch {
             _liveLoading.value = true
             _liveError.value = null
-            runCatching { repo.resolveCustomLive(rawUrl) }
+            runCatching { repo.resolveCustomLive(cleanUrl) }
                 .onSuccess { res ->
                     _liveSources.value = res.sources
                     loadLiveSource(0, forceRefresh = true)
                     if (!fromSync) {
                         showBanner("已同步直播源（${res.sources.size} 条路线）")
-                        scheduleDebouncedSyncPush()
+                        if (repo.getSyncStatus().configured) {
+                            scheduleDebouncedSyncPush()
+                        }
                     }
                 }
                 .onFailure {
@@ -415,6 +490,25 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
                 }
             _liveLoading.value = false
         }
+    }
+
+    fun cancelPendingSourceChange() {
+        _pendingSourceChange.value = null
+    }
+
+    fun confirmDisconnectAndChangeSource() {
+        val req = _pendingSourceChange.value ?: return
+        _pendingSourceChange.value = null
+        syncPushDebounceJob?.cancel()
+        syncPushDebounceJob = null
+        pairingPollJob?.cancel()
+        pairingPollJob = null
+        repo.disconnectSync()
+        _pairingSession.value = null
+        _syncStatus.value = repo.getSyncStatus()
+
+        req.newVodUrl?.let { applyVodSubscription(it, fromSync = false, confirmedDisconnect = true) }
+        req.newLiveUrl?.let { applyLiveSubscription(it, fromSync = false, confirmedDisconnect = true) }
     }
 
     // --- Site Health Patrol & Circuit Breaker ---
@@ -800,6 +894,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun generatePairingCode() {
+        pairingPollJob?.cancel()
         viewModelScope.launch {
             _syncBusy.value = true
             runCatching { repo.createPairingCode() }
@@ -807,6 +902,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
                     _pairingSession.value = session
                     _syncStatus.value = repo.getSyncStatus()
                     refreshHistoryAndFollowFlows()
+                    startPairingSessionWatcher(session)
                 }
                 .onFailure {
                     showBanner(friendlyError(it, "生成 6 位接力码失败"))
@@ -815,26 +911,111 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun dismissPairingSession() {
-        _pairingSession.value = null
+    private fun startPairingSessionWatcher(session: PairingCodeSession) {
+        pairingPollJob?.cancel()
+        pairingPollJob = viewModelScope.launch {
+            val baselineVersion = session.initialVersion
+            while (_pairingSession.value?.code == session.code) {
+                if (session.expiresAtMs > 0L && System.currentTimeMillis() >= session.expiresAtMs) {
+                    break
+                }
+                delay(2500L)
+                if (_pairingSession.value?.code != session.code) break
+                val summary = runCatching { repo.pollPairingPeerSync(baselineVersion) }.getOrNull()
+                if (summary != null && summary.version > baselineVersion) {
+                    if (_pairingSession.value?.code == session.code) {
+                        _pairingSession.value = null
+                        _syncStatus.value = repo.getSyncStatus()
+                        applySyncSummaryToUi(
+                            summary = summary,
+                            silent = false,
+                            bannerOverride = "新设备已连接，数据已自动同步",
+                        )
+                    }
+                    break
+                }
+            }
+        }
     }
 
-    fun claimPairingCode(code: String, onCompleted: (() -> Unit)? = null) {
+    fun dismissPairingSession() {
+        pairingPollJob?.cancel()
+        pairingPollJob = null
+        val hadSession = _pairingSession.value != null
+        _pairingSession.value = null
+        if (hadSession) {
+            syncNow(silent = true)
+        }
+    }
+
+    fun claimPairingCode(
+        code: String,
+        onCompleted: (() -> Unit)? = null,
+        onFailed: (() -> Unit)? = null,
+    ) {
         val digits = code.filter { it.isDigit() }
         if (digits.length != 6) {
             showBanner("请用遥控器输满 6 位数字接力码")
             return
         }
+        if (_syncBusy.value) return
         viewModelScope.launch {
             _syncBusy.value = true
             runCatching { repo.claimPairingCode(digits) }
-                .onSuccess { summary ->
-                    _syncStatus.value = repo.getSyncStatus()
-                    applySyncSummaryToUi(summary, silent = false)
-                    onCompleted?.invoke()
+                .onSuccess { outcome ->
+                    when (outcome) {
+                        is ClaimPairingOutcome.AutoSynced -> {
+                            _syncStatus.value = repo.getSyncStatus()
+                            onCompleted?.invoke()
+                            applySyncSummaryToUi(
+                                summary = outcome.summary,
+                                silent = false,
+                                bannerOverride = "配对成功，数据已自动同步",
+                            )
+                        }
+                        is ClaimPairingOutcome.RequiresOverwriteConfirm -> {
+                            onCompleted?.invoke()
+                            _pendingPairingOverwrite.value = outcome.pending
+                        }
+                    }
                 }
                 .onFailure {
+                    onFailed?.invoke()
                     showBanner(friendlyError(it, "接力码无效或已过期"))
+                }
+            _syncBusy.value = false
+        }
+    }
+
+    fun cancelPairingOverwrite() {
+        _pendingPairingOverwrite.value = null
+    }
+
+    fun confirmPairingOverwrite() {
+        val pending = _pendingPairingOverwrite.value ?: return
+        _pendingPairingOverwrite.value = null
+        viewModelScope.launch {
+            _syncBusy.value = true
+            _subscription.value = null
+            _multiRepos.value = emptyList()
+            _liveSources.value = emptyList()
+            _liveGroups.value = emptyList()
+            _activeSiteKey.value = "__douban__"
+            runCatching { repo.confirmOverwriteWithRemotePairing(pending) }
+                .onSuccess { summary ->
+                    _syncStatus.value = repo.getSyncStatus()
+                    if (summary.vodUrlToReload == null) {
+                        refreshHealthySiteFlows()
+                        loadHome("__douban__", forceRefresh = true)
+                    }
+                    applySyncSummaryToUi(
+                        summary = summary,
+                        silent = false,
+                        bannerOverride = "配对成功，数据已自动同步",
+                    )
+                }
+                .onFailure {
+                    showBanner(friendlyError(it, "覆盖同步失败，请稍后重试"))
                 }
             _syncBusy.value = false
         }
@@ -860,13 +1041,19 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun disconnectSync() {
+        pairingPollJob?.cancel()
+        pairingPollJob = null
         repo.disconnectSync()
         _pairingSession.value = null
         _syncStatus.value = repo.getSyncStatus()
         showBanner("已断开本机多端同步，本地数据已保留")
     }
 
-    private fun applySyncSummaryToUi(summary: SyncApplySummary, silent: Boolean) {
+    private fun applySyncSummaryToUi(
+        summary: SyncApplySummary,
+        silent: Boolean,
+        bannerOverride: String? = null,
+    ) {
         refreshHistoryAndFollowFlows()
         summary.vodUrlToReload?.let { applyVodSubscription(it, fromSync = true) }
         summary.liveUrlToReload?.let { applyLiveSubscription(it, fromSync = true) }
@@ -874,7 +1061,10 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
             checkFollowedSeriesSilently()
         }
         if (!silent) {
-            showBanner("多端加密同步成功（历史 ${summary.historyCount} 条 · 追更 ${summary.followCount} 部）")
+            showBanner(
+                bannerOverride
+                    ?: "多端加密同步成功（历史 ${summary.historyCount} 条 · 追更 ${summary.followCount} 部）",
+            )
         }
     }
 
@@ -933,14 +1123,25 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             repo.applyLanPushCredentials(payload)
             _credentials.value = repo.getCredentials()
-            val updated = mutableListOf<String>()
-            if (!payload.vodSubUrl.isNullOrBlank()) {
-                updated.add("点播源")
-                applyVodSubscription(payload.vodSubUrl!!)
+            val nextVod = payload.vodSubUrl?.trim()?.takeIf { it.isNotEmpty() }
+            val nextLive = payload.liveSubUrl?.trim()?.takeIf { it.isNotEmpty() }
+            val vodDiff = nextVod != null && !SyncSourceMatcher.isSameSourceUrl(nextVod, repo.store.vodSubUrl)
+            val liveDiff = nextLive != null && !SyncSourceMatcher.isSameSourceUrl(nextLive, repo.store.liveSubUrl)
+            if ((vodDiff || liveDiff) && repo.getSyncStatus().configured) {
+                _pendingSourceChange.value = PendingTvSourceChange(
+                    newVodUrl = nextVod,
+                    newLiveUrl = nextLive,
+                )
+                return@launch
             }
-            if (!payload.liveSubUrl.isNullOrBlank()) {
+            val updated = mutableListOf<String>()
+            if (nextVod != null) {
+                updated.add("点播源")
+                applyVodSubscription(nextVod)
+            }
+            if (nextLive != null) {
                 updated.add("直播源")
-                applyLiveSubscription(payload.liveSubUrl!!)
+                applyLiveSubscription(nextLive)
             }
             if (listOf(payload.quarkCookie, payload.ucCookie, payload.baiduCookie, payload.aliRefreshToken, payload.pan123Token)
                     .any { !it.isNullOrBlank() }
