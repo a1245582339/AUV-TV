@@ -14,7 +14,7 @@ export function cleanSiteDisplayName(
 
   let cleaned = str
     .replace(
-      /^[\p{Emoji_Presentation}\p{Extended_Pictographic}\uFE0F\u200D┃|丨•·【\[\s]+|[┃|丨•·】\]\s]+$/gu,
+      /^[\p{Emoji_Presentation}\p{Extended_Pictographic}\uFE0F\u200D┃|丨•·【\[\s]+|[\p{Emoji_Presentation}\p{Extended_Pictographic}\uFE0F\u200D┃|丨•·】\]\s]+$/gu,
       ''
     )
     .trim();

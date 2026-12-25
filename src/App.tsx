@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BellRing, X } from 'lucide-react';
+import { X } from 'lucide-react';
 import {
   classifyAnalyticsErrorKind,
   initPostHog,
@@ -1415,7 +1415,6 @@ export const App: React.FC = () => {
               data-testid="follow-update-watch-btn"
               onClick={handleClickFollowBanner}
             >
-              <BellRing size={15} className="tv-follow-capsule-bell" aria-hidden="true" />
               <span>
                 🔔 你追的《{followBannerNotice.title}》已更新至第{' '}
                 {followBannerNotice.latestEpisodeCount} 集 · 立即观看

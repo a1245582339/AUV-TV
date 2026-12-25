@@ -2589,7 +2589,7 @@ private fun TvSettingsStage(
                     }
                 }
                 Spacer(Modifier.height(14.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     TvFocusCard(
                         onClick = onOpenPairKeypad,
                         invertOnFocus = true,
@@ -2601,8 +2601,10 @@ private fun TvSettingsStage(
                             text = "输入 6 位接力码",
                             color = TvCinema.OnFocusWhite,
                             fontWeight = FontWeight.Bold,
-                            fontSize = 14.5.sp,
-                            modifier = Modifier.padding(horizontal = 22.dp, vertical = 10.dp),
+                            fontSize = 14.sp,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
                         )
                     }
                     TvFocusCard(
@@ -2614,8 +2616,10 @@ private fun TvSettingsStage(
                             text = if (syncBusy) "处理中..." else "生成 6 位接力码",
                             color = if (focused) TvCinema.OnFocusWhite else TvCinema.TextPrimary,
                             fontWeight = FontWeight.SemiBold,
-                            fontSize = 14.5.sp,
-                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
+                            fontSize = 14.sp,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
                         )
                     }
                     if (syncStatus.configured) {
@@ -2627,8 +2631,10 @@ private fun TvSettingsStage(
                             Text(
                                 text = "立即同步",
                                 color = if (focused) TvCinema.OnFocusWhite else TvCinema.IceCrystal,
-                                fontSize = 14.sp,
-                                modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+                                fontSize = 13.5.sp,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                             )
                         }
                         TvFocusCard(
@@ -2639,8 +2645,10 @@ private fun TvSettingsStage(
                             Text(
                                 text = "断开",
                                 color = if (focused) TvCinema.OnFocusWhite else TvCinema.TextMuted,
-                                fontSize = 14.sp,
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                fontSize = 13.5.sp,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                             )
                         }
                     }
