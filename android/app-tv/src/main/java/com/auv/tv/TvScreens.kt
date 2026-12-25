@@ -2338,6 +2338,8 @@ private fun TvLiveStage(vm: TvViewModel, onExitLive: () -> Unit) {
             startPositionMs = 0L,
             isLive = true,
             fallbackDirectUrl = line.url,
+            ua = line.ua,
+            referer = line.referer,
         )
     }
 

@@ -145,6 +145,11 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import dev.chrisbanes.haze.HazeState
+import dev.chrisbanes.haze.HazeStyle
+import dev.chrisbanes.haze.HazeTint
+import dev.chrisbanes.haze.haze
+import dev.chrisbanes.haze.hazeChild
 import com.auv.core.AmbientPalette
 import com.auv.core.ApkUpdater
 import com.auv.core.AuvMediaPlayer
@@ -305,12 +310,18 @@ fun MobileRootScreen(vm: MobileViewModel) {
                         contentBody(Modifier.weight(1f).fillMaxHeight())
                     }
                 } else {
+                    val dockHazeState = remember { HazeState() }
                     Box(modifier = Modifier.fillMaxSize()) {
-                        contentBody(Modifier.fillMaxSize())
+                        contentBody(
+                            Modifier
+                                .fillMaxSize()
+                                .haze(state = dockHazeState),
+                        )
                         if (activeTab != MobileTab.HISTORY) {
                             PhoneBottomDock(
                                 activeTab = activeTab,
                                 onSelect = { vm.selectTab(it) },
+                                hazeState = dockHazeState,
                                 modifier = Modifier.align(Alignment.BottomCenter),
                             )
                         }
@@ -1211,16 +1222,19 @@ private fun tabIcon(tab: MobileTab): ImageVector = when (tab) {
 private fun PhoneBottomDock(
     activeTab: MobileTab,
     onSelect: (MobileTab) -> Unit,
+    hazeState: HazeState,
     modifier: Modifier = Modifier,
 ) {
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .background(
-                Brush.verticalGradient(
-                    0f to Color(0x8C181D2B),
-                    0.5f to Color(0xA6101420),
-                    1f to Color(0xC2090B12),
+            .hazeChild(
+                state = hazeState,
+                style = HazeStyle(
+                    backgroundColor = Color(0xFF0A0D16),
+                    tint = HazeTint(Color(0x52121726)),
+                    blurRadius = 26.dp,
+                    noiseFactor = 0.08f,
                 ),
             ),
     ) {
@@ -2103,6 +2117,8 @@ private fun MobileLiveScreen(vm: MobileViewModel) {
             startPositionMs = 0L,
             isLive = true,
             fallbackDirectUrl = line.url,
+            ua = line.ua,
+            referer = line.referer,
         )
     }
 

@@ -14,7 +14,8 @@ use crate::http::{HttpTransport, ReqwestTransport};
 use crate::live::{load_live_source_groups, order_live_sources_for_default, resolve_custom_live_url};
 use crate::maccms::{
     extract_stream_hostname, is_direct_playable_stream_url, maccms_category, maccms_detail,
-    maccms_home, maccms_search, parse_vod_play_matrix, strip_html_tags,
+    maccms_home, maccms_search, maccms_search_fallback_for_site, parse_vod_play_matrix,
+    strip_html_tags, TIER1_VOD_UPSTREAMS,
 };
 use crate::model::{
     AggregatePanDriveGroup, CategoryPayload, CloudCredentials, CloudFileItem, CloudProvider,
@@ -267,6 +268,31 @@ impl AuvEngine {
         serde_json::from_str::<Value>(&raw).ok()
     }
 
+    async fn try_invoke_native_spider_async(
+        &self,
+        site: &TvBoxSite,
+        action: &str,
+        args_json: Value,
+    ) -> Option<Value> {
+        if !self.spider_host.is_available() || !site.api.starts_with("csp_") {
+            return None;
+        }
+        let jar = self.resolve_spider_jar(site)?;
+        let host = self.spider_host.clone();
+        let api = site.api.clone();
+        let key = site.key.clone();
+        let ext = site.ext.clone().unwrap_or_default();
+        let act = action.to_string();
+        let args = args_json.to_string();
+        let raw = tokio::task::spawn_blocking(move || {
+            host.invoke_spider(jar, api, key, ext, act, args).ok()
+        })
+        .await
+        .ok()
+        .flatten()?;
+        serde_json::from_str::<Value>(&raw).ok()
+    }
+
     pub async fn vod_home(&self, site_key: &str) -> AuvResult<HomePayload> {
         let site = self.find_site(site_key);
         if site.key == "__douban__" || site.api.contains("DouDou") {
@@ -373,23 +399,44 @@ impl AuvEngine {
         if kw.is_empty() {
             return Ok(Vec::new());
         }
+        let is_noise_site = |site: &TvBoxSite| -> bool {
+            let label = format!("{} {} {}", site.key, site.name, site.api);
+            site.api.contains("DouDou")
+                || ["虎牙", "斗鱼", "直播", "MV", "演唱会", "听书", "相声", "小品", "戏曲", "少儿", "儿童", "小学", "初中", "高中", "课堂", "兔小贝", "贝乐虎", "蜻蜓", "DJ", "急救"]
+                    .iter()
+                    .any(|p| label.contains(p))
+        };
         let target_sites: Vec<TvBoxSite> = if site_keys.is_empty() {
             let mut picked: Vec<TvBoxSite> = self
                 .get_healthy_sites(false)
                 .into_iter()
-                .filter(|site| site.searchable)
+                .filter(|site| site.searchable && !is_noise_site(site))
                 .collect();
             if picked.is_empty() {
                 for site in self.get_healthy_sites(true) {
-                    if site.searchable {
+                    if site.searchable && !is_noise_site(&site) {
                         picked.push(site);
-                        if picked.len() >= 10 {
-                            break;
-                        }
                     }
                 }
             }
-            picked.into_iter().take(10).collect()
+            // Prioritize direct MacCMS VOD sites and flagship drama sites before netdisk-only entries
+            let mut direct_cms = Vec::new();
+            let mut csp_sites = Vec::new();
+            let mut netdisk_sites = Vec::new();
+            for s in picked {
+                if matches!(s.site_type, 0 | 1 | 4) && s.api.starts_with("http") {
+                    direct_cms.push(s);
+                } else if matches!(s.capability, Some(SiteCapability::Netdisk)) || is_aggregate_pan_site(&s) {
+                    netdisk_sites.push(s);
+                } else {
+                    csp_sites.push(s);
+                }
+            }
+            let mut ordered = Vec::new();
+            ordered.extend(direct_cms);
+            ordered.extend(csp_sites.into_iter().take(8));
+            ordered.extend(netdisk_sites.into_iter().take(2));
+            ordered.into_iter().take(12).collect()
         } else {
             site_keys.iter().map(|k| self.find_site(k)).collect()
         };
@@ -400,7 +447,7 @@ impl AuvEngine {
             async move {
                 let _permit = sem_c.acquire().await.ok();
                 tokio::time::timeout(
-                    Duration::from_millis(4_500),
+                    Duration::from_millis(5_000),
                     self.search_single_site(&site, kw),
                 )
                 .await
@@ -419,6 +466,66 @@ impl AuvEngine {
                 }
             }
         }
+
+        // If subscription sites returned zero hits (e.g. broken JARs or unconfigured subscription),
+        // race the fastest Tier-1 live-verified MacCMS stations concurrently so users get instant playable hits + covers.
+        if all_hits.is_empty() && site_keys.is_empty() {
+            let fb_futs = TIER1_VOD_UPSTREAMS.iter().take(6).map(|up| async move {
+                let fb_site = TvBoxSite {
+                    key: format!("auv_fb_{}", up.id),
+                    name: up.label.to_string(),
+                    site_type: 1,
+                    api: up.api.to_string(),
+                    searchable: true,
+                    ..Default::default()
+                };
+                let mut hits = tokio::time::timeout(
+                    Duration::from_millis(5_500),
+                    maccms_search(self.transport.as_ref(), &fb_site, kw),
+                )
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_default();
+                for h in &mut hits {
+                    h.vod_id = format!("maccms_fb::{}@@{}", up.api, h.vod_id);
+                }
+                hits
+            });
+            for hits in join_all(fb_futs).await {
+                for hit in hits {
+                    let dedup_key = format!("{}::{}", hit.site_key, hit.vod_id);
+                    if seen_hits.insert(dedup_key) {
+                        all_hits.push(hit);
+                    }
+                }
+            }
+        }
+
+        // Enrich any hit missing a cover poster (e.g. PanSou netdisk entries) from sibling VOD hits with the same title
+        let mut cover_by_title: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for hit in &all_hits {
+            if !hit.vod_pic.trim().is_empty() {
+                let norm = crate::search::normalize_for_search_match(&hit.vod_name, true);
+                if !norm.is_empty() {
+                    cover_by_title
+                        .entry(norm)
+                        .or_insert_with(|| hit.vod_pic.clone());
+                }
+            }
+        }
+        if !cover_by_title.is_empty() {
+            for hit in &mut all_hits {
+                if hit.vod_pic.trim().is_empty() {
+                    let norm = crate::search::normalize_for_search_match(&hit.vod_name, true);
+                    if let Some(pic) = cover_by_title.get(&norm) {
+                        hit.vod_pic = pic.clone();
+                    }
+                }
+            }
+        }
+
         all_hits.sort_by(|a, b| {
             let sa = crate::search::score_vod_relevance(
                 &crate::search::SearchMeta {
@@ -437,6 +544,7 @@ impl AuvEngine {
                 kw,
             );
             sb.cmp(&sa)
+                .then_with(|| (!b.vod_pic.trim().is_empty()).cmp(&(!a.vod_pic.trim().is_empty())))
         });
         Ok(all_hits)
     }
@@ -499,14 +607,22 @@ impl AuvEngine {
             }
             return hits;
         }
-        if let Some(val) =
-            self.try_invoke_native_spider(site, "search", json!({ "key": kw, "quick": false }))
+        if let Some(val) = self
+            .try_invoke_native_spider_async(site, "search", json!({ "key": kw, "quick": false }))
+            .await
         {
             let items = parse_spider_vod_items(&val, site);
-            return filter_and_rank_vod_items(
+            let ranked = filter_and_rank_vod_items(
                 items.into_iter().map(|i| (i, None, None, None)).collect(),
                 kw,
             );
+            if !ranked.is_empty() {
+                return ranked;
+            }
+        }
+        // Fallback for `csp_*` / bridge drama sites whose DEX spider failed or returned empty
+        if site.api.starts_with("csp_") || matches!(site.capability, Some(SiteCapability::Bridge)) {
+            return maccms_search_fallback_for_site(self.transport.as_ref(), site, kw).await;
         }
         Vec::new()
     }
@@ -515,6 +631,21 @@ impl AuvEngine {
         let site = self.find_site(site_key);
         if vod_id.starts_with("msearch::") {
             return Ok(build_douban_meta_placeholder_detail(&site, vod_id));
+        }
+        if let Some(rest) = vod_id.strip_prefix("maccms_fb::") {
+            if let Some((api_url, raw_id)) = rest.split_once("@@") {
+                let fb_site = TvBoxSite {
+                    key: site.key.clone(),
+                    name: site.name.clone(),
+                    site_type: 1,
+                    api: api_url.to_string(),
+                    searchable: true,
+                    ..Default::default()
+                };
+                if let Some(det) = maccms_detail(self.transport.as_ref(), &fb_site, raw_id).await? {
+                    return Ok(det);
+                }
+            }
         }
         if let Some(rest) = vod_id.strip_prefix("ndshare::") {
             if let Some((prov_str, enc_url)) = rest.split_once(':') {

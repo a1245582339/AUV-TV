@@ -138,7 +138,11 @@ pub struct ProxyUrlOptions {
     pub strip_ts: bool,
 }
 
-pub fn build_proxied_url(proxy_port: u16, target_url: &str, opts: &ProxyUrlOptions) -> String {
+pub fn build_proxied_url_with_origin(
+    proxy_origin: &str,
+    target_url: &str,
+    opts: &ProxyUrlOptions,
+) -> String {
     if target_url.is_empty()
         || target_url.starts_with("data:")
         || target_url.starts_with("blob:")
@@ -182,10 +186,112 @@ pub fn build_proxied_url(proxy_port: u16, target_url: &str, opts: &ProxyUrlOptio
         serializer.append_pair("strip_ts", "1");
     }
     format!(
-        "http://127.0.0.1:{}/api/proxy?{}",
-        proxy_port,
+        "{}/api/proxy?{}",
+        proxy_origin.trim_end_matches('/'),
         serializer.finish()
     )
+}
+
+pub fn build_proxied_url(proxy_port: u16, target_url: &str, opts: &ProxyUrlOptions) -> String {
+    build_proxied_url_with_origin(&format!("http://127.0.0.1:{}", proxy_port), target_url, opts)
+}
+
+fn rewrite_m3u8_uri_attr(
+    line: &str,
+    base: &Url,
+    proxy_origin: &str,
+    opts: &ProxyUrlOptions,
+) -> String {
+    let mut out = String::with_capacity(line.len() + 64);
+    let mut rest = line;
+    while let Some(idx) = rest.find("URI=\"") {
+        out.push_str(&rest[..idx + 5]);
+        let after = &rest[idx + 5..];
+        if let Some(end_q) = after.find('"') {
+            let raw_uri = after[..end_q].trim();
+            if !raw_uri.is_empty()
+                && !raw_uri.starts_with("data:")
+                && !raw_uri.starts_with("blob:")
+            {
+                if let Ok(resolved) = base.join(raw_uri) {
+                    if matches!(resolved.scheme(), "http" | "https") {
+                        out.push_str(&build_proxied_url_with_origin(
+                            proxy_origin,
+                            resolved.as_str(),
+                            opts,
+                        ));
+                    } else {
+                        out.push_str(raw_uri);
+                    }
+                } else {
+                    out.push_str(raw_uri);
+                }
+            } else {
+                out.push_str(raw_uri);
+            }
+            out.push('"');
+            rest = &after[end_q + 1..];
+        } else {
+            out.push_str(after);
+            rest = "";
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+pub fn rewrite_m3u8_for_local_proxy(
+    raw_text: &str,
+    base_url: &str,
+    proxy_origin: &str,
+    opts: &ProxyUrlOptions,
+) -> String {
+    let Ok(base) = Url::parse(base_url) else {
+        return raw_text.to_string();
+    };
+    let mut lines_out = Vec::new();
+    for raw_line in raw_text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            lines_out.push(String::new());
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            if trimmed.contains("URI=\"") {
+                lines_out.push(rewrite_m3u8_uri_attr(trimmed, &base, proxy_origin, opts));
+            } else {
+                lines_out.push(trimmed.to_string());
+            }
+            continue;
+        }
+        if let Ok(resolved) = base.join(trimmed) {
+            if matches!(resolved.scheme(), "http" | "https") {
+                lines_out.push(build_proxied_url_with_origin(
+                    proxy_origin,
+                    resolved.as_str(),
+                    opts,
+                ));
+                continue;
+            }
+        }
+        lines_out.push(trimmed.to_string());
+    }
+    lines_out.join("\n")
+}
+
+fn looks_like_m3u8_prefix(bytes: &[u8]) -> bool {
+    let mut s = bytes;
+    if s.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        s = &s[3..];
+    }
+    while let Some((&b, rest)) = s.split_first() {
+        if b.is_ascii_whitespace() {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    s.len() >= 7 && s[..7].eq_ignore_ascii_case(b"#EXTM3U")
 }
 
 const RANGE_PROBE_BYTES: u64 = 64 * 1024; // 64 KiB instant cold probe
@@ -1890,6 +1996,128 @@ async fn proxy_handler(
         };
     }
 
+    let final_upstream_url = up_res.url().as_str().to_string();
+    let upstream_ct_lower = up_res
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let content_len_opt = up_res
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok());
+    let target_lower = raw_target.to_ascii_lowercase();
+    let final_lower = final_upstream_url.to_ascii_lowercase();
+    let could_be_m3u8 = status == StatusCode::OK
+        && method == Method::GET
+        && (is_live || is_media)
+        && !strip_ts
+        && (upstream_ct_lower.contains("mpegurl")
+            || upstream_ct_lower.contains("m3u8")
+            || target_lower.contains(".m3u8")
+            || final_lower.contains(".m3u8")
+            || (is_live && content_len_opt.map(|n| n <= 524_288).unwrap_or(true)));
+
+    if could_be_m3u8 {
+        let mut raw_stream = up_res.bytes_stream();
+        let mut first_chunk: Option<Bytes> = None;
+        while let Some(next_item) = raw_stream.next().await {
+            match next_item {
+                Ok(b) if b.is_empty() => continue,
+                Ok(b) => {
+                    first_chunk = Some(b);
+                    break;
+                }
+                Err(e) => {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        out_headers,
+                        format!("Failed reading stream head: {}", e),
+                    )
+                        .into_response();
+                }
+            }
+        }
+
+        if let Some(head_bytes) = first_chunk {
+            if looks_like_m3u8_prefix(&head_bytes) {
+                let mut full_buf = head_bytes.to_vec();
+                while full_buf.len() < 2 * 1024 * 1024 {
+                    match raw_stream.next().await {
+                        Some(Ok(chunk)) => full_buf.extend_from_slice(&chunk),
+                        Some(Err(_)) | None => break,
+                    }
+                }
+                let raw_playlist = String::from_utf8_lossy(&full_buf);
+                let req_host = headers
+                    .get("host")
+                    .and_then(|v| v.to_str().ok())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("127.0.0.1");
+                let proxy_origin = format!("http://{}", req_host);
+                let rewrite_opts = ProxyUrlOptions {
+                    ua: Some(custom_ua.clone()),
+                    referer: custom_referer.clone(),
+                    origin: custom_origin.clone(),
+                    cookie: if cookie_jar.is_empty() {
+                        None
+                    } else {
+                        Some(serialize_cookie_jar(&cookie_jar))
+                    },
+                    hosts: hosts_rule.clone(),
+                    is_media_stream: is_media,
+                    is_live_stream: is_live,
+                    strip_ts: false,
+                };
+                let rewritten = rewrite_m3u8_for_local_proxy(
+                    &raw_playlist,
+                    &final_upstream_url,
+                    &proxy_origin,
+                    &rewrite_opts,
+                );
+                out_headers.remove("content-length");
+                out_headers.insert(
+                    "content-type",
+                    HeaderValue::from_static("application/vnd.apple.mpegurl; charset=utf-8"),
+                );
+                return (status, out_headers, rewritten).into_response();
+            }
+
+            // Not an M3U8 playlist (e.g. raw MPEG-TS or FLV live stream): stream immediately!
+            let meter = state.meter.clone();
+            let worker_guard = if is_media {
+                Some(ActiveWorkerGuard::new(meter.clone()))
+            } else {
+                None
+            };
+            if is_media {
+                meter.record(head_bytes.len());
+            }
+            let head_once = stream::once(async move { Ok::<Bytes, reqwest::Error>(head_bytes) });
+            let tail = stream::unfold(
+                (raw_stream, meter, worker_guard),
+                move |(mut s, meter, guard)| async move {
+                    match s.next().await {
+                        Some(res) => {
+                            if let Ok(ref b) = res {
+                                if is_media {
+                                    meter.record(b.len());
+                                }
+                            }
+                            Some((res, (s, meter, guard)))
+                        }
+                        None => None,
+                    }
+                },
+            );
+            let body = Body::from_stream(head_once.chain(tail));
+            return (status, out_headers, body).into_response();
+        }
+        return (status, out_headers, Bytes::new()).into_response();
+    }
+
     let meter = state.meter.clone();
     let worker_guard = if is_media {
         Some(ActiveWorkerGuard::new(meter.clone()))
@@ -2674,5 +2902,73 @@ mod tests {
         assert_eq!(*seen_ct.lock().unwrap(), "application/json");
         assert_eq!(*seen_auth.lock().unwrap(), "OSS key:sig");
         assert_eq!(*seen_body.lock().unwrap(), payload);
+    }
+
+    #[tokio::test]
+    async fn test_proxy_rewrites_live_m3u8_relative_and_key_uris() {
+        let up_app = Router::new()
+            .route(
+                "/live/cctv1/index.m3u8",
+                axum::routing::get(|| async {
+                    (
+                        StatusCode::OK,
+                        [("content-type", "application/vnd.apple.mpegurl")],
+                        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-KEY:METHOD=AES-128,URI=\"keys/enc.key\"\n#EXTINF:4.0,\nseg001.ts\n",
+                    )
+                }),
+            )
+            .route(
+                "/live/cctv1/seg001.ts",
+                axum::routing::get(|| async {
+                    let mut ts = vec![0u8; 188];
+                    ts[0] = 0x47;
+                    (StatusCode::OK, [("content-type", "video/mp2t")], ts)
+                }),
+            );
+        let up_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let up_port = up_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(up_listener, up_app).await;
+        });
+
+        let (proxy_app, _) = create_proxy_router().unwrap();
+        let proxy_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(proxy_listener, proxy_app).await;
+        });
+
+        let target = format!("http://127.0.0.1:{}/live/cctv1/index.m3u8", up_port);
+        let proxy_url = build_proxied_url(
+            proxy_port,
+            &target,
+            &ProxyUrlOptions {
+                ua: Some("LiveUA/1.0".to_string()),
+                is_live_stream: true,
+                ..Default::default()
+            },
+        );
+        let client = reqwest::Client::new();
+        let m3u8_res = client.get(&proxy_url).send().await.unwrap();
+        assert_eq!(m3u8_res.status(), StatusCode::OK);
+        let text = m3u8_res.text().await.unwrap();
+        assert!(text.contains(&format!("http://127.0.0.1:{}/api/proxy?", proxy_port)));
+        assert!(text.contains("keys%2Fenc.key"));
+        assert!(text.contains("seg001.ts"));
+
+        // Follow the rewritten segment line and verify it fetches raw TS bytes cleanly
+        let seg_line = text
+            .lines()
+            .find(|l| l.starts_with("http://") && l.contains("seg001.ts"))
+            .expect("rewritten segment line");
+        let seg_res = client.get(seg_line).send().await.unwrap();
+        assert_eq!(seg_res.status(), StatusCode::OK);
+        let seg_bytes = seg_res.bytes().await.unwrap();
+        assert_eq!(seg_bytes.len(), 188);
+        assert_eq!(seg_bytes[0], 0x47);
     }
 }

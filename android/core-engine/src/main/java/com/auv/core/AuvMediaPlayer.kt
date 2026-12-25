@@ -22,7 +22,68 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import okhttp3.OkHttpClient
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
+
+object AuvHttpClients {
+    const val CHROME_UA =
+        "Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+
+    private fun buildPermissiveSsl(): Pair<javax.net.ssl.SSLSocketFactory, X509TrustManager>? {
+        return runCatching {
+            val tm = object : X509TrustManager {
+                override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
+                override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
+                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+            }
+            val ctx = SSLContext.getInstance("TLS")
+            ctx.init(null, arrayOf<TrustManager>(tm), SecureRandom())
+            ctx.socketFactory to tm
+        }.getOrNull()
+    }
+
+    fun createMediaClient(): OkHttpClient {
+        val builder = OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+        buildPermissiveSsl()?.let { (sf, tm) ->
+            builder.sslSocketFactory(sf, tm)
+            builder.hostnameVerifier { _, _ -> true }
+        }
+        return builder.build()
+    }
+
+    fun createPosterImageClient(): OkHttpClient {
+        val builder = OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .addInterceptor { chain ->
+                val orig = chain.request()
+                val urlStr = orig.url.toString()
+                val rb = orig.newBuilder()
+                if (orig.header("User-Agent").isNullOrBlank()) {
+                    rb.header("User-Agent", CHROME_UA)
+                }
+                if (urlStr.contains("doubanio.com") && orig.header("Referer").isNullOrBlank()) {
+                    rb.header("Referer", "https://movie.douban.com/")
+                }
+                chain.proceed(rb.build())
+            }
+        buildPermissiveSsl()?.let { (sf, tm) ->
+            builder.sslSocketFactory(sf, tm)
+            builder.hostnameVerifier { _, _ -> true }
+        }
+        return builder.build()
+    }
+}
 
 data class TrackOption(
     val groupIndex: Int,
@@ -52,12 +113,10 @@ data class PlaybackUiState(
  */
 @OptIn(UnstableApi::class)
 class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
-    private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .followSslRedirects(true)
-        .build()
+    private val httpClient = AuvHttpClients.createMediaClient()
+    private val dataSourceFactory = OkHttpDataSource.Factory(httpClient)
+        .setUserAgent("okhttp/3.15")
+        .setDefaultRequestProperties(mapOf("Accept" to "*/*"))
 
     val exoPlayer: ExoPlayer
 
@@ -66,15 +125,14 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
 
     private var lastOpenUrl: String? = null
     private var lastFallbackDirectUrl: String? = null
+    private var lastDirectUa: String? = null
+    private var lastDirectReferer: String? = null
     private var lastIsLive: Boolean = false
     private var lastUsedMimeType: String? = null
     private var retriedMimeFlip: Boolean = false
     private var retriedDirectFallback: Boolean = false
 
     init {
-        val dataSourceFactory = OkHttpDataSource.Factory(httpClient)
-            .setUserAgent("okhttp/3.15")
-            .setDefaultRequestProperties(mapOf("Accept" to "*/*"))
 
         val renderersFactory = DefaultRenderersFactory(context.applicationContext)
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
@@ -129,6 +187,9 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
                 val direct = lastFallbackDirectUrl
                 if (!direct.isNullOrBlank() && !retriedDirectFallback && direct != currentUrl) {
                     retriedDirectFallback = true
+                    retriedMimeFlip = false
+                    lastOpenUrl = direct
+                    applyDirectHeaders(lastDirectUa, lastDirectReferer)
                     val directMime = inferMimeType(direct, lastIsLive)
                     prepareMediaItem(direct, 0L, directMime)
                     return
@@ -153,6 +214,15 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
         }.getOrDefault(url)
     }
 
+    private fun applyDirectHeaders(ua: String?, referer: String?) {
+        val props = mutableMapOf("Accept" to "*/*")
+        if (!referer.isNullOrBlank()) {
+            props["Referer"] = referer
+        }
+        dataSourceFactory.setUserAgent(ua?.takeIf { it.isNotBlank() } ?: "okhttp/3.15")
+        dataSourceFactory.setDefaultRequestProperties(props)
+    }
+
     private fun inferMimeType(url: String, isLive: Boolean): String? {
         val target = extractTargetUrl(url).lowercase()
         return when {
@@ -164,8 +234,6 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
                 "video/x-flv"
             target.contains(".ts") && !target.contains(".m3u8") ->
                 MimeTypes.VIDEO_MP2T
-            isLive ->
-                MimeTypes.APPLICATION_M3U8
             else -> null
         }
     }
@@ -221,13 +289,18 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
         startPositionMs: Long = 0L,
         isLive: Boolean = false,
         fallbackDirectUrl: String? = null,
+        ua: String? = null,
+        referer: String? = null,
     ) {
         _state.value = _state.value.copy(errorMessage = null, isBuffering = true)
         lastOpenUrl = url
         lastFallbackDirectUrl = fallbackDirectUrl
+        lastDirectUa = ua
+        lastDirectReferer = referer
         lastIsLive = isLive
         retriedMimeFlip = false
         retriedDirectFallback = false
+        applyDirectHeaders(null, null)
         val mimeType = inferMimeType(url, isLive)
         prepareMediaItem(url, startPositionMs, mimeType)
     }

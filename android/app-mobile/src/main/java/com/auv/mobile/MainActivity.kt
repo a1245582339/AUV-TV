@@ -12,12 +12,21 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import coil.Coil
+import coil.ImageLoader
+import com.auv.core.AuvHttpClients
 
 class MainActivity : ComponentActivity() {
     private val vm: MobileViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        Coil.setImageLoader(
+            ImageLoader.Builder(applicationContext)
+                .okHttpClient { AuvHttpClients.createPosterImageClient() }
+                .crossfade(true)
+                .build(),
+        )
         FollowUpdateWorker.schedulePeriodic(applicationContext)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),

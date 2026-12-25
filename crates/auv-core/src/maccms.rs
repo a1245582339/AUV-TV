@@ -606,6 +606,89 @@ pub async fn maccms_detail(
     }))
 }
 
+pub struct FallbackVodUpstream {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub api: &'static str,
+}
+
+/// Live-verified MacCMS V10 JSON VOD stations ordered with fastest mainland-reachable stations first.
+pub const TIER1_VOD_UPSTREAMS: &[FallbackVodUpstream] = &[
+    FallbackVodUpstream {
+        id: "ffzy",
+        label: "非凡影视",
+        api: "https://api.ffzyapi.com/api.php/provide/vod/",
+    },
+    FallbackVodUpstream {
+        id: "iqiyi",
+        label: "爱奇艺资源",
+        api: "https://iqiyizyapi.com/api.php/provide/vod/",
+    },
+    FallbackVodUpstream {
+        id: "mdzy",
+        label: "魔都资源",
+        api: "https://www.mdzyapi.com/api.php/provide/vod/",
+    },
+    FallbackVodUpstream {
+        id: "bdzy",
+        label: "百度资源",
+        api: "https://api.apibdzy.com/api.php/provide/vod/",
+    },
+    FallbackVodUpstream {
+        id: "hongniu",
+        label: "红牛资源",
+        api: "https://www.hongniuzy2.com/api.php/provide/vod/",
+    },
+    FallbackVodUpstream {
+        id: "jinying",
+        label: "金鹰点播",
+        api: "https://jinyingzy.com/api.php/provide/vod/",
+    },
+    FallbackVodUpstream {
+        id: "ruyi",
+        label: "如意资源",
+        api: "https://cj.rycjapi.com/api.php/provide/vod/",
+    },
+    FallbackVodUpstream {
+        id: "uku",
+        label: "优酷资源",
+        api: "https://api.ukuapi88.com/api.php/provide/vod/",
+    },
+];
+
+pub fn pick_fallback_vod_upstream(site_key: &str, api: &str) -> &'static FallbackVodUpstream {
+    let mut h: u32 = 0;
+    for b in site_key.bytes().chain(api.bytes()) {
+        h = h.wrapping_mul(31).wrapping_add(b as u32);
+    }
+    &TIER1_VOD_UPSTREAMS[(h as usize) % TIER1_VOD_UPSTREAMS.len()]
+}
+
+pub async fn maccms_search_fallback_for_site(
+    transport: &dyn HttpTransport,
+    site: &TvBoxSite,
+    keyword: &str,
+) -> Vec<VodItem> {
+    let upstream = pick_fallback_vod_upstream(&site.key, &site.api);
+    let proxy_site = TvBoxSite {
+        key: site.key.clone(),
+        name: site.name.clone(),
+        site_type: 1,
+        api: upstream.api.to_string(),
+        searchable: true,
+        ..Default::default()
+    };
+    let mut hits = maccms_search(transport, &proxy_site, keyword)
+        .await
+        .unwrap_or_default();
+    for item in &mut hits {
+        item.vod_id = format!("maccms_fb::{}@@{}", upstream.api, item.vod_id);
+        item.site_key = site.key.clone();
+        item.site_name = site.name.clone();
+    }
+    hits
+}
+
 pub async fn maccms_search(
     transport: &dyn HttpTransport,
     site: &TvBoxSite,

@@ -27,6 +27,7 @@ class AndroidDexSpiderHost(private val appContext: Context) : NativeSpiderCallba
         .build()
 
     private val loaderCache = ConcurrentHashMap<String, DexClassLoader>()
+    private val jarLocks = ConcurrentHashMap<String, Any>()
     private val spiderCache = ConcurrentHashMap<String, Spider>()
     private val executor = Executors.newCachedThreadPool()
 
@@ -147,38 +148,62 @@ class AndroidDexSpiderHost(private val appContext: Context) : NativeSpiderCallba
         val cacheKey = "$cleanUrl#$expectedMd5"
         loaderCache[cacheKey]?.let { return it }
 
-        val spiderDir = File(appContext.codeCacheDir, "auv_spiders").apply { mkdirs() }
-        val fileHash = sha256Hex(cacheKey).take(16)
-        val jarFile = File(spiderDir, "spider_$fileHash.jar")
-        val optDir = File(spiderDir, "opt_$fileHash").apply { mkdirs() }
+        val lock = jarLocks.computeIfAbsent(cacheKey) { Any() }
+        synchronized(lock) {
+            loaderCache[cacheKey]?.let { return it }
 
-        if (!jarFile.exists() || jarFile.length() < 128L) {
-            val req = Request.Builder()
-                .url(cleanUrl)
-                .header("User-Agent", "okhttp/3.15")
-                .build()
-            http.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    throw IllegalStateException("Failed downloading spider JAR: HTTP ${resp.code}")
+            val spiderDir = File(appContext.codeCacheDir, "auv_spiders").apply { mkdirs() }
+            val fileHash = sha256Hex(cacheKey).take(16)
+            val jarFile = File(spiderDir, "spider_$fileHash.jar")
+            val optDir = File(spiderDir, "opt_$fileHash").apply { mkdirs() }
+
+            if (!jarFile.exists() || jarFile.length() < 128L) {
+                val req = Request.Builder()
+                    .url(cleanUrl)
+                    .header("User-Agent", "okhttp/3.15")
+                    .build()
+                http.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        throw IllegalStateException("Failed downloading spider JAR: HTTP ${resp.code}")
+                    }
+                    val bytes = resp.body?.bytes()
+                        ?: throw IllegalStateException("Empty spider JAR response")
+                    val tmpFile = File(spiderDir, "spider_${fileHash}_${System.nanoTime()}.tmp")
+                    tmpFile.writeBytes(bytes)
+                    // Android 14+ requires dynamically loaded DEX files to be read-only
+                    tmpFile.setWritable(false, false)
+                    if (jarFile.exists()) {
+                        jarFile.setWritable(true, false)
+                        jarFile.delete()
+                    }
+                    if (!tmpFile.renameTo(jarFile)) {
+                        jarFile.writeBytes(bytes)
+                        tmpFile.delete()
+                    }
+                    jarFile.setWritable(false, false)
                 }
-                val bytes = resp.body?.bytes()
-                    ?: throw IllegalStateException("Empty spider JAR response")
-                jarFile.writeBytes(bytes)
-                // Android 14+ requires dynamically loaded DEX files to be read-only
+            } else {
                 jarFile.setWritable(false, false)
             }
-        } else {
-            jarFile.setWritable(false, false)
-        }
 
-        val loader = DexClassLoader(
-            jarFile.absolutePath,
-            optDir.absolutePath,
-            null,
-            javaClass.classLoader,
-        )
-        loaderCache[cacheKey] = loader
-        return loader
+            val loader = DexClassLoader(
+                jarFile.absolutePath,
+                optDir.absolutePath,
+                null,
+                javaClass.classLoader,
+            )
+            // Initialize TVBox JAR global Init context so spiders calling Init.context() never NPE
+            runCatching {
+                val initClass = loader.loadClass("com.github.catvod.spider.Init")
+                val initMethod = initClass.methods.firstOrNull { m ->
+                    m.name == "init" && m.parameterTypes.size == 1 &&
+                        android.content.Context::class.java.isAssignableFrom(m.parameterTypes[0])
+                }
+                initMethod?.invoke(null, appContext)
+            }
+            loaderCache[cacheKey] = loader
+            return loader
+        }
     }
 
     private fun sha256Hex(text: String): String {
