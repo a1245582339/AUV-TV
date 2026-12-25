@@ -1,0 +1,15 @@
+name = "auv-sync"
+account_id = "dc6dc2401dc1c7d777ecf1182a1eb62c"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+workers_dev = false
+
+routes = [
+  { pattern = "sync.auvtv.ccwu.cc", custom_domain = true }
+]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "auv-sync-db"
+database_id = "edcd22e7-1a16-428e-9701-875abeb0581f"
+migrations_dir = "migrations"
