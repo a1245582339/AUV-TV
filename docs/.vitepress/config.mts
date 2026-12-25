@@ -20,13 +20,13 @@ export default defineConfig({
   lastUpdated: true,
   cleanUrls: true,
   head: [
-    ['link', { rel: 'icon', type: 'image/svg+xml', href: '/favicon.svg' }],
-    ['link', { rel: 'icon', href: '/favicon.ico', sizes: 'any' }],
+    ['link', { rel: 'icon', type: 'image/svg+xml', href: '/favicon.svg?v=2' }],
+    ['link', { rel: 'icon', href: '/favicon.ico?v=2', sizes: 'any' }],
     ['meta', { name: 'theme-color', content: '#0B0F19' }],
   ],
   transformHead: buildTransformHead,
   themeConfig: {
-    logo: '/logo.svg',
+    logo: '/logo.svg?v=2',
     siteTitle: '地道影视 · AUV',
     nav,
     socialLinks: [
