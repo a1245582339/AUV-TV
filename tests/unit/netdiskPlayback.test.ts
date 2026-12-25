@@ -3,9 +3,12 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   clearNetdiskPerfCaches,
+  isCloudShareTokenExpired,
+  listQuarkShareEpisodes,
   resolveAliPlayPlayback,
   resolveBaiduPlayPlayback,
   resolveQuarkOwnedFilePlayback,
+  resolveQuarkPlayPlayback,
   resolveUcPlayPlayback,
 } from '../../src/engine/adapters/netdiskAdapter';
 import { DualCorePlayer } from '../../src/player/DualCorePlayer';
@@ -548,5 +551,380 @@ describe('Netdisk 原画 strict mode & playback resilience', () => {
     expect(resolutionCalled).toBe(false);
     expect(unsupportedErr).toContain('不支持解码');
     expect(abortedUnsupported).toBe(true);
+  });
+
+  it('detects expired cloud share tokens accurately without confusing them with login expiry or dead shares', () => {
+    expect(isCloudShareTokenExpired(41008, '分享的stoken过期')).toBe(true);
+    expect(isCloudShareTokenExpired(41005, 'stoken invalid')).toBe(true);
+    expect(isCloudShareTokenExpired(41010, '')).toBe(true);
+    expect(isCloudShareTokenExpired(41017, '')).toBe(true);
+    expect(isCloudShareTokenExpired(59999, '分享的stoken过期')).toBe(true);
+    expect(isCloudShareTokenExpired(undefined, 'share_fid_token expired')).toBe(true);
+    expect(isCloudShareTokenExpired('ShareLinkTokenInvalid', 'ShareLinkToken is invalid')).toBe(
+      true
+    );
+
+    // Must NOT misclassify account auth failure, quota exhaustion, or permanently cancelled shares
+    expect(isCloudShareTokenExpired(41001, 'not login')).toBe(false);
+    expect(isCloudShareTokenExpired(401, '登录态已过期')).toBe(false);
+    expect(isCloudShareTokenExpired(32003, '容量不足')).toBe(false);
+    expect(isCloudShareTokenExpired(41006, '分享链接已失效')).toBe(false);
+  });
+
+  it('auto-refreshes expired Quark stoken + fid_token with remembered passcode and proactively reuses fresh tokens for sibling episodes', async () => {
+    saveCloudCredentials({ quarkCookie: '__pus=quark_pus_ok; __puus=quark_puus_ok' });
+
+    const seenSavePayloads: Array<{ stoken: string; fid: string; fidToken: string }> = [];
+    const seenTokenPasscodes: string[] = [];
+    let tokenCounter = 0;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const reqStr = typeof input === 'string' ? input : input.toString();
+        const qPos = reqStr.indexOf('?');
+        const sp = new URLSearchParams(qPos >= 0 ? reqStr.slice(qPos + 1) : '');
+        const target = sp.get('url') || reqStr;
+        const bodyObj =
+          typeof init?.body === 'string' && init.body.startsWith('{')
+            ? (JSON.parse(init.body) as Record<string, unknown>)
+            : {};
+
+        if (target.includes('auth/pc/flush')) {
+          return new Response(JSON.stringify({ status: 200, code: 0 }), {
+            status: 200,
+            headers: { 'X-TVBox-Set-Cookie': '__puus=fresh_puus_ok' },
+          });
+        }
+        if (target.includes('share/sharepage/token')) {
+          tokenCounter += 1;
+          seenTokenPasscodes.push(String(bodyObj.passcode || ''));
+          return new Response(
+            JSON.stringify({
+              status: 200,
+              code: 0,
+              data: { stoken: `fresh_stoken_${tokenCounter}` },
+            }),
+            { status: 200 }
+          );
+        }
+        if (target.includes('share/sharepage/detail')) {
+          const st = new URL(target).searchParams.get('stoken') || '';
+          const suffix = st.endsWith('_2') ? 'v2' : 'v1';
+          return new Response(
+            JSON.stringify({
+              status: 200,
+              code: 0,
+              data: {
+                is_owner: 0,
+                list: [
+                  {
+                    fid: 'ep1_fid',
+                    file_name: 'Loki.S02E01.mkv',
+                    file: true,
+                    dir: false,
+                    size: 3_000_000_000,
+                    share_fid_token: `fid_tok_ep1_${suffix}`,
+                    pdir_fid: '0',
+                  },
+                  {
+                    fid: 'ep2_fid',
+                    file_name: 'Loki.S02E02.mkv',
+                    file: true,
+                    dir: false,
+                    size: 3_000_000_000,
+                    share_fid_token: `fid_tok_ep2_${suffix}`,
+                    pdir_fid: '0',
+                  },
+                ],
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        if (target.includes('file/sort')) {
+          const isTempDir = target.includes('pdir_fid=temp_dir_1');
+          return new Response(
+            JSON.stringify({
+              status: 200,
+              code: 0,
+              data: {
+                list: isTempDir
+                  ? []
+                  : [{ fid: 'temp_dir_1', file_name: 'TVBox缓存', dir: true }],
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        if (target.includes('share/sharepage/save')) {
+          const st = String(bodyObj.stoken || '');
+          const fid = Array.isArray(bodyObj.fid_list) ? String(bodyObj.fid_list[0] || '') : '';
+          const fidTk = Array.isArray(bodyObj.fid_token_list)
+            ? String(bodyObj.fid_token_list[0] || '')
+            : '';
+          seenSavePayloads.push({ stoken: st, fid, fidToken: fidTk });
+
+          // Simulate exact Quark error seen on mobile: stoken expired -> 41008 "分享的stoken过期"
+          if (st === 'expired_stoken_from_cache') {
+            return new Response(
+              JSON.stringify({ status: 400, code: 41008, message: '分享的stoken过期' }),
+              { status: 400 }
+            );
+          }
+          // Simulate fid_token also needing refresh for the new stoken
+          if (!fidTk.endsWith('_v2')) {
+            return new Response(
+              JSON.stringify({ status: 400, code: 41017, message: 'share_fid_token invalid' }),
+              { status: 400 }
+            );
+          }
+          return new Response(
+            JSON.stringify({ status: 200, code: 0, data: { task_id: `task_${fid}` } }),
+            { status: 200 }
+          );
+        }
+        if (target.includes('/1/clouddrive/task')) {
+          const taskId = new URL(target).searchParams.get('task_id') || '';
+          return new Response(
+            JSON.stringify({
+              status: 200,
+              code: 0,
+              data: { status: 2, save_as: { save_as_top_fids: [`saved_${taskId}`] } },
+            }),
+            { status: 200 }
+          );
+        }
+        if (target.includes('file/download')) {
+          return new Response(
+            JSON.stringify({
+              status: 200,
+              code: 0,
+              data: [{ download_url: 'https://dl-pc.quark.cn/loki_4k.mkv' }],
+            }),
+            { status: 200 }
+          );
+        }
+        if (target === 'https://dl-pc.quark.cn/loki_4k.mkv') {
+          return new Response(new Uint8Array(64), { status: 206 });
+        }
+        return new Response('{}', { status: 200 });
+      })
+    );
+
+    // Initial listing remembers passcode `8899` in localStorage/memory
+    const listed = await listQuarkShareEpisodes('https://pan.quark.cn/s/pwdLoki123?pwd=8899');
+    expect(listed.length).toBe(2);
+    expect(seenTokenPasscodes).toEqual(['8899']);
+
+    // Simulate reload / cache age-out of in-memory share session (localStorage still keeps passcode)
+    clearNetdiskPerfCaches();
+
+    // Play Episode 1 using a stale cached URL (expired stoken + old fidToken)
+    const ep1Res = await resolveQuarkPlayPlayback(
+      `nd:quark:raw:pwdLoki123:${encodeURIComponent('expired_stoken_from_cache')}:ep1_fid:${encodeURIComponent('fid_tok_ep1_v1')}:0:${encodeURIComponent('Loki.S02E01.mkv')}`
+    );
+    expect(ep1Res.rawUrl).toBe('https://dl-pc.quark.cn/loki_4k.mkv');
+    expect(seenTokenPasscodes).toEqual(['8899', '8899']);
+    expect(seenSavePayloads).toEqual([
+      { stoken: 'expired_stoken_from_cache', fid: 'ep1_fid', fidToken: 'fid_tok_ep1_v1' },
+      { stoken: 'fresh_stoken_2', fid: 'ep1_fid', fidToken: 'fid_tok_ep1_v1' },
+      { stoken: 'fresh_stoken_2', fid: 'ep1_fid', fidToken: 'fid_tok_ep1_v2' },
+    ]);
+
+    // Play Episode 2 using its stale cached URL — should PROACTIVELY use fresh_stoken_2 + fid_tok_ep2_v2 on the FIRST save call!
+    const ep2Res = await resolveQuarkPlayPlayback(
+      `nd:quark:raw:pwdLoki123:${encodeURIComponent('expired_stoken_from_cache')}:ep2_fid:${encodeURIComponent('fid_tok_ep2_v1')}:0:${encodeURIComponent('Loki.S02E02.mkv')}`
+    );
+    expect(ep2Res.rawUrl).toBe('https://dl-pc.quark.cn/loki_4k.mkv');
+    expect(seenSavePayloads[3]).toEqual({
+      stoken: 'fresh_stoken_2',
+      fid: 'ep2_fid',
+      fidToken: 'fid_tok_ep2_v2',
+    });
+  });
+
+  it('surfaces clean dead-share error when Quark stoken refresh confirms share is cancelled', async () => {
+    saveCloudCredentials({ quarkCookie: '__pus=quark_pus_ok; __puus=quark_puus_ok' });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const reqStr = typeof input === 'string' ? input : input.toString();
+        const qPos = reqStr.indexOf('?');
+        const sp = new URLSearchParams(qPos >= 0 ? reqStr.slice(qPos + 1) : '');
+        const target = sp.get('url') || reqStr;
+
+        if (target.includes('auth/pc/flush')) {
+          return new Response(JSON.stringify({ status: 200, code: 0 }), { status: 200 });
+        }
+        if (target.includes('file/sort')) {
+          return new Response(
+            JSON.stringify({
+              status: 200,
+              code: 0,
+              data: { list: target.includes('temp_dir') ? [] : [{ fid: 'temp_dir', file_name: 'TVBox缓存', dir: true }] },
+            }),
+            { status: 200 }
+          );
+        }
+        if (target.includes('share/sharepage/save')) {
+          return new Response(
+            JSON.stringify({ status: 400, code: 41008, message: '分享的stoken过期' }),
+            { status: 400 }
+          );
+        }
+        if (target.includes('share/sharepage/token')) {
+          return new Response(
+            JSON.stringify({ status: 404, code: 41006, message: '分享链接已失效' }),
+            { status: 404 }
+          );
+        }
+        return new Response('{}', { status: 200 });
+      })
+    );
+
+    await expect(
+      resolveQuarkPlayPlayback('nd:quark:raw:deadPwd:oldStok:f1:tk1:0:movie.mkv')
+    ).rejects.toThrow(/分享链接已失效/);
+  });
+
+  it('auto-refreshes expired UC stoken on share save and Ali share_token on ShareLinkTokenInvalid', async () => {
+    saveCloudCredentials({
+      ucCookie: '__pus=uc_pus_ok; __puus=uc_puus_ok',
+      aliRefreshToken: 'ali_refresh_token_32chars_valid02',
+    });
+
+    const ucSaveStokens: string[] = [];
+    const aliShareTokensSeen: string[] = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const reqStr = typeof input === 'string' ? input : input.toString();
+        const qPos = reqStr.indexOf('?');
+        const sp = new URLSearchParams(qPos >= 0 ? reqStr.slice(qPos + 1) : '');
+        const target = sp.get('url') || reqStr;
+        const bodyObj =
+          typeof init?.body === 'string' && init.body.startsWith('{')
+            ? (JSON.parse(init.body) as Record<string, unknown>)
+            : {};
+
+        if (target.includes('auth/pc/flush')) {
+          return new Response(JSON.stringify({ status: 200, code: 0 }), {
+            status: 200,
+            headers: { 'X-TVBox-Set-Cookie': '__puus=uc_puus_fresh' },
+          });
+        }
+        if (target.includes('pc-api.uc.cn') && target.includes('file/sort')) {
+          return new Response(
+            JSON.stringify({
+              status: 200,
+              code: 0,
+              data: {
+                list: target.includes('uc_temp_1')
+                  ? []
+                  : [{ fid: 'uc_temp_1', file_name: 'TVBox缓存', dir: true }],
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        if (target.includes('pc-api.uc.cn') && target.includes('share/sharepage/token')) {
+          return new Response(
+            JSON.stringify({ status: 200, code: 0, data: { stoken: 'uc_fresh_stoken' } }),
+            { status: 200 }
+          );
+        }
+        if (target.includes('pc-api.uc.cn') && target.includes('share/sharepage/save')) {
+          const st = String(bodyObj.stoken || '');
+          ucSaveStokens.push(st);
+          if (st === 'uc_stale_stoken') {
+            return new Response(
+              JSON.stringify({ status: 400, code: 41008, message: '分享的stoken过期' }),
+              { status: 400 }
+            );
+          }
+          return new Response(
+            JSON.stringify({ status: 200, code: 0, data: { task_id: 'uc_task_1' } }),
+            { status: 200 }
+          );
+        }
+        if (target.includes('pc-api.uc.cn') && target.includes('/1/clouddrive/task')) {
+          return new Response(
+            JSON.stringify({
+              status: 200,
+              code: 0,
+              data: { status: 2, save_as: { save_as_top_fids: ['uc_saved_99'] } },
+            }),
+            { status: 200 }
+          );
+        }
+        if (target.includes('pc-api.uc.cn') && target.includes('file/download')) {
+          return new Response(
+            JSON.stringify({
+              status: 200,
+              code: 0,
+              data: [{ download_url: 'https://dl-pc.uc.cn/uc_ep1.mkv' }],
+            }),
+            { status: 200 }
+          );
+        }
+        if (target === 'https://dl-pc.uc.cn/uc_ep1.mkv') {
+          return new Response(new Uint8Array(64), { status: 206 });
+        }
+
+        // Ali endpoints
+        if (target.includes('auth.aliyundrive.com/v2/account/token')) {
+          return new Response(
+            JSON.stringify({
+              access_token: 'ali_access_1',
+              default_drive_id: 'drv_1',
+              resource_drive_id: 'drv_1',
+            }),
+            { status: 200 }
+          );
+        }
+        if (target.includes('/v2/share_link/get_share_token')) {
+          return new Response(JSON.stringify({ share_token: 'ali_fresh_share_token' }), {
+            status: 200,
+          });
+        }
+        if (target.includes('/v2/file/get_share_link_download_url')) {
+          const reqHeaders = new Headers(init?.headers);
+          const extraRaw = reqHeaders.get('X-TVBox-Extra-Headers');
+          const parsedHeaders = extraRaw ? (JSON.parse(extraRaw) as Record<string, string>) : {};
+          const tok = parsedHeaders['x-share-token'] || '';
+          aliShareTokensSeen.push(tok);
+          if (tok === 'ali_stale_share_token') {
+            return new Response(
+              JSON.stringify({
+                code: 'ShareLinkTokenInvalid',
+                message: 'ShareLinkToken is invalid',
+              }),
+              { status: 401 }
+            );
+          }
+          return new Response(
+            JSON.stringify({ download_url: 'https://cn-beijing-data.aliyundrive.net/ep1.mkv' }),
+            { status: 200 }
+          );
+        }
+
+        return new Response('{}', { status: 200 });
+      })
+    );
+
+    const ucRes = await resolveUcPlayPlayback(
+      'nd:uc:raw:ucPwd1:uc_stale_stoken:uc_fid_1:uc_tk_1:0:ep1.mkv'
+    );
+    expect(ucRes.rawUrl).toBe('https://dl-pc.uc.cn/uc_ep1.mkv');
+    expect(ucSaveStokens).toEqual(['uc_stale_stoken', 'uc_fresh_stoken']);
+
+    const aliRes = await resolveAliPlayPlayback(
+      'nd:ali:raw:aliShare1:ali_stale_share_token:ali_file_1:ep1.mkv'
+    );
+    expect(aliRes.rawUrl).toBe('https://cn-beijing-data.aliyundrive.net/ep1.mkv');
+    expect(aliShareTokensSeen).toEqual(['ali_stale_share_token', 'ali_fresh_share_token']);
   });
 });
