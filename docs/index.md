@@ -2,12 +2,12 @@
 layout: home
 title: 地道影视 · AUV 使用指南 — 免费 TVBox 网页版、安卓手机/电视版与电脑客户端
 titleTemplate: false
-description: 地道影视 · AUV 官方使用指南与全平台客户端下载中心：打开即看的免费 TVBox 网页版，以及原生 Android 手机/平板、Android 电视/盒子（64位与32位）和 Mac/Windows/Linux 电脑客户端，支持 6 位数字多端接力同步、自动源测速、一键追更提醒与网盘 4K 播放。
+description: 地道影视 · AUV 官方使用指南与全平台客户端下载中心：打开即看的免费 TVBox 网页版，以及原生 Android 手机/平板、Android 电视/盒子（64位与32位）和 Mac/Windows/Linux 电脑客户端，支持基于个人网盘的「我的设备 / 关联设备」6 位匹配码多端同步、自动源测速、一键追更提醒与网盘 4K 播放。
 
 hero:
   name: 地道影视 · AUV
-  text: 一处配源，手机、电脑与电视无缝接力看片
-  tagline: 兼容主流 TVBox 点播源与电视直播链接。网页版打开即看；装上安卓手机/电视或 Mac / Windows / Linux 客户端，输 6 位数字即可自动同步片源与进度，畅看网盘 4K 超清大片。
+  text: 一处配源，手机、电脑与电视多端同步看片
+  tagline: 兼容主流 TVBox 点播源与电视直播链接。网页版打开即看；搭配安卓手机/电视或 Mac / Windows / Linux 客户端，通过个人网盘「我的设备」输入 6 位匹配码即可自动同步片源、观看历史与追更，畅看网盘 4K 超清大片。
   actions:
     - theme: brand
       text: 3 分钟新手指南
@@ -21,8 +21,8 @@ hero:
 
 features:
   - icon: 🔢
-    title: 6 位数字多端接力，免注册账号
-    details: 不用注册登录，在设置页「多端接力」点「连接设备」生成 6 位数字，另一台设备输满 6 位即自动同步点播源、直播源、观看进度与追更记录，手机看一半打开电视接着看。
+    title: 个人网盘多端同步，零账号零第三方服务器
+    details: 同步数据直接保存在你自己的网盘（夸克 / UC / 阿里云盘 / 百度网盘 / 123云盘）的 /地道影视同步/ 目录，零第三方同步服务器。在「设置 → 我的设备」点「查看匹配码」，另一台登录同一网盘的设备在「关联设备」输入 6 位数字即自动同步观看历史、追更与订阅源。
   - icon: ⚡
     title: 自动测速选快源，失效源自动隐藏
     details: 自动识别并隐藏打不开或速度为 0 的失效源，播放前自动帮你挑好实测最快的线路；播放途中遇到卡顿自动切换备用源续播。
@@ -36,10 +36,10 @@ features:
 
 ## 地道影视 · AUV 是什么？
 
-**地道影视 · AUV** 是一款兼容 TVBox 格式的免费全平台影视播放器，同时提供免安装的 **[在线网页版](https://auvtv.bbroot.com)**（手机、平板、电脑浏览器直开）以及 **[Android 手机/平板、Android 电视/盒子与 Mac / Windows / Linux 原生客户端](/download)**。你只需粘贴一次自己准备好的点播源或电视直播链接，就能在通透干净、无广告的毛玻璃界面里搜片、追剧、看电视频道，用 **6 位纯数字** 把配置和看到一半的进度同步到家里每台设备，或在客户端绑定个人网盘观看 4K 超清影片。
+**地道影视 · AUV** 是一款兼容 TVBox 格式的免费全平台影视播放器，同时提供免安装的 **[在线网页版](https://auvtv.bbroot.com)**（手机、平板、电脑浏览器直开）以及 **[Android 手机/平板、Android 电视/盒子与 Mac / Windows / Linux 原生客户端](/download)**。你只需粘贴一次自己准备好的点播源或电视直播链接，就能在通透干净、无广告的毛玻璃界面里搜片、追剧、看电视频道，通过个人网盘「我的设备 / 关联设备」用 **6 位数字匹配码** 把订阅源、观看历史和追更列表同步到家里每台设备，或在客户端绑定个人网盘观看 4K 超清影片。
 
 <figure class="auv-shot-figure">
-  <img class="auv-shot" src="/screenshots/home-desktop.png" alt="地道影视 · AUV 网页版与桌面端暗色毛玻璃首页界面，展示磨砂玻璃顶栏导航、继续观看多端接力、追更提醒与高清海报墙" width="1440" height="900" decoding="async" />
+  <img class="auv-shot" src="/screenshots/home-desktop.png" alt="地道影视 · AUV 网页版与桌面端暗色毛玻璃首页界面，展示磨砂玻璃顶栏导航、继续观看、追更提醒与高清海报墙" width="1440" height="900" decoding="async" />
   <figcaption class="auv-shot-caption">地道影视 · AUV 全新暗色毛玻璃首页：顶部一键切换首页、直播、搜索、历史、网盘与设置，右上角随时查看备用域名与使用说明</figcaption>
 </figure>
 
@@ -50,11 +50,11 @@ features:
 | 项目 | 说明 |
 | :--- | :--- |
 | **支持平台** | **在线网页版**（手机 / 平板 / 电脑浏览器直开）；**Android 手机/平板版**（64 位 APK）；**Android 电视/盒子版**（64 位新款电视 APK + 32 位老盒子 APK）；**桌面客户端**（Windows 10/11、苹果 Mac M1–M4 与 Intel 芯片、Linux AppImage / DEB） |
-| **多端接力同步** | 免注册账号，在「多端接力」生成 **6 位纯数字接力码**，另一台设备输满 6 位即自动同步点播源、直播源、观看进度与追更记录（电视支持遥控器方向键直接按数字） |
+| **个人网盘多端同步** | 零账号体系、零第三方同步服务器；同步数据直接存放在用户自有网盘（夸克 / UC / 阿里云盘 / 百度网盘 / 123云盘）`/地道影视同步/` 目录。在「设置 → 我的设备」点「查看匹配码」获取 5 分钟有效的 **6 位数字匹配码**，另一台登录同一网盘的设备进入「设置 → 我的设备 → 关联设备」输入即自动同步观看历史、追更与订阅源（电视支持遥控器大数字键盘直接点按） |
 | **源测速与追更** | 自动隐藏打不开的失效源，播放前实测优选最快线路，卡顿自动切换备用源；支持一键「追更」正片更新提醒（自动过滤预告片和花絮，安卓手机支持 Wi-Fi 通知栏提醒） |
 | **兼容格式** | 主流 TVBox 点播源（JSON 单仓 / 多仓）与独立 `M3U` / `TXT` 电视直播源（点播与直播分开管理互不干扰） |
 | **网盘 4K 播放** | 电脑桌面端与安卓手机/电视客户端无需登录网站账号，支持扫码绑定夸克网盘、UC 网盘、百度网盘、阿里云盘、123 云盘及哔哩哔哩，自家宽带直连看 4K 超清 |
-| **费用与隐私** | 完全免费，无开屏广告、无贴片弹窗；默认纯本地保存，开启多端接力时仅传输本机加密后的数据 |
+| **费用与隐私** | 完全免费，无开屏广告、无贴片弹窗；默认纯本地保存，开启多端同步时数据仅存放在你自有个人网盘的 `/地道影视同步/` 目录，零第三方同步服务器 |
 | **主用与备用网址** | 主用 [auvtv.bbroot.com](https://auvtv.bbroot.com)；备用 [auvbox.bbroot.com](https://auvbox.bbroot.com)、[auvtv.ccwu.cc](https://auvtv.ccwu.cc)、[tvbox-web-87r.pages.dev](https://tvbox-web-87r.pages.dev) |
 
 ---
@@ -81,12 +81,12 @@ features:
 
 <div class="auv-shot-grid">
   <figure class="auv-shot-figure">
-    <img class="auv-shot" src="/screenshots/tv-synced-home.png" alt="地道影视 · AUV 原生 Android 电视端大屏首页界面，展示遥控器焦点导航、顶部追更更新提醒与多端接力续播" width="1920" height="1080" decoding="async" />
-    <figcaption class="auv-shot-caption">原生 Android 电视/盒子版：大屏遥控器交互，打开即提醒追更新集并支持跨设备接力续看</figcaption>
+    <img class="auv-shot" src="/screenshots/tv-synced-home.png" alt="地道影视 · AUV 原生 Android 电视端大屏首页界面，展示遥控器焦点导航、顶部追更更新提醒与继续观看栏" width="1920" height="1080" decoding="async" />
+    <figcaption class="auv-shot-caption">原生 Android 电视/盒子版：大屏遥控器交互，打开即提醒追更新集并支持多端同步续看</figcaption>
   </figure>
   <figure class="auv-shot-figure">
-    <img class="auv-shot" src="/screenshots/tv-pair-keypad.png" alt="地道影视 · AUV 电视端遥控器 6 位数字接力配对键盘界面，输满 6 位自动完成片源与进度同步" width="1920" height="1080" decoding="async" />
-    <figcaption class="auv-shot-caption">电视免打字配源：用遥控器方向键按 6 位数字，输满即自动同步手机或电脑上的片源与进度</figcaption>
+    <img class="auv-shot" src="/screenshots/tv-pair-keypad.png" alt="地道影视 · AUV 电视端遥控器 6 位数字匹配码关联键盘界面，输满 6 位自动完成片源与进度同步" width="1920" height="1080" decoding="async" />
+    <figcaption class="auv-shot-caption">电视免打字配源：登录同一网盘后，遥控器输入 6 位匹配码即自动关联设备并同步片源与观看历史</figcaption>
   </figure>
 </div>
 
@@ -107,12 +107,12 @@ features:
 
 ## 指南目录与常用入口
 
-- **[新手 3 步上手](/guide/getting-started)**：从导入点播源、直播源，到 6 位数字多端接力同步、自动测速与一键追更，3 分钟全部学会。
+- **[新手 3 步上手](/guide/getting-started)**：从导入点播源、直播源，到基于个人网盘的「我的设备 / 关联设备」6 位匹配码同步、自动测速与一键追更，3 分钟全部学会。
 - **[全平台客户端下载](/download)**：一目了然选对 **安卓手机/平板 APK**、**安卓电视 64 位/32 位老盒子 APK** 与 **Mac / Windows / Linux** 安装包。
 - **[网页版与各端客户端怎么选](/guide/web-vs-desktop)**：一表看懂浏览器网页版、电脑桌面端与安卓手机/电视版的适用场景。
 - **[与其他播放器对比](/guide/comparison)**：客观对比地道影视 · AUV、原版 TVBox、OK影视、影视仓与普通影视站。
-- **[常见问题解答（FAQ）](/guide/faq)**：集中解答 6 位接力码同步、老电视选包、失效源过滤、追更提醒与 Mac / Windows 首次打开提示。
-- **[更新日志](/guide/changelog)**：查看安卓双端发布、多端接力同步、自动测速追更与全端毛玻璃视觉升级等最新记录。
+- **[常见问题解答（FAQ）](/guide/faq)**：集中解答个人网盘「我的设备 / 关联设备」同步、老电视选包、失效源过滤、追更提醒与 Mac / Windows 首次打开提示。
+- **[更新日志](/guide/changelog)**：查看安卓双端发布、个人网盘多端同步、自动测速追更与全端毛玻璃视觉升级等最新记录。
 
 <!-- 赞赏支持卡片（通道配置见 docs/.vitepress/support.ts） -->
 <SupportSection />

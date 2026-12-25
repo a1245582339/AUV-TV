@@ -5,7 +5,7 @@ description: 地道影视 · AUV 官方客户端下载中心：提供原生 Andr
 
 # 全平台客户端下载（安卓手机 · 电视盒子 · Mac · Windows · Linux）
 
-无论你用的是 **安卓手机/平板**、**客厅智能电视/老机顶盒**，还是 **苹果 Mac（M1–M4 / Intel）**、**Windows 10/11**、**Linux** 电脑，都可以在这里找到最适合你的 **地道影视 · AUV** 版本：**无需注册账号**，支持点播源、电视直播、**6 位数字多端接力同步**，扫码绑定夸克、UC、百度、阿里、123 云盘后还能直接走自家宽带流畅播放 4K 超清大片。
+无论你用的是 **安卓手机/平板**、**客厅智能电视/老机顶盒**，还是 **苹果 Mac（M1–M4 / Intel）**、**Windows 10/11**、**Linux** 电脑，都可以在这里找到最适合你的 **地道影视 · AUV** 版本：**零账号体系、零第三方同步服务器**，支持点播源、电视直播、**基于用户个人网盘的「我的设备 / 关联设备」6 位匹配码多端同步**，扫码绑定夸克、UC、百度、阿里、123 云盘后还能直接走自家宽带流畅播放 4K 超清大片。
 
 > [!TIP]
 > 如果你用的是 **苹果 iPhone / iPad**，或者临时在别人电脑上不想装软件，直接用浏览器打开 **[免安装在线网页版（auvtv.bbroot.com）](https://auvtv.bbroot.com)** 就能看！
@@ -46,12 +46,12 @@ description: 地道影视 · AUV 官方客户端下载中心：提供原生 Andr
 
 <div class="auv-shot-grid">
   <figure class="auv-shot-figure">
-    <img class="auv-shot" src="/screenshots/tv-synced-home.png" alt="地道影视 · AUV Android 电视版大屏界面预览，展示遥控器导航栏、顶部追更提醒胶囊与接力观看栏" width="1920" height="1080" decoding="async" />
+    <img class="auv-shot" src="/screenshots/tv-synced-home.png" alt="地道影视 · AUV Android 电视版大屏界面预览，展示遥控器导航栏、顶部追更提醒胶囊与继续观看栏" width="1920" height="1080" decoding="async" />
     <figcaption class="auv-shot-caption">Android 电视/盒子版实拍：原生遥控器大屏海报墙，老盒子也流畅不卡</figcaption>
   </figure>
   <figure class="auv-shot-figure">
-    <img class="auv-shot" src="/screenshots/tv-pair-keypad.png" alt="地道影视 · AUV 电视版遥控器 6 位数字接力键盘，输满 6 位自动同步片源和进度" width="1920" height="1080" decoding="async" />
-    <figcaption class="auv-shot-caption">电视装好后不用敲长网址：遥控器按 6 位数字即自动把手机/电脑片源同步过来</figcaption>
+    <img class="auv-shot" src="/screenshots/tv-pair-keypad.png" alt="地道影视 · AUV 电视版遥控器 6 位数字匹配码键盘，输满 6 位自动关联设备并同步片源与进度" width="1920" height="1080" decoding="async" />
+    <figcaption class="auv-shot-caption">电视装好后不用敲长网址：登录同一网盘后，遥控器输入 6 位匹配码即自动同步手机/电脑片源与进度</figcaption>
   </figure>
 </div>
 
@@ -74,8 +74,8 @@ description: 地道影视 · AUV 官方客户端下载中心：提供原生 Andr
    - 写着 **Intel** → 下载 `AUV-<版本号>-macOS-Intel.dmg`
 
 <figure class="auv-shot-figure">
-  <img class="auv-shot" src="/screenshots/desktop-settings-update.png" alt="地道影视 · AUV 客户端设置界面，展示多端接力同步、数据源配置与播放偏好设置" width="1440" height="900" decoding="async" />
-  <figcaption class="auv-shot-caption">全新毛玻璃客户端设置页：顶部一键开启 6 位数字多端接力同步，支持数据源分开配置与自动检查更新</figcaption>
+  <img class="auv-shot" src="/screenshots/desktop-settings-update.png" alt="地道影视 · AUV 客户端设置界面，展示「我的设备」个人网盘多端同步、数据源配置与播放偏好设置" width="1440" height="900" decoding="async" />
+  <figcaption class="auv-shot-caption">全新毛玻璃客户端设置页：顶部通过「我的设备」开启个人网盘 6 位匹配码同步，支持数据源分开配置与自动检查更新</figcaption>
 </figure>
 
 ---
@@ -85,7 +85,7 @@ description: 地道影视 · AUV 官方客户端下载中心：提供原生 Andr
 ### 安卓电视 / 电视盒子怎么安装 APK 最简单？
 
 1. **U 盘安装（最通用）**：在电脑或手机上把 `AndroidTV` 版 `.apk` 文件拷进 U 盘 → 插到电视或盒子的 USB 口 → 用电视自带的「文件管理器 / 媒体中心」打开 U 盘，点一下安装包就能装好（部分品牌电视也可通过「欢视助手」「当贝市场」里的局域网手机传文件直接传过去）。
-2. **装好后免打字配片源**：先在你的手机（网页版或安卓手机 App）填好点播源，打开 **「设置 → 多端接力 → 连接设备」** 切到 **「生成接力码」**；再打开电视上的地道影视，进入 **「设置 → 多端接力 → 输入接力码」**，用遥控器按一下这 6 个数字，**输完第 6 位立刻自动把点播源、直播源、观看记录和追更列表全部同步到电视上**！
+2. **装好后免打字配片源**：先在手机或电脑端填好点播源，打开 **「设置 → 我的设备」** 选择已登录的个人网盘（支持夸克 / UC / 阿里云盘 / 百度网盘 / 123云盘，未登录时可直接在界面选网盘扫码或账号登录），点击 **「查看匹配码」** 获取 5 分钟有效的 6 位数字匹配码；再打开电视上的地道影视，进入 **「设置 → 我的设备」** 登录并选择同一网盘，点击 **「关联设备」**，用遥控器输入这 6 位数字，**输满第 6 位自动关联设备并同步点播源、直播源、观看历史与追更列表**！
 
 ### 安卓手机提示「安全风险 / 未经应用商店检测」
 
@@ -114,7 +114,7 @@ chmod +x AUV-*-Linux-64bit.AppImage
 
 ## 装好之后怎么用？
 
-- 第一次用，想学会粘贴片源、6 位数字多端同步、自动选最快源与追更提醒？查看 **[新手 3 步上手](/guide/getting-started)**。
+- 第一次用，想学会粘贴片源、个人网盘「我的设备」多端同步、自动选最快源与追更提醒？查看 **[新手 3 步上手](/guide/getting-started)**。
 - 遇到旧源打不开、网盘扫码或电视使用问题？查看 **[常见问题解答（FAQ）](/guide/faq)**。
 - 想了解近期新版本更新了哪些功能？查看 **[更新日志](/guide/changelog)**。
 
