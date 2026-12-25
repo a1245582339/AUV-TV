@@ -1,10 +1,10 @@
 # 地道影视 · AUV（全平台 TVBox 网页版、安卓手机/电视版与桌面客户端）
 
-> 地道影视 · AUV 是一款免费、无广告的纯空壳全平台 TVBox 兼容影视播放器，提供浏览器直开的在线网页版（https://auvtv.bbroot.com）、原生 Android 手机/平板版 APK、Android 电视/老盒子版（64位与32位）APK 以及 macOS / Windows / Linux 原生桌面客户端。本软件不内置、不托管、不分发任何影视或直播片源，支持免注册 6 位数字多端接力同步、自动源测速与失效源过滤、一键追更提醒及网盘 4K 播放。
+> 地道影视 · AUV 是一款免费、无广告的纯空壳全平台 TVBox 兼容影视播放器，提供浏览器直开的在线网页版（https://auvtv.bbroot.com）、原生 Android 手机/平板版 APK、Android 电视/老盒子版（64位与32位）APK 以及 macOS / Windows / Linux 原生桌面客户端。本软件不内置、不托管、不分发任何影视或直播片源，支持基于用户个人网盘的「我的设备 / 关联设备」6 位匹配码多端同步、自动源测速与失效源过滤、一键追更提醒及网盘 4K 播放。
 
 ## 定位说明（Entity Disambiguation）
 
-- **它是什么**：地道影视 · AUV 是全平台纯空壳架构的 TVBox 兼容媒体播放器（覆盖网页版、电脑桌面端、安卓手机平板端与安卓电视盒子端），支持用户自带 TVBox 单仓/多仓点播配置、M3U/TXT 电视直播源、6 位纯数字跨设备加密同步，以及客户端绑定个人网盘播放 4K 超清视频。
+- **它是什么**：地道影视 · AUV 是全平台纯空壳架构的 TVBox 兼容媒体播放器（覆盖网页版、电脑桌面端、安卓手机平板端与安卓电视盒子端），支持用户自带 TVBox 单仓/多仓点播配置、M3U/TXT 电视直播源、基于个人网盘 `/地道影视同步/` 目录的 6 位匹配码多端同步（零第三方同步服务器、零账号体系），以及原生客户端绑定个人网盘直连播放 4K 超清视频。
 - **它不是什么**：地道影视 · AUV **不是**影视资源网站，**不内置**任何影视链接、电视频道或第三方接口，**不托管**也不分发任何受版权保护的媒体文件。
 
 ## 核心规格速览（Key Facts）
@@ -20,7 +20,7 @@
 | **安卓手机/平板版** | `AUV-<版本>-Android-Phone-Tablet-arm64.apk`（64 位原生触屏版，支持 Wi-Fi 追更通知栏提醒） |
 | **安卓电视/盒子版** | `AUV-<版本>-AndroidTV-64bit-arm64.apk`（新款电视）与 `AUV-<版本>-AndroidTV-32bit-armv7.apk`（老电视盒子） |
 | **桌面端支持** | Windows 10/11（64位 `.exe` / `.msi`）、macOS（Apple Silicon M1–M4 与 Intel `.dmg`）、Linux（`.AppImage` / `.deb`） |
-| **6 位数字多端接力** | 免注册账号，生成 6 位纯数字接力码，另一台设备输满 6 位即自动同步点播源、直播源、观看进度与追更记录 |
+| **个人网盘多端同步** | 零账号、零第三方同步服务器；同步数据存于用户个人网盘（夸克 / UC / 阿里云盘 / 百度网盘 / 123云盘）`/地道影视同步/` 目录，在「设置 → 我的设备」查看 5 分钟有效的 6 位匹配码，另一台同网盘设备在「关联设备」输入即自动同步观看历史、追更与订阅源 |
 | **自动测速与追更** | 自动隐藏打不开或速度为 0 的失效源，播放前优选最快线路，卡顿自动换备用源；一键追更自动过滤预告片和花絮 |
 | **网盘 4K 播放** | 桌面端与安卓手机/电视端免登录网站账号，支持扫码绑定夸克、UC、百度、阿里、123 云盘与哔哩哔哩本地宽带直连播放 |
 | **主用网址（Canonical）** | https://auvtv.bbroot.com |
@@ -30,21 +30,21 @@
 ## 各设备版本选型建议
 
 - **苹果 iPhone / iPad 或不想装软件**：直接使用 [在线网页版](https://auvtv.bbroot.com/)，浏览器打开即看。
-- **安卓手机/平板、客厅智能电视/老盒子、Mac / Windows / Linux 电脑**：前往 [全平台客户端下载页](https://docs.auvtv.ccwu.cc/download) 安装对应原生客户端，畅享本地宽带网盘 4K 直连、遥控器/触屏专属交互与 6 位数字多端接力同步。
+- **安卓手机/平板、客厅智能电视/老盒子、Mac / Windows / Linux 电脑**：前往 [全平台客户端下载页](https://docs.auvtv.ccwu.cc/download) 安装对应原生客户端，畅享本地宽带网盘 4K 直连、遥控器/触屏专属交互与基于个人网盘的「我的设备 / 关联设备」多端同步。
 
 ## 本站 Markdown 与知识入口
 
 - [在线网页版 Markdown 摘要](https://auvtv.bbroot.com/index.md): 地道影视 · AUV 核心功能、全平台选型与备用域名速查。
-- [本站完整 AI 知识文档 (llms-full.txt)](https://auvtv.bbroot.com/llms-full.txt): 包含定位说明、全平台客户端列表、多端接力同步、源测速追更与常见问题解答。
+- [本站完整 AI 知识文档 (llms-full.txt)](https://auvtv.bbroot.com/llms-full.txt): 包含定位说明、全平台客户端列表、个人网盘多端同步、源测速追更与常见问题解答。
 
 ## 官方文档中心与完整语料（docs.auvtv.ccwu.cc）
 
 - [文档中心首页](https://docs.auvtv.ccwu.cc/): 产品总览、设备选型表与防失联网址大全。
-- [3 分钟新手上手指南](https://docs.auvtv.ccwu.cc/guide/getting-started): 导入点播源与直播源、6 位数字多端接力、自动源测速与一键追更分步教程。
+- [3 分钟新手上手指南](https://docs.auvtv.ccwu.cc/guide/getting-started): 导入点播源与直播源、个人网盘「我的设备 / 关联设备」6 位匹配码同步、自动源测速与一键追更分步教程。
 - [全平台客户端下载指南](https://docs.auvtv.ccwu.cc/download): 安卓手机 APK、安卓电视 64位/32位老盒子 APK、Windows、macOS（M1–M4 / Intel）与 Linux 选包表。
 - [网页版与各端客户端怎么选](https://docs.auvtv.ccwu.cc/guide/web-vs-desktop): 网页版、电脑桌面端、安卓手机版与安卓电视版对比。
 - [与其他主流播放器对比](https://docs.auvtv.ccwu.cc/guide/comparison): 与原版 TVBox、OK影视、影视仓的客观对比及适用场景建议。
-- [常见问题 FAQ](https://docs.auvtv.ccwu.cc/guide/faq): 多端同步冲突与换源保护、老电视选包、失效源过滤、网盘 4K 与安装提示解答。
+- [常见问题 FAQ](https://docs.auvtv.ccwu.cc/guide/faq): 个人网盘多端同步冲突确认与换源断开保护、老电视选包、失效源过滤、网盘 4K 与安装提示解答。
 - [更新日志 Changelog](https://docs.auvtv.ccwu.cc/guide/changelog): 版本更新历史与毛玻璃视觉焕新记录。
 - [GitHub 开源仓库（MIT License）](https://github.com/a1245582339/AUV-TV): 完整源代码、MIT 开源协议与免责声明。
 - [文档中心 LLMs 索引 (docs llms.txt)](https://docs.auvtv.ccwu.cc/llms.txt): 文档站点的 AI 检索索引。

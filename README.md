@@ -4,7 +4,7 @@
 
 # 地道影视 · AUV (AUV-TV)
 
-免费开源的全平台 TVBox 播放器 —— 覆盖 **在线网页版 · Android 手机/平板 · Android 电视/老盒子 · macOS / Windows / Linux**，支持 **6 位数字多端接力同步**、**自动源测速**、**一键追更提醒**、电视直播与网盘 4K 播放。
+免费开源的全平台 TVBox 播放器 —— 覆盖 **在线网页版 · Android 手机/平板 · Android 电视/老盒子 · macOS / Windows / Linux**，支持 **个人网盘「我的设备」6 位匹配码多端同步**、**自动源测速**、**一键追更提醒**、电视直播与网盘 4K 播放。
 
 [![在线网页版](https://img.shields.io/badge/%E5%9C%A8%E7%BA%BF%E7%BD%91%E9%A1%B5%E7%89%88-auvtv.bbroot.com-e2e8f0?style=flat-square&labelColor=0f172a)](https://auvtv.bbroot.com)
 [![下载全平台客户端](https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD%E5%AE%A2%E6%88%B7%E7%AB%AF-Releases-cbd5e1?style=flat-square&logo=github&labelColor=0f172a)](https://github.com/a1245582339/AUV-TV/releases/latest)
@@ -29,11 +29,11 @@
   <tr>
     <td align="center" valign="middle" width="50%">
       <img src="docs/screenshots/tv-synced-home.png" alt="Android 电视/盒子版大屏毛玻璃首页" width="100%" /><br />
-      <sub><b>Android 电视/盒子版（10 英尺遥控器大屏 + 追更与接力）</b></sub>
+      <sub><b>Android 电视/盒子版（10 英尺遥控器大屏 + 追更与多端同步）</b></sub>
     </td>
     <td align="center" valign="middle" width="50%">
-      <img src="docs/screenshots/tv-pair-keypad.png" alt="电视遥控器 6 位数字接力配对键盘" width="100%" /><br />
-      <sub><b>遥控器按 6 位数字免打字同步片源与观看进度</b></sub>
+      <img src="docs/screenshots/tv-pair-keypad.png" alt="电视遥控器 6 位数字匹配码关联键盘" width="100%" /><br />
+      <sub><b>遥控器输入 6 位匹配码免打字关联设备与同步片源进度</b></sub>
     </td>
   </tr>
   <tr>
@@ -55,7 +55,7 @@
       <sub><b>备用域名防失联切换</b></sub>
     </td>
     <td align="center" valign="middle" width="29%">
-      <img src="docs/screenshots/android-mobile-synced.png" alt="原生 Android 手机客户端接力与追更" width="145" /><br />
+      <img src="docs/screenshots/android-mobile-synced.png" alt="原生 Android 手机客户端多端同步与追更" width="145" /><br />
       <sub><b>原生 Android 手机版</b></sub>
     </td>
     <td align="center" valign="middle" width="29%">
@@ -67,7 +67,7 @@
 
 ## 核心亮点
 
-- **免注册 6 位数字多端接力**：不用注册账号，在任意设备打开「多端接力」生成 6 位纯数字（电视支持遥控器方向键直接按数字），另一台设备输满 6 位即自动同步点播源、直播源、观看进度与追更记录，手机看一半打开电视接着看；两端片源不同自动提醒确认，中途换源自动断开本机同步保护其他设备。
+- **个人网盘多端同步（零账号 · 零第三方同步服务器）**：同步数据直接保存在用户自有个人网盘（夸克 / UC / 阿里云盘 / 百度网盘 / 123云盘）的 `/地道影视同步/` 目录，无需注册应用账号。在任意设备的「设置 → 我的设备」选定已登录网盘（未登录可直接在界面扫码/账号登录）并点击「查看匹配码」获取 5 分钟有效的 6 位数字匹配码，另一台登录同一网盘的设备进入「设置 → 我的设备 → 关联设备」输入 6 位匹配码（电视支持遥控器大数字键盘直接点按）即可自动关联并同步观看历史、追更与订阅源；两端片源不一致自动弹出覆盖确认，单台设备换源自动断开本机关联以保护其他设备。
 - **自动源测速 · 失效源过滤**：自动识别并隐藏打不开或速度为 `0` 的失效源，打开详情页自动实测速度并默认选中最快线路，播放途中遇到卡顿自动切换备用可用源续播。
 - **一键追更提醒（防预告花絮假更）**：在影片详情页点「追更」，自动剔除预告片和花絮，更新出真正的新正片集数后打开应用即在顶部提醒一键直看；安卓手机版在 Wi-Fi 下还支持系统通知栏提醒。
 - **纯空壳 · 零广告 · 点播直播分离**：不内置任何片源、无开屏与贴片弹窗，兼容主流 TVBox 单仓 / 多仓点播源以及独立 `M3U` / `TXT` 电视直播源。
