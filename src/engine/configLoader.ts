@@ -347,3 +347,52 @@ export async function loadSubscriptionFromUrl(rawInputUrl: string): Promise<Load
     },
   };
 }
+
+export interface AutoResolvedSubscription {
+  subscription: TvBoxSubscription;
+  activeUrl: string;
+  repoName?: string;
+  multiRepos?: MultiRepoEntry[];
+}
+
+/**
+ * Loads a VOD subscription URL automatically without requiring manual sub-repo selection:
+ * - If `rawInputUrl` is a single repository (`kind === 'single'`), returns it directly.
+ * - If `rawInputUrl` is a multi-repo index (`kind === 'multi'`), automatically tries the
+ *   first available child repositories in order and returns the first working `TvBoxSubscription`.
+ */
+export async function resolveAutoSubscriptionFromUrl(
+  rawInputUrl: string,
+  maxRepoCandidates = 5
+): Promise<AutoResolvedSubscription | null> {
+  const cleanUrl = (rawInputUrl || '').trim();
+  if (!cleanUrl) return null;
+
+  const top = await loadSubscriptionFromUrl(cleanUrl);
+  if (top.kind === 'single') {
+    return {
+      subscription: top.subscription,
+      activeUrl: cleanUrl,
+    };
+  }
+
+  const candidates = top.repos.filter((r) => Boolean(r?.url?.trim())).slice(0, maxRepoCandidates);
+  for (const repo of candidates) {
+    const childUrl = repo.url.trim();
+    try {
+      const childRes = await loadSubscriptionFromUrl(childUrl);
+      if (childRes.kind === 'single' && childRes.subscription.sites.length > 0) {
+        return {
+          subscription: childRes.subscription,
+          activeUrl: childUrl,
+          repoName: repo.name,
+          multiRepos: top.repos,
+        };
+      }
+    } catch {
+      // Try next sub-repository in multi-repo index
+    }
+  }
+
+  return null;
+}

@@ -8,6 +8,7 @@ import {
   type FollowSeriesItem,
   getAllFollowRecordsForSync,
   replaceAllFollowRecordsFromSync,
+  wipeLocalFollowsForSyncOverwrite,
 } from '../storage/followStore';
 import {
   getActiveLiveUrl,
@@ -21,6 +22,7 @@ import {
   upsertSavedLiveUrl,
   upsertSavedSubscription,
   type WatchHistoryTombstone,
+  wipeLocalHistoryAndSourcesForSyncOverwrite,
 } from '../storage/localStore';
 import type { WatchHistoryItem } from '../types/tvbox';
 import { normalizeMediaTitle } from '../utils/mediaTitle';
@@ -29,6 +31,7 @@ export const DEFAULT_SYNC_API_BASE = 'https://sync.auvtv.ccwu.cc';
 export const FOREGROUND_PULL_MIN_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
 export const PUSH_DEBOUNCE_MS = 1400;
 export const PAIR_CODE_TTL_SEC = 600; // 10 minutes
+export const PAIR_WAIT_POLL_INTERVAL_MS = 2500; // 2.5s lightweight poll while displaying 6-digit code
 export const PBKDF2_ITERATIONS = 100_000;
 export const MAX_SYNC_HISTORY = 80;
 export const MAX_SYNC_FOLLOWS = 50;
@@ -108,6 +111,7 @@ export interface PairingCodeSession {
   qrDataUrl: string;
   expiresAtMs: number;
   boxId: string;
+  initialVersion: number;
 }
 
 function getWebCrypto(): Crypto {
@@ -351,14 +355,59 @@ export function formatSixDigitCode(code: string): string {
 }
 
 /**
- * Extracts a 6-digit pairing code from user input (supports raw `583 921` or `auvsync://pair?code=583921`).
+ * Normalizes a VOD or Live source URL for cross-device equality comparison
+ * (`trim()` and ignore trailing `/` differences).
  */
+export function normalizeSyncSourceUrl(url?: string | null): string {
+  return String(url || '')
+    .trim()
+    .replace(/\/+$/, '');
+}
+
+export type SyncSourceCompatibilityBranch = 'either_empty' | 'same_source' | 'conflict';
+
+/**
+ * Classifies source compatibility between the local claiming device and the remote sync box:
+ * - `either_empty` (Branch 1): Either local or remote has neither VOD nor custom Live URL configured.
+ * - `same_source` (Branch 2): Both sides configured, VOD URLs match, and custom Live URLs match (or one side has no custom Live URL).
+ * - `conflict` (Branch 3): Both sides configured with different sources -> prompt user before overwriting local device.
+ */
+export function classifySyncSourceCompatibility(
+  localSubs: { vodUrl?: string | null; liveUrl?: string | null },
+  remoteSubs?: { vodUrl?: string | null; liveUrl?: string | null } | null
+): SyncSourceCompatibilityBranch {
+  const lVod = normalizeSyncSourceUrl(localSubs.vodUrl);
+  const lLive = normalizeSyncSourceUrl(localSubs.liveUrl);
+  const rVod = normalizeSyncSourceUrl(remoteSubs?.vodUrl);
+  const rLive = normalizeSyncSourceUrl(remoteSubs?.liveUrl);
+
+  const localEmpty = !lVod && !lLive;
+  const remoteEmpty = !rVod && !rLive;
+  if (localEmpty || remoteEmpty) {
+    return 'either_empty';
+  }
+
+  if (lVod === rVod && (lLive === rLive || !lLive || !rLive)) {
+    return 'same_source';
+  }
+
+  return 'conflict';
+}
+
+export interface PendingSyncConflictSession {
+  creds: SyncCredentials;
+  remoteVersion: number;
+  remoteState: SyncStateV1;
+}
 export function normalizeClaimCodeInput(rawInput: string): string {
-  const trimmed = String(rawInput || '').trim();
+  const halfWidth = String(rawInput || '').replace(/[\uFF10-\uFF19]/g, (ch) =>
+    String.fromCharCode(ch.charCodeAt(0) - 0xfee0)
+  );
+  const trimmed = halfWidth.trim();
   const uriMatch = trimmed.match(/[?&]code=(\d{6})\b/i);
   if (uriMatch?.[1]) return uriMatch[1];
-  const compact = trimmed.replace(/\s+/g, '');
-  if (/^\d{6}$/.test(compact)) return compact;
+  const digitsOnly = trimmed.replace(/\D+/g, '');
+  if (/^\d{6}$/.test(digitsOnly)) return digitsOnly;
   throw new Error('请输入有效的 6 位数字接力码');
 }
 
@@ -663,31 +712,31 @@ export function mergeSyncStates(
   }
 
   // 4. Merge Subscriptions (when `syncSources` is enabled)
+  // Always preserve a non-empty subscription URL over an empty string from a freshly booted unconfigured device,
+  // even if the unconfigured device generated a newer `updatedAt` timestamp!
   let mergedSubs: SyncedSubscriptions | undefined;
   if (syncSources) {
     const lSub = local.subscriptions || undefined;
     const rSub = remote.subscriptions || undefined;
     if (lSub && rSub) {
-      const rHasAny = Boolean(rSub.vodUrl?.trim() || rSub.liveUrl?.trim());
-      const lHasAny = Boolean(lSub.vodUrl?.trim() || lSub.liveUrl?.trim());
-      if (rHasAny && !lHasAny) {
+      const lVod = (lSub.vodUrl || '').trim();
+      const rVod = (rSub.vodUrl || '').trim();
+      const lLive = (lSub.liveUrl || '').trim();
+      const rLive = (rSub.liveUrl || '').trim();
+      const lTs = toInt(lSub.updatedAt);
+      const rTs = toInt(rSub.updatedAt);
+
+      const mergedVod =
+        lVod && !rVod ? lVod : !lVod && rVod ? rVod : rTs > lTs ? rVod : lVod;
+      const mergedLive =
+        lLive && !rLive ? lLive : !lLive && rLive ? rLive : rTs > lTs ? rLive : lLive;
+      const mergedSubTs = Math.max(lTs, rTs) || Date.now();
+
+      if (mergedVod || mergedLive || mergedSubTs > 0) {
         mergedSubs = {
-          vodUrl: (rSub.vodUrl || '').trim(),
-          liveUrl: (rSub.liveUrl || '').trim(),
-          updatedAt: toInt(rSub.updatedAt, Date.now()),
-        };
-      } else if (lHasAny && !rHasAny && toInt(lSub.updatedAt) >= toInt(rSub.updatedAt)) {
-        mergedSubs = {
-          vodUrl: (lSub.vodUrl || '').trim(),
-          liveUrl: (lSub.liveUrl || '').trim(),
-          updatedAt: toInt(lSub.updatedAt, Date.now()),
-        };
-      } else {
-        const winner = toInt(rSub.updatedAt) > toInt(lSub.updatedAt) ? rSub : lSub;
-        mergedSubs = {
-          vodUrl: (winner.vodUrl || '').trim(),
-          liveUrl: (winner.liveUrl || '').trim(),
-          updatedAt: toInt(winner.updatedAt, Date.now()),
+          vodUrl: mergedVod,
+          liveUrl: mergedLive,
+          updatedAt: mergedSubTs,
         };
       }
     } else {
@@ -740,7 +789,8 @@ export interface AppliedSyncDiff {
  */
 export function applyMergedSyncStateToLocal(
   merged: SyncStateV1,
-  syncSources = getSyncRuntimeMeta().syncSourcesEnabled
+  syncSources = true,
+  options: { forceBroadcastVodAndLive?: boolean } = {}
 ): AppliedSyncDiff {
   // 1. Write Watch History + Tombstones
   const prevHistoryByKey = new Map<string, WatchHistoryItem>();
@@ -794,21 +844,35 @@ export function applyMergedSyncStateToLocal(
   let vodUrlChangedTo: string | undefined;
   let liveUrlChangedTo: string | undefined;
 
-  if (syncSources && merged.subscriptions) {
+  if (syncSources && (merged.subscriptions || options.forceBroadcastVodAndLive)) {
     const curVod = getActiveSubUrl().trim();
     const curLive = getActiveLiveUrl().trim();
-    const nextVod = (merged.subscriptions.vodUrl || '').trim();
-    const nextLive = (merged.subscriptions.liveUrl || '').trim();
+    const nextVod = (merged.subscriptions?.vodUrl || '').trim();
+    const nextLive = (merged.subscriptions?.liveUrl || '').trim();
+    const subTs = merged.subscriptions?.updatedAt;
 
-    if (nextVod && nextVod !== curVod) {
-      setActiveSubUrl(nextVod, { fromSync: true, updatedAt: merged.subscriptions.updatedAt });
-      upsertSavedSubscription(nextVod);
+    if (options.forceBroadcastVodAndLive) {
+      setActiveSubUrl(nextVod, { fromSync: true, updatedAt: subTs });
+      if (nextVod) upsertSavedSubscription(nextVod);
       vodUrlChangedTo = nextVod;
-    }
-    if (nextLive !== curLive && (nextLive || merged.subscriptions.updatedAt > getSubscriptionsUpdatedAt())) {
-      setActiveLiveUrl(nextLive, { fromSync: true, updatedAt: merged.subscriptions.updatedAt });
+
+      setActiveLiveUrl(nextLive, { fromSync: true, updatedAt: subTs });
       if (nextLive) upsertSavedLiveUrl(nextLive);
       liveUrlChangedTo = nextLive;
+    } else {
+      if (nextVod && normalizeSyncSourceUrl(nextVod) !== normalizeSyncSourceUrl(curVod)) {
+        setActiveSubUrl(nextVod, { fromSync: true, updatedAt: subTs });
+        upsertSavedSubscription(nextVod);
+        vodUrlChangedTo = nextVod;
+      }
+      if (
+        normalizeSyncSourceUrl(nextLive) !== normalizeSyncSourceUrl(curLive) &&
+        (nextLive || toInt(subTs) > getSubscriptionsUpdatedAt())
+      ) {
+        setActiveLiveUrl(nextLive, { fromSync: true, updatedAt: subTs });
+        if (nextLive) upsertSavedLiveUrl(nextLive);
+        liveUrlChangedTo = nextLive;
+      }
     }
   }
 
@@ -891,7 +955,7 @@ export async function pushSyncStateToBox(
  */
 export async function pullSyncStateFromBox(
   creds: SyncCredentials,
-  options: { sinceVersion?: number; fetchImpl?: typeof fetch } = {}
+  options: { sinceVersion?: number; fetchImpl?: typeof fetch; dryRun?: boolean } = {}
 ): Promise<{
   ok: boolean;
   found: boolean;
@@ -917,7 +981,9 @@ export async function pullSyncStateFromBox(
     });
 
     if (res.status === 404) {
-      updateSyncRuntimeMeta({ lastPulledAt: Date.now() });
+      if (!options.dryRun) {
+        updateSyncRuntimeMeta({ lastPulledAt: Date.now() });
+      }
       return { ok: true, found: false, notModified: false, version: 0 };
     }
     if (res.status === 429 || res.status >= 500) {
@@ -944,11 +1010,13 @@ export async function pullSyncStateFromBox(
     const now = Date.now();
 
     if (payload.notModified) {
-      updateSyncRuntimeMeta({
-        lastVersion: version || getSyncRuntimeMeta().lastVersion,
-        lastPulledAt: now,
-        lastSyncedAt: now,
-      });
+      if (!options.dryRun) {
+        updateSyncRuntimeMeta({
+          lastVersion: version || getSyncRuntimeMeta().lastVersion,
+          lastPulledAt: now,
+          lastSyncedAt: now,
+        });
+      }
       return { ok: true, found: true, notModified: true, version };
     }
 
@@ -958,11 +1026,13 @@ export async function pullSyncStateFromBox(
 
     const plaintext = await decryptWithMasterKey(creds.masterKey, payload.ciphertext);
     const remoteState = JSON.parse(plaintext) as SyncStateV1;
-    updateSyncRuntimeMeta({
-      lastVersion: version,
-      lastPulledAt: now,
-      lastSyncedAt: now,
-    });
+    if (!options.dryRun) {
+      updateSyncRuntimeMeta({
+        lastVersion: version,
+        lastPulledAt: now,
+        lastSyncedAt: now,
+      });
+    }
     return {
       ok: true,
       found: true,
@@ -1024,9 +1094,11 @@ export async function syncNow(options: {
   const diff = applyMergedSyncStateToLocal(merged, meta.syncSourcesEnabled);
 
   // Push merged superset back if local had newer changes or dirty flag was set
-  const shouldPushBack =
-    options.pushIfDirtyOrChanged ??
-    (meta.dirty || JSON.stringify(merged) !== JSON.stringify(pulled.state));
+  const hasPayloadAddition =
+    !pulled.state ||
+    JSON.stringify({ ...merged, updatedAt: 0 }) !==
+      JSON.stringify({ ...pulled.state, updatedAt: 0 });
+  const shouldPushBack = options.pushIfDirtyOrChanged ?? (meta.dirty || hasPayloadAddition);
 
   if (shouldPushBack) {
     await pushSyncStateToBox(creds, merged, { fetchImpl: options.fetchImpl });
@@ -1064,7 +1136,8 @@ export async function createPairingCode(options: {
 
   // Upload latest local encrypted snapshot first so any device claiming this code gets instant state
   const currentSnapshot = buildLocalSyncState(getSyncRuntimeMeta().syncSourcesEnabled);
-  await pushSyncStateToBox(creds, currentSnapshot, { fetchImpl: fetchFn });
+  const initialPush = await pushSyncStateToBox(creds, currentSnapshot, { fetchImpl: fetchFn });
+  const initialVersion = toInt(initialPush.version, getSyncRuntimeMeta().lastVersion);
 
   const wc = getWebCrypto();
   const credentialsJson = JSON.stringify({
@@ -1116,7 +1189,7 @@ export async function createPairingCode(options: {
     let qrDataUrl = '';
     try {
       qrDataUrl = await QRCode.toDataURL(qrPayload, {
-        width: 220,
+        width: 160,
         margin: 1,
         color: {
           dark: '#0a0b10',
@@ -1134,21 +1207,37 @@ export async function createPairingCode(options: {
       qrDataUrl,
       expiresAtMs,
       boxId: creds.boxId,
+      initialVersion,
     };
   }
 
   throw new Error('接力码生成繁忙，请稍后重试');
 }
 
+export interface ClaimPairingResult {
+  status: 'paired' | 'conflict';
+  creds: SyncCredentials;
+  branch: SyncSourceCompatibilityBranch;
+  diff?: AppliedSyncDiff;
+  conflict?: PendingSyncConflictSession;
+}
+
 /**
- * Claims a 6-digit pairing code from `/v1/pair/claim`, decrypts `{ boxId, masterKey }` via
- * `PBKDF2-HMAC-SHA256(100_000)`, saves credentials to `localStorage`, and immediately pulls,
- * merges, and pushes back the unified state!
+ * Claims a 6-digit pairing code from `/v1/pair/claim`, decrypts `{ boxId, masterKey }` in memory,
+ * and inspects remote `SyncStateV1` before mutating local storage:
+ * - Branch 1 (`either_empty`) & Branch 2 (`same_source`): immediately persists credentials, merges,
+ *   applies locally, and pushes back the unified state.
+ * - Branch 3 (`conflict`): when `deferOnSourceConflict: true`, leaves local credentials/sources/history
+ *   100% untouched and returns `{ status: 'conflict', conflict }` so UI can prompt for overwrite confirmation.
  */
 export async function claimPairingCode(
   rawCodeInput: string,
-  options: { apiBase?: string; fetchImpl?: typeof fetch } = {}
-): Promise<{ creds: SyncCredentials; diff?: AppliedSyncDiff }> {
+  options: {
+    apiBase?: string;
+    fetchImpl?: typeof fetch;
+    deferOnSourceConflict?: boolean;
+  } = {}
+): Promise<ClaimPairingResult> {
   const fetchFn = options.fetchImpl ?? fetch;
   const code = normalizeClaimCodeInput(rawCodeInput);
   const apiBase = (options.apiBase || DEFAULT_SYNC_API_BASE).replace(/\/+$/, '');
@@ -1206,21 +1295,127 @@ export async function claimPairingCode(
     masterKey: parsed.masterKey,
     apiBase,
   };
+
+  // Pre-inspect remote sync box in memory BEFORE persisting credentials or mutating local stores
+  const pulled = await pullSyncStateFromBox(creds, {
+    fetchImpl: fetchFn,
+    dryRun: true,
+  });
+
+  if (pulled.ok && pulled.found && pulled.state) {
+    const branch = classifySyncSourceCompatibility(
+      {
+        vodUrl: getActiveSubUrl(),
+        liveUrl: getActiveLiveUrl(),
+      },
+      pulled.state.subscriptions
+    );
+
+    if (branch === 'conflict' && options.deferOnSourceConflict) {
+      return {
+        status: 'conflict',
+        creds,
+        branch,
+        conflict: {
+          creds,
+          remoteVersion: pulled.version,
+          remoteState: pulled.state,
+        },
+      };
+    }
+
+    // Branch 1 or Branch 2 (or non-deferred direct API call): persist credentials, merge, apply & push back
+    saveSyncCredentials(creds);
+    const now = Date.now();
+    updateSyncRuntimeMeta({
+      syncSourcesEnabled: true,
+      lastVersion: pulled.version,
+      lastPulledAt: now,
+      lastSyncedAt: now,
+      dirty: false,
+    });
+
+    const localState = buildLocalSyncState(true);
+    const merged = mergeSyncStates(localState, pulled.state, true);
+    const diff = applyMergedSyncStateToLocal(merged, true);
+    await pushSyncStateToBox(creds, merged, { fetchImpl: fetchFn });
+
+    return {
+      status: 'paired',
+      creds,
+      branch,
+      diff,
+    };
+  }
+
+  // Remote box not created yet (404) or empty -> Branch 1: persist credentials & upload local state
   saveSyncCredentials(creds);
   updateSyncRuntimeMeta({
+    syncSourcesEnabled: true,
     lastVersion: 0,
     lastPulledAt: 0,
     dirty: false,
   });
 
-  // Immediately pull remote state, merge with local data, and push back merged superset!
   const syncRes = await syncNow({
     forceFullPull: true,
     pushIfDirtyOrChanged: true,
     fetchImpl: fetchFn,
   });
 
-  return { creds, diff: syncRes.diff };
+  return {
+    status: 'paired',
+    creds,
+    branch: 'either_empty',
+    diff: syncRes.diff,
+  };
+}
+
+/**
+ * Executes Branch 3 user confirmation ("覆盖本机并同步"):
+ * 1. Wipes local old VOD/Live sources, watch history, and followed series WITHOUT creating delete tombstones;
+ * 2. Persists the paired sync credentials;
+ * 3. Overwrites local storage 100% with the remote sync box snapshot and notifies App to reload sources;
+ * 4. Touches the sync box version cleanly with the authoritative remote state so the code-creator device
+ *    detects the pairing completion within 2.5s without losing any remote records.
+ */
+export async function confirmOverwriteWithRemoteSync(
+  conflict: PendingSyncConflictSession,
+  options: { fetchImpl?: typeof fetch } = {}
+): Promise<{ creds: SyncCredentials; diff: AppliedSyncDiff }> {
+  wipeLocalHistoryAndSourcesForSyncOverwrite();
+  wipeLocalFollowsForSyncOverwrite();
+
+  saveSyncCredentials(conflict.creds);
+  const now = Date.now();
+  updateSyncRuntimeMeta({
+    syncSourcesEnabled: true,
+    lastVersion: conflict.remoteVersion,
+    lastPulledAt: now,
+    lastSyncedAt: now,
+    dirty: false,
+  });
+
+  const emptyCleanLocal: SyncStateV1 = {
+    schemaVersion: 1,
+    updatedAt: toInt(conflict.remoteState.updatedAt, now),
+    history: [],
+    follows: [],
+    siteHealth: {},
+  };
+  const authoritative = mergeSyncStates(emptyCleanLocal, conflict.remoteState, true);
+  const diff = applyMergedSyncStateToLocal(authoritative, true, {
+    forceBroadcastVodAndLive: true,
+  });
+
+  await pushSyncStateToBox(conflict.creds, authoritative, {
+    fetchImpl: options.fetchImpl,
+  });
+
+  return {
+    creds: conflict.creds,
+    diff,
+  };
 }
 
 // ---------------------------------------------------------------------------

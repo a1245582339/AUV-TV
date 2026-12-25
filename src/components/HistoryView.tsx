@@ -24,27 +24,28 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
 }) => {
   return (
     <section className="tv-home-view" data-testid="history-view">
-      <MultiDeviceSyncCard variant="compact" />
-
       <div className="tv-section-topbar tv-history-topbar">
         <h2>观看历史 ({historyList.length})</h2>
-        {historyList.length > 0 && (
-          <button
-            type="button"
-            className="tv-pill-btn"
-            data-focusable="true"
-            onClick={onClearHistory}
-          >
-            清空记录
-          </button>
-        )}
+        <div className="tv-row-btns">
+          <MultiDeviceSyncCard variant="compact" />
+          {historyList.length > 0 && (
+            <button
+              type="button"
+              className="tv-pill-btn"
+              data-focusable="true"
+              onClick={onClearHistory}
+            >
+              清空记录
+            </button>
+          )}
+        </div>
       </div>
 
       {historyList.length === 0 ? (
         <div className="tv-empty-stage">
           <div className="tv-empty-box">
             <h3>暂无观看记录</h3>
-            <p>开启上方「多端接力同步」，即可跨网页、桌面端、手机与电视无缝接力续播</p>
+            <p>点击右上角「多端接力」，即可跨网页、桌面端、手机与电视无缝接力续播</p>
           </div>
         </div>
       ) : (

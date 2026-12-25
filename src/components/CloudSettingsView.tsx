@@ -912,7 +912,6 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
                   data-testid="settings-live-reset-btn"
                   onClick={() => {
                     onClearCustomLiveUrl();
-                    showToast('已恢复默认直播源');
                   }}
                 >
                   重置

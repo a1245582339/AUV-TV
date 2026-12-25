@@ -270,7 +270,10 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
         <div className="tv-cinema-spotlight-row" aria-label="焦点推荐">
           {spotlightItems.map((item, idx) => {
             const pic = item.vod_pic ? formatPosterUrl(item.vod_pic) : '';
-            const isActive = heroItem?.vod_id === item.vod_id;
+            const isActive =
+              focusedHero !== null &&
+              focusedHero.vod_id === item.vod_id &&
+              focusedHero.siteKey === item.siteKey;
             return (
               <button
                 key={`spot-${item.siteKey}-${item.vod_id}-${idx}`}

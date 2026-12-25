@@ -410,6 +410,19 @@ export function replaceWatchHistoryFromSync(
   }
 }
 
+/**
+ * Silently clears local active VOD/Live source URLs, watch history, and local history tombstones
+ * before overwriting with an authoritative remote sync snapshot (never generates delete tombstones).
+ */
+export function wipeLocalHistoryAndSourcesForSyncOverwrite(): void {
+  localStorage.removeItem(KEYS.ACTIVE_SUB_URL);
+  localStorage.removeItem(KEYS.ACTIVE_LIVE_URL);
+  localStorage.removeItem(KEYS.ACTIVE_SITE_KEY);
+  localStorage.removeItem(KEYS.HISTORY);
+  localStorage.removeItem(KEYS.HISTORY_TOMBSTONES);
+  localStorage.removeItem(KEYS.SUBS_UPDATED_AT);
+}
+
 export function getCloudCredentials(): CloudDriveCredentials {
   return {
     ...DEFAULT_CREDS,

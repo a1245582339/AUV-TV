@@ -33,7 +33,10 @@ import {
   parseAggregatePanFolderId,
   registerSubscriptionNetdiskSites,
 } from './engine/adapters/netdiskAdapter';
-import { loadSubscriptionFromUrl } from './engine/configLoader';
+import {
+  loadSubscriptionFromUrl,
+  resolveAutoSubscriptionFromUrl,
+} from './engine/configLoader';
 import { orderLiveSourcesForDefault, resolveCustomLiveUrl } from './engine/liveEngine';
 import {
   checkFollowedSeriesUpdates,
@@ -74,7 +77,13 @@ import {
   upsertSavedLiveUrl,
   upsertSavedSubscription,
 } from './storage/localStore';
-import { type AppliedSyncDiff, installE2eeSyncLifecycle } from './sync/e2eeSync';
+import {
+  type AppliedSyncDiff,
+  disconnectLocalSync,
+  getSyncCredentials,
+  installE2eeSyncLifecycle,
+  normalizeSyncSourceUrl,
+} from './sync/e2eeSync';
 import {
   clearAllPageCaches,
   getRouteScroll,
@@ -269,6 +278,9 @@ export const App: React.FC = () => {
   const [configModalHint, setConfigModalHint] = useState<string | null>(null);
   const [configLoading, setConfigLoading] = useState(false);
   const [configError, setConfigError] = useState<string | null>(null);
+  const [pendingSourceDisconnectAction, setPendingSourceDisconnectAction] = useState<
+    (() => void) | null
+  >(null);
   const [sourcePickerOpen, setSourcePickerOpen] = useState(false);
   const [qrLoginReq, setQrLoginReq] = useState<QrLoginRequestState | null>(null);
   const [playerAuthRetryNonce, setPlayerAuthRetryNonce] = useState(0);
@@ -403,15 +415,32 @@ export const App: React.FC = () => {
 
       const cached = getCachedSubscriptionPayload(savedUrl);
       if (!cached) {
-        void handleLoadConfigUrl(savedUrl, { track: false });
+        void resolveAutoSubscriptionFromUrl(savedUrl)
+          .then((resolved) => {
+            if (!resolved) return;
+            cacheSubscriptionPayload(savedUrl, resolved.subscription);
+            markSubscriptionCacheFresh(savedUrl);
+            if (resolved.activeUrl !== savedUrl) {
+              cacheSubscriptionPayload(resolved.activeUrl, resolved.subscription);
+              markSubscriptionCacheFresh(resolved.activeUrl);
+              setActiveSubUrl(resolved.activeUrl, { fromSync: true });
+              setSavedSubs(upsertSavedSubscription(resolved.activeUrl, resolved.repoName));
+            }
+            applySubscription(resolved.subscription);
+          })
+          .catch(() => {});
       } else if (!isSubscriptionCacheFresh(savedUrl)) {
         // Stale-while-revalidate: refresh subscription config silently in the background
-        void loadSubscriptionFromUrl(savedUrl)
-          .then((res) => {
-            if (res.kind !== 'single') return;
-            cacheSubscriptionPayload(savedUrl, res.subscription);
+        void resolveAutoSubscriptionFromUrl(savedUrl)
+          .then((resolved) => {
+            if (!resolved) return;
+            cacheSubscriptionPayload(savedUrl, resolved.subscription);
             markSubscriptionCacheFresh(savedUrl);
-            applySubscription(res.subscription, undefined, { silent: true });
+            if (resolved.activeUrl !== savedUrl) {
+              cacheSubscriptionPayload(resolved.activeUrl, resolved.subscription);
+              markSubscriptionCacheFresh(resolved.activeUrl);
+            }
+            applySubscription(resolved.subscription, undefined, { silent: true });
           })
           .catch(() => {
             // Keep cached subscription silently when offline/unreachable
@@ -433,15 +462,30 @@ export const App: React.FC = () => {
       setSavedSubs(getSavedSubscriptions());
       setSavedLiveUrls(getSavedLiveUrls());
 
-      if (diff?.vodUrlChangedTo) {
-        void loadSubscriptionFromUrl(diff.vodUrlChangedTo)
-          .then((res) => {
-            if (res.kind !== 'single') return;
-            cacheSubscriptionPayload(diff.vodUrlChangedTo!, res.subscription);
-            markSubscriptionCacheFresh(diff.vodUrlChangedTo!);
-            applySubscription(res.subscription);
-          })
-          .catch(() => {});
+      if (diff?.vodUrlChangedTo !== undefined) {
+        const syncedVodUrl = diff.vodUrlChangedTo.trim();
+        if (!syncedVodUrl) {
+          setSubscription(null);
+          setActiveSubscriptionHosts([]);
+          setActiveSubscriptionSpider(undefined);
+          registerSubscriptionNetdiskSites([]);
+          registerSubscriptionVodSites([]);
+          setCurrentSite(DEFAULT_DOUBAN_HOME_SITE);
+        } else {
+          void resolveAutoSubscriptionFromUrl(syncedVodUrl)
+            .then((resolved) => {
+              if (!resolved) return;
+              cacheSubscriptionPayload(syncedVodUrl, resolved.subscription);
+              markSubscriptionCacheFresh(syncedVodUrl);
+              if (resolved.activeUrl !== syncedVodUrl) {
+                cacheSubscriptionPayload(resolved.activeUrl, resolved.subscription);
+                markSubscriptionCacheFresh(resolved.activeUrl);
+                setSavedSubs(upsertSavedSubscription(resolved.activeUrl, resolved.repoName));
+              }
+              applySubscription(resolved.subscription);
+            })
+            .catch(() => {});
+        }
       }
       if (diff?.liveUrlChangedTo !== undefined) {
         const nextLive = diff.liveUrlChangedTo;
@@ -634,7 +678,10 @@ export const App: React.FC = () => {
     );
   };
 
-  const handleLoadConfigUrl = async (rawUrl: string, options: { track?: boolean } = {}) => {
+  const executeLoadConfigUrl = async (
+    rawUrl: string,
+    options: { track?: boolean } = {}
+  ) => {
     const shouldTrack = options.track !== false;
     setConfigLoading(true);
     setConfigError(null);
@@ -677,7 +724,28 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleSaveLiveUrl = async (rawUrl: string) => {
+  const handleLoadConfigUrl = (
+    rawUrl: string,
+    options: { track?: boolean; isReload?: boolean } = {}
+  ) => {
+    const normNext = normalizeSyncSourceUrl(rawUrl);
+    const normCurSub = normalizeSyncSourceUrl(subscription?.sourceUrl);
+    const normCurStored = normalizeSyncSourceUrl(getActiveSubUrl());
+    const isSameSource =
+      Boolean(options.isReload) ||
+      (Boolean(normNext) && (normNext === normCurSub || normNext === normCurStored));
+
+    if (!isSameSource && getSyncCredentials()) {
+      setPendingSourceDisconnectAction(() => () => {
+        void executeLoadConfigUrl(rawUrl, options);
+      });
+      return;
+    }
+
+    void executeLoadConfigUrl(rawUrl, options);
+  };
+
+  const executeSaveLiveUrl = async (rawUrl: string) => {
     const clean = rawUrl.trim();
     if (!clean) return;
     setConfigLoading(true);
@@ -710,7 +778,23 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleClearCustomLiveUrl = () => {
+  const handleSaveLiveUrl = (rawUrl: string) => {
+    const clean = rawUrl.trim();
+    if (!clean) return;
+    const normNext = normalizeSyncSourceUrl(clean);
+    const normCurLive = normalizeSyncSourceUrl(activeLiveUrl || getActiveLiveUrl());
+
+    if (normNext !== normCurLive && getSyncCredentials()) {
+      setPendingSourceDisconnectAction(() => () => {
+        void executeSaveLiveUrl(clean);
+      });
+      return;
+    }
+
+    void executeSaveLiveUrl(clean);
+  };
+
+  const executeClearCustomLiveUrl = (afterClear?: () => void) => {
     setActiveLiveUrl('');
     setActiveLiveUrlState('');
     setCustomLiveSources(null);
@@ -718,6 +802,18 @@ export const App: React.FC = () => {
       status: 'success',
       mode: 'cleared',
     });
+    afterClear?.();
+  };
+
+  const handleClearCustomLiveUrl = (afterClear?: () => void) => {
+    const normCurLive = normalizeSyncSourceUrl(activeLiveUrl || getActiveLiveUrl());
+    if (normCurLive && getSyncCredentials()) {
+      setPendingSourceDisconnectAction(() => () => {
+        executeClearCustomLiveUrl(afterClear);
+      });
+      return;
+    }
+    executeClearCustomLiveUrl(afterClear);
   };
 
   // Use resolved custom live sources when configured; otherwise follow VOD subscription's lives.
@@ -1558,11 +1654,11 @@ export const App: React.FC = () => {
             webAccess={webAccess}
             onOpenConfigModal={() => openVodConfigModal()}
             onOpenLiveConfigModal={() => openLiveConfigModal()}
-            onClearCustomLiveUrl={handleClearCustomLiveUrl}
+            onClearCustomLiveUrl={() => handleClearCustomLiveUrl()}
             onReloadSubscription={() => {
               if (subscription?.sourceUrl) {
                 clearAllPageCaches();
-                void handleLoadConfigUrl(subscription.sourceUrl);
+                handleLoadConfigUrl(subscription.sourceUrl, { isReload: true });
               }
             }}
             onClearWatchHistory={() => {
@@ -1849,27 +1945,42 @@ export const App: React.FC = () => {
           canClose={true}
           onSubmitUrl={(url) => {
             if (configModalMode === 'live') {
-              void handleSaveLiveUrl(url);
+              handleSaveLiveUrl(url);
             } else {
-              void handleLoadConfigUrl(url);
+              handleLoadConfigUrl(url);
             }
           }}
           onDeleteSaved={(url) => {
-            if (configModalMode === 'live') {
-              setSavedLiveUrls(removeSavedLiveUrl(url));
-              if (activeLiveUrl === url) {
-                setActiveLiveUrlState('');
-                setCustomLiveSources(null);
+            const applyDelete = () => {
+              if (configModalMode === 'live') {
+                setSavedLiveUrls(removeSavedLiveUrl(url));
+                if (normalizeSyncSourceUrl(activeLiveUrl) === normalizeSyncSourceUrl(url)) {
+                  setActiveLiveUrlState('');
+                  setCustomLiveSources(null);
+                }
+              } else {
+                setSavedSubs(removeSavedSubscription(url));
               }
-            } else {
-              setSavedSubs(removeSavedSubscription(url));
+            };
+
+            const isActiveTarget =
+              configModalMode === 'live'
+                ? normalizeSyncSourceUrl(url) ===
+                  normalizeSyncSourceUrl(activeLiveUrl || getActiveLiveUrl())
+                : normalizeSyncSourceUrl(url) ===
+                    normalizeSyncSourceUrl(subscription?.sourceUrl) ||
+                  normalizeSyncSourceUrl(url) === normalizeSyncSourceUrl(getActiveSubUrl());
+
+            if (isActiveTarget && getSyncCredentials()) {
+              setPendingSourceDisconnectAction(() => applyDelete);
+              return;
             }
+            applyDelete();
           }}
           onClearActive={
             configModalMode === 'live'
               ? () => {
-                  handleClearCustomLiveUrl();
-                  setConfigModalOpen(false);
+                  handleClearCustomLiveUrl(() => setConfigModalOpen(false));
                 }
               : undefined
           }
@@ -1878,6 +1989,59 @@ export const App: React.FC = () => {
             setConfigModalHint(null);
           }}
         />
+      )}
+
+      {pendingSourceDisconnectAction && (
+        <div
+          className="tv-modal-backdrop"
+          data-testid="source-change-disconnect-modal"
+          onClick={() => setPendingSourceDisconnectAction(null)}
+        >
+          <div
+            className="tv-modal-card tv-sync-dialog"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="tv-modal-header">
+              <h2 className="tv-modal-title">更换片源将断开本机同步</h2>
+              <button
+                type="button"
+                className="tv-icon-close-btn"
+                aria-label="关闭"
+                onClick={() => setPendingSourceDisconnectAction(null)}
+              >
+                ✕
+              </button>
+            </div>
+
+            <p className="tv-sync-conflict-desc">
+              当前设备已开启多端接力同步。更换片源后，本机将自动断开多端同步（其他已同步设备的数据不受影响；如需同步新片源，换源后重新生成 6 位接力码配对即可）。
+            </p>
+
+            <div className="tv-sync-conflict-actions">
+              <button
+                type="button"
+                className="tv-pill-btn"
+                data-testid="source-change-cancel-btn"
+                onClick={() => setPendingSourceDisconnectAction(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="tv-pill-btn is-primary"
+                data-testid="source-change-confirm-btn"
+                onClick={() => {
+                  const action = pendingSourceDisconnectAction;
+                  setPendingSourceDisconnectAction(null);
+                  disconnectLocalSync();
+                  action();
+                }}
+              >
+                断开同步并换源
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

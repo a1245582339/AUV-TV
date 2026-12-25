@@ -143,6 +143,14 @@ export function replaceAllFollowRecordsFromSync(items: FollowSeriesItem[]): void
   writeAllFollowRecords(sanitized, true);
 }
 
+/**
+ * Silently clears local followed series and local follow tombstones before overwriting
+ * with an authoritative remote sync snapshot (never generates delete tombstones).
+ */
+export function wipeLocalFollowsForSyncOverwrite(): void {
+  localStorage.removeItem(FOLLOW_STORAGE_KEY);
+}
+
 export function getFollowRecordByTitle(titleOrNormKey: string): FollowSeriesItem | undefined {
   const normKey = normalizeMediaTitle(titleOrNormKey) || titleOrNormKey.trim();
   if (!normKey) return undefined;

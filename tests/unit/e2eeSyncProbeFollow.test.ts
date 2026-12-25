@@ -4,7 +4,11 @@ import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DetailModalView } from '../../src/components/DetailModalView';
-import { MultiDeviceSyncModal } from '../../src/components/MultiDeviceSyncCard';
+import {
+  MultiDeviceSyncCard,
+  MultiDeviceSyncModal,
+} from '../../src/components/MultiDeviceSyncCard';
+import { resolveAutoSubscriptionFromUrl } from '../../src/engine/configLoader';
 import { checkFollowedSeriesUpdates } from '../../src/engine/followChecker';
 import {
   getSiteHealth,
@@ -49,6 +53,7 @@ import {
   base64UrlNoPadEncode,
   buildLocalSyncState,
   claimPairingCode,
+  classifySyncSourceCompatibility,
   computeBoxAuthHeader,
   computePairingCodeHash,
   createPairingCode,
@@ -65,9 +70,11 @@ import {
   getSyncRuntimeMeta,
   isValidSixDigitPairingCode,
   mergeSyncStates,
+  normalizeSyncSourceUrl,
   pushSyncStateToBox,
   type SyncStateV1,
 } from '../../src/sync/e2eeSync';
+import { App } from '../../src/App';
 import type { TvBoxSite, VodDetail, VodPlayLine } from '../../src/types/tvbox';
 import {
   countRealEpisodesFromLines,
@@ -1084,6 +1091,721 @@ describe('4. Anti-Fake-Episode Real Count Algorithm & Background Follow Update C
     });
     expect(followBtn.textContent).toContain('追更');
     expect(isSeriesFollowed('庆余年 第二季')).toBe(false);
+
+    act(() => root.unmount());
+    container.remove();
+  });
+});
+
+describe('5. Zero-Click Two-Way 6-Digit Auto-Sync, Empty-Device Timestamp Guard & Multi-Repo Auto-Load', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    disconnectLocalSync();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('preserves non-empty VOD/Live subscription URLs even when an unconfigured empty device has a newer updatedAt timestamp', () => {
+    const configuredOlder: SyncStateV1 = {
+      schemaVersion: 1,
+      updatedAt: 1_700_000_000_000,
+      subscriptions: {
+        vodUrl: 'https://example.com/multi-repo.json',
+        liveUrl: 'https://example.com/iptv.m3u',
+        updatedAt: 1_700_000_000_000,
+      },
+      history: [],
+      follows: [],
+      siteHealth: {},
+    };
+
+    const emptyNewer: SyncStateV1 = {
+      schemaVersion: 1,
+      updatedAt: 1_700_000_999_000,
+      subscriptions: {
+        vodUrl: '',
+        liveUrl: '',
+        updatedAt: 1_700_000_999_000,
+      },
+      history: [],
+      follows: [],
+      siteHealth: {},
+    };
+
+    // Case A: Configured device (local) merges with freshly booted empty device (remote)
+    const mergedA = mergeSyncStates(configuredOlder, emptyNewer, true);
+    expect(mergedA.subscriptions?.vodUrl).toBe('https://example.com/multi-repo.json');
+    expect(mergedA.subscriptions?.liveUrl).toBe('https://example.com/iptv.m3u');
+    expect(mergedA.subscriptions?.updatedAt).toBe(1_700_000_999_000);
+
+    // Case B: Freshly booted empty device (local) merges with configured device (remote)
+    const mergedB = mergeSyncStates(emptyNewer, configuredOlder, true);
+    expect(mergedB.subscriptions?.vodUrl).toBe('https://example.com/multi-repo.json');
+    expect(mergedB.subscriptions?.liveUrl).toBe('https://example.com/iptv.m3u');
+    expect(mergedB.subscriptions?.updatedAt).toBe(1_700_000_999_000);
+  });
+
+  it('automatically resolves multi-repo subscription URLs to the first working child repository', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const rawUrl = typeof input === 'string' ? input : input.toString();
+      const target = new URL(rawUrl, 'https://auvtv.bbroot.com').searchParams.get('url') || rawUrl;
+
+      if (target.includes('multi-hub.example.com')) {
+        return new Response(
+          JSON.stringify({
+            urls: [
+              { name: '离线子仓', url: 'https://offline-child.example.com/sub.json' },
+              { name: '主力精品仓', url: 'https://healthy-child.example.com/sub.json' },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+
+      if (target.includes('offline-child.example.com')) {
+        return new Response('Gateway Timeout', { status: 504 });
+      }
+
+      if (target.includes('healthy-child.example.com')) {
+        return new Response(
+          JSON.stringify({
+            sites: [
+              {
+                key: 'vod_main',
+                name: '主力影视站',
+                type: 1,
+                api: 'https://cms.example.com/api.php/provide/vod/',
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+
+      return new Response('Not Found', { status: 404 });
+    });
+
+    const resolved = await resolveAutoSubscriptionFromUrl('https://multi-hub.example.com/index.json');
+    expect(resolved).not.toBeNull();
+    expect(resolved?.activeUrl).toBe('https://healthy-child.example.com/sub.json');
+    expect(resolved?.repoName).toBe('主力精品仓');
+    expect(resolved?.subscription.sites).toHaveLength(1);
+    expect(resolved?.subscription.sites[0].key).toBe('vod_main');
+  });
+
+  it('auto-syncs on 6th digit input (including full-width/pasted codes) and auto-closes creator modal with toast within 2.5s when remote device connects', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+
+    const boxes = new Map<
+      string,
+      { authHeader: string; version: number; updatedAt: number; ciphertext: string }
+    >();
+    const pairs = new Map<
+      string,
+      { salt: string; encryptedCredentials: string; expiresAt: number }
+    >();
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = new URL(typeof input === 'string' ? input : input.toString());
+      const method = (init?.method || 'GET').toUpperCase();
+      const headers = new Headers(init?.headers);
+
+      if (url.pathname === '/v1/pair/create' && method === 'POST') {
+        const body = JSON.parse(String(init?.body || '{}'));
+        const expiresAt = Date.now() + 600_000;
+        pairs.set(body.codeHash, {
+          salt: body.salt,
+          encryptedCredentials: body.encryptedCredentials,
+          expiresAt,
+        });
+        return new Response(JSON.stringify({ ok: true, expiresAt }), { status: 200 });
+      }
+
+      if (url.pathname === '/v1/pair/claim' && method === 'POST') {
+        const body = JSON.parse(String(init?.body || '{}'));
+        const entry = pairs.get(body.codeHash);
+        if (!entry) {
+          return new Response(JSON.stringify({ ok: false }), { status: 404 });
+        }
+        pairs.delete(body.codeHash);
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            salt: entry.salt,
+            encryptedCredentials: entry.encryptedCredentials,
+          }),
+          { status: 200 }
+        );
+      }
+
+      const boxMatch = url.pathname.match(/^\/v1\/box\/([0-9a-f]{32})$/);
+      if (boxMatch) {
+        const boxId = boxMatch[1];
+        const auth = headers.get('X-Box-Auth') || '';
+        if (method === 'PUT') {
+          const body = JSON.parse(String(init?.body || '{}'));
+          const prev = boxes.get(boxId);
+          const version = (prev?.version || 0) + 1;
+          boxes.set(boxId, {
+            authHeader: auth,
+            version,
+            updatedAt: body.updatedAt,
+            ciphertext: body.ciphertext,
+          });
+          return new Response(
+            JSON.stringify({ ok: true, version, updatedAt: body.updatedAt }),
+            { status: 200 }
+          );
+        }
+        if (method === 'GET') {
+          const existing = boxes.get(boxId);
+          if (!existing) return new Response(JSON.stringify({ ok: false }), { status: 404 });
+          const sinceVer = Number(url.searchParams.get('sinceVersion') || '0');
+          if (sinceVer > 0 && sinceVer === existing.version) {
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                notModified: true,
+                version: existing.version,
+                updatedAt: existing.updatedAt,
+              }),
+              { status: 200 }
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              notModified: false,
+              version: existing.version,
+              updatedAt: existing.updatedAt,
+              ciphertext: existing.ciphertext,
+            }),
+            { status: 200 }
+          );
+        }
+      }
+
+      return new Response('Not Found', { status: 404 });
+    });
+
+    // Step 1: Fresh unconfigured Device A clicks "连接设备" -> switches to "生成接力码" tab
+    const containerA = document.createElement('div');
+    document.body.appendChild(containerA);
+    const rootA: Root = createRoot(containerA);
+
+    act(() => {
+      rootA.render(React.createElement(MultiDeviceSyncCard, { variant: 'settings' }));
+    });
+
+    const openModalBtn = containerA.querySelector(
+      '[data-testid="open-sync-modal-btn"]'
+    ) as HTMLButtonElement;
+    expect(openModalBtn.textContent).toContain('连接设备');
+    await act(async () => {
+      openModalBtn.click();
+    });
+
+    // Default tab when unconnected must be "输入接力码" (claim)
+    const claimTabBtn = document.body.querySelector(
+      '[data-testid="sync-tab-claim"]'
+    ) as HTMLButtonElement;
+    const createTabBtn = document.body.querySelector(
+      '[data-testid="sync-tab-create"]'
+    ) as HTMLButtonElement;
+    expect(claimTabBtn.getAttribute('aria-selected')).toBe('true');
+
+    await act(async () => {
+      createTabBtn.click();
+    });
+
+    await vi.waitFor(
+      () => {
+        expect(document.body.querySelector('[data-testid="pair-code-digits"]')).toBeTruthy();
+      },
+      { timeout: 4000 }
+    );
+
+    const digitsEl = document.body.querySelector('[data-testid="pair-code-digits"]') as HTMLElement;
+    const generatedCode = (digitsEl.textContent || '').replace(/\D+/g, '');
+    expect(generatedCode).toMatch(/^\d{6}$/);
+    const deviceABoxId = getSyncCredentials()!.boxId;
+    expect(getSyncRuntimeMeta().lastVersion).toBe(1);
+
+    // Snapshot Device A's localStorage so we can simulate Device B claiming on another machine,
+    // then restore Device A's storage before firing the 2.5s poll timer!
+    const deviceAStorage = new Map<string, string>();
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i)!;
+      deviceAStorage.set(k, localStorage.getItem(k)!);
+    }
+
+    // Step 2: Simulate Device B (already has VOD URL + watch progress) typing/pasting full-width 6 digits
+    localStorage.clear();
+    setActiveSubUrl('https://example.com/device-b-vod.json');
+    setActiveLiveUrl('https://example.com/device-b-live.m3u');
+    saveWatchProgress({
+      vod_id: '777',
+      vod_name: '繁花',
+      vod_pic: 'https://example.com/fanhua.jpg',
+      siteKey: 'site_b',
+      siteName: '极速B',
+      lineIndex: 0,
+      lineName: '主线',
+      episodeIndex: 3,
+      episodeName: '第04集',
+      episodeUrl: 'https://example.com/4.m3u8',
+      positionSec: 880,
+      durationSec: 2600,
+    });
+
+    const onClaimPaired = vi.fn();
+    const onClaimClose = vi.fn();
+    const containerB = document.createElement('div');
+    document.body.appendChild(containerB);
+    const rootB: Root = createRoot(containerB);
+
+    act(() => {
+      rootB.render(
+        React.createElement(MultiDeviceSyncModal, {
+          initialTab: 'claim',
+          syncSourcesEnabled: true,
+          onToggleSyncSources: vi.fn(),
+          onPaired: onClaimPaired,
+          onClose: onClaimClose,
+        })
+      );
+    });
+
+    const claimInputs = document.body.querySelectorAll('[data-testid="claim-pair-code-input"]');
+    const claimInput = claimInputs[claimInputs.length - 1] as HTMLInputElement;
+    // Convert digits to full-width Unicode digits with spaces to verify IME/paste normalization + auto-submit!
+    const fullWidthWithSpaces = `  ${generatedCode
+      .split('')
+      .map((d) => String.fromCharCode(d.charCodeAt(0) + 0xfee0))
+      .join(' ')}  `;
+
+    await act(async () => {
+      const nativeValueSetter = Object.getOwnPropertyDescriptor(
+        window.HTMLInputElement.prototype,
+        'value'
+      )?.set;
+      nativeValueSetter?.call(claimInput, fullWidthWithSpaces);
+      claimInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    await vi.waitFor(
+      () => {
+        expect(onClaimPaired).toHaveBeenCalledWith('claimed');
+      },
+      { timeout: 4000 }
+    );
+    expect(onClaimClose).toHaveBeenCalledTimes(1);
+    expect(boxes.get(deviceABoxId)?.version).toBe(2);
+
+    act(() => rootB.unmount());
+    containerB.remove();
+
+    // Step 3: Restore Device A's localStorage and advance timer by 2.5s -> Device A must auto-pull,
+    // apply Device B's VOD/Live URLs + Watch History, auto-close its pairing modal, and toast!
+    localStorage.clear();
+    for (const [k, v] of deviceAStorage.entries()) {
+      localStorage.setItem(k, v);
+    }
+    expect(getActiveSubUrl()).toBe('');
+
+    await act(async () => {
+      vi.advanceTimersByTime(2600);
+    });
+
+    await vi.waitFor(
+      () => {
+        expect(document.body.querySelector('[data-testid="multi-device-sync-modal"]')).toBeNull();
+      },
+      { timeout: 4000 }
+    );
+
+    expect(getActiveSubUrl()).toBe('https://example.com/device-b-vod.json');
+    expect(getActiveLiveUrl()).toBe('https://example.com/device-b-live.m3u');
+    expect(getWatchHistory()).toHaveLength(1);
+    expect(getWatchHistory()[0].vod_name).toBe('繁花');
+    expect(document.body.querySelector('[data-testid="multi-device-sync-modal"]')).toBeNull();
+
+    const toastEl = containerA.querySelector('[data-testid="sync-toast-msg"]');
+    expect(toastEl?.textContent).toContain('新设备已连接，数据已自动同步');
+
+    // Connected card now shows "添加设备" + "⋯" menu with red "断开本机同步"
+    expect(
+      (containerA.querySelector('[data-testid="open-sync-modal-btn"]') as HTMLElement).textContent
+    ).toContain('添加设备');
+    const moreBtn = containerA.querySelector(
+      '[data-testid="sync-more-menu-btn"]'
+    ) as HTMLButtonElement;
+    expect(moreBtn).toBeTruthy();
+    act(() => {
+      moreBtn.click();
+    });
+    const disconnectBtn = containerA.querySelector(
+      '[data-testid="disconnect-sync-btn"]'
+    ) as HTMLButtonElement;
+    expect(disconnectBtn.textContent).toContain('断开本机同步');
+    act(() => {
+      disconnectBtn.click();
+    });
+    expect(getSyncCredentials()).toBeNull();
+
+    act(() => rootA.unmount());
+    containerA.remove();
+  });
+
+  it('enforces 3-branch source compatibility on claim (prompting overwrite dialog on conflict without tombstones, leaving local intact on cancel)', async () => {
+    // 1. Direct unit check of 3-branch classifier & trailing slash normalization
+    expect(normalizeSyncSourceUrl('  https://example.com/vod.json///  ')).toBe(
+      'https://example.com/vod.json'
+    );
+    expect(
+      classifySyncSourceCompatibility({ vodUrl: '', liveUrl: '' }, { vodUrl: 'https://a.com/v.json', liveUrl: '' })
+    ).toBe('either_empty');
+    expect(
+      classifySyncSourceCompatibility(
+        { vodUrl: 'https://a.com/v.json/', liveUrl: '' },
+        { vodUrl: 'https://a.com/v.json', liveUrl: 'https://a.com/live.m3u' }
+      )
+    ).toBe('same_source');
+    expect(
+      classifySyncSourceCompatibility(
+        { vodUrl: 'https://a.com/v1.json', liveUrl: '' },
+        { vodUrl: 'https://b.com/v2.json', liveUrl: '' }
+      )
+    ).toBe('conflict');
+
+    // 2. End-to-end UI flow for Branch 3 conflict: Cancel vs Overwrite
+    const boxes = new Map<
+      string,
+      { authHeader: string; version: number; updatedAt: number; ciphertext: string }
+    >();
+    const pairs = new Map<
+      string,
+      { salt: string; encryptedCredentials: string; expiresAt: number }
+    >();
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = new URL(typeof input === 'string' ? input : input.toString());
+      const method = (init?.method || 'GET').toUpperCase();
+      const headers = new Headers(init?.headers);
+
+      if (url.pathname === '/v1/pair/create' && method === 'POST') {
+        const body = JSON.parse(String(init?.body || '{}'));
+        const expiresAt = Date.now() + 600_000;
+        pairs.set(body.codeHash, {
+          salt: body.salt,
+          encryptedCredentials: body.encryptedCredentials,
+          expiresAt,
+        });
+        return new Response(JSON.stringify({ ok: true, expiresAt }), { status: 200 });
+      }
+      if (url.pathname === '/v1/pair/claim' && method === 'POST') {
+        const body = JSON.parse(String(init?.body || '{}'));
+        const entry = pairs.get(body.codeHash);
+        if (!entry) return new Response(JSON.stringify({ ok: false }), { status: 404 });
+        pairs.delete(body.codeHash);
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            salt: entry.salt,
+            encryptedCredentials: entry.encryptedCredentials,
+          }),
+          { status: 200 }
+        );
+      }
+      const boxMatch = url.pathname.match(/^\/v1\/box\/([0-9a-f]{32})$/);
+      if (boxMatch) {
+        const boxId = boxMatch[1];
+        const auth = headers.get('X-Box-Auth') || '';
+        if (method === 'PUT') {
+          const body = JSON.parse(String(init?.body || '{}'));
+          const prev = boxes.get(boxId);
+          const version = (prev?.version || 0) + 1;
+          boxes.set(boxId, {
+            authHeader: auth,
+            version,
+            updatedAt: body.updatedAt,
+            ciphertext: body.ciphertext,
+          });
+          return new Response(
+            JSON.stringify({ ok: true, version, updatedAt: body.updatedAt }),
+            { status: 200 }
+          );
+        }
+        if (method === 'GET') {
+          const existing = boxes.get(boxId);
+          if (!existing) return new Response(JSON.stringify({ ok: false }), { status: 404 });
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              notModified: false,
+              version: existing.version,
+              updatedAt: existing.updatedAt,
+              ciphertext: existing.ciphertext,
+            }),
+            { status: 200 }
+          );
+        }
+      }
+      return new Response('Not Found', { status: 404 });
+    });
+
+    // Remote Device A creates two pairing codes on a box configured with `remote-vod.json` +《远端大片》+《远端追更》
+    setActiveSubUrl('https://remote.example.com/vod.json');
+    setActiveLiveUrl('https://remote.example.com/live.m3u');
+    saveWatchProgress({
+      vod_id: 'r1',
+      vod_name: '远端大片',
+      vod_pic: '',
+      siteKey: 'remote_site',
+      siteName: '远端站',
+      lineIndex: 0,
+      lineName: '主线',
+      episodeIndex: 1,
+      episodeName: '第02集',
+      episodeUrl: 'https://remote.example.com/2.m3u8',
+      positionSec: 500,
+      durationSec: 2400,
+    });
+    toggleFollowSeries({
+      vod_id: 'r2',
+      vod_name: '远端追更剧',
+      vod_pic: '',
+      siteKey: 'remote_site',
+      siteName: '远端站',
+      playLines: [{ name: 'L1', siteKey: 'remote_site', siteName: '远端站', episodes: [{ name: '第01集', url: 'https://r/1.m3u8' }] }],
+    });
+
+    const session1 = await createPairingCode();
+    const session2 = await createPairingCode();
+    const remoteCreds = getSyncCredentials()!;
+
+    // Switch to Local Device B with DIFFERENT sources (`local-old.json`), local watch history《本地旧片》, local follow《本地旧追更》
+    localStorage.clear();
+    setActiveSubUrl('https://local.example.com/old-vod.json');
+    setActiveLiveUrl('https://local.example.com/old-live.m3u');
+    saveWatchProgress({
+      vod_id: 'l1',
+      vod_name: '本地旧片',
+      vod_pic: '',
+      siteKey: 'local_site',
+      siteName: '本地站',
+      lineIndex: 0,
+      lineName: '主线',
+      episodeIndex: 0,
+      episodeName: '第01集',
+      episodeUrl: 'https://local.example.com/1.m3u8',
+      positionSec: 120,
+      durationSec: 1800,
+    });
+    toggleFollowSeries({
+      vod_id: 'l2',
+      vod_name: '本地旧追更',
+      vod_pic: '',
+      siteKey: 'local_site',
+      siteName: '本地站',
+      playLines: [{ name: 'L1', siteKey: 'local_site', siteName: '本地站', episodes: [{ name: '第01集', url: 'https://l/1.m3u8' }] }],
+    });
+
+    // Round A: Claim `session1.code` -> conflict dialog pops up -> click "取消同步"
+    const onPaired1 = vi.fn();
+    const onClose1 = vi.fn();
+    const container1 = document.createElement('div');
+    document.body.appendChild(container1);
+    const root1: Root = createRoot(container1);
+    act(() => {
+      root1.render(
+        React.createElement(MultiDeviceSyncModal, {
+          initialTab: 'claim',
+          onPaired: onPaired1,
+          onClose: onClose1,
+        })
+      );
+    });
+
+    const input1 = document.body.querySelector('[data-testid="claim-pair-code-input"]') as HTMLInputElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(input1, session1.code);
+      input1.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="sync-source-conflict-dialog"]')).toBeTruthy();
+    });
+    expect(document.body.textContent).toContain('两端片源不一致，无法直接合并');
+    // Before confirmation, local credentials and data MUST remain untouched!
+    expect(getSyncCredentials()).toBeNull();
+    expect(getActiveSubUrl()).toBe('https://local.example.com/old-vod.json');
+
+    const cancelBtn = document.body.querySelector('[data-testid="conflict-cancel-sync-btn"]') as HTMLButtonElement;
+    act(() => {
+      cancelBtn.click();
+    });
+    expect(onPaired1).not.toHaveBeenCalled();
+    expect(onClose1).toHaveBeenCalledTimes(1);
+    expect(getSyncCredentials()).toBeNull();
+    expect(getActiveSubUrl()).toBe('https://local.example.com/old-vod.json');
+    expect(getWatchHistory().map((h) => h.vod_name)).toEqual(['本地旧片']);
+    expect(getFollowedSeries().map((f) => f.title)).toEqual(['本地旧追更']);
+
+    act(() => root1.unmount());
+    container1.remove();
+
+    // Round B: Claim `session2.code` -> conflict dialog pops up -> click "覆盖本机并同步"
+    const onPaired2 = vi.fn();
+    const onClose2 = vi.fn();
+    const container2 = document.createElement('div');
+    document.body.appendChild(container2);
+    const root2: Root = createRoot(container2);
+    act(() => {
+      root2.render(
+        React.createElement(MultiDeviceSyncModal, {
+          initialTab: 'claim',
+          onPaired: onPaired2,
+          onClose: onClose2,
+        })
+      );
+    });
+
+    const input2 = document.body.querySelector('[data-testid="claim-pair-code-input"]') as HTMLInputElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(input2, session2.code);
+      input2.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="conflict-overwrite-sync-btn"]')).toBeTruthy();
+    });
+
+    const overwriteBtn = document.body.querySelector(
+      '[data-testid="conflict-overwrite-sync-btn"]'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      overwriteBtn.click();
+    });
+
+    await vi.waitFor(() => {
+      expect(onPaired2).toHaveBeenCalledWith('claimed');
+    });
+
+    // Local device is 100% overwritten by remote sources, history, and follows (0 local old items, 0 tombstones)
+    expect(getSyncCredentials()?.boxId).toBe(remoteCreds.boxId);
+    expect(getActiveSubUrl()).toBe('https://remote.example.com/vod.json');
+    expect(getActiveLiveUrl()).toBe('https://remote.example.com/live.m3u');
+    expect(getWatchHistory().map((h) => h.vod_name)).toEqual(['远端大片']);
+    expect(getFollowedSeries().map((f) => f.title)).toEqual(['远端追更剧']);
+
+    // Verify cloud box was NOT polluted with local old items or tombstones
+    const cloudDecrypted = JSON.parse(
+      await decryptWithMasterKey(remoteCreds.masterKey, boxes.get(remoteCreds.boxId)!.ciphertext)
+    ) as SyncStateV1;
+    expect(cloudDecrypted.history.map((h) => h.title)).toEqual(['远端大片']);
+    expect(cloudDecrypted.follows.map((f) => f.title)).toEqual(['远端追更剧']);
+
+    act(() => root2.unmount());
+    container2.remove();
+  });
+
+  it('prompts "更换片源将断开本机同步" when changing sources while synced, disconnects locally first, and never pushes new source to old box', async () => {
+    let boxPutCount = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const rawUrl = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method || 'GET').toUpperCase();
+      if (rawUrl.includes('/v1/box/') && method === 'PUT') {
+        boxPutCount += 1;
+        return new Response(JSON.stringify({ ok: true, version: 2, updatedAt: Date.now() }), {
+          status: 200,
+        });
+      }
+      if (rawUrl.includes('/v1/box/') && method === 'GET') {
+        return new Response(JSON.stringify({ ok: true, notModified: true, version: 1 }), {
+          status: 200,
+        });
+      }
+      if (rawUrl.includes('brand-new-vod.example.com')) {
+        return new Response(
+          JSON.stringify({
+            sites: [{ key: 'new_site', name: '新片源站', type: 1, api: 'https://cms.example.com/api' }],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ list: [], class: [] }), { status: 200 });
+    });
+
+    // Seed active VOD source + active sync credentials
+    setActiveSubUrl('https://original.example.com/vod.json');
+    const creds = generateSyncCredentials();
+    localStorage.setItem('tvbox.e2ee_sync_creds.v1', JSON.stringify(creds));
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root: Root = createRoot(container);
+
+    await act(async () => {
+      root.render(React.createElement(App));
+    });
+
+    // Open VOD config modal via topbar source capsule
+    const sourceBtn = container.querySelector('[data-testid="current-source-btn"]') as HTMLButtonElement;
+    act(() => {
+      sourceBtn.click();
+    });
+
+    const urlInput = document.body.querySelector('[data-testid="config-url-input"]') as HTMLInputElement;
+    const submitBtn = document.body.querySelector('[data-testid="config-submit-btn"]') as HTMLButtonElement;
+    expect(urlInput).toBeTruthy();
+
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(urlInput, 'https://brand-new-vod.example.com/vod.json');
+      urlInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    act(() => {
+      submitBtn.click();
+    });
+
+    // Must intercept with "更换片源将断开本机同步" modal!
+    const disconnectModal = document.body.querySelector('[data-testid="source-change-disconnect-modal"]');
+    expect(disconnectModal).toBeTruthy();
+    expect(disconnectModal?.textContent).toContain('更换片源将断开本机同步');
+
+    // Clicking "取消" keeps original source & sync credentials intact
+    const cancelBtn = document.body.querySelector(
+      '[data-testid="source-change-cancel-btn"]'
+    ) as HTMLButtonElement;
+    act(() => {
+      cancelBtn.click();
+    });
+    expect(getSyncCredentials()?.boxId).toBe(creds.boxId);
+    expect(getActiveSubUrl()).toBe('https://original.example.com/vod.json');
+
+    // Submit again and click "断开同步并换源"
+    act(() => {
+      submitBtn.click();
+    });
+    const confirmBtn = document.body.querySelector(
+      '[data-testid="source-change-confirm-btn"]'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      confirmBtn.click();
+    });
+
+    await vi.waitFor(() => {
+      expect(getActiveSubUrl()).toBe('https://brand-new-vod.example.com/vod.json');
+    });
+    // Sync credentials MUST be cleared BEFORE source mutation, and zero PUTs sent to the old sync box!
+    expect(getSyncCredentials()).toBeNull();
+    expect(boxPutCount).toBe(0);
 
     act(() => root.unmount());
     container.remove();
