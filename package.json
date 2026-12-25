@@ -18,8 +18,11 @@
     "seo:verify:live": "node scripts/verify-seo-geo.mjs --live",
     "seo:indexnow": "node scripts/ping-indexnow.mjs",
     "test:unit": "vitest run",
-    "test:rust": "cargo test --manifest-path crates/tvbox-core/Cargo.toml",
+    "test:rust": "cargo test --manifest-path crates/Cargo.toml --workspace",
     "test:e2e": "playwright test",
+    "build:android:core": "node scripts/build-android-core.mjs --release --abis=arm64-v8a,armeabi-v7a",
+    "build:android:apk": "npm run build:android:core && cd android && ./gradlew :app-mobile:assembleRelease :app-tv:assembleRelease",
+    "test:android": "cd android && ./gradlew :core-engine:testDebugUnitTest",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build"

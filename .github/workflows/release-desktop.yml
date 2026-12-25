@@ -238,7 +238,7 @@ jobs:
         with:
           shared-key: tauri-${{ matrix.platform }}
           workspaces: |
-            crates/tvbox-core -> target
+            crates -> target
             src-tauri -> target
 
       - name: Install frontend dependencies & build web dist once

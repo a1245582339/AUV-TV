@@ -1,0 +1,1086 @@
+use super::{
+    compact_cookie_for_url, extras_dir_re, extract_quark_pwd_id, format_episode_label,
+    is_cloud_share_dead, is_cloud_share_token_expired, is_quota_error, is_upstream_auth_failure,
+    sort_share_files, url_dec, url_enc, video_ext_re, NetdiskRuntime, CLOUD_TEMP_DIR_NAME,
+    QUARK_CLIENT_UA, QUARK_CLIENT_UA_V3, QUARK_DRIVE_BASE, QUARK_ORIGIN, QUARK_REFERER,
+};
+use crate::error::{AuvError, AuvResult};
+use crate::http::{merge_cookies, strip_cookie_key, HttpRequest};
+use crate::model::{CloudFileItem, CloudProvider, ResolvedStream, VodEpisode};
+use auv_proxy::ProxyUrlOptions;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+use url::Url;
+
+#[derive(Debug, Clone, Deserialize)]
+struct QuarkEntry {
+    fid: String,
+    file_name: String,
+    #[serde(default)]
+    dir: Option<bool>,
+    #[serde(default)]
+    file: Option<bool>,
+    #[serde(default)]
+    size: Option<u64>,
+    #[serde(default)]
+    updated_at: Option<i64>,
+    #[serde(default)]
+    share_fid_token: Option<String>,
+    #[serde(default)]
+    pdir_fid: Option<String>,
+}
+
+impl QuarkEntry {
+    fn is_dir(&self) -> bool {
+        if let Some(d) = self.dir {
+            d
+        } else if let Some(f) = self.file {
+            !f
+        } else {
+            false
+        }
+    }
+}
+
+pub async fn ensure_fresh_session_cookie(
+    rt: &NetdiskRuntime,
+    raw_cookie: &str,
+    force_flush: bool,
+) -> String {
+    let orig = raw_cookie.trim();
+    if orig.is_empty() {
+        return String::new();
+    }
+    if !force_flush && orig.contains("__puus=") && rt.is_recently_flushed(CloudProvider::Quark) {
+        return orig.to_string();
+    }
+    let has_master = orig.contains("__pus=");
+    let mut cookie = if has_master {
+        strip_cookie_key(orig, "__puus")
+    } else {
+        orig.to_string()
+    };
+
+    for path in ["auth/pc/flush?pr=ucpro&fr=pc", "config?pr=ucpro&fr=pc"] {
+        if cookie.contains("__puus=") && path.starts_with("config") {
+            break;
+        }
+        let mut req = HttpRequest::get(format!("{}{}", QUARK_DRIVE_BASE, path));
+        req.ua = Some(QUARK_CLIENT_UA.to_string());
+        req.origin = Some(QUARK_ORIGIN.to_string());
+        req.referer = Some(QUARK_REFERER.to_string());
+        req.cookie = Some(cookie.clone());
+        req.capture_cookies = true;
+        if let Ok(res) = rt.transport.send(req).await {
+            cookie = rt.sync_rotated_cookie(CloudProvider::Quark, &cookie, &res.set_cookies);
+        }
+    }
+
+    if !cookie.contains("__puus=") && !force_flush && orig.contains("__puus=") {
+        cookie = merge_cookies(orig, &cookie);
+    }
+    if cookie.contains("__puus=") {
+        rt.mark_flushed(CloudProvider::Quark);
+    }
+    cookie
+}
+
+pub async fn request_stoken_detailed(
+    rt: &NetdiskRuntime,
+    pwd_id: &str,
+    passcode: &str,
+    cookie: Option<&str>,
+) -> (String, Option<i64>, Option<String>) {
+    let token_url = format!("{}share/sharepage/token?pr=ucpro&fr=pc", QUARK_DRIVE_BASE);
+    let body = json!({
+        "pwd_id": pwd_id,
+        "passcode": passcode,
+        "support_visit_limit_private_share": true,
+    })
+    .to_string();
+
+    let try_once = |ck: Option<String>| {
+        let token_url = token_url.clone();
+        let body = body.clone();
+        async move {
+            let mut req = HttpRequest::post_json(token_url, body);
+            req.ua = Some(QUARK_CLIENT_UA.to_string());
+            req.origin = Some(QUARK_ORIGIN.to_string());
+            req.referer = Some(QUARK_REFERER.to_string());
+            req.capture_cookies = ck.is_some();
+            req.cookie = ck.clone();
+            let Ok(res) = rt.transport.send(req).await else {
+                return (String::new(), None, None);
+            };
+            if let Some(ref c) = ck {
+                rt.sync_rotated_cookie(CloudProvider::Quark, c, &res.set_cookies);
+            }
+            let val: Value = res.json().unwrap_or(Value::Null);
+            let stoken = val
+                .pointer("/data/stoken")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let code = val.get("code").and_then(|v| v.as_i64());
+            let msg = val
+                .get("message")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            (stoken, code, msg)
+        }
+    };
+
+    let primary = try_once(cookie.map(|s| s.to_string())).await;
+    if !primary.0.is_empty() || cookie.is_none() {
+        return primary;
+    }
+    let fallback = try_once(None).await;
+    if !fallback.0.is_empty() {
+        fallback
+    } else {
+        primary
+    }
+}
+
+async fn fetch_share_dir(
+    rt: &NetdiskRuntime,
+    pwd_id: &str,
+    stoken: &str,
+    pdir_fid: &str,
+    cookie: Option<&str>,
+) -> (bool, Vec<QuarkEntry>) {
+    let mut combined = Vec::new();
+    let mut is_owner = false;
+    for page in 1..=3u32 {
+        let Ok(mut u) = Url::parse(&format!("{}share/sharepage/detail", QUARK_DRIVE_BASE)) else {
+            break;
+        };
+        u.query_pairs_mut()
+            .append_pair("pr", "ucpro")
+            .append_pair("fr", "pc")
+            .append_pair("pwd_id", pwd_id)
+            .append_pair("stoken", stoken)
+            .append_pair("pdir_fid", pdir_fid)
+            .append_pair("force", "0")
+            .append_pair("_page", &page.to_string())
+            .append_pair("_size", "100")
+            .append_pair("_sort", "file_type:asc,file_name:asc");
+
+        let mut req = HttpRequest::get(u.to_string());
+        req.ua = Some(QUARK_CLIENT_UA.to_string());
+        req.origin = Some(QUARK_ORIGIN.to_string());
+        req.referer = Some(QUARK_REFERER.to_string());
+        req.cookie = cookie.map(|s| s.to_string());
+        let Ok(res) = rt.transport.send(req).await else {
+            break;
+        };
+        let val: Value = res.json().unwrap_or(Value::Null);
+        if val.pointer("/data/is_owner").and_then(|v| v.as_i64()) == Some(1) {
+            is_owner = true;
+        }
+        let list: Vec<QuarkEntry> = val
+            .pointer("/data/list")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let count = list.len();
+        for mut item in list {
+            if item.pdir_fid.as_deref().unwrap_or("").is_empty() {
+                item.pdir_fid = Some(pdir_fid.to_string());
+            }
+            combined.push(item);
+        }
+        if count < 100 {
+            break;
+        }
+    }
+    (is_owner, combined)
+}
+
+pub async fn list_share_episodes(rt: &NetdiskRuntime, share_url: &str) -> AuvResult<Vec<VodEpisode>> {
+    let Some((pwd_id, passcode)) = extract_quark_pwd_id(share_url) else {
+        return Ok(Vec::new());
+    };
+    rt.remember_passcode(CloudProvider::Quark, &pwd_id, &passcode);
+    let creds = rt.credentials();
+    let cookie = if creds.quark_cookie.trim().is_empty() {
+        None
+    } else {
+        Some(creds.quark_cookie.trim().to_string())
+    };
+    let authed = cookie.is_some();
+
+    let (stoken, _, _) =
+        request_stoken_detailed(rt, &pwd_id, &passcode, cookie.as_deref()).await;
+    if stoken.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut is_owner = false;
+    let mut collected: HashMap<String, (QuarkEntry, String)> = HashMap::new();
+    let mut current_level: Vec<(String, String)> = vec![("0".to_string(), String::new())];
+    let mut visited = 0usize;
+
+    for _depth in 0..4 {
+        if current_level.is_empty() || visited >= 16 {
+            break;
+        }
+        let batch: Vec<(String, String)> = current_level
+            .drain(..)
+            .take(16usize.saturating_sub(visited))
+            .collect();
+        visited += batch.len();
+
+        let mut next_level = Vec::new();
+        for (dir_fid, label) in batch {
+            let (own, entries) =
+                fetch_share_dir(rt, &pwd_id, &stoken, &dir_fid, cookie.as_deref()).await;
+            if own {
+                is_owner = true;
+            }
+            for e in entries {
+                if e.is_dir() {
+                    if !extras_dir_re().is_match(e.file_name.trim()) {
+                        next_level.push((e.fid.clone(), e.file_name.trim().to_string()));
+                    }
+                } else if video_ext_re().is_match(&e.file_name) {
+                    collected.insert(e.fid.clone(), (e, label.clone()));
+                }
+            }
+        }
+        current_level = next_level;
+    }
+
+    let mut fid_tokens = HashMap::new();
+    for (entry, _) in collected.values() {
+        if let Some(ref tk) = entry.share_fid_token {
+            fid_tokens.insert(entry.fid.clone(), tk.clone());
+        }
+    }
+    rt.set_fresh_share_session(CloudProvider::Quark, &pwd_id, &stoken, Some(&fid_tokens));
+
+    let mut list: Vec<(QuarkEntry, String)> = collected.into_values().collect();
+    sort_share_files(&mut list, |(e, _)| &e.file_name);
+    let total = list.len();
+
+    Ok(list
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (f, folder_label))| {
+            let (name, sub_label) = format_episode_label(
+                &f.file_name,
+                &folder_label,
+                f.size.unwrap_or(0),
+                total,
+                idx,
+            );
+            let url = if is_owner {
+                format!("nd:quark:direct:{}:{}", f.fid, url_enc(&f.file_name))
+            } else {
+                format!(
+                    "nd:quark:file:{}:{}:{}:{}:{}:{}",
+                    pwd_id,
+                    url_enc(&stoken),
+                    f.fid,
+                    url_enc(f.share_fid_token.as_deref().unwrap_or("")),
+                    url_enc(f.pdir_fid.as_deref().unwrap_or("0")),
+                    url_enc(&f.file_name)
+                )
+            };
+            let lower = format!("{} {}", folder_label, f.file_name).to_lowercase();
+            VodEpisode {
+                name,
+                sub_label,
+                url,
+                is_4k: lower.contains("4k")
+                    || lower.contains("2160p")
+                    || lower.contains("hdr")
+                    || f.size.unwrap_or(0) > 2_200_000_000,
+                is_mkv: f.file_name.to_ascii_lowercase().ends_with(".mkv"),
+                is_magnet: false,
+                netdisk_type: Some(CloudProvider::Quark),
+                requires_auth: !authed,
+                headers: HashMap::new(),
+            }
+        })
+        .collect())
+}
+
+async fn refresh_share_file_token(
+    rt: &NetdiskRuntime,
+    pwd_id: &str,
+    stoken: &str,
+    target_fid: &str,
+    share_pdir_fid: &str,
+    file_name: &str,
+    cookie: Option<&str>,
+) -> Option<(String, String, String, bool)> {
+    let mut discovered = HashMap::new();
+    let mut visited = HashSet::new();
+    let mut by_name: Option<(String, String, String, bool)> = None;
+
+    let initial = if share_pdir_fid.is_empty() {
+        "0"
+    } else {
+        share_pdir_fid
+    };
+    visited.insert(initial.to_string());
+    let (own0, list0) = fetch_share_dir(rt, pwd_id, stoken, initial, cookie).await;
+    let mut sub_dirs = Vec::new();
+    for e in list0 {
+        if e.is_dir() {
+            if !visited.contains(&e.fid) && !extras_dir_re().is_match(e.file_name.trim()) {
+                sub_dirs.push(e.fid);
+            }
+            continue;
+        }
+        if let Some(ref tk) = e.share_fid_token {
+            discovered.insert(e.fid.clone(), tk.clone());
+        }
+        if e.fid == target_fid {
+            rt.set_fresh_share_session(CloudProvider::Quark, pwd_id, stoken, Some(&discovered));
+            return Some((
+                e.fid,
+                e.share_fid_token.unwrap_or_default(),
+                e.pdir_fid.unwrap_or_else(|| initial.to_string()),
+                own0,
+            ));
+        }
+        if by_name.is_none() && e.file_name == file_name {
+            by_name = Some((
+                e.fid,
+                e.share_fid_token.unwrap_or_default(),
+                e.pdir_fid.unwrap_or_else(|| initial.to_string()),
+                own0,
+            ));
+        }
+    }
+
+    let mut queue = if initial == "0" {
+        sub_dirs
+    } else {
+        let mut q = vec!["0".to_string()];
+        q.extend(sub_dirs);
+        q
+    };
+    let mut extra_count = 0usize;
+    for _depth in 0..4 {
+        if queue.is_empty() || extra_count >= 10 {
+            break;
+        }
+        let batch: Vec<String> = queue
+            .drain(..)
+            .filter(|d| !visited.contains(d))
+            .take(10 - extra_count)
+            .collect();
+        if batch.is_empty() {
+            break;
+        }
+        for d in &batch {
+            visited.insert(d.clone());
+        }
+        extra_count += batch.len();
+        let mut next = Vec::new();
+        for dir in batch {
+            let (own, list) = fetch_share_dir(rt, pwd_id, stoken, &dir, cookie).await;
+            for e in list {
+                if e.is_dir() {
+                    if !visited.contains(&e.fid) && !extras_dir_re().is_match(e.file_name.trim()) {
+                        next.push(e.fid);
+                    }
+                    continue;
+                }
+                if let Some(ref tk) = e.share_fid_token {
+                    discovered.insert(e.fid.clone(), tk.clone());
+                }
+                if e.fid == target_fid {
+                    rt.set_fresh_share_session(
+                        CloudProvider::Quark,
+                        pwd_id,
+                        stoken,
+                        Some(&discovered),
+                    );
+                    return Some((
+                        e.fid,
+                        e.share_fid_token.unwrap_or_default(),
+                        e.pdir_fid.unwrap_or_else(|| dir.clone()),
+                        own,
+                    ));
+                }
+                if by_name.is_none() && e.file_name == file_name {
+                    by_name = Some((
+                        e.fid,
+                        e.share_fid_token.unwrap_or_default(),
+                        e.pdir_fid.unwrap_or_else(|| dir.clone()),
+                        own,
+                    ));
+                }
+            }
+        }
+        queue = next;
+    }
+
+    rt.set_fresh_share_session(CloudProvider::Quark, pwd_id, stoken, Some(&discovered));
+    by_name
+}
+
+async fn list_user_dir(
+    rt: &NetdiskRuntime,
+    pdir_fid: &str,
+    cookie: &str,
+) -> AuvResult<Vec<QuarkEntry>> {
+    let mut u = Url::parse(&format!("{}file/sort", QUARK_DRIVE_BASE))
+        .map_err(|e| AuvError::Parse(e.to_string()))?;
+    u.query_pairs_mut()
+        .append_pair("pr", "ucpro")
+        .append_pair("fr", "pc")
+        .append_pair("pdir_fid", pdir_fid)
+        .append_pair("_page", "1")
+        .append_pair("_size", "100")
+        .append_pair("_sort", "file_type:asc,updated_at:desc");
+    let mut req = HttpRequest::get(u.to_string());
+    req.ua = Some(QUARK_CLIENT_UA.to_string());
+    req.origin = Some(QUARK_ORIGIN.to_string());
+    req.referer = Some(QUARK_REFERER.to_string());
+    req.cookie = Some(cookie.to_string());
+    let res = rt.transport.send(req).await?;
+    let val: Value = res.json().unwrap_or(Value::Null);
+    if is_upstream_auth_failure(
+        res.status,
+        val.get("code").and_then(|v| v.as_i64()),
+        val.get("status").and_then(|v| v.as_i64()),
+        val.get("message").and_then(|v| v.as_str()),
+    ) {
+        return Err(AuvError::auth_required(
+            CloudProvider::Quark,
+            "夸克网盘登录已失效，请重新扫码登录",
+        ));
+    }
+    let list: Vec<QuarkEntry> = val
+        .pointer("/data/list")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    Ok(list)
+}
+
+pub async fn list_owned_cloud_dir(
+    rt: &NetdiskRuntime,
+    dir_fid: &str,
+) -> AuvResult<Vec<CloudFileItem>> {
+    let raw = rt.credentials().quark_cookie;
+    if raw.trim().is_empty() {
+        return Err(AuvError::auth_required(CloudProvider::Quark, "请先登录夸克网盘"));
+    }
+    let cookie = ensure_fresh_session_cookie(rt, &raw, false).await;
+    let pdir = if dir_fid.trim().is_empty() { "0" } else { dir_fid };
+    let entries = list_user_dir(rt, pdir, &cookie).await?;
+    Ok(entries
+        .into_iter()
+        .map(|e| {
+            let is_dir = e.is_dir();
+            let play_url = if !is_dir && video_ext_re().is_match(&e.file_name) {
+                Some(format!("nd:quark:direct:{}:{}", e.fid, url_enc(&e.file_name)))
+            } else {
+                None
+            };
+            CloudFileItem {
+                fid: e.fid,
+                file_name: e.file_name,
+                is_dir,
+                size_bytes: e.size.unwrap_or(0),
+                updated_at_ms: e.updated_at.unwrap_or(0),
+                extra_id: None,
+                play_url,
+            }
+        })
+        .collect())
+}
+
+async fn delete_files(rt: &NetdiskRuntime, fids: &[String], cookie: &str) {
+    if fids.is_empty() {
+        return;
+    }
+    let mut req = HttpRequest::post_json(
+        format!("{}file/delete?pr=ucpro&fr=pc", QUARK_DRIVE_BASE),
+        json!({ "action_type": 2, "filelist": fids, "exclude_fids": [] }).to_string(),
+    );
+    req.ua = Some(QUARK_CLIENT_UA.to_string());
+    req.origin = Some(QUARK_ORIGIN.to_string());
+    req.referer = Some(QUARK_REFERER.to_string());
+    req.cookie = Some(cookie.to_string());
+    let _ = rt.transport.send(req).await;
+}
+
+async fn ensure_temp_dir(rt: &NetdiskRuntime, cookie: &str) -> AuvResult<String> {
+    let prefix: String = cookie.chars().take(48).collect();
+    let cache_key = format!("quark:{}", prefix);
+    if let Ok(g) = rt.temp_dir_cache.lock() {
+        if let Some(hit) = g.get(&cache_key) {
+            return Ok(hit.clone());
+        }
+    }
+    let root = list_user_dir(rt, "0", cookie).await?;
+    if let Some(existing) = root
+        .iter()
+        .find(|e| e.is_dir() && e.file_name == CLOUD_TEMP_DIR_NAME)
+    {
+        if let Ok(mut g) = rt.temp_dir_cache.lock() {
+            g.insert(cache_key, existing.fid.clone());
+        }
+        return Ok(existing.fid.clone());
+    }
+    let mut req = HttpRequest::post_json(
+        format!("{}file?pr=ucpro&fr=pc", QUARK_DRIVE_BASE),
+        json!({
+            "pdir_fid": "0",
+            "file_name": CLOUD_TEMP_DIR_NAME,
+            "dir_path": "",
+            "dir_init_lock": false,
+        })
+        .to_string(),
+    );
+    req.ua = Some(QUARK_CLIENT_UA.to_string());
+    req.origin = Some(QUARK_ORIGIN.to_string());
+    req.referer = Some(QUARK_REFERER.to_string());
+    req.cookie = Some(cookie.to_string());
+    if let Ok(res) = rt.transport.send(req).await {
+        let val: Value = res.json().unwrap_or(Value::Null);
+        if let Some(fid) = val.pointer("/data/fid").and_then(|v| v.as_str()) {
+            if let Ok(mut g) = rt.temp_dir_cache.lock() {
+                g.insert(cache_key, fid.to_string());
+            }
+            return Ok(fid.to_string());
+        }
+    }
+    Ok("0".to_string())
+}
+
+pub async fn resolve_owned_file_playback(
+    rt: &NetdiskRuntime,
+    fid: &str,
+    file_name: &str,
+    prefer_raw: bool,
+) -> AuvResult<ResolvedStream> {
+    let raw_cookie = rt.credentials().quark_cookie;
+    if raw_cookie.trim().is_empty() {
+        return Err(AuvError::auth_required(CloudProvider::Quark, "请先登录夸克网盘"));
+    }
+    let mut cookie = ensure_fresh_session_cookie(rt, &raw_cookie, false).await;
+
+    if prefer_raw {
+        let mut last_code = None;
+        let mut last_msg = None;
+        for (ua, ve) in [(QUARK_CLIENT_UA, "2.5.56"), (QUARK_CLIENT_UA_V3, "3.20.0")] {
+            let mut req = HttpRequest::post_json(
+                format!("{}file/download?pr=ucpro&fr=pc&sys=win32&ve={}", QUARK_DRIVE_BASE, ve),
+                json!({ "fids": [fid] }).to_string(),
+            );
+            req.ua = Some(ua.to_string());
+            req.origin = Some(QUARK_ORIGIN.to_string());
+            req.referer = Some(QUARK_REFERER.to_string());
+            req.cookie = Some(cookie.clone());
+            req.capture_cookies = true;
+            let res = rt.transport.send(req).await?;
+            cookie = rt.sync_rotated_cookie(CloudProvider::Quark, &cookie, &res.set_cookies);
+            let val: Value = res.json().unwrap_or(Value::Null);
+            let code = val.get("code").and_then(|v| v.as_i64());
+            let status_f = val.get("status").and_then(|v| v.as_i64());
+            let msg = val.get("message").and_then(|v| v.as_str()).map(|s| s.to_string());
+            if is_upstream_auth_failure(res.status, code, status_f, msg.as_deref()) {
+                return Err(AuvError::auth_required(
+                    CloudProvider::Quark,
+                    "夸克网盘登录已失效，请重新扫码登录",
+                ));
+            }
+            last_code = code;
+            last_msg = msg;
+            if let Some(dl) = val.pointer("/data/0/download_url").and_then(|v| v.as_str()) {
+                if !dl.is_empty() {
+                    let ck = compact_cookie_for_url(&cookie);
+                    let proxied = rt.proxied_media_url(
+                        dl,
+                        &ProxyUrlOptions {
+                            ua: Some(ua.to_string()),
+                            referer: Some(QUARK_REFERER.to_string()),
+                            origin: Some(QUARK_ORIGIN.to_string()),
+                            cookie: Some(ck.clone()),
+                            is_media_stream: true,
+                            ..Default::default()
+                        },
+                    );
+                    let mut headers = HashMap::new();
+                    headers.insert("User-Agent".to_string(), ua.to_string());
+                    headers.insert("Referer".to_string(), QUARK_REFERER.to_string());
+                    headers.insert("Origin".to_string(), QUARK_ORIGIN.to_string());
+                    headers.insert("Cookie".to_string(), ck);
+                    return Ok(ResolvedStream {
+                        stream_url: proxied,
+                        raw_url: dl.to_string(),
+                        upstream_host: "夸父云盘".to_string(),
+                        format: if file_name.to_ascii_lowercase().ends_with(".mkv") {
+                            "mkv".to_string()
+                        } else {
+                            "mp4".to_string()
+                        },
+                        resolution_label: Some("原画".to_string()),
+                        headers,
+                    });
+                }
+            }
+        }
+        // Strict: NEVER auto-downgrade 原画 to cloud HLS!
+        if last_code == Some(23018) {
+            return Err(AuvError::Other(
+                "夸克网盘原画直链暂不可用（触发限流/风控），请稍后重试或手动切换其他线路".into(),
+            ));
+        }
+        return Err(AuvError::Other(match last_msg {
+            Some(m) if !m.is_empty() => format!("无法获取夸克网盘原画直链：{}", m),
+            _ => "无法获取夸克网盘原画直链，请重试或手动切换线路".to_string(),
+        }));
+    }
+
+    // Explicit HLS (`夸父普画`)
+    let mut req = HttpRequest::post_json(
+        format!("{}file/v2/play?pr=ucpro&fr=pc", QUARK_DRIVE_BASE),
+        json!({
+            "fid": fid,
+            "resolutions": "normal,low,high,super,2k,4k",
+            "supports": "fmp4,m3u8",
+        })
+        .to_string(),
+    );
+    req.ua = Some(QUARK_CLIENT_UA.to_string());
+    req.origin = Some(QUARK_ORIGIN.to_string());
+    req.referer = Some(QUARK_REFERER.to_string());
+    req.cookie = Some(cookie.clone());
+    req.capture_cookies = true;
+    let res = rt.transport.send(req).await?;
+    cookie = rt.sync_rotated_cookie(CloudProvider::Quark, &cookie, &res.set_cookies);
+    let val: Value = res.json().unwrap_or(Value::Null);
+    if let Some(arr) = val.pointer("/data/video_list").and_then(|v| v.as_array()) {
+        let rank = ["4k", "2k", "super", "high", "normal", "low"];
+        let mut best: Option<(usize, String, String)> = None;
+        for item in arr {
+            if item.get("accessable").and_then(|v| v.as_bool()) == Some(false) {
+                continue;
+            }
+            let Some(url) = item.pointer("/video_info/url").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if url.is_empty() {
+                continue;
+            }
+            let res_str = item
+                .get("resolution")
+                .and_then(|v| v.as_str())
+                .unwrap_or("hd")
+                .to_ascii_lowercase();
+            let r = rank.iter().position(|x| *x == res_str).unwrap_or(99);
+            if best.as_ref().map(|b| r < b.0).unwrap_or(true) {
+                best = Some((r, url.to_string(), res_str.to_ascii_uppercase()));
+            }
+        }
+        if let Some((_, url, label)) = best {
+            let ck = compact_cookie_for_url(&cookie);
+            let proxied = rt.proxied_media_url(
+                &url,
+                &ProxyUrlOptions {
+                    ua: Some(QUARK_CLIENT_UA.to_string()),
+                    referer: Some(QUARK_REFERER.to_string()),
+                    origin: Some(QUARK_ORIGIN.to_string()),
+                    cookie: Some(ck.clone()),
+                    is_media_stream: true,
+                    ..Default::default()
+                },
+            );
+            let mut headers = HashMap::new();
+            headers.insert("User-Agent".to_string(), QUARK_CLIENT_UA.to_string());
+            headers.insert("Referer".to_string(), QUARK_REFERER.to_string());
+            headers.insert("Origin".to_string(), QUARK_ORIGIN.to_string());
+            headers.insert("Cookie".to_string(), ck);
+            return Ok(ResolvedStream {
+                stream_url: proxied,
+                raw_url: url,
+                upstream_host: "夸父云盘".to_string(),
+                format: "hls".to_string(),
+                resolution_label: Some(label),
+                headers,
+            });
+        }
+    }
+    Err(AuvError::Other("无法获取夸克网盘普画播放流，请重试或切换线路".into()))
+}
+
+pub async fn resolve_play_playback(
+    rt: &NetdiskRuntime,
+    proto_url: &str,
+    prefer_raw_hint: bool,
+) -> AuvResult<ResolvedStream> {
+    let raw_cookie = rt.credentials().quark_cookie;
+    if raw_cookie.trim().is_empty() {
+        return Err(AuvError::auth_required(CloudProvider::Quark, "请先登录夸克网盘"));
+    }
+    let mut cookie = ensure_fresh_session_cookie(rt, &raw_cookie, false).await;
+
+    let prefer_raw = if proto_url.starts_with("nd:quark:hls:")
+        || proto_url.starts_with("nd:quark:directhls:")
+    {
+        false
+    } else if proto_url.starts_with("nd:quark:raw:") {
+        true
+    } else {
+        prefer_raw_hint
+    };
+
+    if proto_url.starts_with("nd:quark:share:") {
+        let share_url = url_dec(&proto_url["nd:quark:share:".len()..]);
+        let eps = list_share_episodes(rt, &share_url).await?;
+        let first = eps
+            .first()
+            .ok_or_else(|| AuvError::ShareDead("该分享链接已失效，请切换其他线路".into()))?;
+        return Box::pin(resolve_play_playback(rt, &first.url, prefer_raw)).await;
+    }
+
+    if proto_url.starts_with("nd:quark:direct:") || proto_url.starts_with("nd:quark:directhls:") {
+        let body = proto_url
+            .strip_prefix("nd:quark:directhls:")
+            .or_else(|| proto_url.strip_prefix("nd:quark:direct:"))
+            .unwrap_or("");
+        let parts: Vec<&str> = body.split(':').collect();
+        let fid = parts.first().copied().unwrap_or("");
+        let file_name = parts
+            .get(1)
+            .map(|s| url_dec(s))
+            .unwrap_or_else(|| "video.mp4".to_string());
+        return resolve_owned_file_playback(rt, fid, &file_name, prefer_raw).await;
+    }
+
+    let raw_body = proto_url
+        .strip_prefix("nd:quark:raw:")
+        .or_else(|| proto_url.strip_prefix("nd:quark:hls:"))
+        .or_else(|| proto_url.strip_prefix("nd:quark:file:"))
+        .unwrap_or(proto_url);
+    let tokens: Vec<&str> = raw_body.split(':').collect();
+    let pwd_id = tokens.first().copied().unwrap_or("").to_string();
+    let mut stoken = url_dec(tokens.get(1).copied().unwrap_or(""));
+    let mut fid = tokens.get(2).copied().unwrap_or("").to_string();
+    let mut fid_token = url_dec(tokens.get(3).copied().unwrap_or(""));
+    let mut share_pdir_fid = if tokens.len() >= 6 {
+        url_dec(tokens.get(4).copied().unwrap_or("0"))
+    } else {
+        "0".to_string()
+    };
+    let file_name = if tokens.len() >= 6 {
+        url_dec(&tokens[5..].join(":"))
+    } else {
+        url_dec(tokens.get(4).copied().unwrap_or("video.mp4"))
+    };
+
+    if let Some(cached) = rt.get_fresh_share_session(CloudProvider::Quark, &pwd_id) {
+        if !cached.stoken.is_empty() {
+            stoken = cached.stoken;
+        }
+        if let Some(tk) = cached.fid_tokens.get(&fid) {
+            fid_token = tk.clone();
+        }
+    }
+
+    let temp_dir_fid = ensure_temp_dir(rt, &cookie).await?;
+    if temp_dir_fid != "0" {
+        let cached_items = list_user_dir(rt, &temp_dir_fid, &cookie).await?;
+        if let Some(hit) = cached_items
+            .iter()
+            .find(|it| !it.is_dir() && it.file_name == file_name)
+        {
+            return resolve_owned_file_playback(rt, &hit.fid, &file_name, prefer_raw).await;
+        }
+        let files: Vec<String> = cached_items
+            .iter()
+            .filter(|it| !it.is_dir())
+            .map(|it| it.fid.clone())
+            .collect();
+        if files.len() >= 20 {
+            delete_files(rt, &files[12..], &cookie).await;
+        }
+    }
+
+    if stoken.is_empty() && !pwd_id.is_empty() {
+        let pass = rt.get_passcode(CloudProvider::Quark, &pwd_id);
+        let (tok, code, msg) =
+            request_stoken_detailed(rt, &pwd_id, &pass, Some(&cookie)).await;
+        if !tok.is_empty() {
+            stoken = tok;
+            rt.set_fresh_share_session(CloudProvider::Quark, &pwd_id, &stoken, None);
+        } else if is_cloud_share_dead(code, None, msg.as_deref()) {
+            return Err(AuvError::ShareDead("该分享链接已失效，请切换其他线路".into()));
+        }
+    }
+
+    struct SaveOut {
+        saved_fid: String,
+        code: Option<i64>,
+        message: Option<String>,
+    }
+
+    async fn execute_save(
+        rt: &NetdiskRuntime,
+        cookie: &mut String,
+        temp_dir_fid: &str,
+        pwd_id: &str,
+        stoken: &str,
+        fid: &str,
+        fid_token: &str,
+        share_pdir_fid: &str,
+        file_name: &str,
+    ) -> AuvResult<SaveOut> {
+        let mut req = HttpRequest::post_json(
+            format!("{}share/sharepage/save?pr=ucpro&fr=pc", QUARK_DRIVE_BASE),
+            json!({
+                "fid_list": [fid],
+                "fid_token_list": [fid_token],
+                "to_pdir_fid": temp_dir_fid,
+                "pwd_id": pwd_id,
+                "stoken": stoken,
+                "pdir_fid": if share_pdir_fid.is_empty() { "0" } else { share_pdir_fid },
+                "scene": "link",
+            })
+            .to_string(),
+        );
+        req.ua = Some(QUARK_CLIENT_UA.to_string());
+        req.origin = Some(QUARK_ORIGIN.to_string());
+        req.referer = Some(QUARK_REFERER.to_string());
+        req.cookie = Some(cookie.clone());
+        req.capture_cookies = true;
+        let res = rt.transport.send(req).await?;
+        *cookie = rt.sync_rotated_cookie(CloudProvider::Quark, cookie, &res.set_cookies);
+        let val: Value = res.json().unwrap_or(Value::Null);
+        let code = val.get("code").and_then(|v| v.as_i64());
+        let status_f = val.get("status").and_then(|v| v.as_i64());
+        let message = val
+            .get("message")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        if is_upstream_auth_failure(res.status, code, status_f, message.as_deref()) {
+            return Err(AuvError::auth_required(
+                CloudProvider::Quark,
+                "夸克网盘登录已失效，请重新扫码登录",
+            ));
+        }
+        let Some(task_id) = val.pointer("/data/task_id").and_then(|v| v.as_str()) else {
+            return Ok(SaveOut {
+                saved_fid: String::new(),
+                code,
+                message,
+            });
+        };
+
+        let delays = [60u64, 120, 180, 260, 340, 420, 420, 420, 420, 420, 420, 420];
+        for (retry, ms) in delays.iter().enumerate() {
+            tokio::time::sleep(Duration::from_millis(*ms)).await;
+            let mut u = Url::parse(&format!("{}task", QUARK_DRIVE_BASE)).unwrap();
+            u.query_pairs_mut()
+                .append_pair("pr", "ucpro")
+                .append_pair("fr", "pc")
+                .append_pair("task_id", task_id)
+                .append_pair("retry_index", &retry.to_string());
+            let mut t_req = HttpRequest::get(u.to_string());
+            t_req.ua = Some(QUARK_CLIENT_UA.to_string());
+            t_req.origin = Some(QUARK_ORIGIN.to_string());
+            t_req.referer = Some(QUARK_REFERER.to_string());
+            t_req.cookie = Some(cookie.clone());
+            t_req.capture_cookies = true;
+            let t_res = rt.transport.send(t_req).await?;
+            *cookie = rt.sync_rotated_cookie(CloudProvider::Quark, cookie, &t_res.set_cookies);
+            let tv: Value = t_res.json().unwrap_or(Value::Null);
+            let tc = tv.get("code").and_then(|v| v.as_i64());
+            let ts = tv.get("status").and_then(|v| v.as_i64());
+            let tm = tv
+                .get("message")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            if is_upstream_auth_failure(t_res.status, tc, ts, tm.as_deref()) {
+                return Err(AuvError::auth_required(
+                    CloudProvider::Quark,
+                    "夸克网盘登录已失效，请重新扫码登录",
+                ));
+            }
+            if tc.unwrap_or(0) != 0 {
+                return Ok(SaveOut {
+                    saved_fid: String::new(),
+                    code: tc,
+                    message: tm,
+                });
+            }
+            let st = tv.pointer("/data/status").and_then(|v| v.as_i64());
+            if st == Some(2) {
+                if let Some(top) = tv
+                    .pointer("/data/save_as/save_as_top_fids/0")
+                    .and_then(|v| v.as_str())
+                {
+                    if !top.is_empty() {
+                        return Ok(SaveOut {
+                            saved_fid: top.to_string(),
+                            code: Some(0),
+                            message: None,
+                        });
+                    }
+                }
+                if temp_dir_fid != "0" {
+                    let refreshed = list_user_dir(rt, temp_dir_fid, cookie).await?;
+                    if let Some(hit) = refreshed
+                        .iter()
+                        .find(|x| !x.is_dir() && x.file_name == file_name)
+                    {
+                        return Ok(SaveOut {
+                            saved_fid: hit.fid.clone(),
+                            code: Some(0),
+                            message: None,
+                        });
+                    }
+                }
+                break;
+            }
+            if st == Some(3) {
+                return Ok(SaveOut {
+                    saved_fid: String::new(),
+                    code: tc,
+                    message: tm.or_else(|| Some("转存失败".to_string())),
+                });
+            }
+        }
+        Ok(SaveOut {
+            saved_fid: String::new(),
+            code: None,
+            message: Some("转存等待超时".to_string()),
+        })
+    }
+
+    let mut out = execute_save(
+        rt,
+        &mut cookie,
+        &temp_dir_fid,
+        &pwd_id,
+        &stoken,
+        &fid,
+        &fid_token,
+        &share_pdir_fid,
+        &file_name,
+    )
+    .await?;
+
+    if out.saved_fid.is_empty()
+        && !pwd_id.is_empty()
+        && is_cloud_share_token_expired(out.code, None, out.message.as_deref())
+    {
+        let pass = rt.get_passcode(CloudProvider::Quark, &pwd_id);
+        let (fresh_stoken, t_code, t_msg) =
+            request_stoken_detailed(rt, &pwd_id, &pass, Some(&cookie)).await;
+        if !fresh_stoken.is_empty() {
+            let changed = fresh_stoken != stoken;
+            stoken = fresh_stoken;
+            rt.set_fresh_share_session(CloudProvider::Quark, &pwd_id, &stoken, None);
+            if changed {
+                out = execute_save(
+                    rt,
+                    &mut cookie,
+                    &temp_dir_fid,
+                    &pwd_id,
+                    &stoken,
+                    &fid,
+                    &fid_token,
+                    &share_pdir_fid,
+                    &file_name,
+                )
+                .await?;
+            }
+            if out.saved_fid.is_empty()
+                && !is_quota_error(out.code, out.message.as_deref())
+                && !is_cloud_share_dead(out.code, None, out.message.as_deref())
+            {
+                if let Some((nfid, ntk, npdir, is_owner)) = refresh_share_file_token(
+                    rt,
+                    &pwd_id,
+                    &stoken,
+                    &fid,
+                    &share_pdir_fid,
+                    &file_name,
+                    Some(&cookie),
+                )
+                .await
+                {
+                    if is_owner {
+                        return resolve_owned_file_playback(rt, &nfid, &file_name, prefer_raw)
+                            .await;
+                    }
+                    if ntk != fid_token || nfid != fid || npdir != share_pdir_fid {
+                        fid = nfid;
+                        fid_token = ntk;
+                        share_pdir_fid = npdir;
+                        out = execute_save(
+                            rt,
+                            &mut cookie,
+                            &temp_dir_fid,
+                            &pwd_id,
+                            &stoken,
+                            &fid,
+                            &fid_token,
+                            &share_pdir_fid,
+                            &file_name,
+                        )
+                        .await?;
+                    }
+                }
+            }
+        } else if is_cloud_share_dead(t_code, None, t_msg.as_deref()) {
+            return Err(AuvError::ShareDead("该分享链接已失效，请切换其他线路".into()));
+        }
+    }
+
+    if out.saved_fid.is_empty()
+        && is_quota_error(out.code, out.message.as_deref())
+        && temp_dir_fid != "0"
+    {
+        let cached_items = list_user_dir(rt, &temp_dir_fid, &cookie).await?;
+        let fids: Vec<String> = cached_items
+            .into_iter()
+            .filter(|x| !x.is_dir())
+            .map(|x| x.fid)
+            .collect();
+        if !fids.is_empty() {
+            delete_files(rt, &fids, &cookie).await;
+            out = execute_save(
+                rt,
+                &mut cookie,
+                &temp_dir_fid,
+                &pwd_id,
+                &stoken,
+                &fid,
+                &fid_token,
+                &share_pdir_fid,
+                &file_name,
+            )
+            .await?;
+        }
+    }
+
+    if out.saved_fid.is_empty() {
+        if is_quota_error(out.code, out.message.as_deref()) {
+            return Err(AuvError::Other(
+                "夸克网盘剩余空间不足，请清理空间或切换其他线路".into(),
+            ));
+        }
+        if is_cloud_share_dead(out.code, None, out.message.as_deref()) {
+            return Err(AuvError::ShareDead("该分享链接已失效，请切换其他线路".into()));
+        }
+        return Err(AuvError::Other(match out.message {
+            Some(m) if !m.is_empty() => format!("转存失败：{}", m),
+            _ => "转存未成功，请检查网盘剩余空间或切换其他线路".to_string(),
+        }));
+    }
+
+    resolve_owned_file_playback(rt, &out.saved_fid, &file_name, prefer_raw).await
+}

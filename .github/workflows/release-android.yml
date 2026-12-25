@@ -1,0 +1,163 @@
+name: Release Android Clients (Mobile + Android TV)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Release tag name (e.g. v1.5.0, defaults to v<package.json version>)'
+        required: false
+        default: ''
+      dry_run:
+        description: 'Build and verify all 3 APKs without uploading to GitHub Release'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    name: Build Native Android Mobile (arm64) + Android TV (arm64 & armv7)
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: resolve
+        env:
+          INPUT_TAG_NAME: ${{ inputs.tag_name }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            DRY_RUN="false"
+          else
+            DRY_RUN="${INPUT_DRY_RUN:-false}"
+            if [[ -n "${INPUT_TAG_NAME:-}" ]]; then
+              TAG="${INPUT_TAG_NAME}"
+            else
+              PKG_VER=$(node -p "require('./package.json').version")
+              TAG="v${PKG_VER}"
+            fi
+          fi
+          echo "tag_name=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "dry_run=${DRY_RUN}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Rust toolchain with Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Cache Rust Android core builds
+        uses: swatinem/rust-cache@v2
+        with:
+          shared-key: android-core-linux
+          workspaces: |
+            crates -> target
+
+      - name: Ensure Android NDK 27 is installed
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          if [[ ! -d "${SDK_ROOT}/ndk/27.1.12297006" ]]; then
+            yes | "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" "ndk;27.1.12297006" >/dev/null
+          fi
+          echo "ANDROID_NDK_HOME=${SDK_ROOT}/ndk/27.1.12297006" >> "$GITHUB_ENV"
+
+      - name: Build Rust auv-core-ffi (.so for arm64-v8a + armeabi-v7a) & UniFFI Kotlin bindings
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/build-android-core.mjs --release --abis=arm64-v8a,armeabi-v7a
+          ls -lh android/core-engine/src/main/jniLibs/*/libauv_core_ffi.so
+
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-home-cache-cleanup: true
+
+      - name: Decode optional Android release keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "${ANDROID_KEYSTORE_BASE64:-}" ]]; then
+            KS_PATH="${RUNNER_TEMP}/auv-release.jks"
+            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${KS_PATH}"
+            echo "ANDROID_KEYSTORE_PATH=${KS_PATH}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Run Android core unit tests & assemble 3 release APKs
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd android
+          chmod +x gradlew
+          ./gradlew :core-engine:testDebugUnitTest :app-mobile:assembleRelease :app-tv:assembleRelease --no-daemon
+
+      - name: Stage clearly named Android APKs
+        env:
+          TAG: ${{ steps.resolve.outputs.tag_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT_DIR="android-release-assets"
+          rm -rf "$OUT_DIR"
+          mkdir -p "$OUT_DIR"
+
+          cp -f android/app-mobile/build/outputs/apk/release/app-mobile-release.apk \
+            "${OUT_DIR}/AUV-${TAG}-Android-Phone-Tablet-arm64.apk"
+
+          cp -f android/app-tv/build/outputs/apk/release/app-tv-arm64-v8a-release.apk \
+            "${OUT_DIR}/AUV-${TAG}-AndroidTV-64bit-arm64.apk"
+
+          cp -f android/app-tv/build/outputs/apk/release/app-tv-armeabi-v7a-release.apk \
+            "${OUT_DIR}/AUV-${TAG}-AndroidTV-32bit-armv7.apk"
+
+          ls -lh "$OUT_DIR"
+
+      - name: Upload Android APKs to GitHub Release
+        if: steps.resolve.outputs.dry_run != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.resolve.outputs.tag_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --target "${GITHUB_SHA}" --title "地道影视 ${TAG}" --notes "地道影视 ${TAG} 客户端发布（含桌面端与原生安卓手机/电视端）"
+          fi
+          for attempt in 1 2 3; do
+            if gh release upload "$TAG" android-release-assets/*.apk --clobber; then
+              exit 0
+            fi
+            echo "Upload attempt ${attempt} failed, retrying in 5s..."
+            sleep 5
+          done
+          echo "::error::Failed to upload Android APKs"
+          exit 1

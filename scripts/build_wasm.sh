@@ -16,7 +16,10 @@ cargo build \
   --target wasm32-unknown-unknown \
   --release
 
-WASM_ARTIFACT="crates/tvbox-core/target/wasm32-unknown-unknown/release/tvbox_core.wasm"
+WASM_ARTIFACT="crates/target/wasm32-unknown-unknown/release/tvbox_core.wasm"
+if [ ! -f "$WASM_ARTIFACT" ]; then
+  WASM_ARTIFACT="crates/tvbox-core/target/wasm32-unknown-unknown/release/tvbox_core.wasm"
+fi
 OUT_DIR="src/wasm/pkg"
 rm -rf public/wasm
 mkdir -p "$OUT_DIR"

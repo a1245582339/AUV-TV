@@ -1,0 +1,26 @@
+[package]
+name = "auv-core-ffi"
+version = "0.1.0"
+edition = "2021"
+description = "UniFFI native bindings (Android Kotlin / iOS Swift) for AUV-TV unified Rust core"
+
+[lib]
+name = "auv_core_ffi"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen-cli"]
+
+[features]
+default = []
+bindgen-cli = ["uniffi/cli"]
+
+[dependencies]
+auv-core = { path = "../auv-core" }
+serde = "1.0"
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1", features = ["rt-multi-thread"] }
+uniffi = { version = "0.28", features = ["tokio"] }

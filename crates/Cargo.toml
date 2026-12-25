@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = [
+    "tvbox-core",
+    "auv-proxy",
+    "auv-core",
+    "auv-core-ffi",
+]
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

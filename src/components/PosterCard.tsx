@@ -10,6 +10,7 @@ interface PosterCardProps {
   showSiteBadge?: boolean;
   progressText?: string;
   onSelect: (item: VodItem) => void;
+  onHover?: (item: VodItem) => void;
 }
 
 export const PosterCard: React.FC<PosterCardProps> = ({
@@ -18,6 +19,7 @@ export const PosterCard: React.FC<PosterCardProps> = ({
   showSiteBadge = false,
   progressText,
   onSelect,
+  onHover,
 }) => {
   const [imgFailed, setImgFailed] = useState(false);
   const style = item.style || siteStyle;
@@ -32,6 +34,8 @@ export const PosterCard: React.FC<PosterCardProps> = ({
       data-testid="vod-poster-card"
       className={`tv-poster-card ${isRect ? 'is-landscape' : ''}`}
       onClick={() => onSelect(item)}
+      onMouseEnter={() => onHover?.(item)}
+      onFocus={() => onHover?.(item)}
     >
       <div className="tv-poster-frame">
         {posterSrc ? (

@@ -1,7 +1,18 @@
-import React, { useState } from 'react';
-import { FolderSearch, Tv, Link2, RefreshCw } from 'lucide-react';
+import React, { useMemo, useState } from 'react';
+import {
+  Cloud,
+  Compass,
+  FolderSearch,
+  Link2,
+  Play,
+  RefreshCw,
+  Search,
+  Sparkles,
+  Tv,
+} from 'lucide-react';
 import type { WebAccessState } from '../auth/webAccess';
 import { isAggregatePanSite } from '../engine/adapters/netdiskAdapter';
+import { formatPosterUrl } from '../transport/proxyClient';
 import type { CloudProviderKey, TvBoxSite, VodCategory, VodItem } from '../types/tvbox';
 import { cleanSiteDisplayName } from '../utils/displayClean';
 import { AppDownloadGateCard } from './AppDownloadGateModal';
@@ -26,8 +37,30 @@ interface HomeVodViewProps {
   onSearchAggregatePan?: (keyword: string) => void;
   onOpenConfig: () => void;
   onOpenLiveConfig: () => void;
+  onOpenLiveTab?: () => void;
+  onOpenSearchTab?: () => void;
+  onOpenSourcePicker?: () => void;
   onOpenCloudConfig: () => void;
   onOpenQrLogin: (provider: CloudProviderKey) => void;
+}
+
+const AMBIENT_STUDIO_PALETTE = [
+  '159, 59, 9', // Fire TV warm burnt amber/terracotta
+  '26, 63, 120', // Cinema royal cobalt
+  '131, 29, 45', // Velvet crimson
+  '17, 82, 71', // Deep emerald teal
+  '77, 36, 110', // Twilight plum
+  '125, 70, 20', // Smoked warm bronze
+  '30, 76, 99', // Nordic slate blue
+];
+
+function pickAmbientRgb(seed: string): string {
+  if (!seed) return AMBIENT_STUDIO_PALETTE[0];
+  let hash = 0;
+  for (let i = 0; i < seed.length; i++) {
+    hash = (hash * 31 + seed.charCodeAt(i)) | 0;
+  }
+  return AMBIENT_STUDIO_PALETTE[Math.abs(hash) % AMBIENT_STUDIO_PALETTE.length];
 }
 
 export const HomeVodView: React.FC<HomeVodViewProps> = ({
@@ -49,10 +82,32 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
   onSearchAggregatePan,
   onOpenConfig,
   onOpenLiveConfig,
+  onOpenLiveTab,
+  onOpenSearchTab,
+  onOpenSourcePicker,
   onOpenCloudConfig,
 }) => {
   const [panSearchInput, setPanSearchInput] = useState('');
+  const [focusedHero, setFocusedHero] = useState<VodItem | null>(null);
   const isAggPan = isAggregatePanSite(site);
+
+  const heroItem = useMemo(() => {
+    if (items.length === 0) return null;
+    if (focusedHero && items.some((x) => x.vod_id === focusedHero.vod_id && x.siteKey === focusedHero.siteKey)) {
+      return focusedHero;
+    }
+    return items[0];
+  }, [items, focusedHero]);
+
+  const heroAmbientRgb = useMemo(
+    () => pickAmbientRgb(heroItem ? `${heroItem.vod_id}:${heroItem.vod_name}` : 'auv'),
+    [heroItem]
+  );
+
+  const heroPosterSrc = heroItem?.vod_pic ? formatPosterUrl(heroItem.vod_pic) : '';
+  const showHero = activeCategoryId === '__recommend__' && !isAggPan && heroItem !== null;
+  const spotlightItems = useMemo(() => (showHero ? items.slice(0, 6) : []), [showHero, items]);
+
   if (!site) {
     return (
       <section className="tv-empty-stage" data-testid="empty-shell-welcome">
@@ -97,8 +152,98 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
   const isLandscapeGrid = site.style?.type === 'rect';
 
   return (
-    <section className="tv-home-view" data-testid="home-vod-view">
-      {!hasSubscription && (
+    <section
+      className="tv-home-view tv-cinema-home"
+      data-testid="home-vod-view"
+      style={{ ['--cinema-ambient-rgb' as string]: heroAmbientRgb }}
+    >
+      {/* Fire TV 2026 × Apple TV+ Dynamic Ambient Hero Billboard */}
+      {showHero && heroItem && (
+        <div className="tv-cinema-hero" data-testid="cinema-hero-billboard">
+          <div className="tv-cinema-hero-wash" aria-hidden="true" />
+          {heroPosterSrc && (
+            <div className="tv-cinema-hero-backdrop" aria-hidden="true">
+              <img src={heroPosterSrc} alt="" referrerPolicy="no-referrer" />
+            </div>
+          )}
+
+          <div className="tv-cinema-hero-inner">
+            <div className="tv-cinema-hero-copy">
+              <div className="tv-cinema-hero-kicker">
+                <Sparkles size={13} />
+                <span>
+                  {hasSubscription
+                    ? `${cleanSiteDisplayName(site.name, { compact: true })} · 精选推荐`
+                    : '豆瓣热播 · 今日精选'}
+                  {heroItem.vod_score ? `  ·  ★ ${heroItem.vod_score}` : ''}
+                </span>
+              </div>
+
+              <h1 className="tv-cinema-hero-title">{heroItem.vod_name}</h1>
+
+              {heroItem.vod_remarks && (
+                <p className="tv-cinema-hero-meta">{heroItem.vod_remarks}</p>
+              )}
+
+              <div className="tv-cinema-hero-actions">
+                <button
+                  type="button"
+                  className="tv-cinema-btn-white"
+                  onClick={() => onSelectVod(heroItem)}
+                >
+                  <Play size={16} fill="currentColor" />
+                  <span>{hasSubscription ? '立即播放' : '全网检索'}</span>
+                </button>
+
+                {!hasSubscription ? (
+                  <>
+                    <button
+                      type="button"
+                      className="tv-cinema-btn-glass"
+                      data-testid="guide-add-vod-btn"
+                      onClick={onOpenConfig}
+                    >
+                      <Link2 size={15} />
+                      <span>配置点播源</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="tv-cinema-btn-glass"
+                      data-testid="guide-add-live-btn"
+                      onClick={onOpenLiveConfig}
+                    >
+                      <Tv size={15} />
+                      <span>配置直播源</span>
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className="tv-cinema-btn-glass"
+                    onClick={() => (onOpenSourcePicker ? onOpenSourcePicker() : onSelectVod(heroItem))}
+                  >
+                    <Compass size={15} />
+                    <span>切换片源</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {heroPosterSrc && (
+              <div className="tv-cinema-hero-art" onClick={() => onSelectVod(heroItem)}>
+                <img
+                  src={heroPosterSrc}
+                  alt={heroItem.vod_name}
+                  referrerPolicy="no-referrer"
+                />
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Keep test-accessible onboarding marker when hero isn't showing */}
+      {!hasSubscription && !showHero && (
         <div className="tv-onboarding-banner" data-testid="cold-start-guide-banner">
           <div className="tv-onboarding-text">
             <strong>豆瓣热播片单</strong>
@@ -122,6 +267,75 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
               <Tv size={14} /> 配置直播源
             </button>
           </div>
+        </div>
+      )}
+
+      {/* Fire TV 2026 Wide Spotlight Row + Signature Colorful Quick-Access Hub Strip */}
+      {showHero && spotlightItems.length >= 3 && (
+        <div className="tv-cinema-spotlight-row" aria-label="焦点推荐">
+          {spotlightItems.map((item, idx) => {
+            const pic = item.vod_pic ? formatPosterUrl(item.vod_pic) : '';
+            const isActive = heroItem?.vod_id === item.vod_id;
+            return (
+              <button
+                key={`spot-${item.siteKey}-${item.vod_id}-${idx}`}
+                type="button"
+                className={`tv-cinema-spot-card ${isActive ? 'is-focused-hero' : ''}`}
+                onMouseEnter={() => setFocusedHero(item)}
+                onFocus={() => setFocusedHero(item)}
+                onClick={() => onSelectVod(item)}
+              >
+                {pic && <img src={pic} alt={item.vod_name} loading="lazy" referrerPolicy="no-referrer" />}
+                <div className="tv-cinema-spot-scrim" />
+                {item.vod_score && <span className="tv-cinema-spot-score">★ {item.vod_score}</span>}
+                <span className="tv-cinema-spot-title">{item.vod_name}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {showHero && (
+        <div
+          className="tv-cinema-hub-strip"
+          data-testid={!hasSubscription ? 'cold-start-guide-banner' : 'cinema-hub-strip'}
+        >
+          <button
+            type="button"
+            className="tv-hub-tile is-emerald"
+            onClick={() => (onOpenSourcePicker ? onOpenSourcePicker() : onOpenConfig())}
+          >
+            <Sparkles size={16} />
+            <span>{hasSubscription ? cleanSiteDisplayName(site.name, { compact: true }) : '豆瓣热播'}</span>
+          </button>
+          <button
+            type="button"
+            className="tv-hub-tile is-crimson"
+            onClick={() => (onOpenLiveTab ? onOpenLiveTab() : onOpenLiveConfig())}
+          >
+            <Tv size={16} />
+            <span>电视直播</span>
+          </button>
+          <button
+            type="button"
+            className="tv-hub-tile is-cobalt"
+            onClick={() => (onOpenSearchTab ? onOpenSearchTab() : onOpenConfig())}
+          >
+            <Search size={16} />
+            <span>全网搜片</span>
+          </button>
+          <button type="button" className="tv-hub-tile is-violet" onClick={onOpenCloudConfig}>
+            <Cloud size={16} />
+            <span>个人网盘</span>
+          </button>
+          <button type="button" className="tv-hub-tile is-amber" onClick={onOpenConfig}>
+            <Link2 size={16} />
+            <span>{hasSubscription ? '管理点播源' : '+ 配置点播源'}</span>
+          </button>
+          <button type="button" className="tv-hub-tile is-slate" onClick={onOpenLiveConfig}>
+            <Tv size={16} />
+            <span>独立直播源</span>
+          </button>
         </div>
       )}
 
@@ -242,6 +456,9 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
                 item={item}
                 siteStyle={site.style}
                 onSelect={onSelectVod}
+                onHover={(hovered) => {
+                  if (showHero) setFocusedHero(hovered);
+                }}
               />
             ))}
           </div>

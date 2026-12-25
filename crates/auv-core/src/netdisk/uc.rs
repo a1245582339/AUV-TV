@@ -1,0 +1,817 @@
+use super::{
+    compact_cookie_for_url, extras_dir_re, extract_uc_pwd_id, format_episode_label,
+    is_cloud_share_dead, is_cloud_share_token_expired, is_quota_error, is_upstream_auth_failure,
+    sort_share_files, url_dec, url_enc, video_ext_re, NetdiskRuntime, BROWSER_HTML_UA,
+    CLOUD_TEMP_DIR_NAME, UC_DRIVE_ORIGIN, UC_DRIVE_REFERER, UC_PC_API_BASE, UC_PC_UA,
+};
+use crate::error::{AuvError, AuvResult};
+use crate::http::{merge_cookies, strip_cookie_key, HttpRequest};
+use crate::model::{CloudFileItem, CloudProvider, ResolvedStream, VodEpisode};
+use auv_proxy::ProxyUrlOptions;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+use url::Url;
+
+#[derive(Debug, Clone, Deserialize)]
+struct UcEntry {
+    fid: String,
+    file_name: String,
+    #[serde(default)]
+    dir: Option<bool>,
+    #[serde(default)]
+    file: Option<bool>,
+    #[serde(default)]
+    size: Option<u64>,
+    #[serde(default)]
+    updated_at: Option<i64>,
+    #[serde(default)]
+    share_fid_token: Option<String>,
+    #[serde(default)]
+    pdir_fid: Option<String>,
+}
+
+impl UcEntry {
+    fn is_dir(&self) -> bool {
+        self.dir.unwrap_or_else(|| !self.file.unwrap_or(true))
+    }
+}
+
+pub async fn ensure_fresh_session_cookie(
+    rt: &NetdiskRuntime,
+    raw_cookie: &str,
+    force_flush: bool,
+) -> String {
+    let orig = raw_cookie.trim();
+    if orig.is_empty() {
+        return String::new();
+    }
+    if !force_flush && orig.contains("__puus=") && rt.is_recently_flushed(CloudProvider::Uc) {
+        return orig.to_string();
+    }
+    let has_master = orig.contains("__pus=") || orig.contains("_UP_A4A_11_=");
+    let mut cookie = if has_master {
+        strip_cookie_key(orig, "__puus")
+    } else {
+        orig.to_string()
+    };
+
+    for ep in [
+        "/1/clouddrive/auth/pc/flush?pr=UCBrowser&fr=pc",
+        "/1/clouddrive/config?pr=UCBrowser&fr=pc",
+        "/1/clouddrive/member?pr=UCBrowser&fr=pc&fetch_subscribe=true&_ch=home",
+    ] {
+        if cookie.contains("__puus=") && !ep.contains("flush") {
+            break;
+        }
+        let target = format!("{}{}", UC_PC_API_BASE, ep);
+        for ua in [UC_PC_UA, BROWSER_HTML_UA] {
+            let mut req = HttpRequest::get(target.clone());
+            req.ua = Some(ua.to_string());
+            req.origin = Some(UC_DRIVE_ORIGIN.to_string());
+            req.referer = Some(UC_DRIVE_REFERER.to_string());
+            req.cookie = Some(cookie.clone());
+            req.capture_cookies = true;
+            if let Ok(res) = rt.transport.send(req).await {
+                cookie = rt.sync_rotated_cookie(CloudProvider::Uc, &cookie, &res.set_cookies);
+                if res.status != 401 {
+                    break;
+                }
+            }
+        }
+    }
+
+    if !cookie.contains("__puus=") && !force_flush && orig.contains("__puus=") {
+        cookie = merge_cookies(orig, &cookie);
+    }
+    if cookie.contains("__puus=") {
+        rt.mark_flushed(CloudProvider::Uc);
+    }
+    cookie
+}
+
+pub async fn request_stoken_detailed(
+    rt: &NetdiskRuntime,
+    pwd_id: &str,
+    passcode: &str,
+    cookie: Option<&str>,
+) -> (String, Option<i64>, Option<String>) {
+    let url = format!(
+        "{}/1/clouddrive/share/sharepage/token?pr=UCBrowser&fr=pc",
+        UC_PC_API_BASE
+    );
+    let body = json!({ "pwd_id": pwd_id, "passcode": passcode }).to_string();
+
+    let try_once = |ck: Option<String>| {
+        let url = url.clone();
+        let body = body.clone();
+        async move {
+            let mut req = HttpRequest::post_json(url, body);
+            req.ua = Some(UC_PC_UA.to_string());
+            req.origin = Some(UC_DRIVE_ORIGIN.to_string());
+            req.referer = Some(UC_DRIVE_REFERER.to_string());
+            req.cookie = ck.clone();
+            req.capture_cookies = ck.is_some();
+            let Ok(res) = rt.transport.send(req).await else {
+                return (String::new(), None, None);
+            };
+            if let Some(ref c) = ck {
+                rt.sync_rotated_cookie(CloudProvider::Uc, c, &res.set_cookies);
+            }
+            let val: Value = res.json().unwrap_or(Value::Null);
+            (
+                val.pointer("/data/stoken")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                val.get("code").and_then(|v| v.as_i64()),
+                val.get("message").and_then(|v| v.as_str()).map(|s| s.to_string()),
+            )
+        }
+    };
+
+    let primary = try_once(cookie.map(|s| s.to_string())).await;
+    if !primary.0.is_empty() || cookie.is_none() {
+        return primary;
+    }
+    let fallback = try_once(None).await;
+    if !fallback.0.is_empty() { fallback } else { primary }
+}
+
+async fn fetch_share_dir(
+    rt: &NetdiskRuntime,
+    pwd_id: &str,
+    stoken: &str,
+    pdir_fid: &str,
+    cookie: Option<&str>,
+) -> Vec<UcEntry> {
+    let mut combined = Vec::new();
+    for page in 1..=3u32 {
+        let Ok(mut u) = Url::parse(&format!(
+            "{}/1/clouddrive/share/sharepage/detail",
+            UC_PC_API_BASE
+        )) else {
+            break;
+        };
+        u.query_pairs_mut()
+            .append_pair("pr", "UCBrowser")
+            .append_pair("fr", "pc")
+            .append_pair("pwd_id", pwd_id)
+            .append_pair("stoken", stoken)
+            .append_pair("pdir_fid", pdir_fid)
+            .append_pair("_page", &page.to_string())
+            .append_pair("_size", "100")
+            .append_pair("_sort", "file_type:asc,file_name:asc");
+        let mut req = HttpRequest::get(u.to_string());
+        req.ua = Some(UC_PC_UA.to_string());
+        req.origin = Some(UC_DRIVE_ORIGIN.to_string());
+        req.referer = Some(UC_DRIVE_REFERER.to_string());
+        req.cookie = cookie.map(|s| s.to_string());
+        let Ok(res) = rt.transport.send(req).await else {
+            break;
+        };
+        let val: Value = res.json().unwrap_or(Value::Null);
+        let list: Vec<UcEntry> = val
+            .pointer("/data/list")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let count = list.len();
+        for mut item in list {
+            if item.pdir_fid.as_deref().unwrap_or("").is_empty() {
+                item.pdir_fid = Some(pdir_fid.to_string());
+            }
+            combined.push(item);
+        }
+        if count < 100 {
+            break;
+        }
+    }
+    combined
+}
+
+pub async fn list_share_episodes(rt: &NetdiskRuntime, share_url: &str) -> AuvResult<Vec<VodEpisode>> {
+    let Some((pwd_id, passcode)) = extract_uc_pwd_id(share_url) else {
+        return Ok(Vec::new());
+    };
+    rt.remember_passcode(CloudProvider::Uc, &pwd_id, &passcode);
+    let raw_ck = rt.credentials().uc_cookie;
+    let cookie = if raw_ck.trim().is_empty() {
+        None
+    } else {
+        Some(raw_ck.trim().to_string())
+    };
+    let authed = cookie.is_some();
+
+    let (stoken, _, _) =
+        request_stoken_detailed(rt, &pwd_id, &passcode, cookie.as_deref()).await;
+    if stoken.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut collected: HashMap<String, (UcEntry, String)> = HashMap::new();
+    let mut current: Vec<(String, String)> = vec![("0".to_string(), String::new())];
+    let mut visited = 0usize;
+    for _ in 0..4 {
+        if current.is_empty() || visited >= 14 {
+            break;
+        }
+        let batch: Vec<(String, String)> = current.drain(..).take(14 - visited).collect();
+        visited += batch.len();
+        let mut next = Vec::new();
+        for (dir_fid, label) in batch {
+            for e in fetch_share_dir(rt, &pwd_id, &stoken, &dir_fid, cookie.as_deref()).await {
+                if e.is_dir() {
+                    if !extras_dir_re().is_match(e.file_name.trim()) {
+                        next.push((e.fid.clone(), e.file_name.trim().to_string()));
+                    }
+                } else if video_ext_re().is_match(&e.file_name) {
+                    collected.insert(e.fid.clone(), (e, label.clone()));
+                }
+            }
+        }
+        current = next;
+    }
+
+    let mut fid_tokens = HashMap::new();
+    for (e, _) in collected.values() {
+        if let Some(ref tk) = e.share_fid_token {
+            fid_tokens.insert(e.fid.clone(), tk.clone());
+        }
+    }
+    rt.set_fresh_share_session(CloudProvider::Uc, &pwd_id, &stoken, Some(&fid_tokens));
+
+    let mut list: Vec<(UcEntry, String)> = collected.into_values().collect();
+    sort_share_files(&mut list, |(e, _)| &e.file_name);
+    let total = list.len();
+    Ok(list
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (f, folder_label))| {
+            let (name, sub_label) = format_episode_label(
+                &f.file_name,
+                &folder_label,
+                f.size.unwrap_or(0),
+                total,
+                idx,
+            );
+            let url = format!(
+                "nd:uc:file:{}:{}:{}:{}:{}:{}",
+                pwd_id,
+                url_enc(&stoken),
+                f.fid,
+                url_enc(f.share_fid_token.as_deref().unwrap_or("")),
+                url_enc(f.pdir_fid.as_deref().unwrap_or("0")),
+                url_enc(&f.file_name),
+            );
+            VodEpisode {
+                name,
+                sub_label,
+                url,
+                is_4k: f.file_name.to_lowercase().contains("4k")
+                    || f.size.unwrap_or(0) > 2_200_000_000,
+                is_mkv: f.file_name.to_ascii_lowercase().ends_with(".mkv"),
+                is_magnet: false,
+                netdisk_type: Some(CloudProvider::Uc),
+                requires_auth: !authed,
+                headers: HashMap::new(),
+            }
+        })
+        .collect())
+}
+
+async fn refresh_share_file_token(
+    rt: &NetdiskRuntime,
+    pwd_id: &str,
+    stoken: &str,
+    target_fid: &str,
+    share_pdir_fid: &str,
+    file_name: &str,
+    cookie: Option<&str>,
+) -> Option<(String, String, String)> {
+    let mut discovered = HashMap::new();
+    let mut visited = HashSet::new();
+    let initial = if share_pdir_fid.is_empty() { "0" } else { share_pdir_fid };
+    visited.insert(initial.to_string());
+    let mut by_name = None;
+
+    for e in fetch_share_dir(rt, pwd_id, stoken, initial, cookie).await {
+        if e.is_dir() {
+            continue;
+        }
+        if let Some(ref tk) = e.share_fid_token {
+            discovered.insert(e.fid.clone(), tk.clone());
+        }
+        if e.fid == target_fid {
+            rt.set_fresh_share_session(CloudProvider::Uc, pwd_id, stoken, Some(&discovered));
+            return Some((
+                e.fid,
+                e.share_fid_token.unwrap_or_default(),
+                e.pdir_fid.unwrap_or_else(|| initial.to_string()),
+            ));
+        }
+        if by_name.is_none() && e.file_name == file_name {
+            by_name = Some((
+                e.fid,
+                e.share_fid_token.unwrap_or_default(),
+                e.pdir_fid.unwrap_or_else(|| initial.to_string()),
+            ));
+        }
+    }
+    rt.set_fresh_share_session(CloudProvider::Uc, pwd_id, stoken, Some(&discovered));
+    by_name
+}
+
+async fn list_user_dir(rt: &NetdiskRuntime, pdir: &str, cookie: &str) -> AuvResult<Vec<UcEntry>> {
+    let url = format!(
+        "{}/1/clouddrive/file/sort?pr=UCBrowser&fr=pc&pdir_fid={}&_page=1&_size=100&_sort=file_type:asc,updated_at:desc",
+        UC_PC_API_BASE,
+        url_enc(pdir)
+    );
+    for ua in [UC_PC_UA, BROWSER_HTML_UA] {
+        let mut req = HttpRequest::get(url.clone());
+        req.ua = Some(ua.to_string());
+        req.origin = Some(UC_DRIVE_ORIGIN.to_string());
+        req.referer = Some(UC_DRIVE_REFERER.to_string());
+        req.cookie = Some(cookie.to_string());
+        req.capture_cookies = true;
+        let res = rt.transport.send(req).await?;
+        rt.sync_rotated_cookie(CloudProvider::Uc, cookie, &res.set_cookies);
+        let val: Value = res.json().unwrap_or(Value::Null);
+        let auth_fail = is_upstream_auth_failure(
+            res.status,
+            val.get("code").and_then(|v| v.as_i64()),
+            val.get("status").and_then(|v| v.as_i64()),
+            val.get("message").and_then(|v| v.as_str()),
+        );
+        if auth_fail && ua == UC_PC_UA {
+            continue;
+        }
+        if auth_fail {
+            return Err(AuvError::auth_required(
+                CloudProvider::Uc,
+                "UC 网盘登录已失效，请重新扫码登录",
+            ));
+        }
+        let list: Vec<UcEntry> = val
+            .pointer("/data/list")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        return Ok(list);
+    }
+    Ok(Vec::new())
+}
+
+pub async fn list_owned_cloud_dir(
+    rt: &NetdiskRuntime,
+    dir_fid: &str,
+) -> AuvResult<Vec<CloudFileItem>> {
+    let raw = rt.credentials().uc_cookie;
+    if raw.trim().is_empty() {
+        return Err(AuvError::auth_required(CloudProvider::Uc, "请先登录 UC 网盘"));
+    }
+    let cookie = ensure_fresh_session_cookie(rt, &raw, false).await;
+    let pdir = if dir_fid.trim().is_empty() { "0" } else { dir_fid };
+    let list = list_user_dir(rt, pdir, &cookie).await?;
+    Ok(list
+        .into_iter()
+        .map(|e| {
+            let is_dir = e.is_dir();
+            let play_url = if !is_dir && video_ext_re().is_match(&e.file_name) {
+                Some(format!("nd:uc:direct:{}:{}", e.fid, url_enc(&e.file_name)))
+            } else {
+                None
+            };
+            CloudFileItem {
+                fid: e.fid,
+                file_name: e.file_name,
+                is_dir,
+                size_bytes: e.size.unwrap_or(0),
+                updated_at_ms: e.updated_at.unwrap_or(0),
+                extra_id: None,
+                play_url,
+            }
+        })
+        .collect())
+}
+
+async fn ensure_temp_dir(rt: &NetdiskRuntime, cookie: &str) -> AuvResult<String> {
+    let prefix: String = cookie.chars().take(48).collect();
+    let cache_key = format!("uc:{}", prefix);
+    if let Ok(g) = rt.temp_dir_cache.lock() {
+        if let Some(hit) = g.get(&cache_key) {
+            return Ok(hit.clone());
+        }
+    }
+    let root = list_user_dir(rt, "0", cookie).await?;
+    if let Some(existing) = root
+        .iter()
+        .find(|e| e.is_dir() && e.file_name == CLOUD_TEMP_DIR_NAME)
+    {
+        if let Ok(mut g) = rt.temp_dir_cache.lock() {
+            g.insert(cache_key, existing.fid.clone());
+        }
+        return Ok(existing.fid.clone());
+    }
+    let mut req = HttpRequest::post_json(
+        format!("{}/1/clouddrive/file?pr=UCBrowser&fr=pc", UC_PC_API_BASE),
+        json!({
+            "pdir_fid": "0",
+            "file_name": CLOUD_TEMP_DIR_NAME,
+            "dir_path": "",
+            "dir_init_lock": false,
+        })
+        .to_string(),
+    );
+    req.ua = Some(UC_PC_UA.to_string());
+    req.origin = Some(UC_DRIVE_ORIGIN.to_string());
+    req.referer = Some(UC_DRIVE_REFERER.to_string());
+    req.cookie = Some(cookie.to_string());
+    if let Ok(res) = rt.transport.send(req).await {
+        let val: Value = res.json().unwrap_or(Value::Null);
+        if let Some(fid) = val.pointer("/data/fid").and_then(|v| v.as_str()) {
+            if let Ok(mut g) = rt.temp_dir_cache.lock() {
+                g.insert(cache_key, fid.to_string());
+            }
+            return Ok(fid.to_string());
+        }
+    }
+    Ok("0".to_string())
+}
+
+async fn request_download_stream(
+    rt: &NetdiskRuntime,
+    body: Value,
+    active_cookie: Option<&str>,
+    file_name: &str,
+) -> (Option<ResolvedStream>, bool, Option<i64>, Option<String>) {
+    let mut req = HttpRequest::post_json(
+        format!(
+            "{}/1/clouddrive/file/download?entry=ft&pr=UCBrowser&fr=pc",
+            UC_PC_API_BASE
+        ),
+        body.to_string(),
+    );
+    req.ua = Some(UC_PC_UA.to_string());
+    req.origin = Some(UC_DRIVE_ORIGIN.to_string());
+    req.referer = Some(UC_DRIVE_REFERER.to_string());
+    req.cookie = active_cookie.map(|s| s.to_string());
+    req.capture_cookies = true;
+    let Ok(res) = rt.transport.send(req).await else {
+        return (None, false, None, None);
+    };
+    let merged_ck = merge_cookies(active_cookie.unwrap_or(""), &res.set_cookies);
+    if active_cookie.is_some() && !res.set_cookies.is_empty() {
+        rt.sync_rotated_cookie(CloudProvider::Uc, active_cookie.unwrap_or(""), &res.set_cookies);
+    }
+    let val: Value = res.json().unwrap_or(Value::Null);
+    let code = val.get("code").and_then(|v| v.as_i64());
+    let status_f = val.get("status").and_then(|v| v.as_i64());
+    let msg = val.get("message").and_then(|v| v.as_str()).map(|s| s.to_string());
+    if is_upstream_auth_failure(res.status, code, status_f, msg.as_deref()) {
+        return (None, true, code, msg);
+    }
+    let Some(dl) = val.pointer("/data/0/download_url").and_then(|v| v.as_str()) else {
+        return (None, false, code, msg);
+    };
+    if dl.is_empty() {
+        return (None, false, code, msg);
+    }
+    let ck = compact_cookie_for_url(&merged_ck);
+    let proxied = rt.proxied_media_url(
+        dl,
+        &ProxyUrlOptions {
+            ua: Some(UC_PC_UA.to_string()),
+            referer: Some(UC_DRIVE_REFERER.to_string()),
+            origin: Some(UC_DRIVE_ORIGIN.to_string()),
+            cookie: Some(ck.clone()),
+            is_media_stream: true,
+            ..Default::default()
+        },
+    );
+    let mut headers = HashMap::new();
+    headers.insert("User-Agent".to_string(), UC_PC_UA.to_string());
+    headers.insert("Referer".to_string(), UC_DRIVE_REFERER.to_string());
+    headers.insert("Origin".to_string(), UC_DRIVE_ORIGIN.to_string());
+    headers.insert("Cookie".to_string(), ck);
+    (
+        Some(ResolvedStream {
+            stream_url: proxied,
+            raw_url: dl.to_string(),
+            upstream_host: "优汐云盘".to_string(),
+            format: if file_name.to_ascii_lowercase().ends_with(".mkv") {
+                "mkv".to_string()
+            } else {
+                "mp4".to_string()
+            },
+            resolution_label: Some("原画".to_string()),
+            headers,
+        }),
+        false,
+        code,
+        msg,
+    )
+}
+
+pub async fn resolve_play_playback(
+    rt: &NetdiskRuntime,
+    proto_url: &str,
+    prefer_raw_hint: bool,
+) -> AuvResult<ResolvedStream> {
+    let raw_cookie = rt.credentials().uc_cookie;
+    if raw_cookie.trim().is_empty() {
+        return Err(AuvError::auth_required(CloudProvider::Uc, "请先登录 UC 网盘"));
+    }
+    let mut cookie = ensure_fresh_session_cookie(rt, &raw_cookie, false).await;
+    let prefer_raw = if proto_url.starts_with("nd:uc:hls:") {
+        false
+    } else if proto_url.starts_with("nd:uc:raw:") {
+        true
+    } else {
+        prefer_raw_hint
+    };
+
+    if proto_url.starts_with("nd:uc:share:") {
+        let share_url = url_dec(&proto_url["nd:uc:share:".len()..]);
+        let eps = list_share_episodes(rt, &share_url).await?;
+        let first = eps
+            .first()
+            .ok_or_else(|| AuvError::ShareDead("该分享链接已失效，请切换其他线路".into()))?;
+        return Box::pin(resolve_play_playback(rt, &first.url, prefer_raw)).await;
+    }
+
+    if proto_url.starts_with("nd:uc:direct:") {
+        let parts: Vec<&str> = proto_url["nd:uc:direct:".len()..].split(':').collect();
+        let fid = parts.first().copied().unwrap_or("");
+        let file_name = parts.get(1).map(|s| url_dec(s)).unwrap_or_else(|| "video.mp4".into());
+        let (stream, auth_fail, _, _) =
+            request_download_stream(rt, json!({ "fids": [fid] }), Some(&cookie), &file_name).await;
+        if let Some(s) = stream {
+            return Ok(s);
+        }
+        if auth_fail {
+            return Err(AuvError::auth_required(CloudProvider::Uc, "UC 网盘登录已失效，请重新扫码登录"));
+        }
+        return Err(AuvError::Other("无法获取 UC 网盘原画直链，请重试或切换线路".into()));
+    }
+
+    let raw_body = proto_url
+        .strip_prefix("nd:uc:raw:")
+        .or_else(|| proto_url.strip_prefix("nd:uc:hls:"))
+        .or_else(|| proto_url.strip_prefix("nd:uc:file:"))
+        .unwrap_or(proto_url);
+    let tokens: Vec<&str> = raw_body.split(':').collect();
+    let pwd_id = tokens.first().copied().unwrap_or("").to_string();
+    let mut stoken = url_dec(tokens.get(1).copied().unwrap_or(""));
+    let mut fid = tokens.get(2).copied().unwrap_or("").to_string();
+    let mut fid_token = url_dec(tokens.get(3).copied().unwrap_or(""));
+    let mut share_pdir_fid = if tokens.len() >= 6 {
+        url_dec(tokens.get(4).copied().unwrap_or("0"))
+    } else {
+        "0".to_string()
+    };
+    let file_name = if tokens.len() >= 6 {
+        url_dec(&tokens[5..].join(":"))
+    } else {
+        url_dec(tokens.get(4).copied().unwrap_or("video.mp4"))
+    };
+
+    if let Some(cached) = rt.get_fresh_share_session(CloudProvider::Uc, &pwd_id) {
+        if !cached.stoken.is_empty() {
+            stoken = cached.stoken;
+        }
+        if let Some(tk) = cached.fid_tokens.get(&fid) {
+            fid_token = tk.clone();
+        }
+    }
+
+    let mut stoken_refreshed = false;
+    let mut fid_refreshed = false;
+    let mut share_dead = false;
+
+    let temp_dir_fid = ensure_temp_dir(rt, &cookie).await.unwrap_or_else(|_| "0".into());
+    let mut saved_fid = String::new();
+    if temp_dir_fid != "0" {
+        if let Ok(items) = list_user_dir(rt, &temp_dir_fid, &cookie).await {
+            if let Some(hit) = items.iter().find(|it| !it.is_dir() && it.file_name == file_name) {
+                saved_fid = hit.fid.clone();
+            }
+        }
+    }
+
+    if saved_fid.is_empty() {
+        for attempt in 0..3 {
+            let mut req = HttpRequest::post_json(
+                format!("{}/1/clouddrive/share/sharepage/save?pr=UCBrowser&fr=pc", UC_PC_API_BASE),
+                json!({
+                    "fid_list": [fid],
+                    "fid_token_list": [fid_token],
+                    "to_pdir_fid": temp_dir_fid,
+                    "pwd_id": pwd_id,
+                    "stoken": stoken,
+                    "pdir_fid": if share_pdir_fid.is_empty() { "0" } else { &share_pdir_fid },
+                    "scene": "link",
+                })
+                .to_string(),
+            );
+            req.ua = Some(UC_PC_UA.to_string());
+            req.origin = Some(UC_DRIVE_ORIGIN.to_string());
+            req.referer = Some(UC_DRIVE_REFERER.to_string());
+            req.cookie = Some(cookie.clone());
+            req.capture_cookies = true;
+            let Ok(res) = rt.transport.send(req).await else {
+                break;
+            };
+            cookie = rt.sync_rotated_cookie(CloudProvider::Uc, &cookie, &res.set_cookies);
+            let val: Value = res.json().unwrap_or(Value::Null);
+            let code = val.get("code").and_then(|v| v.as_i64());
+            let msg = val.get("message").and_then(|v| v.as_str()).map(|s| s.to_string());
+
+            if let Some(task_id) = val.pointer("/data/task_id").and_then(|v| v.as_str()) {
+                for retry in 0..10u32 {
+                    tokio::time::sleep(Duration::from_millis(120 + (retry as u64) * 80)).await;
+                    let t_url = format!(
+                        "{}/1/clouddrive/task?pr=UCBrowser&fr=pc&task_id={}&retry_index={}",
+                        UC_PC_API_BASE, task_id, retry
+                    );
+                    let mut tr = HttpRequest::get(t_url);
+                    tr.ua = Some(UC_PC_UA.to_string());
+                    tr.origin = Some(UC_DRIVE_ORIGIN.to_string());
+                    tr.referer = Some(UC_DRIVE_REFERER.to_string());
+                    tr.cookie = Some(cookie.clone());
+                    let Ok(tres) = rt.transport.send(tr).await else {
+                        break;
+                    };
+                    let tv: Value = tres.json().unwrap_or(Value::Null);
+                    if tv.get("code").and_then(|v| v.as_i64()).unwrap_or(0) != 0 {
+                        break;
+                    }
+                    if tv.pointer("/data/status").and_then(|v| v.as_i64()) == Some(2) {
+                        if let Some(top) = tv
+                            .pointer("/data/save_as/save_as_top_fids/0")
+                            .and_then(|v| v.as_str())
+                        {
+                            saved_fid = top.to_string();
+                        }
+                        break;
+                    }
+                    if tv.pointer("/data/status").and_then(|v| v.as_i64()) == Some(3) {
+                        break;
+                    }
+                }
+                if !saved_fid.is_empty() {
+                    break;
+                }
+            }
+
+            if is_cloud_share_dead(code, None, msg.as_deref()) {
+                share_dead = true;
+                break;
+            }
+            if is_cloud_share_token_expired(code, None, msg.as_deref()) && attempt < 2 {
+                if !stoken_refreshed {
+                    stoken_refreshed = true;
+                    let pass = rt.get_passcode(CloudProvider::Uc, &pwd_id);
+                    let (ntok, tc, tm) =
+                        request_stoken_detailed(rt, &pwd_id, &pass, Some(&cookie)).await;
+                    if !ntok.is_empty() {
+                        stoken = ntok;
+                        rt.set_fresh_share_session(CloudProvider::Uc, &pwd_id, &stoken, None);
+                        continue;
+                    } else if is_cloud_share_dead(tc, None, tm.as_deref()) {
+                        share_dead = true;
+                        break;
+                    }
+                }
+                if !fid_refreshed && !stoken.is_empty() {
+                    fid_refreshed = true;
+                    if let Some((nf, ntk, np)) = refresh_share_file_token(
+                        rt,
+                        &pwd_id,
+                        &stoken,
+                        &fid,
+                        &share_pdir_fid,
+                        &file_name,
+                        Some(&cookie),
+                    )
+                    .await
+                    {
+                        fid = nf;
+                        fid_token = ntk;
+                        share_pdir_fid = np;
+                        continue;
+                    }
+                }
+            }
+            if is_quota_error(code, msg.as_deref()) {
+                break;
+            }
+            break;
+        }
+    }
+
+    if prefer_raw {
+        if !saved_fid.is_empty() {
+            let (s, _, _, _) =
+                request_download_stream(rt, json!({ "fids": [saved_fid] }), Some(&cookie), &file_name)
+                    .await;
+            if let Some(stream) = s {
+                return Ok(stream);
+            }
+        }
+        // Fallback: direct `entry=ft` share download (with stoken refresh)
+        if !fid.is_empty() && !pwd_id.is_empty() && !stoken.is_empty() {
+            for attempt in 0..2 {
+                let payload = json!({
+                    "fids": [fid],
+                    "pwd_id": pwd_id,
+                    "stoken": stoken,
+                    "fids_token": [fid_token],
+                });
+                let (s, _, code, msg) =
+                    request_download_stream(rt, payload.clone(), Some(&cookie), &file_name).await;
+                if let Some(stream) = s {
+                    return Ok(stream);
+                }
+                if attempt == 0 && is_cloud_share_token_expired(code, None, msg.as_deref()) && !stoken_refreshed {
+                    stoken_refreshed = true;
+                    let pass = rt.get_passcode(CloudProvider::Uc, &pwd_id);
+                    let (ntok, _, _) =
+                        request_stoken_detailed(rt, &pwd_id, &pass, Some(&cookie)).await;
+                    if !ntok.is_empty() {
+                        stoken = ntok;
+                        rt.set_fresh_share_session(CloudProvider::Uc, &pwd_id, &stoken, None);
+                        continue;
+                    }
+                }
+                let (s_anon, _, _, _) =
+                    request_download_stream(rt, payload, None, &file_name).await;
+                if let Some(stream) = s_anon {
+                    return Ok(stream);
+                }
+                break;
+            }
+        }
+        if share_dead {
+            return Err(AuvError::ShareDead("该分享链接已失效，请切换其他线路".into()));
+        }
+        return Err(AuvError::Other(
+            "无法获取 UC 网盘原画直链，请重试或手动切换线路".into(),
+        ));
+    }
+
+    if !saved_fid.is_empty() {
+        let mut req = HttpRequest::post_json(
+            format!("{}/1/clouddrive/file/v2/play?pr=UCBrowser&fr=pc", UC_PC_API_BASE),
+            json!({
+                "fid": saved_fid,
+                "resolutions": "normal,low,high,super,2k,4k",
+                "supports": "fmp4,m3u8",
+            })
+            .to_string(),
+        );
+        req.ua = Some(UC_PC_UA.to_string());
+        req.origin = Some(UC_DRIVE_ORIGIN.to_string());
+        req.referer = Some(UC_DRIVE_REFERER.to_string());
+        req.cookie = Some(cookie.clone());
+        if let Ok(res) = rt.transport.send(req).await {
+            let val: Value = res.json().unwrap_or(Value::Null);
+            if let Some(url) = val
+                .pointer("/data/video_list/0/video_info/url")
+                .and_then(|v| v.as_str())
+            {
+                let ck = compact_cookie_for_url(&cookie);
+                let proxied = rt.proxied_media_url(
+                    url,
+                    &ProxyUrlOptions {
+                        ua: Some(UC_PC_UA.to_string()),
+                        referer: Some(UC_DRIVE_REFERER.to_string()),
+                        origin: Some(UC_DRIVE_ORIGIN.to_string()),
+                        cookie: Some(ck.clone()),
+                        is_media_stream: true,
+                        ..Default::default()
+                    },
+                );
+                let mut headers = HashMap::new();
+                headers.insert("User-Agent".to_string(), UC_PC_UA.to_string());
+                headers.insert("Referer".to_string(), UC_DRIVE_REFERER.to_string());
+                headers.insert("Cookie".to_string(), ck);
+                return Ok(ResolvedStream {
+                    stream_url: proxied,
+                    raw_url: url.to_string(),
+                    upstream_host: "优汐云盘".to_string(),
+                    format: "hls".to_string(),
+                    resolution_label: Some("普画".to_string()),
+                    headers,
+                });
+            }
+        }
+    }
+
+    if share_dead {
+        return Err(AuvError::ShareDead("该分享链接已失效，请切换其他线路".into()));
+    }
+    Err(AuvError::Other("无法获取 UC 网盘普画播放流，请重试或切换线路".into()))
+}

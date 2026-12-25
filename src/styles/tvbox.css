@@ -5291,3 +5291,509 @@ body,
     font-size: 13.5px;
   }
 }
+
+/* =========================================================================
+   Next-Gen Fire TV 2026 × Apple TV+ Cinema Design System Overhaul
+   Pure-white focus/active hierarchy, frosted charcoal glass, dynamic poster
+   ambient radiance — unified across TV, Mobile, and Web/Desktop.
+   ========================================================================= */
+
+:root {
+  --tv-bg-deep: #07080c;
+  --tv-bg-panel: rgba(17, 19, 26, 0.88);
+  --tv-bg-card: rgba(22, 25, 34, 0.86);
+  --tv-bg-pill: rgba(255, 255, 255, 0.08);
+  --tv-border: rgba(255, 255, 255, 0.11);
+  --tv-accent: #ffffff;
+  --tv-accent-soft: rgba(255, 255, 255, 0.14);
+  --tv-text: #ffffff;
+  --tv-text-muted: rgba(255, 255, 255, 0.56);
+  --tv-warm-kicker: #ffb870;
+}
+
+.tv-app-shell {
+  background:
+    radial-gradient(ellipse 80% 55% at 24% -6%, rgba(159, 59, 9, 0.22), transparent 65%),
+    radial-gradient(ellipse 60% 45% at 88% 92%, rgba(30, 64, 140, 0.14), transparent 62%),
+    linear-gradient(180deg, #0a0c12 0%, #06070b 52%, #040508 100%);
+}
+
+/* Minimal floating header & pure-white active nav pill (Fire TV 2026 style) */
+.tv-topbar {
+  padding: 14px 36px 8px;
+}
+
+.tv-brand-icon {
+  background: #ffffff;
+  color: #090a0f;
+  box-shadow: 0 4px 14px rgba(255, 255, 255, 0.2);
+}
+
+.tv-brand-sep {
+  background: rgba(255, 255, 255, 0.24);
+}
+
+.tv-brand-slogan {
+  background: none;
+  -webkit-background-clip: initial;
+  background-clip: initial;
+  color: rgba(255, 255, 255, 0.88);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background-color: rgba(255, 255, 255, 0.11);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+}
+
+.tv-source-capsule {
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(18px);
+}
+
+.tv-source-capsule:hover {
+  background: rgba(255, 255, 255, 0.15);
+  border-color: rgba(255, 255, 255, 0.34);
+}
+
+.tv-source-dot {
+  background: #4ade80;
+  box-shadow: 0 0 8px rgba(74, 222, 128, 0.7);
+}
+
+.tv-nav-pills {
+  background: rgba(18, 20, 28, 0.68);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  backdrop-filter: blur(22px);
+  padding: 5px;
+  gap: 4px;
+}
+
+.tv-nav-pill {
+  color: rgba(255, 255, 255, 0.68);
+  border-radius: 12px;
+  transition: background 0.18s ease, color 0.18s ease, transform 0.18s ease;
+}
+
+.tv-nav-pill:hover {
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.tv-nav-pill.is-active {
+  background: #ffffff !important;
+  color: #090a0f !important;
+  border-color: transparent !important;
+  box-shadow: 0 6px 20px rgba(255, 255, 255, 0.18);
+  font-weight: 700;
+}
+
+.tv-topbar-action-btn,
+.tv-topbar-icon-btn {
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: rgba(255, 255, 255, 0.86);
+  backdrop-filter: blur(16px);
+}
+
+.tv-topbar-action-btn:hover,
+.tv-topbar-icon-btn:hover {
+  background: #ffffff;
+  color: #090a0f;
+  border-color: #ffffff;
+}
+
+/* Primary pills & category chips: crisp pure white active, frosted glass idle */
+.tv-pill-btn {
+  background: rgba(255, 255, 255, 0.09);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+
+.tv-pill-btn:hover {
+  background: rgba(255, 255, 255, 0.17);
+  border-color: rgba(255, 255, 255, 0.32);
+}
+
+.tv-pill-btn.is-primary {
+  background: #ffffff !important;
+  color: #090a0f !important;
+  border-color: #ffffff !important;
+  font-weight: 700;
+  box-shadow: 0 6px 20px rgba(255, 255, 255, 0.16);
+}
+
+.tv-pill-btn.is-primary:hover {
+  background: #f1f2f6 !important;
+  transform: translateY(-1px);
+}
+
+.tv-cat-pill {
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: rgba(255, 255, 255, 0.76);
+}
+
+.tv-cat-pill:hover {
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+
+.tv-cat-pill.is-active {
+  background: #ffffff !important;
+  color: #090a0f !important;
+  border-color: #ffffff !important;
+  font-weight: 700;
+}
+
+/* Fire TV 2026 × Apple TV+ Dynamic Ambient Hero Billboard */
+.tv-cinema-home {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.tv-cinema-hero {
+  position: relative;
+  border-radius: 24px;
+  overflow: hidden;
+  min-height: 332px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: #0d0f16;
+  isolation: isolate;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.48);
+}
+
+.tv-cinema-hero-wash {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  background:
+    radial-gradient(ellipse 78% 120% at 18% 35%, rgba(var(--cinema-ambient-rgb, 159, 59, 9), 0.92) 0%, rgba(var(--cinema-ambient-rgb, 159, 59, 9), 0.42) 52%, rgba(7, 8, 12, 0.92) 100%),
+    linear-gradient(180deg, rgba(7, 8, 12, 0.1) 0%, rgba(7, 8, 12, 0.85) 100%);
+  transition: background 0.6s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.tv-cinema-hero-backdrop {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 62%;
+  z-index: 0;
+  overflow: hidden;
+}
+
+.tv-cinema-hero-backdrop img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  filter: saturate(1.15) contrast(1.06);
+  transform: scale(1.04);
+  mask-image: linear-gradient(90deg, transparent 0%, rgba(0, 0, 0, 0.65) 36%, #000 82%);
+  -webkit-mask-image: linear-gradient(90deg, transparent 0%, rgba(0, 0, 0, 0.65) 36%, #000 82%);
+}
+
+.tv-cinema-hero-inner {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 32px;
+  padding: 36px 42px;
+  min-height: 332px;
+}
+
+.tv-cinema-hero-copy {
+  max-width: 540px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.tv-cinema-hero-kicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--tv-warm-kicker);
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.4px;
+}
+
+.tv-cinema-hero-title {
+  font-size: clamp(28px, 3.4vw, 44px);
+  font-weight: 800;
+  line-height: 1.12;
+  letter-spacing: -0.02em;
+  color: #ffffff;
+  text-shadow: 0 4px 24px rgba(0, 0, 0, 0.38);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.tv-cinema-hero-meta {
+  font-size: 14.5px;
+  color: rgba(255, 255, 255, 0.78);
+  max-width: 440px;
+}
+
+.tv-cinema-hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-top: 8px;
+}
+
+.tv-cinema-btn-white {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 11px 24px;
+  border-radius: 999px;
+  background: #ffffff;
+  color: #090a0f;
+  font-size: 14.5px;
+  font-weight: 700;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.3);
+  transition: transform 0.18s ease, background 0.18s ease;
+}
+
+.tv-cinema-btn-white:hover {
+  transform: scale(1.04);
+  background: #f2f4f8;
+}
+
+.tv-cinema-btn-glass {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 11px 22px;
+  border-radius: 999px;
+  background: rgba(16, 18, 24, 0.56);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  color: #ffffff;
+  font-size: 14px;
+  font-weight: 600;
+  backdrop-filter: blur(18px);
+  transition: transform 0.18s ease, background 0.18s ease, border-color 0.18s ease;
+}
+
+.tv-cinema-btn-glass:hover {
+  transform: scale(1.04);
+  background: rgba(255, 255, 255, 0.18);
+  border-color: rgba(255, 255, 255, 0.45);
+}
+
+.tv-cinema-hero-art {
+  width: 176px;
+  aspect-ratio: 2 / 3;
+  border-radius: 16px;
+  overflow: hidden;
+  flex-shrink: 0;
+  cursor: pointer;
+  margin-right: 48px;
+  border: 1px solid rgba(255, 255, 255, 0.26);
+  box-shadow: 0 24px 56px rgba(0, 0, 0, 0.65);
+  transition: transform 0.25s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.tv-cinema-hero-art:hover {
+  transform: scale(1.04) translateY(-3px);
+}
+
+.tv-cinema-hero-art img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+/* Fire TV Wide Spotlight Row */
+.tv-cinema-spotlight-row {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.tv-cinema-spot-card {
+  position: relative;
+  aspect-ratio: 16 / 10;
+  border-radius: 14px;
+  overflow: hidden;
+  background: #131620;
+  border: 2px solid transparent;
+  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.2s ease, box-shadow 0.2s ease;
+  text-align: left;
+}
+
+.tv-cinema-spot-card img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.tv-cinema-spot-scrim {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(180deg, rgba(0, 0, 0, 0.05) 35%, rgba(5, 6, 10, 0.9) 100%);
+}
+
+.tv-cinema-spot-score {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: rgba(8, 9, 14, 0.78);
+  color: var(--tv-warm-kicker);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.tv-cinema-spot-title {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 8px;
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tv-cinema-spot-card:hover,
+.tv-cinema-spot-card:focus-visible,
+.tv-cinema-spot-card.is-focused-hero {
+  transform: scale(1.04);
+  border-color: #ffffff;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.5);
+}
+
+/* Signature Colorful Quick-Access Hub Strip (Fire TV style) */
+.tv-cinema-hub-strip {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  overflow-x: auto;
+  padding: 2px 0;
+  scrollbar-width: none;
+}
+
+.tv-cinema-hub-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.tv-hub-tile {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 46px;
+  padding: 0 20px;
+  border-radius: 13px;
+  color: #ffffff;
+  font-size: 13.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  flex-shrink: 0;
+  border: 1.5px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.28);
+  transition: transform 0.18s ease, border-color 0.18s ease, filter 0.18s ease;
+}
+
+.tv-hub-tile:hover {
+  transform: translateY(-2px) scale(1.03);
+  border-color: #ffffff;
+  filter: brightness(1.08);
+}
+
+.tv-hub-tile.is-emerald { background: linear-gradient(135deg, #16a34a 0%, #065f46 100%); }
+.tv-hub-tile.is-crimson { background: linear-gradient(135deg, #ef4444 0%, #991b1b 100%); }
+.tv-hub-tile.is-cobalt { background: linear-gradient(135deg, #3b82f6 0%, #1e3a8a 100%); }
+.tv-hub-tile.is-violet { background: linear-gradient(135deg, #8b5cf6 0%, #4c1d95 100%); }
+.tv-hub-tile.is-amber { background: linear-gradient(135deg, #f97316 0%, #9a3412 100%); }
+.tv-hub-tile.is-slate { background: linear-gradient(135deg, #334155 0%, #1e293b 100%); }
+
+/* Frameless crisp white-halo poster cards */
+.tv-poster-card .tv-poster-frame {
+  border-radius: 14px;
+  border: 1.5px solid rgba(255, 255, 255, 0.08);
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.22s ease, box-shadow 0.22s ease;
+}
+
+.tv-poster-card:hover .tv-poster-frame,
+.tv-poster-card:focus-visible .tv-poster-frame {
+  transform: scale(1.045);
+  border-color: #ffffff;
+  box-shadow: 0 16px 36px rgba(0, 0, 0, 0.55);
+}
+
+.tv-poster-top-badge {
+  background: rgba(9, 10, 15, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: var(--tv-warm-kicker);
+  backdrop-filter: blur(10px);
+}
+
+/* Responsive Mobile Web Adaptation */
+@media (max-width: 980px) {
+  .tv-cinema-spotlight-row {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .tv-cinema-hero-art {
+    width: 136px;
+    margin-right: 10px;
+  }
+}
+
+@media (max-width: 768px) {
+  .tv-cinema-hero {
+    min-height: 260px;
+    border-radius: 20px;
+  }
+  .tv-cinema-hero-inner {
+    padding: 22px 18px;
+    min-height: 260px;
+    align-items: flex-end;
+  }
+  .tv-cinema-hero-backdrop {
+    width: 100%;
+  }
+  .tv-cinema-hero-backdrop img {
+    mask-image: linear-gradient(180deg, rgba(0, 0, 0, 0.85) 0%, rgba(0, 0, 0, 0.28) 72%, transparent 100%);
+    -webkit-mask-image: linear-gradient(180deg, rgba(0, 0, 0, 0.85) 0%, rgba(0, 0, 0, 0.28) 72%, transparent 100%);
+  }
+  .tv-cinema-hero-art {
+    display: none;
+  }
+  .tv-cinema-hero-title {
+    font-size: 24px;
+  }
+  .tv-cinema-spotlight-row {
+    display: flex;
+    overflow-x: auto;
+    gap: 10px;
+    scrollbar-width: none;
+  }
+  .tv-cinema-spot-card {
+    flex: 0 0 168px;
+  }
+  .tv-nav-pills {
+    border-radius: 0;
+    background: rgba(9, 10, 15, 0.94);
+    border-top: 1px solid rgba(255, 255, 255, 0.1);
+  }
+  .tv-nav-pill.is-active {
+    background: #ffffff !important;
+    color: #090a0f !important;
+    border-radius: 10px;
+  }
+}
+

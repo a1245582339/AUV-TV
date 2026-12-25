@@ -237,9 +237,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
+name = "auv-proxy"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "futures-util",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tvbox-core",
+ "url",
+]
+
+[[package]]
 name = "auv-tv"
 version = "1.4.3"
 dependencies = [
+ "auv-proxy",
  "axum",
  "futures-util",
  "libloading",

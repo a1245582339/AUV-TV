@@ -1,0 +1,786 @@
+pub mod ali;
+pub mod baidu;
+pub mod pan123;
+pub mod quark;
+pub mod uc;
+
+use crate::error::{AuvError, AuvResult};
+use crate::host::{load_credentials, load_share_passcodes, save_credentials, save_share_passcodes, SecretStore};
+use crate::http::{merge_cookies, HttpRequest, HttpTransport};
+use crate::model::{
+    AggregatePanDriveGroup, AggregatePanResourceItem, CloudCredentials, CloudProvider, TvBoxSite,
+    VodDetail, VodEpisode, VodPlayLine,
+};
+use crate::search::{normalize_for_search_match, score_vod_relevance, SearchMeta};
+use auv_proxy::{build_proxied_url, ProxyUrlOptions};
+use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
+use regex::Regex;
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use url::Url;
+
+pub const QUARK_DRIVE_BASE: &str = "https://drive-pc.quark.cn/1/clouddrive/";
+pub const QUARK_ORIGIN: &str = "https://pan.quark.cn";
+pub const QUARK_REFERER: &str = "https://pan.quark.cn/";
+pub const QUARK_CLIENT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.56 Chrome/100.0.4896.160 Electron/18.3.5.12-a038f7b798 Safari/537.36 Channel/pckk_other_ch";
+pub const QUARK_CLIENT_UA_V3: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/3.20.0 Chrome/112.0.5615.165 Electron/24.1.3.8 Safari/537.36 Channel/pckk_other_ch";
+
+pub const UC_PC_API_BASE: &str = "https://pc-api.uc.cn";
+pub const UC_DRIVE_ORIGIN: &str = "https://drive.uc.cn";
+pub const UC_DRIVE_REFERER: &str = "https://drive.uc.cn/";
+pub const UC_PC_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) uc-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch";
+
+pub const BAIDU_PAN_REF_URL: &str = "https://pan.baidu.com/share/pset";
+pub const ALI_API_HOSTS: &[&str] = &["https://api.aliyundrive.com", "https://api.alipan.com"];
+pub const ALI_ORIGIN: &str = "https://www.alipan.com";
+pub const PAN123_API_HOSTS: &[&str] = &[
+    "https://www.123pan.com",
+    "https://www.123684.com",
+    "https://www.123865.com",
+    "https://www.123912.com",
+];
+pub const PAN123_ORIGIN: &str = "https://www.123pan.com";
+pub const DEFAULT_PANSOU_BASE: &str = "https://so.252035.xyz";
+pub const BROWSER_HTML_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+pub const CLOUD_TEMP_DIR_NAME: &str = "TVBox缓存";
+
+pub const NETDISK_PRIORITY_ORDER: &[CloudProvider] = &[
+    CloudProvider::Quark,
+    CloudProvider::Uc,
+    CloudProvider::Baidu,
+    CloudProvider::Ali,
+    CloudProvider::Pan123,
+];
+
+const SHARE_SESSION_TTL: Duration = Duration::from_secs(25 * 60);
+const PUUS_FLUSH_TTL: Duration = Duration::from_secs(12 * 60);
+
+#[derive(Clone)]
+pub struct FreshShareSession {
+    pub stoken: String,
+    pub fid_tokens: HashMap<String, String>,
+    pub updated_at: Instant,
+}
+
+#[derive(Clone)]
+pub struct AliSession {
+    pub access_token: String,
+    pub default_drive_id: String,
+    pub resource_drive_id: String,
+    pub expires_at: Instant,
+}
+
+pub struct NetdiskRuntime {
+    pub transport: Arc<dyn HttpTransport>,
+    pub store: Arc<dyn SecretStore>,
+    pub proxy_port: Arc<std::sync::atomic::AtomicU16>,
+    pub temp_dir_cache: Mutex<HashMap<String, String>>,
+    pub fresh_share_cache: Mutex<HashMap<String, FreshShareSession>>,
+    pub passcode_cache: Mutex<HashMap<String, String>>,
+    pub last_puus_flush: Mutex<HashMap<CloudProvider, Instant>>,
+    pub ali_session_cache: Mutex<HashMap<String, AliSession>>,
+    pub baidu_svip_cache: Mutex<HashMap<String, (bool, Instant)>>,
+}
+
+impl NetdiskRuntime {
+    pub fn new(
+        transport: Arc<dyn HttpTransport>,
+        store: Arc<dyn SecretStore>,
+        proxy_port: Arc<std::sync::atomic::AtomicU16>,
+    ) -> Self {
+        let persisted_passcodes = load_share_passcodes(store.as_ref());
+        Self {
+            transport,
+            store,
+            proxy_port,
+            temp_dir_cache: Mutex::new(HashMap::new()),
+            fresh_share_cache: Mutex::new(HashMap::new()),
+            passcode_cache: Mutex::new(persisted_passcodes),
+            last_puus_flush: Mutex::new(HashMap::new()),
+            ali_session_cache: Mutex::new(HashMap::new()),
+            baidu_svip_cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn credentials(&self) -> CloudCredentials {
+        load_credentials(self.store.as_ref())
+    }
+
+    pub fn update_credentials(&self, f: impl FnOnce(&mut CloudCredentials)) {
+        let mut creds = self.credentials();
+        f(&mut creds);
+        save_credentials(self.store.as_ref(), &creds);
+    }
+
+    pub fn proxied_media_url(&self, raw_url: &str, opts: &ProxyUrlOptions) -> String {
+        let port = self.proxy_port.load(std::sync::atomic::Ordering::Relaxed);
+        if port == 0 {
+            return raw_url.to_string();
+        }
+        build_proxied_url(port, raw_url, opts)
+    }
+
+    pub fn remember_passcode(&self, provider: CloudProvider, share_key: &str, passcode: &str) {
+        let k = share_key.trim();
+        let p = passcode.trim();
+        if k.is_empty() || p.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.passcode_cache.lock() {
+            g.insert(format!("{}::{}", provider.as_str(), k), p.to_string());
+            if g.len() > 200 {
+                if let Some(first_key) = g.keys().next().cloned() {
+                    g.remove(&first_key);
+                }
+            }
+            save_share_passcodes(self.store.as_ref(), &g);
+        }
+    }
+
+    pub fn get_passcode(&self, provider: CloudProvider, share_key: &str) -> String {
+        let k = share_key.trim();
+        if k.is_empty() {
+            return String::new();
+        }
+        self.passcode_cache
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&format!("{}::{}", provider.as_str(), k)).cloned())
+            .unwrap_or_default()
+    }
+
+    pub fn get_fresh_share_session(
+        &self,
+        provider: CloudProvider,
+        share_key: &str,
+    ) -> Option<FreshShareSession> {
+        let map_key = format!("{}::{}", provider.as_str(), share_key.trim());
+        let mut g = self.fresh_share_cache.lock().ok()?;
+        let entry = g.get(&map_key)?.clone();
+        if entry.updated_at.elapsed() >= SHARE_SESSION_TTL {
+            g.remove(&map_key);
+            return None;
+        }
+        Some(entry)
+    }
+
+    pub fn set_fresh_share_session(
+        &self,
+        provider: CloudProvider,
+        share_key: &str,
+        stoken: &str,
+        fid_tokens: Option<&HashMap<String, String>>,
+    ) {
+        if share_key.trim().is_empty() || stoken.trim().is_empty() {
+            return;
+        }
+        let map_key = format!("{}::{}", provider.as_str(), share_key.trim());
+        if let Ok(mut g) = self.fresh_share_cache.lock() {
+            let mut next_fids = match g.get(&map_key) {
+                Some(prev) if prev.stoken == stoken => prev.fid_tokens.clone(),
+                _ => HashMap::new(),
+            };
+            if let Some(extra) = fid_tokens {
+                for (fid, tk) in extra {
+                    if !fid.is_empty() && !tk.is_empty() {
+                        next_fids.insert(fid.clone(), tk.clone());
+                    }
+                }
+            }
+            g.insert(
+                map_key,
+                FreshShareSession {
+                    stoken: stoken.to_string(),
+                    fid_tokens: next_fids,
+                    updated_at: Instant::now(),
+                },
+            );
+        }
+    }
+
+    pub fn sync_rotated_cookie(
+        &self,
+        provider: CloudProvider,
+        current: &str,
+        set_cookies: &str,
+    ) -> String {
+        if set_cookies.trim().is_empty() {
+            return current.to_string();
+        }
+        let merged = merge_cookies(current, set_cookies);
+        if merged != current {
+            self.update_credentials(|c| match provider {
+                CloudProvider::Quark => c.quark_cookie = merged.clone(),
+                CloudProvider::Uc => c.uc_cookie = merged.clone(),
+                CloudProvider::Baidu => c.baidu_cookie = merged.clone(),
+                _ => {}
+            });
+        }
+        merged
+    }
+
+    pub fn is_recently_flushed(&self, provider: CloudProvider) -> bool {
+        self.last_puus_flush
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&provider).copied())
+            .map(|t| t.elapsed() < PUUS_FLUSH_TTL)
+            .unwrap_or(false)
+    }
+
+    pub fn mark_flushed(&self, provider: CloudProvider) {
+        if let Ok(mut g) = self.last_puus_flush.lock() {
+            g.insert(provider, Instant::now());
+        }
+    }
+}
+
+pub fn video_ext_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\.(mkv|mp4|ts|m3u8|flv|avi|mov|webm|m4v|mpg|mpeg|rmvb|wmv|iso)$").unwrap()
+    })
+}
+
+pub fn extras_dir_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)^(?:花絮|预告|预告片|片花|海报|封面|壁纸|字幕|外挂字幕|字体|sample|extras|featurettes|ost|原声)$").unwrap()
+    })
+}
+
+pub fn is_cloud_share_token_expired(code_num: Option<i64>, code_str: Option<&str>, message: Option<&str>) -> bool {
+    if let Some(c) = code_num {
+        if matches!(c, 41002 | 41004 | 41005 | 41008 | 41010 | 41011 | 41017 | 41020 | 41028) {
+            return true;
+        }
+    }
+    if let Some(cs) = code_str {
+        let lower = cs.to_ascii_lowercase();
+        if lower.contains("sharelinktokeninvalid") || lower.contains("invalidparameter.sharetoken") {
+            return true;
+        }
+    }
+    let msg = message.unwrap_or("").trim();
+    if msg.is_empty() {
+        return false;
+    }
+    let lower = msg.to_lowercase();
+    if lower.contains("not login")
+        || lower.contains("require login")
+        || msg.contains("登录已过期")
+        || msg.contains("登录态已过期")
+        || msg.contains("登录态失效")
+    {
+        return false;
+    }
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"(?i)stoken|fid_?token|share_?token|ShareLinkTokenInvalid|InvalidParameter\.ShareToken|分享.*令牌.*(?:过期|失效|无效)|令牌.*(?:过期|失效|无效)|token.*(?:expir|invalid|illegal)").unwrap()
+    });
+    re.is_match(msg)
+}
+
+pub fn is_cloud_share_dead(code_num: Option<i64>, code_str: Option<&str>, message: Option<&str>) -> bool {
+    if is_cloud_share_token_expired(None, None, message) {
+        return false;
+    }
+    if let Some(c) = code_num {
+        if matches!(c, 41006 | 41007) {
+            return true;
+        }
+    }
+    if let Some(cs) = code_str {
+        let lower = cs.to_ascii_lowercase();
+        if lower.contains("sharelink.notfound")
+            || lower.contains("sharelink.cancelled")
+            || lower.contains("sharelink.forbidden")
+        {
+            return true;
+        }
+    }
+    let msg = message.unwrap_or("").trim();
+    if msg.is_empty() {
+        return false;
+    }
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"(?i)分享(?:链接)?(?:已)?(?:失效|取消|删除|不存在|违规)|share.*(?:not\s*found|cancel|delete|forbid|violat)").unwrap()
+    });
+    re.is_match(msg)
+}
+
+pub fn is_upstream_auth_failure(
+    http_status: u16,
+    code: Option<i64>,
+    status_field: Option<i64>,
+    message: Option<&str>,
+) -> bool {
+    if is_cloud_share_token_expired(code, None, message) {
+        return false;
+    }
+    if http_status == 401
+        || status_field == Some(401)
+        || matches!(code, Some(401) | Some(41001) | Some(31001))
+    {
+        return true;
+    }
+    if let Some(msg) = message {
+        let lower = msg.to_lowercase();
+        if lower.contains("not login")
+            || lower.contains("require login")
+            || msg.contains("未登录")
+            || msg.contains("登录已过期")
+            || msg.contains("登录态失效")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn is_quota_error(code: Option<i64>, message: Option<&str>) -> bool {
+    if code == Some(32003) {
+        return true;
+    }
+    let msg = message.unwrap_or("");
+    msg.contains("空间不足") || msg.contains("容量不足") || msg.contains("超出容量")
+}
+
+pub fn compact_cookie_for_url(raw: &str) -> String {
+    let mut keep = Vec::new();
+    for part in raw.split(';') {
+        let trimmed = part.trim();
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim();
+            if matches!(
+                key,
+                "__pus" | "__puus" | "__kp" | "__uid" | "__pugs" | "_UP_A4A_11_" | "_UP_D_"
+                    | "BDUSS" | "STOKEN" | "BDCLND" | "PANPSC" | "BAIDUID"
+            ) && !v.trim().is_empty()
+            {
+                keep.push(format!("{}={}", key, v.trim()));
+            }
+        }
+    }
+    if keep.is_empty() {
+        raw.trim().to_string()
+    } else {
+        keep.join("; ")
+    }
+}
+
+pub fn url_enc(s: &str) -> String {
+    utf8_percent_encode(s, NON_ALPHANUMERIC).to_string()
+}
+
+pub fn url_dec(s: &str) -> String {
+    percent_decode_str(s).decode_utf8_lossy().into_owned()
+}
+
+pub fn format_compact_size(size_bytes: u64) -> String {
+    if size_bytes == 0 {
+        return String::new();
+    }
+    let gb = size_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    if gb >= 1.0 {
+        format!("{:.1}G", gb)
+    } else {
+        let mb = size_bytes as f64 / (1024.0 * 1024.0);
+        if mb >= 1.0 {
+            format!("{:.0}M", mb)
+        } else {
+            String::new()
+        }
+    }
+}
+
+pub fn format_episode_label(
+    file_name: &str,
+    folder_label: &str,
+    size_bytes: u64,
+    total_count: usize,
+    idx_zero: usize,
+) -> (String, Option<String>) {
+    let stem = file_name
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(file_name)
+        .trim();
+    let combined = format!("{} {}", folder_label, stem);
+    let lower = combined.to_lowercase();
+    let q_tag = if lower.contains("杜比") || (lower.contains("dv") && lower.contains("4k")) {
+        "4K杜比"
+    } else if lower.contains("hdr") && (lower.contains("4k") || lower.contains("2160p")) {
+        "4K HDR"
+    } else if lower.contains("4k") || lower.contains("2160p") || lower.contains("uhd") {
+        "4K"
+    } else if lower.contains("1080p") {
+        "1080P"
+    } else {
+        ""
+    };
+    let size_s = format_compact_size(size_bytes);
+    let sub = match (q_tag.is_empty(), size_s.is_empty()) {
+        (true, true) => None,
+        (false, true) => Some(q_tag.to_string()),
+        (true, false) => Some(size_s),
+        (false, false) => Some(format!("{} · {}", q_tag, size_s)),
+    };
+
+    static EP_RE: OnceLock<Regex> = OnceLock::new();
+    let ep_re = EP_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:S\d{1,2}E|EP?|第)\s*0*(\d{1,4})\s*(?:集|话|期)?").unwrap()
+    });
+    let name = if total_count == 1 {
+        if stem.chars().count() <= 24 {
+            stem.to_string()
+        } else {
+            "正片".to_string()
+        }
+    } else if let Some(cap) = ep_re.captures(stem) {
+        if let Ok(n) = cap[1].parse::<u32>() {
+            format!("第{:02}集", n)
+        } else {
+            format!("第{:02}集", idx_zero + 1)
+        }
+    } else {
+        format!("第{:02}集", idx_zero + 1)
+    };
+    (name, sub)
+}
+
+pub fn extract_quark_pwd_id(share_url: &str) -> Option<(String, String)> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"(?i)pan\.quark\.cn/s/([A-Za-z0-9]+)").unwrap());
+    let pwd_id = re.captures(share_url)?.get(1)?.as_str().to_string();
+    let passcode = extract_passcode_param(share_url);
+    Some((pwd_id, passcode))
+}
+
+pub fn extract_uc_pwd_id(share_url: &str) -> Option<(String, String)> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"(?i)drive\.uc\.cn/s/([A-Za-z0-9]+)").unwrap());
+    let pwd_id = re.captures(share_url)?.get(1)?.as_str().to_string();
+    let passcode = extract_passcode_param(share_url);
+    Some((pwd_id, passcode))
+}
+
+pub fn extract_baidu_surl(share_url: &str) -> Option<(String, String, String)> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"(?i)pan\.baidu\.com/s/([A-Za-z0-9_-]+)").unwrap()
+    });
+    let full_key = re.captures(share_url)?.get(1)?.as_str().to_string();
+    let surl_no1 = full_key.strip_prefix('1').unwrap_or(&full_key).to_string();
+    let passcode = extract_passcode_param(share_url);
+    Some((surl_no1, full_key, passcode))
+}
+
+pub fn extract_ali_share_id(share_url: &str) -> Option<(String, String)> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:alipan\.com|aliyundrive\.com)/s/([A-Za-z0-9]+)").unwrap()
+    });
+    let share_id = re.captures(share_url)?.get(1)?.as_str().to_string();
+    let passcode = extract_passcode_param(share_url);
+    Some((share_id, passcode))
+}
+
+pub fn extract_pan123_share_key(share_url: &str) -> Option<(String, String)> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:123pan\.(?:com|cn)|123\d{3}\.com)/s/([A-Za-z0-9_-]+)").unwrap()
+    });
+    let mut share_key = re.captures(share_url)?.get(1)?.as_str().to_string();
+    let mut pwd = extract_passcode_param(share_url);
+    if pwd.is_empty() {
+        let parts: Vec<&str> = share_key.split('-').collect();
+        if parts.len() >= 3 && parts.last().map(|s| s.len() == 4).unwrap_or(false) {
+            pwd = parts.last().unwrap().to_string();
+            share_key = parts[..parts.len() - 1].join("-");
+        }
+    }
+    Some((share_key, pwd))
+}
+
+fn extract_passcode_param(share_url: &str) -> String {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"(?i)[?&](?:pwd|passcode|password)=([A-Za-z0-9]{4,12})").unwrap()
+    });
+    re.captures(share_url)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
+        .unwrap_or_default()
+}
+
+pub fn is_aggregate_pan_site(site: &TvBoxSite) -> bool {
+    let combined = format!("{} {} {}", site.key, site.name, site.api).to_lowercase();
+    combined.contains("juhepan")
+        || combined.contains("jhpan")
+        || combined.contains("pansou")
+        || combined.contains("ypanso")
+        || combined.contains("bpanso")
+        || combined.contains("聚合盘")
+        || combined.contains("聚合网盘")
+        || combined.contains("全盘")
+        || combined.contains("盘搜")
+        || combined.contains("四盘")
+}
+
+pub fn detect_provider_from_share_url(url: &str) -> Option<CloudProvider> {
+    let lower = url.to_ascii_lowercase();
+    if lower.contains("pan.quark.cn/s/") {
+        Some(CloudProvider::Quark)
+    } else if lower.contains("drive.uc.cn/s/") {
+        Some(CloudProvider::Uc)
+    } else if lower.contains("pan.baidu.com/s/") {
+        Some(CloudProvider::Baidu)
+    } else if lower.contains("alipan.com/s/") || lower.contains("aliyundrive.com/s/") {
+        Some(CloudProvider::Ali)
+    } else if lower.contains("123pan.")
+        || lower.contains("123684.com")
+        || lower.contains("123865.com")
+        || lower.contains("123912.com")
+    {
+        Some(CloudProvider::Pan123)
+    } else {
+        None
+    }
+}
+
+pub async fn fetch_pansou_shares(
+    rt: &NetdiskRuntime,
+    keyword: &str,
+) -> AuvResult<Vec<AggregatePanResourceItem>> {
+    let kw = keyword.trim();
+    if kw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut u = Url::parse(&format!("{}/api/search", DEFAULT_PANSOU_BASE))
+        .map_err(|e| AuvError::Parse(e.to_string()))?;
+    u.query_pairs_mut().append_pair("kw", kw);
+
+    let mut req = HttpRequest::get(u.to_string());
+    req.ua = Some(BROWSER_HTML_UA.to_string());
+    req.timeout_ms = Some(10_000);
+    let res = rt.transport.send(req).await?;
+    if !res.is_ok() {
+        return Ok(Vec::new());
+    }
+    let json: Value = res.json().unwrap_or(Value::Null);
+    let data = json.get("data").unwrap_or(&json);
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Some(merged) = data.get("merged_by_type").and_then(|v| v.as_object()) {
+        for (type_key, arr_val) in merged {
+            let Some(arr) = arr_val.as_array() else {
+                continue;
+            };
+            for item in arr {
+                let raw_url = item
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let Some(provider) = detect_provider_from_share_url(raw_url)
+                    .or_else(|| CloudProvider::from_key(type_key))
+                else {
+                    continue;
+                };
+                if raw_url.is_empty() {
+                    continue;
+                }
+                let title = item
+                    .get("note")
+                    .or_else(|| item.get("title"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(kw)
+                    .trim()
+                    .to_string();
+                if score_vod_relevance(&SearchMeta { vod_name: &title, ..Default::default() }, kw) == 0 {
+                    continue;
+                }
+                let pwd = item
+                    .get("password")
+                    .or_else(|| item.get("pwd"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let mut clean_url = raw_url.split('#').next().unwrap_or(raw_url).to_string();
+                if !pwd.is_empty() && !clean_url.to_ascii_lowercase().contains("pwd=") {
+                    clean_url.push(if clean_url.contains('?') { '&' } else { '?' });
+                    clean_url.push_str("pwd=");
+                    clean_url.push_str(pwd);
+                }
+                let dedupe = format!("{}|{}", provider.as_str(), clean_url);
+                if !seen.insert(dedupe) {
+                    continue;
+                }
+                out.push(AggregatePanResourceItem {
+                    provider: Some(provider),
+                    title,
+                    url: clean_url,
+                    datetime: item
+                        .get("datetime")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    pic: None,
+                    passcode: if pwd.is_empty() {
+                        None
+                    } else {
+                        Some(pwd.to_string())
+                    },
+                    source: Some("PanSou".to_string()),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub async fn aggregate_pan_drives(
+    rt: &NetdiskRuntime,
+    keyword: &str,
+) -> AuvResult<Vec<AggregatePanDriveGroup>> {
+    let hits = fetch_pansou_shares(rt, keyword).await?;
+    let mut by_provider: HashMap<CloudProvider, Vec<AggregatePanResourceItem>> = HashMap::new();
+    for item in hits {
+        if let Some(p) = item.provider {
+            by_provider.entry(p).or_default().push(item);
+        }
+    }
+    let mut groups = Vec::new();
+    for &p in NETDISK_PRIORITY_ORDER {
+        if let Some(items) = by_provider.remove(&p) {
+            if !items.is_empty() {
+                groups.push(AggregatePanDriveGroup {
+                    provider: Some(p),
+                    brand_name: p.display_name().to_string(),
+                    alias: p.alias_name().to_string(),
+                    items,
+                });
+            }
+        }
+    }
+    Ok(groups)
+}
+
+pub async fn probe_share_detail(
+    rt: &NetdiskRuntime,
+    provider: CloudProvider,
+    share_url: &str,
+    title: &str,
+    site_key: &str,
+    site_name: &str,
+) -> AuvResult<VodDetail> {
+    let episodes = match provider {
+        CloudProvider::Quark => quark::list_share_episodes(rt, share_url).await?,
+        CloudProvider::Uc => uc::list_share_episodes(rt, share_url).await?,
+        CloudProvider::Baidu => baidu::list_share_episodes(rt, share_url).await?,
+        CloudProvider::Ali => ali::list_share_episodes(rt, share_url).await?,
+        CloudProvider::Pan123 => pan123::list_share_episodes(rt, share_url).await?,
+        CloudProvider::Bili => Vec::new(),
+    };
+
+    let play_lines = build_dual_quality_lines(provider, share_url, site_key, site_name, episodes);
+    Ok(VodDetail {
+        vod_id: format!("ndshare::{}:{}", provider.as_str(), url_enc(share_url)),
+        vod_name: title.to_string(),
+        vod_pic: String::new(),
+        site_key: site_key.to_string(),
+        site_name: site_name.to_string(),
+        play_lines,
+        ..Default::default()
+    })
+}
+
+pub fn build_dual_quality_lines(
+    provider: CloudProvider,
+    share_url: &str,
+    site_key: &str,
+    site_name: &str,
+    episodes: Vec<VodEpisode>,
+) -> Vec<VodPlayLine> {
+    if episodes.is_empty() {
+        return Vec::new();
+    }
+    let alias = provider.alias_name();
+    let file_prefix = format!("nd:{}:file:", provider.as_str());
+    let raw_prefix = format!("nd:{}:raw:", provider.as_str());
+    let hls_prefix = format!("nd:{}:hls:", provider.as_str());
+
+    let supports_dual = matches!(
+        provider,
+        CloudProvider::Quark | CloudProvider::Uc | CloudProvider::Baidu | CloudProvider::Ali
+    );
+
+    if !supports_dual {
+        return vec![VodPlayLine {
+            name: format!("{}原画", alias),
+            site_key: site_key.to_string(),
+            site_name: site_name.to_string(),
+            upstream_host: Some(provider.display_name().to_string()),
+            stream_fingerprint: Some(share_url.to_string()),
+            cloud_provider: Some(provider),
+            share_url: Some(share_url.to_string()),
+            episodes,
+        }];
+    }
+
+    let raw_eps: Vec<VodEpisode> = episodes
+        .iter()
+        .map(|ep| {
+            let mut copy = ep.clone();
+            if copy.url.starts_with(&file_prefix) {
+                copy.url = copy.url.replacen(&file_prefix, &raw_prefix, 1);
+            }
+            copy
+        })
+        .collect();
+    let hls_eps: Vec<VodEpisode> = episodes
+        .into_iter()
+        .map(|mut ep| {
+            if ep.url.starts_with(&file_prefix) {
+                ep.url = ep.url.replacen(&file_prefix, &hls_prefix, 1);
+            }
+            ep
+        })
+        .collect();
+
+    vec![
+        VodPlayLine {
+            name: format!("{}原画", alias),
+            site_key: site_key.to_string(),
+            site_name: site_name.to_string(),
+            upstream_host: Some(provider.display_name().to_string()),
+            stream_fingerprint: Some(format!("raw::{}", share_url)),
+            cloud_provider: Some(provider),
+            share_url: Some(share_url.to_string()),
+            episodes: raw_eps,
+        },
+        VodPlayLine {
+            name: format!("{}普画", alias),
+            site_key: site_key.to_string(),
+            site_name: site_name.to_string(),
+            upstream_host: Some(provider.display_name().to_string()),
+            stream_fingerprint: Some(format!("hls::{}", share_url)),
+            cloud_provider: Some(provider),
+            share_url: Some(share_url.to_string()),
+            episodes: hls_eps,
+        },
+    ]
+}
+
+pub fn sort_share_files<T>(items: &mut [T], name_fn: impl Fn(&T) -> &str) {
+    items.sort_by(|a, b| {
+        let na = normalize_for_search_match(name_fn(a), false);
+        let nb = normalize_for_search_match(name_fn(b), false);
+        na.cmp(&nb)
+    });
+}

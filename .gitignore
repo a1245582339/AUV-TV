@@ -5,6 +5,7 @@ docs/.vitepress/cache/
 docs/.vitepress/dist/
 
 # Rust & Tauri build artifacts
+crates/target/
 crates/tvbox-core/target/
 src-tauri/target/
 src-tauri/gen/
@@ -12,6 +13,15 @@ src-tauri/vendor/
 java-spider-runtime/.deps/
 java-spider-runtime/build/
 java-spider-runtime/dist/
+
+# Android build outputs & local secrets
+android/local.properties
+android/.gradle/
+android/build/
+android/*/build/
+android/core-engine/src/main/jniLibs/
+android/*.keystore
+android/*.jks
 
 # Local auth database & runtime secrets
 .tvbox-auth.sqlite

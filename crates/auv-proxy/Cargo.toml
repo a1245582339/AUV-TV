@@ -1,0 +1,15 @@
+[package]
+name = "auv-proxy"
+version = "0.1.0"
+edition = "2021"
+description = "Shared Rust multi-socket media streaming proxy (Desktop/Mobile/TV profiles) & LAN config push server for AUV-TV"
+
+[dependencies]
+axum = "0.7"
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "gzip", "json"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync"] }
+tvbox-core = { path = "../tvbox-core" }
+url = "2.5"
