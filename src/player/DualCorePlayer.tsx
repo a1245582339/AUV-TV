@@ -1654,6 +1654,13 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
               <input
                 type="range"
                 className="tv-seek-slider"
+                style={{
+                  ['--seek-pct' as string]: `${
+                    duration > 0
+                      ? Math.min(100, Math.max(0, (currentTime / duration) * 100))
+                      : 0
+                  }%`,
+                }}
                 min={0}
                 max={Math.max(1, Math.floor(duration))}
                 value={Math.floor(currentTime)}
