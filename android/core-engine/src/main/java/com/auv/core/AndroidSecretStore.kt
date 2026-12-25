@@ -271,6 +271,41 @@ class AndroidSecretStore(context: Context) : NativeSecretStoreCallback {
         prefs.edit().putString(KEY_FOLLOW_SERIES, json.encodeToString(trimmed)).apply()
     }
 
+    /**
+     * Hard-wipes local subscriptions, cached subscription, watch history, and followed series
+     * WITHOUT generating soft-delete tombstones, so overwriting this device with a remote sync box
+     * never deletes remote history or follows on subsequent sync pushes.
+     */
+    fun purgeLocalDataWithoutTombstones() {
+        prefs.edit()
+            .remove(KEY_VOD_SUB_URL)
+            .remove(KEY_LIVE_SUB_URL)
+            .remove(KEY_SUBS_UPDATED_AT)
+            .remove(KEY_ACTIVE_SITE_KEY)
+            .remove(KEY_WATCH_HISTORY)
+            .remove(KEY_FOLLOW_SERIES)
+            .remove(KEY_SITE_HEALTH_LEDGER)
+            .putBoolean(KEY_SYNC_DIRTY, false)
+            .apply()
+        cachePrefs.edit().clear().apply()
+    }
+
+    fun clearVodSubscriptionLocal() {
+        prefs.edit()
+            .remove(KEY_VOD_SUB_URL)
+            .remove(KEY_ACTIVE_SITE_KEY)
+            .putLong(KEY_SUBS_UPDATED_AT, System.currentTimeMillis())
+            .apply()
+        cachePrefs.edit().remove(KEY_CACHED_SUB).apply()
+    }
+
+    fun clearLiveSubscriptionLocal() {
+        prefs.edit()
+            .remove(KEY_LIVE_SUB_URL)
+            .putLong(KEY_SUBS_UPDATED_AT, System.currentTimeMillis())
+            .apply()
+    }
+
     companion object {
         private const val KEY_VOD_SUB_URL = "auv_vod_sub_url"
         private const val KEY_LIVE_SUB_URL = "auv_live_sub_url"

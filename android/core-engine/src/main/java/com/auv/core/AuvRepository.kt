@@ -82,24 +82,71 @@ class AuvRepository(
         )
     }
 
-    suspend fun loadSubscription(rawUrl: String): LoadedConfigEnvelope = withContext(Dispatchers.IO) {
-        val raw = core.loadSubscriptionJson(rawUrl)
+    private fun activateLoadedSingleSubscription(sub: TvBoxSubscription) {
+        store.writeCachedSubscription(sub)
+        val validSites = sub.sites.filter {
+            it.capability != "config" && it.capability != "notice"
+        }
+        if (store.activeSiteKey.isBlank() || validSites.none { it.key == store.activeSiteKey }) {
+            val firstReady = validSites.firstOrNull()
+            if (firstReady != null) store.activeSiteKey = firstReady.key
+        }
+    }
+
+    suspend fun loadSubscription(
+        rawUrl: String,
+        autoSelectFirstMultiRepo: Boolean = false,
+    ): LoadedConfigEnvelope = withContext(Dispatchers.IO) {
+        val trimmedUrl = rawUrl.trim()
+        val raw = core.loadSubscriptionJson(trimmedUrl)
         val env = json.decodeFromString<LoadedConfigEnvelope>(raw)
         if (env.kind == "single" && env.subscription != null) {
-            store.vodSubUrl = rawUrl.trim()
-            store.writeCachedSubscription(env.subscription)
-            val validSites = env.subscription.sites.filter {
-                it.capability != "config" && it.capability != "notice"
+            store.vodSubUrl = trimmedUrl
+            activateLoadedSingleSubscription(env.subscription)
+            return@withContext env
+        }
+        if (env.kind == "multi" && autoSelectFirstMultiRepo && env.repos.isNotEmpty()) {
+            store.vodSubUrl = trimmedUrl
+            var fallbackSingle: LoadedConfigEnvelope? = null
+            for (repoEntry in env.repos) {
+                val childUrl = repoEntry.url.trim()
+                if (childUrl.isEmpty()) continue
+                val childEnv = runCatching {
+                    val childRaw = core.loadSubscriptionJson(childUrl)
+                    json.decodeFromString<LoadedConfigEnvelope>(childRaw)
+                }.getOrNull() ?: continue
+                val childSub = childEnv.subscription
+                if (childEnv.kind == "single" && childSub != null) {
+                    val hasValidSites = childSub.sites.any {
+                        it.capability != "config" && it.capability != "notice"
+                    }
+                    if (hasValidSites) {
+                        activateLoadedSingleSubscription(childSub)
+                        return@withContext childEnv
+                    }
+                    if (fallbackSingle == null) {
+                        fallbackSingle = childEnv
+                    }
+                }
             }
-            if (store.activeSiteKey.isBlank() || validSites.none { it.key == store.activeSiteKey }) {
-                val firstReady = validSites.firstOrNull()
-                if (firstReady != null) store.activeSiteKey = firstReady.key
+            if (fallbackSingle?.subscription != null) {
+                activateLoadedSingleSubscription(fallbackSingle.subscription)
+                return@withContext fallbackSingle
             }
         }
         env
     }
 
     fun getCachedSubscription(): TvBoxSubscription? = store.readCachedSubscription()
+
+    fun clearVodSubscription() {
+        store.clearVodSubscriptionLocal()
+        runCatching { core.setActiveSubscriptionJson(json.encodeToString(TvBoxSubscription())) }
+    }
+
+    fun clearLiveSubscription() {
+        store.clearLiveSubscriptionLocal()
+    }
 
     suspend fun vodHome(siteKey: String, forceRefresh: Boolean = false): HomePayload =
         withContext(Dispatchers.IO) {
@@ -671,18 +718,21 @@ class AuvRepository(
         var vodToReload: String? = null
         var liveToReload: String? = null
         val remoteSubs = merged.subscriptions
-        if (store.syncSourcesEnabled && remoteSubs != null) {
+        if (remoteSubs != null) {
+            var changedSubUrl = false
             val nextVod = remoteSubs.vodUrl.trim()
-            if (nextVod.isNotBlank() && (nextVod != store.vodSubUrl || store.readCachedSubscription() == null)) {
+            if (nextVod.isNotBlank() && (!SyncSourceMatcher.isSameSourceUrl(nextVod, store.vodSubUrl) || store.readCachedSubscription() == null)) {
                 store.vodSubUrl = nextVod
                 vodToReload = nextVod
+                changedSubUrl = true
             }
             val nextLive = remoteSubs.liveUrl.trim()
-            if (nextLive.isNotBlank() && nextLive != store.liveSubUrl) {
+            if (nextLive.isNotBlank() && !SyncSourceMatcher.isSameSourceUrl(nextLive, store.liveSubUrl)) {
                 store.liveSubUrl = nextLive
                 liveToReload = nextLive
+                changedSubUrl = true
             }
-            if (remoteSubs.updatedAt > store.subscriptionsUpdatedAtMs) {
+            if (remoteSubs.updatedAt > 0L && (changedSubUrl || remoteSubs.updatedAt > store.subscriptionsUpdatedAtMs)) {
                 store.subscriptionsUpdatedAtMs = remoteSubs.updatedAt
             }
         }
@@ -705,38 +755,172 @@ class AuvRepository(
         syncMutex.withLock {
             val rawSession = core.syncCreatePairingCodeJson(DEFAULT_SYNC_API_BASE)
             val session = json.decodeFromString<PairingCodeSession>(rawSession)
+            var baselineVersion = getSyncStatus().lastVersion
             // Push/merge current device state into the box immediately so the claiming device gets all data
             runCatching {
                 val localJson = json.encodeToString(buildLocalSyncState())
                 val mergedRaw = core.syncPullAndMergeJson(
                     localJson,
-                    store.syncSourcesEnabled,
+                    true,
                     true,
                     DEFAULT_SYNC_API_BASE,
                 )
                 val out = json.decodeFromString<SyncPullAndMergeOutcome>(mergedRaw)
                 applyMergedSyncState(out.mergedState, out.version, out.updatedAt)
                 store.syncDirty = false
+                if (out.version > 0L) {
+                    baselineVersion = out.version
+                }
             }
-            session
+            session.copy(initialVersion = baselineVersion)
         }
     }
 
-    suspend fun claimPairingCode(rawCode: String): SyncApplySummary = withContext(Dispatchers.IO) {
+    /**
+     * Lightweight `?sinceVersion=` poll used while the generated 6-digit pairing code modal is open.
+     * Returns a non-null [SyncApplySummary] as soon as a peer device claims the code and advances the box version.
+     */
+    suspend fun pollPairingPeerSync(sinceVersion: Long): SyncApplySummary? =
+        withContext(Dispatchers.IO) {
+            val status = getSyncStatus()
+            if (!status.configured) return@withContext null
+            syncMutex.withLock {
+                val sinceArg = sinceVersion.takeIf { it > 0L }?.toULong()
+                val pulledRaw = core.syncPullStateJson(sinceArg, DEFAULT_SYNC_API_BASE)
+                val pulled = json.decodeFromString<SyncPullOutcome>(pulledRaw)
+                if (!pulled.found || pulled.notModified || pulled.version <= sinceVersion) {
+                    return@withContext null
+                }
+                val remoteState = pulled.state
+                if (remoteState != null) {
+                    val localJson = json.encodeToString(buildLocalSyncState())
+                    val remoteJson = json.encodeToString(remoteState)
+                    val mergedRaw = core.syncMergeStatesJson(
+                        localJson,
+                        remoteJson,
+                        true,
+                    )
+                    val merged = json.decodeFromString<SyncStateV1>(mergedRaw)
+                    var finalVer = pulled.version
+                    var finalTs = pulled.updatedAt
+                    if (store.syncDirty) {
+                        runCatching {
+                            val ackRaw = core.syncPushStateJson(json.encodeToString(merged), DEFAULT_SYNC_API_BASE)
+                            val ack = json.decodeFromString<SyncPushAck>(ackRaw)
+                            finalVer = ack.version
+                            finalTs = ack.updatedAt
+                            store.syncDirty = false
+                        }
+                    }
+                    return@withContext applyMergedSyncState(merged, finalVer, finalTs)
+                }
+                val localJson = json.encodeToString(buildLocalSyncState())
+                val raw = core.syncPullAndMergeJson(
+                    localJson,
+                    true,
+                    false,
+                    DEFAULT_SYNC_API_BASE,
+                )
+                val out = json.decodeFromString<SyncPullAndMergeOutcome>(raw)
+                applyMergedSyncState(out.mergedState, out.version, out.updatedAt)
+            }
+        }
+
+    private fun restoreSyncConfigAndLedger(
+        previousSyncConfigRaw: String?,
+        previousHealthLedgerRaw: String,
+    ) {
+        if (previousSyncConfigRaw != null) {
+            store.setString(SYNC_CONFIG_STORAGE_KEY, previousSyncConfigRaw)
+        } else {
+            store.remove(SYNC_CONFIG_STORAGE_KEY)
+        }
+        if (previousHealthLedgerRaw.isNotBlank()) {
+            runCatching { core.importSiteHealthLedgerJson(previousHealthLedgerRaw) }
+            store.siteHealthLedgerJson = previousHealthLedgerRaw
+        }
+    }
+
+    suspend fun claimPairingCode(rawCode: String): ClaimPairingOutcome = withContext(Dispatchers.IO) {
         val clean = rawCode.filter { it.isDigit() }
         require(clean.length == 6) { "请输入完整的 6 位数字接力码" }
         syncMutex.withLock {
+            val previousSyncConfigRaw = store.getString(SYNC_CONFIG_STORAGE_KEY)
+            val previousHealthLedgerRaw = runCatching { core.getSiteHealthLedgerJson() }.getOrDefault("")
+
             core.syncClaimPairingCodeJson(clean, DEFAULT_SYNC_API_BASE)
-            val localJson = json.encodeToString(buildLocalSyncState())
-            val mergedRaw = core.syncPullAndMergeJson(
-                localJson,
-                store.syncSourcesEnabled,
-                true,
-                DEFAULT_SYNC_API_BASE,
+            val claimedSyncConfigRaw = store.getString(SYNC_CONFIG_STORAGE_KEY)
+                ?: error("配对凭证解析失败")
+
+            val pulled = try {
+                val pulledRaw = core.syncPullStateJson(null, DEFAULT_SYNC_API_BASE)
+                json.decodeFromString<SyncPullOutcome>(pulledRaw)
+            } catch (t: Throwable) {
+                restoreSyncConfigAndLedger(previousSyncConfigRaw, previousHealthLedgerRaw)
+                throw t
+            }
+
+            val remoteState = pulled.state
+            val branch = SyncSourceMatcher.classifyPairing(
+                localVodUrl = store.vodSubUrl,
+                localLiveUrl = store.liveSubUrl,
+                remoteSubs = remoteState?.subscriptions,
             )
-            val out = json.decodeFromString<SyncPullAndMergeOutcome>(mergedRaw)
+
+            if (branch == PairingConflictBranch.CONFLICT_PROMPT_OVERWRITE && remoteState != null) {
+                // Keep credentials & remote snapshot strictly in memory; restore disk state untouched!
+                restoreSyncConfigAndLedger(previousSyncConfigRaw, previousHealthLedgerRaw)
+                return@withContext ClaimPairingOutcome.RequiresOverwriteConfirm(
+                    PendingPairingOverwriteSession(
+                        stagedSyncConfigRaw = claimedSyncConfigRaw,
+                        remoteState = remoteState,
+                        remoteVersion = pulled.version,
+                        remoteUpdatedAt = pulled.updatedAt,
+                    ),
+                )
+            }
+
+            val localJson = json.encodeToString(buildLocalSyncState())
+            val merged = if (remoteState != null) {
+                val mergedRaw = core.syncMergeStatesJson(
+                    localJson,
+                    json.encodeToString(remoteState),
+                    true,
+                )
+                json.decodeFromString<SyncStateV1>(mergedRaw)
+            } else {
+                json.decodeFromString<SyncStateV1>(localJson)
+            }
+
+            val ackRaw = core.syncPushStateJson(json.encodeToString(merged), DEFAULT_SYNC_API_BASE)
+            val ack = json.decodeFromString<SyncPushAck>(ackRaw)
             store.syncDirty = false
-            applyMergedSyncState(out.mergedState, out.version, out.updatedAt)
+            val summary = applyMergedSyncState(merged, ack.version, ack.updatedAt)
+            ClaimPairingOutcome.AutoSynced(summary)
+        }
+    }
+
+    suspend fun confirmOverwriteWithRemotePairing(
+        pending: PendingPairingOverwriteSession,
+    ): SyncApplySummary = withContext(Dispatchers.IO) {
+        syncMutex.withLock {
+            store.purgeLocalDataWithoutTombstones()
+            runCatching { core.resetSiteHealth(null) }
+            store.setString(SYNC_CONFIG_STORAGE_KEY, pending.stagedSyncConfigRaw)
+
+            var finalVersion = pending.remoteVersion
+            var finalUpdatedAt = pending.remoteUpdatedAt
+            runCatching {
+                val ackRaw = core.syncPushStateJson(
+                    json.encodeToString(pending.remoteState),
+                    DEFAULT_SYNC_API_BASE,
+                )
+                val ack = json.decodeFromString<SyncPushAck>(ackRaw)
+                finalVersion = ack.version
+                finalUpdatedAt = ack.updatedAt
+            }
+            store.syncDirty = false
+            applyMergedSyncState(pending.remoteState, finalVersion, finalUpdatedAt)
         }
     }
 
@@ -756,7 +940,7 @@ class AuvRepository(
                 val pushBack = force || store.syncDirty
                 val raw = core.syncPullAndMergeJson(
                     localJson,
-                    store.syncSourcesEnabled,
+                    true,
                     pushBack,
                     DEFAULT_SYNC_API_BASE,
                 )
@@ -956,6 +1140,7 @@ class AuvRepository(
 
     companion object {
         const val DEFAULT_SYNC_API_BASE = "https://sync.auvtv.ccwu.cc"
+        private const val SYNC_CONFIG_STORAGE_KEY = "auv_e2ee_sync_config_v1"
         private val CLOUD_PROVIDER_KEYS = setOf("quark", "uc", "baidu", "ali", "pan123", "bili")
 
         @Volatile

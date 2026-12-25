@@ -7,12 +7,18 @@ import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -59,6 +65,7 @@ import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.LiveTv
+import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.NotificationsNone
@@ -74,6 +81,8 @@ import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -111,6 +120,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
@@ -156,6 +166,13 @@ private val DOCK_TABS = listOf(
     MobileTab.SETTINGS,
 )
 
+private val PosterCanvasBg = Color(0xFF0E111A)
+
+private enum class MobilePairModalTab {
+    INPUT,
+    GENERATE,
+}
+
 @Composable
 fun MobileRootScreen(vm: MobileViewModel) {
     val activeTab by vm.activeTab.collectAsState()
@@ -166,6 +183,8 @@ fun MobileRootScreen(vm: MobileViewModel) {
     val availableUpdate by vm.availableUpdate.collectAsState()
     val multiRepos by vm.multiRepos.collectAsState()
     val pairingSession by vm.pairingSession.collectAsState()
+    val pendingPairingOverwrite by vm.pendingPairingOverwrite.collectAsState()
+    val pendingSourceChange by vm.pendingSourceChange.collectAsState()
     val syncBusy by vm.syncBusy.collectAsState()
     val relayTitle by vm.relayResolvingTitle.collectAsState()
 
@@ -175,7 +194,24 @@ fun MobileRootScreen(vm: MobileViewModel) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var downloadProgress by remember { mutableStateOf<Float?>(null) }
-    var showClaimCodeModal by remember { mutableStateOf(false) }
+    var pairModalTab by remember { mutableStateOf<MobilePairModalTab?>(null) }
+    var claimErrorEpoch by remember { mutableIntStateOf(0) }
+    var observedGeneratedCode by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(pairingSession) {
+        if (pairingSession != null) {
+            observedGeneratedCode = pairingSession?.code
+            if (pairModalTab == null) {
+                pairModalTab = MobilePairModalTab.GENERATE
+            }
+        } else if (observedGeneratedCode != null) {
+            // Peer device connected and auto-cleared pairingSession -> close modal automatically!
+            observedGeneratedCode = null
+            if (pairModalTab == MobilePairModalTab.GENERATE) {
+                pairModalTab = null
+            }
+        }
+    }
 
     LaunchedEffect(toastMsg) {
         if (!toastMsg.isNullOrBlank()) {
@@ -225,13 +261,23 @@ fun MobileRootScreen(vm: MobileViewModel) {
                             MobileTab.SEARCH -> MobileSearchScreen(vm)
                             MobileTab.HISTORY -> MobileHistoryScreen(
                                 vm = vm,
-                                onOpenClaimModal = { showClaimCodeModal = true },
+                                onOpenPairModal = { tab ->
+                                    pairModalTab = tab
+                                    if (tab == MobilePairModalTab.GENERATE && pairingSession == null && !syncBusy) {
+                                        vm.generatePairingCode()
+                                    }
+                                },
                                 onBack = { vm.selectTab(MobileTab.HOME) },
                             )
                             MobileTab.CLOUD -> MobileCloudScreen(vm)
                             MobileTab.SETTINGS -> MobileSettingsScreen(
                                 vm = vm,
-                                onOpenClaimModal = { showClaimCodeModal = true },
+                                onOpenPairModal = { tab ->
+                                    pairModalTab = tab
+                                    if (tab == MobilePairModalTab.GENERATE && pairingSession == null && !syncBusy) {
+                                        vm.generatePairingCode()
+                                    }
+                                },
                             )
                         }
                     }
@@ -293,24 +339,63 @@ fun MobileRootScreen(vm: MobileViewModel) {
             )
         }
 
-        // Generated 6-digit pairing code modal
-        pairingSession?.let { session ->
-            MobileGeneratedPairCodeDialog(
-                session = session,
-                onDismiss = { vm.dismissPairingSession() },
+        // Compact segmented 6-digit pairing modal (Input / Generate)
+        pairModalTab?.let { currentTab ->
+            MobilePairConnectDialog(
+                activeTab = currentTab,
+                session = pairingSession,
+                busy = syncBusy,
+                resetEpoch = claimErrorEpoch,
+                onSelectTab = { nextTab ->
+                    pairModalTab = nextTab
+                    if (nextTab == MobilePairModalTab.GENERATE && pairingSession == null && !syncBusy) {
+                        vm.generatePairingCode()
+                    }
+                },
+                onClaim = { digits ->
+                    vm.claimPairingCode(
+                        code = digits,
+                        onCompleted = {
+                            observedGeneratedCode = null
+                            pairModalTab = null
+                            if (pairingSession != null) vm.dismissPairingSession()
+                        },
+                        onFailed = { claimErrorEpoch += 1 },
+                    )
+                },
+                onDismiss = {
+                    if (!syncBusy) {
+                        observedGeneratedCode = null
+                        pairModalTab = null
+                        if (pairingSession != null) {
+                            vm.dismissPairingSession()
+                        }
+                    }
+                },
             )
         }
 
-        // Input 6-digit pairing code modal
-        if (showClaimCodeModal) {
-            MobileClaimPairCodeDialog(
-                busy = syncBusy,
-                onClaim = { digits ->
-                    vm.claimPairingCode(digits) {
-                        showClaimCodeModal = false
-                    }
-                },
-                onDismiss = { if (!syncBusy) showClaimCodeModal = false },
+        // Branch 3: Source conflict confirmation modal when claiming a 6-digit code
+        if (pendingPairingOverwrite != null) {
+            MobileFrostedConfirmDialog(
+                title = "两端片源不一致，无法直接合并",
+                body = "当前设备配置的片源与对方设备不同。继续同步将使用对方设备的片源，并覆盖本机当前的片源、观看历史与追更记录。",
+                cancelLabel = "取消同步",
+                confirmLabel = "覆盖本机并同步",
+                onCancel = { vm.cancelPairingOverwrite() },
+                onConfirm = { vm.confirmPairingOverwrite() },
+            )
+        }
+
+        // Source-change auto-disconnect confirmation modal when sync is active
+        if (pendingSourceChange != null) {
+            MobileFrostedConfirmDialog(
+                title = "更换片源将断开本机同步",
+                body = "当前设备已开启多端接力同步。更换片源后，本机将自动断开多端同步（其他已同步设备的数据不受影响；如需同步新片源，换源后重新生成 6 位接力码配对即可）。",
+                cancelLabel = "取消",
+                confirmLabel = "断开同步并换源",
+                onCancel = { vm.cancelPendingSourceChange() },
+                onConfirm = { vm.confirmDisconnectAndChangeSource() },
             )
         }
 
@@ -437,22 +522,70 @@ fun MobileRootScreen(vm: MobileViewModel) {
 }
 
 @Composable
-private fun MobileGeneratedPairCodeDialog(
-    session: PairingCodeSession,
+private fun MobileFrostedConfirmDialog(
+    title: String,
+    body: String,
+    cancelLabel: String,
+    confirmLabel: String,
+    onCancel: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onCancel,
+        containerColor = CinemaTheme.SurfacePanel,
+        shape = RoundedCornerShape(22.dp),
+        title = {
+            Text(
+                text = title,
+                color = CinemaTheme.TextPrimary,
+                fontWeight = FontWeight.Bold,
+                fontSize = 17.sp,
+            )
+        },
+        text = {
+            Text(
+                text = body,
+                color = CinemaTheme.TextSecondary,
+                fontSize = 13.5.sp,
+                lineHeight = 20.sp,
+            )
+        },
+        confirmButton = {
+            WhitePrimaryPill(label = confirmLabel, onClick = onConfirm)
+        },
+        dismissButton = {
+            TextButton(onClick = onCancel) {
+                Text(cancelLabel, color = CinemaTheme.TextSecondary)
+            }
+        },
+    )
+}
+
+@Composable
+private fun MobilePairConnectDialog(
+    activeTab: MobilePairModalTab,
+    session: PairingCodeSession?,
+    busy: Boolean,
+    resetEpoch: Int,
+    onSelectTab: (MobilePairModalTab) -> Unit,
+    onClaim: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val clean = session.code.filter { it.isDigit() }.padEnd(6, '0').take(6)
-    val spacedCode = "${clean.take(3)} ${clean.drop(3)}"
-    val qrBitmap = remember(session.qrPayload) {
-        QrCodeBitmap.generate(session.qrPayload.ifBlank { "auvsync://pair?code=$clean" }, 480)
+    var codeInput by remember { mutableStateOf("") }
+    val focusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(activeTab) {
+        if (activeTab == MobilePairModalTab.INPUT) {
+            delay(100)
+            runCatching { focusRequester.requestFocus() }
+        }
     }
-    var remainSec by remember(session.expiresAtMs) {
-        mutableLongStateOf(((session.expiresAtMs - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L))
-    }
-    LaunchedEffect(session.expiresAtMs) {
-        while (remainSec > 0L) {
-            delay(1000L)
-            remainSec = ((session.expiresAtMs - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L)
+
+    LaunchedEffect(resetEpoch) {
+        if (resetEpoch > 0) {
+            codeInput = ""
+            delay(80)
+            runCatching { focusRequester.requestFocus() }
         }
     }
 
@@ -461,190 +594,212 @@ private fun MobileGeneratedPairCodeDialog(
         containerColor = CinemaTheme.SurfacePanel,
         shape = RoundedCornerShape(24.dp),
         title = {
-            Text("6 位多端接力码", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 18.sp)
-        },
-        text = {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .frostedGlass(RoundedCornerShape(16.dp), elevated = true)
-                        .padding(vertical = 16.dp, horizontal = 12.dp),
-                    contentAlignment = Alignment.Center,
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = spacedCode,
-                        color = CinemaTheme.PureWhite,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.ExtraBold,
-                        fontSize = 34.sp,
-                        letterSpacing = 3.sp,
-                    )
-                }
-                Spacer(Modifier.height(14.dp))
-                if (qrBitmap != null) {
+                    Text("多端接力", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 17.sp)
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(Color.White)
-                            .padding(10.dp),
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .background(Color(0x18FFFFFF))
+                            .clickable(enabled = !busy, onClick = onDismiss),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Image(
-                            bitmap = qrBitmap.asImageBitmap(),
-                            contentDescription = "同步接力二维码",
-                            modifier = Modifier.size(168.dp),
+                        Icon(Icons.Rounded.Close, "关闭", tint = CinemaTheme.TextSecondary, modifier = Modifier.size(16.dp))
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .frostedGlass(RoundedCornerShape(999.dp))
+                        .padding(3.dp),
+                ) {
+                    listOf(
+                        MobilePairModalTab.INPUT to "输入接力码",
+                        MobilePairModalTab.GENERATE to "生成接力码",
+                    ).forEach { (tab, label) ->
+                        val selected = activeTab == tab
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(if (selected) CinemaTheme.PureWhite else Color.Transparent)
+                                .clickable(enabled = !busy) { onSelectTab(tab) }
+                                .padding(vertical = 7.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = label,
+                                color = if (selected) CinemaTheme.OnWhite else CinemaTheme.TextSecondary,
+                                fontSize = 12.5.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        text = {
+            if (activeTab == MobilePairModalTab.INPUT) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxWidth()) {
+                        BasicTextField(
+                            value = codeInput,
+                            onValueChange = { next ->
+                                if (busy) return@BasicTextField
+                                val digits = next.filter { it.isDigit() }.take(6)
+                                val changed = digits != codeInput
+                                codeInput = digits
+                                if (changed && digits.length == 6) {
+                                    onClaim(digits)
+                                }
+                            },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Number,
+                                imeAction = ImeAction.Done,
+                            ),
+                            keyboardActions = KeyboardActions(
+                                onDone = { if (codeInput.length == 6 && !busy) onClaim(codeInput) },
+                            ),
+                            textStyle = TextStyle(color = Color.Transparent, fontSize = 1.sp),
+                            cursorBrush = SolidColor(Color.Transparent),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(52.dp)
+                                .focusRequester(focusRequester),
+                            decorationBox = { inner ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    repeat(6) { idx ->
+                                        val ch = codeInput.getOrNull(idx)?.toString().orEmpty()
+                                        val isCurrent = idx == codeInput.length
+                                        Box(
+                                            modifier = Modifier
+                                                .width(40.dp)
+                                                .height(50.dp)
+                                                .frostedGlass(
+                                                    shape = RoundedCornerShape(12.dp),
+                                                    elevated = ch.isNotEmpty() || isCurrent,
+                                                    borderWidth = if (isCurrent) 1.4.dp else 0.85.dp,
+                                                ),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Text(
+                                                text = ch,
+                                                color = CinemaTheme.PureWhite,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 22.sp,
+                                            )
+                                        }
+                                    }
+                                }
+                                inner()
+                            },
                         )
                     }
                     Spacer(Modifier.height(12.dp))
-                }
-                val mm = remainSec / 60L
-                val ss = remainSec % 60L
-                Text(
-                    text = if (remainSec > 0L) {
-                        "10 分钟内有效（剩余 %02d:%02d）· 一次使用后自动失效".format(mm, ss)
+                    if (busy) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(color = CinemaTheme.PureWhite, strokeWidth = 2.dp, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("正在连接并同步数据...", color = CinemaTheme.IceCrystal, fontSize = 12.sp)
+                        }
                     } else {
-                        "该接力码已过期，请关闭后重新生成"
-                    },
-                    color = if (remainSec > 0L) CinemaTheme.IceCrystal else CinemaTheme.Danger,
-                    fontSize = 12.sp,
-                    textAlign = TextAlign.Center,
-                )
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    text = "在电视、电脑或另一台手机输入此 6 位数字，即可端到端加密同步片源、观看进度与追更列表",
-                    color = CinemaTheme.TextMuted,
-                    fontSize = 11.5.sp,
-                    textAlign = TextAlign.Center,
-                    lineHeight = 16.sp,
-                )
-            }
-        },
-        confirmButton = {
-            WhitePrimaryPill("完成", onClick = onDismiss)
-        },
-    )
-}
-
-@Composable
-private fun MobileClaimPairCodeDialog(
-    busy: Boolean,
-    onClaim: (String) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    var codeInput by remember { mutableStateOf("") }
-    val focusRequester = remember { FocusRequester() }
-
-    LaunchedEffect(Unit) {
-        delay(120)
-        runCatching { focusRequester.requestFocus() }
-    }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = CinemaTheme.SurfacePanel,
-        shape = RoundedCornerShape(24.dp),
-        title = {
-            Text("输入 6 位接力码", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 18.sp)
-        },
-        text = {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                Text(
-                    text = "输入其他设备上生成的 6 位数字，一键加密同步订阅源、观看历史与追更列表",
-                    color = CinemaTheme.TextMuted,
-                    fontSize = 12.5.sp,
-                    lineHeight = 18.sp,
-                )
-                Spacer(Modifier.height(16.dp))
-
-                Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxWidth()) {
-                    BasicTextField(
-                        value = codeInput,
-                        onValueChange = { next ->
-                            if (busy) return@BasicTextField
-                            val digits = next.filter { it.isDigit() }.take(6)
-                            val changed = digits != codeInput
-                            codeInput = digits
-                            if (changed && digits.length == 6) {
-                                onClaim(digits)
-                            }
-                        },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(
-                            keyboardType = KeyboardType.Number,
-                            imeAction = ImeAction.Done,
-                        ),
-                        keyboardActions = KeyboardActions(
-                            onDone = { if (codeInput.length == 6 && !busy) onClaim(codeInput) },
-                        ),
-                        textStyle = TextStyle(color = Color.Transparent, fontSize = 1.sp),
-                        cursorBrush = SolidColor(Color.Transparent),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(54.dp)
-                            .focusRequester(focusRequester),
-                        decorationBox = { inner ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                repeat(6) { idx ->
-                                    val ch = codeInput.getOrNull(idx)?.toString().orEmpty()
-                                    val isCurrent = idx == codeInput.length
-                                    Box(
-                                        modifier = Modifier
-                                            .width(40.dp)
-                                            .height(50.dp)
-                                            .frostedGlass(
-                                                shape = RoundedCornerShape(12.dp),
-                                                elevated = ch.isNotEmpty() || isCurrent,
-                                                borderWidth = if (isCurrent) 1.4.dp else 0.85.dp,
-                                            ),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Text(
-                                            text = ch,
-                                            color = CinemaTheme.PureWhite,
-                                            fontFamily = FontFamily.Monospace,
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = 22.sp,
-                                        )
-                                    }
-                                }
-                            }
-                            inner()
-                        },
-                    )
+                        Text(
+                            text = "输入另一台设备的 6 位数字，输满自动完成同步",
+                            color = CinemaTheme.TextMuted,
+                            fontSize = 12.sp,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
                 }
+            } else {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    if (session == null) {
+                        Box(modifier = Modifier.height(190.dp), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator(color = CinemaTheme.PureWhite, strokeWidth = 2.2.dp, modifier = Modifier.size(28.dp))
+                        }
+                    } else {
+                        val clean = session.code.filter { it.isDigit() }.padEnd(6, '0').take(6)
+                        val spacedCode = "${clean.take(3)} ${clean.drop(3)}"
+                        val qrBitmap = remember(session.qrPayload) {
+                            QrCodeBitmap.generate(session.qrPayload.ifBlank { "auvsync://pair?code=$clean" }, 440)
+                        }
+                        var remainSec by remember(session.expiresAtMs) {
+                            mutableLongStateOf(((session.expiresAtMs - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L))
+                        }
+                        LaunchedEffect(session.expiresAtMs) {
+                            while (remainSec > 0L) {
+                                delay(1000L)
+                                remainSec = ((session.expiresAtMs - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L)
+                            }
+                        }
 
-                if (busy) {
-                    Spacer(Modifier.height(14.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        CircularProgressIndicator(color = CinemaTheme.PureWhite, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("正在解密并合并多端数据...", color = CinemaTheme.IceCrystal, fontSize = 12.5.sp)
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .frostedGlass(RoundedCornerShape(14.dp), elevated = true)
+                                .padding(vertical = 12.dp, horizontal = 12.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = spacedCode,
+                                color = CinemaTheme.PureWhite,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 32.sp,
+                                letterSpacing = 3.sp,
+                            )
+                        }
+                        Spacer(Modifier.height(12.dp))
+                        if (qrBitmap != null) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(Color.White)
+                                    .padding(8.dp),
+                            ) {
+                                Image(
+                                    bitmap = qrBitmap.asImageBitmap(),
+                                    contentDescription = "接力二维码",
+                                    modifier = Modifier.size(160.dp),
+                                )
+                            }
+                            Spacer(Modifier.height(10.dp))
+                        }
+                        val mm = remainSec / 60L
+                        val ss = remainSec % 60L
+                        Text(
+                            text = if (remainSec > 0L) {
+                                "在另一台设备输入此码（%02d:%02d 内有效），连接后自动同步".format(mm, ss)
+                            } else {
+                                "接力码已过期，请重新打开生成"
+                            },
+                            color = if (remainSec > 0L) CinemaTheme.TextMuted else CinemaTheme.Danger,
+                            fontSize = 11.5.sp,
+                            textAlign = TextAlign.Center,
+                        )
                     }
                 }
             }
         },
-        confirmButton = {
-            WhitePrimaryPill(
-                label = if (busy) "同步中..." else "立即配对",
-                enabled = !busy && codeInput.length == 6,
-                onClick = { onClaim(codeInput) },
-            )
-        },
-        dismissButton = {
-            TextButton(enabled = !busy, onClick = onDismiss) {
-                Text("取消", color = CinemaTheme.TextSecondary)
-            }
-        },
+        confirmButton = {},
     )
 }
 
@@ -1256,16 +1411,33 @@ private fun ContinueWatchingShelf(
             Text("全部", color = CinemaTheme.TextMuted, fontSize = 12.sp, modifier = Modifier.clickable(onClick = onSeeAll))
         }
         Spacer(Modifier.height(8.dp))
-        LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
             items(items, key = { it.id }) { h ->
                 val progress = if (h.durationMs > 0L) (h.positionMs.toFloat() / h.durationMs.toFloat()).coerceIn(0.05f, 1f) else 0.2f
                 val isCrossDevice = h.episodeUrl.isBlank() || (localSiteKeys.isNotEmpty() && h.siteKey !in localSiteKeys)
+                val interactionSource = remember { MutableInteractionSource() }
+                val isPressed by interactionSource.collectIsPressedAsState()
+                val pressScale by animateFloatAsState(
+                    targetValue = if (isPressed) 0.965f else 1f,
+                    animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                    label = "mobileRelayPress",
+                )
+                val cardShape = RoundedCornerShape(14.dp)
                 Box(
                     modifier = Modifier
                         .width(184.dp)
                         .height(106.dp)
-                        .frostedGlass(RoundedCornerShape(14.dp))
-                        .clickable { onResume(h) },
+                        .graphicsLayer {
+                            scaleX = pressScale
+                            scaleY = pressScale
+                            alpha = if (isPressed) 0.9f else 1f
+                        }
+                        .clip(cardShape)
+                        .background(PosterCanvasBg)
+                        .clickable(interactionSource = interactionSource, indication = null) { onResume(h) },
                 ) {
                     AsyncImage(model = posterMapper(h.vodPic), contentDescription = h.vodName, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
                     Box(modifier = Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0x28000000), Color(0xE606070B)))))
@@ -1294,6 +1466,15 @@ private fun ContinueWatchingShelf(
                             Box(modifier = Modifier.fillMaxWidth(progress).fillMaxHeight().background(CinemaTheme.PureWhite))
                         }
                     }
+                    Box(
+                        modifier = Modifier
+                            .matchParentSize()
+                            .border(
+                                width = 0.75.dp,
+                                brush = if (isPressed) SolidColor(Color(0x40FFFFFF)) else CinemaTheme.GlassBorderBrush,
+                                shape = cardShape,
+                            ),
+                    )
                 }
             }
         }
@@ -1316,18 +1497,35 @@ private fun FollowedSeriesShelf(
             Text("${items.size} 部在追", color = CinemaTheme.TextMuted, fontSize = 12.sp)
         }
         Spacer(Modifier.height(8.dp))
-        LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
             items(items, key = { it.normKey }) { f ->
+                val interactionSource = remember { MutableInteractionSource() }
+                val isPressed by interactionSource.collectIsPressedAsState()
+                val pressScale by animateFloatAsState(
+                    targetValue = if (isPressed) 0.965f else 1f,
+                    animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                    label = "mobileFollowPress",
+                )
+                val posterShape = RoundedCornerShape(14.dp)
                 Column(
                     modifier = Modifier
                         .width(114.dp)
-                        .clickable { onOpen(f) },
+                        .clickable(interactionSource = interactionSource, indication = null) { onOpen(f) },
                 ) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .aspectRatio(2f / 3f)
-                            .frostedGlass(RoundedCornerShape(14.dp)),
+                            .graphicsLayer {
+                                scaleX = pressScale
+                                scaleY = pressScale
+                                alpha = if (isPressed) 0.9f else 1f
+                            }
+                            .clip(posterShape)
+                            .background(PosterCanvasBg),
                     ) {
                         AsyncImage(
                             model = posterMapper(f.poster),
@@ -1361,6 +1559,15 @@ private fun FollowedSeriesShelf(
                                 )
                             }
                         }
+                        Box(
+                            modifier = Modifier
+                                .matchParentSize()
+                                .border(
+                                    width = 0.75.dp,
+                                    brush = if (isPressed) SolidColor(Color(0x40FFFFFF)) else CinemaTheme.GlassBorderBrush,
+                                    shape = posterShape,
+                                ),
+                        )
                     }
                     Spacer(Modifier.height(6.dp))
                     Text(
@@ -1385,18 +1592,37 @@ private fun CinemaPosterCard(
     modifier: Modifier = Modifier,
 ) {
     val score = remember(item) { extractPosterScore(item.vodScore, item.vodRemarks) }
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val pressScale by animateFloatAsState(
+        targetValue = if (isPressed) 0.965f else 1f,
+        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        label = "mobilePosterPress",
+    )
+    val posterShape = RoundedCornerShape(14.dp)
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = onClick),
+            .clickable(interactionSource = interactionSource, indication = null, onClick = onClick),
     ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(2f / 3f)
-                .frostedGlass(RoundedCornerShape(14.dp)),
+                .graphicsLayer {
+                    scaleX = pressScale
+                    scaleY = pressScale
+                    alpha = if (isPressed) 0.9f else 1f
+                }
+                .clip(posterShape)
+                .background(PosterCanvasBg),
         ) {
-            AsyncImage(model = posterUrl, contentDescription = item.vodName, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+            AsyncImage(
+                model = posterUrl,
+                contentDescription = item.vodName,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
             if (score != null) {
                 Row(
                     modifier = Modifier
@@ -1424,6 +1650,15 @@ private fun CinemaPosterCard(
                     Text(rem, color = CinemaTheme.TextSecondary, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .border(
+                        width = 0.75.dp,
+                        brush = if (isPressed) SolidColor(Color(0x40FFFFFF)) else CinemaTheme.GlassBorderBrush,
+                        shape = posterShape,
+                    ),
+            )
         }
         Spacer(Modifier.height(7.dp))
         Text(
@@ -1895,16 +2130,27 @@ private fun MobileDetailScreen(vm: MobileViewModel, titleHint: String, onBack: (
                     CircularBackButton(onBack)
                     Spacer(Modifier.height(14.dp))
                     Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
-                        AsyncImage(
-                            model = posterUrl,
-                            contentDescription = det.vodName,
-                            contentScale = ContentScale.Crop,
+                        val detailPosterShape = RoundedCornerShape(14.dp)
+                        Box(
                             modifier = Modifier
                                 .width(106.dp)
                                 .height(154.dp)
-                                .shadow(18.dp, RoundedCornerShape(14.dp))
-                                .frostedGlass(RoundedCornerShape(14.dp), elevated = true),
-                        )
+                                .shadow(18.dp, detailPosterShape)
+                                .clip(detailPosterShape)
+                                .background(PosterCanvasBg),
+                        ) {
+                            AsyncImage(
+                                model = posterUrl,
+                                contentDescription = det.vodName,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .matchParentSize()
+                                    .border(0.85.dp, CinemaTheme.GlassBorderBrush, detailPosterShape),
+                            )
+                        }
                         Spacer(Modifier.width(14.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(det.vodName.ifBlank { titleHint }, color = CinemaTheme.TextPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 20.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -2038,68 +2284,58 @@ private fun MobileDetailScreen(vm: MobileViewModel, titleHint: String, onBack: (
 @Composable
 private fun MobileHistoryScreen(
     vm: MobileViewModel,
-    onOpenClaimModal: () -> Unit,
+    onOpenPairModal: (MobilePairModalTab) -> Unit,
     onBack: () -> Unit,
 ) {
     val history by vm.history.collectAsState()
     val syncStatus by vm.syncStatus.collectAsState()
-    val syncBusy by vm.syncBusy.collectAsState()
     var confirmClear by remember { mutableStateOf(false) }
 
     Column(modifier = Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(horizontal = 16.dp)) {
-        Row(modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 CircularBackButton(onBack)
                 Spacer(Modifier.width(12.dp))
                 Text("观看历史", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 18.sp)
             }
-            if (history.isNotEmpty()) {
-                TextButton(onClick = { confirmClear = true }) {
-                    Icon(Icons.Rounded.DeleteOutline, null, tint = CinemaTheme.Danger, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("清空", color = CinemaTheme.Danger, fontSize = 13.sp)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                // Compact frosted pill entry for Multi-Device Relay
+                Row(
+                    modifier = Modifier
+                        .frostedGlass(RoundedCornerShape(999.dp), elevated = true)
+                        .clickable {
+                            onOpenPairModal(
+                                if (syncStatus.configured) MobilePairModalTab.GENERATE else MobilePairModalTab.INPUT,
+                            )
+                        }
+                        .padding(horizontal = 11.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (syncStatus.configured) {
+                        Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(CinemaTheme.Success))
+                        Spacer(Modifier.width(6.dp))
+                        Text("多端接力 · 已连接", color = CinemaTheme.TextPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
+                    } else {
+                        Icon(Icons.Rounded.Devices, null, tint = CinemaTheme.IceCrystal, modifier = Modifier.size(13.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("多端接力", color = CinemaTheme.TextPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
+                    }
+                }
+                if (history.isNotEmpty()) {
+                    TextButton(onClick = { confirmClear = true }) {
+                        Icon(Icons.Rounded.DeleteOutline, null, tint = CinemaTheme.Danger, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(3.dp))
+                        Text("清空", color = CinemaTheme.Danger, fontSize = 12.5.sp)
+                    }
                 }
             }
         }
 
-        // Quick Multi-Device Relay Sync Entry Banner
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .frostedGlass(RoundedCornerShape(16.dp), elevated = true)
-                .padding(14.dp),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Rounded.Devices, null, tint = CinemaTheme.IceCrystal, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = if (syncStatus.configured) "多端接力同步已开启" else "多端接力同步",
-                    color = CinemaTheme.TextPrimary,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 14.sp,
-                    modifier = Modifier.weight(1f),
-                )
-                if (syncStatus.configured) {
-                    Text(
-                        text = formatSyncTimeText(syncStatus.lastSyncedAtMs),
-                        color = CinemaTheme.Success,
-                        fontSize = 11.sp,
-                    )
-                }
-            }
-            Spacer(Modifier.height(10.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                WhitePrimaryPill(if (syncBusy) "请稍候..." else "生成 6 位码", enabled = !syncBusy) {
-                    vm.generatePairingCode()
-                }
-                FrostedGlassPill("输入接力码", onClick = onOpenClaimModal)
-                if (syncStatus.configured) {
-                    FrostedGlassPill("同步") { vm.syncNow(silent = false) }
-                }
-            }
-        }
-
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(6.dp))
 
         if (history.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -2116,7 +2352,20 @@ private fun MobileHistoryScreen(
                             .padding(10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        AsyncImage(model = vm.repo.buildPosterProxyUrl(item.vodPic), contentDescription = item.vodName, contentScale = ContentScale.Crop, modifier = Modifier.width(58.dp).height(82.dp).clip(RoundedCornerShape(10.dp)))
+                        Box(
+                            modifier = Modifier
+                                .width(58.dp)
+                                .height(82.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(PosterCanvasBg),
+                        ) {
+                            AsyncImage(
+                                model = vm.repo.buildPosterProxyUrl(item.vodPic),
+                                contentDescription = item.vodName,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
                         Spacer(Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(item.vodName, color = CinemaTheme.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -2256,10 +2505,11 @@ private fun MobileCloudScreen(vm: MobileViewModel) {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun MobileSettingsScreen(
     vm: MobileViewModel,
-    onOpenClaimModal: () -> Unit,
+    onOpenPairModal: (MobilePairModalTab) -> Unit,
 ) {
     val cacheCount by vm.cacheCount.collectAsState()
     val homeLoading by vm.homeLoading.collectAsState()
@@ -2269,16 +2519,20 @@ private fun MobileSettingsScreen(
     val history by vm.history.collectAsState()
     val follows by vm.follows.collectAsState()
     val syncStatus by vm.syncStatus.collectAsState()
-    val syncSourcesEnabled by vm.syncSourcesEnabled.collectAsState()
-    val syncBusy by vm.syncBusy.collectAsState()
+    val sourceResetEpoch by vm.sourceInputResetEpoch.collectAsState()
     val healthySites by vm.healthySites.collectAsState()
     val allSitesHealth by vm.allSitesHealth.collectAsState()
     val siteProbing by vm.siteProbing.collectAsState()
 
-    var vodInput by remember(sub?.sourceUrl, vm.repo.store.vodSubUrl) { mutableStateOf(vm.repo.store.vodSubUrl) }
-    var liveInput by remember(liveSources.size, vm.repo.store.liveSubUrl) { mutableStateOf(vm.repo.store.liveSubUrl) }
+    var vodInput by remember(sub?.sourceUrl, vm.repo.store.vodSubUrl, sourceResetEpoch) {
+        mutableStateOf(vm.repo.store.vodSubUrl)
+    }
+    var liveInput by remember(liveSources.size, vm.repo.store.liveSubUrl, sourceResetEpoch) {
+        mutableStateOf(vm.repo.store.liveSubUrl)
+    }
     var autoUpdate by remember { mutableStateOf(vm.repo.store.autoCheckUpdates) }
     var confirmClearCache by remember { mutableStateOf(false) }
+    var syncMenuExpanded by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -2290,82 +2544,115 @@ private fun MobileSettingsScreen(
     ) {
         Text("设置", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 24.sp)
 
-        // 1. MULTI-DEVICE E2EE RELAY SYNC SECTION
-        SettingsGroupSection(title = "多端接力同步") {
-            Column(modifier = Modifier.padding(16.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    SettingsIconBadge(Icons.Rounded.Devices)
-                    Spacer(Modifier.width(10.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = if (syncStatus.configured) "已开启端到端加密同步" else "6 位数字无感配对同步",
-                            color = CinemaTheme.TextPrimary,
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 15.sp,
+        // 1. SINGLE-ROW COMPACT FROSTED MULTI-DEVICE RELAY BAR
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .frostedGlass(RoundedCornerShape(18.dp), elevated = true)
+                .combinedClickable(
+                    onClick = {
+                        onOpenPairModal(
+                            if (syncStatus.configured) MobilePairModalTab.GENERATE else MobilePairModalTab.INPUT,
                         )
-                        Text(
-                            text = if (syncStatus.configured) {
-                                "${formatSyncTimeText(syncStatus.lastSyncedAtMs)} · 观看历史 ${history.size} 条 · 追更 ${follows.size} 部"
-                            } else {
-                                "在手机、电视、电脑间端到端加密同步片源、观看进度与追更列表"
-                            },
-                            color = if (syncStatus.configured) CinemaTheme.Success else CinemaTheme.TextMuted,
-                            fontSize = 11.5.sp,
-                        )
-                    }
-                }
-                Spacer(Modifier.height(14.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    WhitePrimaryPill(
-                        label = if (syncBusy) "处理中..." else "生成 6 位接力码",
-                        icon = Icons.Rounded.QrCode2,
-                        enabled = !syncBusy,
-                        onClick = { vm.generatePairingCode() },
-                    )
-                    FrostedGlassPill(
-                        label = "输入 6 位接力码",
-                        onClick = onOpenClaimModal,
-                    )
-                }
+                    },
+                    onLongClick = {
+                        if (syncStatus.configured) {
+                            syncMenuExpanded = true
+                        }
+                    },
+                )
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            SettingsIconBadge(Icons.Rounded.Devices)
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "多端接力",
+                    color = CinemaTheme.TextPrimary,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 14.5.sp,
+                    maxLines = 1,
+                )
                 if (syncStatus.configured) {
-                    Spacer(Modifier.height(10.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        FrostedGlassPill(if (syncBusy) "同步中..." else "立即同步") {
-                            if (!syncBusy) vm.syncNow(silent = false)
-                        }
-                        FrostedGlassPill("断开本机同步") {
-                            vm.disconnectSync()
-                        }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(CinemaTheme.Success),
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            text = "已连接 · ${formatSyncTimeText(syncStatus.lastSyncedAtMs)}",
+                            color = CinemaTheme.TextSecondary,
+                            fontSize = 11.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
+                } else {
+                    Text(
+                        text = "未连接其他设备",
+                        color = CinemaTheme.TextMuted,
+                        fontSize = 11.5.sp,
+                        maxLines = 1,
+                    )
                 }
             }
-
-            HorizontalDivider(thickness = 0.5.dp, color = CinemaTheme.Hairline, modifier = Modifier.padding(horizontal = 16.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                    SettingsIconBadge(Icons.Rounded.Sync)
-                    Spacer(Modifier.width(12.dp))
-                    Column {
-                        Text("同步点播源与直播源配置", color = CinemaTheme.TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                        Text("新设备输入 6 位数字即可自动配齐全部订阅源", color = CinemaTheme.TextMuted, fontSize = 11.5.sp)
+            Spacer(Modifier.width(10.dp))
+            if (!syncStatus.configured) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(CinemaTheme.PureWhite)
+                        .clickable { onOpenPairModal(MobilePairModalTab.INPUT) }
+                        .padding(horizontal = 13.dp, vertical = 7.dp),
+                ) {
+                    Text("连接设备", color = CinemaTheme.OnWhite, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                }
+            } else {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Box(
+                        modifier = Modifier
+                            .frostedGlass(RoundedCornerShape(999.dp), elevated = true)
+                            .clickable { onOpenPairModal(MobilePairModalTab.GENERATE) }
+                            .padding(horizontal = 12.dp, vertical = 7.dp),
+                    ) {
+                        Text("添加设备", color = CinemaTheme.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    Box {
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .frostedGlass(CircleShape)
+                                .clickable { syncMenuExpanded = true },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(Icons.Rounded.MoreHoriz, "更多", tint = CinemaTheme.TextSecondary, modifier = Modifier.size(16.dp))
+                        }
+                        DropdownMenu(
+                            expanded = syncMenuExpanded,
+                            onDismissRequest = { syncMenuExpanded = false },
+                            containerColor = CinemaTheme.SurfacePanel,
+                        ) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = "断开本机同步",
+                                        color = CinemaTheme.Danger,
+                                        fontSize = 13.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                },
+                                onClick = {
+                                    syncMenuExpanded = false
+                                    vm.disconnectSync()
+                                },
+                            )
+                        }
                     }
                 }
-                Switch(
-                    checked = syncSourcesEnabled,
-                    onCheckedChange = { vm.setSyncSourcesEnabled(it) },
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = CinemaTheme.OnWhite,
-                        checkedTrackColor = CinemaTheme.PureWhite,
-                        uncheckedThumbColor = CinemaTheme.TextMuted,
-                        uncheckedTrackColor = CinemaTheme.SurfaceElevated,
-                        uncheckedBorderColor = CinemaTheme.Hairline,
-                    ),
-                )
             }
         }
 
@@ -2497,10 +2784,10 @@ private fun MobileSettingsScreen(
 }
 
 private fun formatSyncTimeText(tsMs: Long): String {
-    if (tsMs <= 0L) return "已就绪"
+    if (tsMs <= 0L) return "刚刚同步"
     val diffSec = (System.currentTimeMillis() - tsMs) / 1000L
     return when {
-        diffSec < 60L -> "刚刚已同步"
+        diffSec < 60L -> "刚刚同步"
         diffSec < 3600L -> "${diffSec / 60L} 分钟前同步"
         else -> SimpleDateFormat("MM-dd HH:mm 同步", Locale.getDefault()).format(Date(tsMs))
     }

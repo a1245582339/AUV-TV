@@ -192,4 +192,76 @@ class CoreModelsAndUpdaterTest {
         assertFalse(list[1].alive)
         assertEquals("不可用", list[1].speedLabel)
     }
+
+    @Test
+    fun decodesPairingSessionAndMultiRepoEnvelopeForSeamlessAutoSync() {
+        val rawSession = """
+            {"code":"583921","qrPayload":"auvsync://pair?code=583921","expiresAtMs":1735100600000,"boxId":"0123456789abcdef0123456789abcdef"}
+        """.trimIndent()
+        val parsed = json.decodeFromString<PairingCodeSession>(rawSession)
+        assertEquals("583921", parsed.code)
+        assertEquals(0L, parsed.initialVersion)
+        val tracked = parsed.copy(initialVersion = 1L)
+        assertEquals(1L, tracked.initialVersion)
+
+        val rawMulti = """
+            {
+              "kind": "multi",
+              "repos": [
+                {"name": "主力线路", "url": "https://example.invalid/sub1.json"},
+                {"name": "备用线路", "url": "https://example.invalid/sub2.json"}
+              ]
+            }
+        """.trimIndent()
+        val multiEnv = json.decodeFromString<LoadedConfigEnvelope>(rawMulti)
+        assertEquals("multi", multiEnv.kind)
+        assertEquals(2, multiEnv.repos.size)
+        assertEquals("https://example.invalid/sub1.json", multiEnv.repos.first().url)
+    }
+
+    @Test
+    fun syncSourceMatcherClassifiesThreeBranchesAndNormalizesTrailingSlash() {
+        assertTrue(SyncSourceMatcher.isSameSourceUrl(" https://example.com/vod.json/ ", "https://example.com/vod.json"))
+        assertFalse(SyncSourceMatcher.isSameSourceUrl("https://example.com/a.json", "https://example.com/b.json"))
+
+        val remoteA = SyncedSubscriptions(
+            vodUrl = "https://example.com/vod.json/",
+            liveUrl = "https://example.com/live.m3u/",
+            updatedAt = 1000L,
+        )
+
+        // Branch 1: Either local or remote is unconfigured
+        assertEquals(
+            PairingConflictBranch.ONE_SIDE_EMPTY_AUTO_MERGE,
+            SyncSourceMatcher.classifyPairing("", "", remoteA),
+        )
+        assertEquals(
+            PairingConflictBranch.ONE_SIDE_EMPTY_AUTO_MERGE,
+            SyncSourceMatcher.classifyPairing("https://example.com/vod.json", "", null),
+        )
+        assertEquals(
+            PairingConflictBranch.ONE_SIDE_EMPTY_AUTO_MERGE,
+            SyncSourceMatcher.classifyPairing("https://example.com/vod.json", "", SyncedSubscriptions()),
+        )
+
+        // Branch 2: Same VOD + identical or one-side-empty custom Live
+        assertEquals(
+            PairingConflictBranch.SAME_SOURCE_AUTO_MERGE,
+            SyncSourceMatcher.classifyPairing("https://example.com/vod.json", "", remoteA),
+        )
+        assertEquals(
+            PairingConflictBranch.SAME_SOURCE_AUTO_MERGE,
+            SyncSourceMatcher.classifyPairing("https://example.com/vod.json/", "https://example.com/live.m3u", remoteA),
+        )
+
+        // Branch 3: Conflicting VOD or conflicting custom Live
+        assertEquals(
+            PairingConflictBranch.CONFLICT_PROMPT_OVERWRITE,
+            SyncSourceMatcher.classifyPairing("https://other.example.com/vod.json", "", remoteA),
+        )
+        assertEquals(
+            PairingConflictBranch.CONFLICT_PROMPT_OVERWRITE,
+            SyncSourceMatcher.classifyPairing("https://example.com/vod.json", "https://other.example.com/live.m3u", remoteA),
+        )
+    }
 }
