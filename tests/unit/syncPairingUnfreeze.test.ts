@@ -16,8 +16,10 @@ import {
   getSyncCredentials,
   getSyncRuntimeMeta,
   isAbortError,
+  PAIR_CODE_TTL_SEC,
   pullSyncStateFromBox,
   pushSyncStateToBox,
+  resolvePairingExpiresAtMs,
   saveSyncCredentials,
   SYNC_REQUEST_TIMEOUT_MS,
   SYNC_TIMEOUT_ERROR_MESSAGE,
@@ -186,6 +188,61 @@ describe('Sync HTTP Timeout, AbortSignal Cancellation & Parallel Pairing Creatio
     // Snapshot failed/deferred -> dirty marked true for background retry
     expect(getSyncCredentials()?.boxId).toBe(session.boxId);
     expect(getSyncRuntimeMeta().dirty).toBe(true);
+  });
+
+  it('anchors pairing code expiresAtMs to local clock when device clock skews beyond 30s and clamps within [now + 1s, now + 10m]', async () => {
+    const fixedNow = 1_750_000_000_000;
+    const ttlMs = PAIR_CODE_TTL_SEC * 1000;
+
+    // Direct helper assertions: 2h behind, 2h ahead, missing, and minor jitter within 30s
+    expect(resolvePairingExpiresAtMs(fixedNow + 2 * 3600_000 + ttlMs, fixedNow)).toBe(
+      fixedNow + ttlMs
+    );
+    expect(resolvePairingExpiresAtMs(fixedNow - 2 * 3600_000 + ttlMs, fixedNow)).toBe(
+      fixedNow + ttlMs
+    );
+    expect(resolvePairingExpiresAtMs(undefined, fixedNow)).toBe(fixedNow + ttlMs);
+    expect(resolvePairingExpiresAtMs(fixedNow + ttlMs - 4_000, fixedNow)).toBe(
+      fixedNow + ttlMs - 4_000
+    );
+    expect(resolvePairingExpiresAtMs(fixedNow + ttlMs + 8_000, fixedNow)).toBe(
+      fixedNow + ttlMs
+    );
+
+    // End-to-end createPairingCode check when local clock is 2h ahead or 2h behind server UTC
+    let serverOffsetMs = 2 * 3600_000; // Local clock 2h behind server
+    const skewedServerFetch: typeof fetch = vi.fn(async (input) => {
+      const url = new URL(typeof input === 'string' ? input : input.toString());
+      if (url.pathname.startsWith('/v1/box/')) {
+        return new Response(JSON.stringify({ ok: true, version: 1, updatedAt: Date.now() }), {
+          status: 200,
+        });
+      }
+      if (url.pathname === '/v1/pair/create') {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            expiresAt: Date.now() + serverOffsetMs + ttlMs,
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response('Not Found', { status: 404 });
+    });
+
+    const beforeSlow = Date.now();
+    const behindSession = await createPairingCode({ fetchImpl: skewedServerFetch });
+    const afterSlow = Date.now();
+    expect(behindSession.expiresAtMs).toBeGreaterThanOrEqual(beforeSlow + ttlMs - 500);
+    expect(behindSession.expiresAtMs).toBeLessThanOrEqual(afterSlow + ttlMs);
+
+    serverOffsetMs = -2 * 3600_000; // Local clock 2h ahead of server (server expiresAt < localNow!)
+    const beforeFast = Date.now();
+    const aheadSession = await createPairingCode({ fetchImpl: skewedServerFetch });
+    const afterFast = Date.now();
+    expect(aheadSession.expiresAtMs).toBeGreaterThan(afterFast);
+    expect(aheadSession.expiresAtMs).toBeGreaterThanOrEqual(beforeFast + ttlMs - 500);
+    expect(aheadSession.expiresAtMs).toBeLessThanOrEqual(afterFast + ttlMs);
   });
 });
 

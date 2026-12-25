@@ -10,6 +10,7 @@ import {
   getSyncCredentials,
   getSyncRuntimeMeta,
   isAbortError,
+  PAIR_CODE_TTL_SEC,
   PAIR_WAIT_POLL_INTERVAL_MS,
   type PairingCodeSession,
   type PendingSyncConflictSession,
@@ -37,7 +38,7 @@ function formatRelativeSyncTime(ts: number): string {
 }
 
 function formatCountdownClock(remainingMs: number): string {
-  const totalSec = Math.max(0, Math.ceil(remainingMs / 1000));
+  const totalSec = Math.min(PAIR_CODE_TTL_SEC, Math.max(0, Math.ceil(remainingMs / 1000)));
   const m = Math.floor(totalSec / 60);
   const s = totalSec % 60;
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
