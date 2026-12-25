@@ -279,8 +279,228 @@ data class WatchHistoryItem(
     val lineName: String,
     val episodeIndex: Int,
     val episodeName: String,
-    val episodeUrl: String,
+    val episodeUrl: String = "",
     val positionMs: Long,
     val durationMs: Long,
     val updatedAtMs: Long,
+    val normKey: String = "",
+    val deleted: Boolean = false,
+)
+
+// =========================================================================
+// Site Health Patrol, 24h Circuit Breaker & 256KB First-Segment Stream Probe
+// =========================================================================
+
+@Serializable
+data class SiteProbeOutcome(
+    val siteKey: String = "",
+    val siteName: String = "",
+    val alive: Boolean = true,
+    val latencyMs: Long = 0L,
+    val score: Int = 100,
+    val consecutiveFailures: Int = 0,
+    val cooldownUntilMs: Long = 0L,
+    val error: String? = null,
+)
+
+@Serializable
+data class SiteWithHealth(
+    val site: TvBoxSite = TvBoxSite(),
+    val alive: Boolean = true,
+    val inCooldown: Boolean = false,
+    val score: Int = 100,
+    val avgLatencyMs: Long = 0L,
+    val consecutiveFailures: Int = 0,
+    val cooldownUntilMs: Long = 0L,
+)
+
+@Serializable
+data class PlayProbeCandidateInput(
+    val candidateId: String,
+    val siteKey: String,
+    val episodeUrl: String,
+    val headers: Map<String, String> = emptyMap(),
+)
+
+@Serializable
+data class StreamProbeResult(
+    val candidateId: String = "",
+    val siteKey: String = "",
+    val probeUrl: String = "",
+    val alive: Boolean = false,
+    val ttfbMs: Long = 0L,
+    val bytesRead: Long = 0L,
+    val elapsedMs: Long = 0L,
+    val speedKbps: Long = 0L,
+    val speedLabel: String = "不可用",
+    val streamKind: String = "",
+    val error: String? = null,
+)
+
+// =========================================================================
+// Series Follow & Real Main-Feature Episode Update Detection
+// =========================================================================
+
+@Serializable
+data class FollowedSeriesItem(
+    val normKey: String = "",
+    val title: String = "",
+    val poster: String = "",
+    val knownMaxEpisode: Int = 0,
+    val latestEpisodeCount: Int = 0,
+    val latestEpisodeName: String = "",
+    val hasUnreadUpdate: Boolean = false,
+    val preferredSiteKeys: List<String> = emptyList(),
+    val lastBestSiteKey: String? = null,
+    val lastBestSiteName: String? = null,
+    val lastBestVodId: String? = null,
+    val addedAt: Long = 0L,
+    val updatedAt: Long = 0L,
+    val deleted: Boolean = false,
+)
+
+@Serializable
+data class FollowCheckInput(
+    val normKey: String,
+    val title: String,
+    val poster: String = "",
+    val knownMaxEpisode: Int = 0,
+    val preferredSiteKeys: List<String> = emptyList(),
+)
+
+@Serializable
+data class FollowUpdateCheckItem(
+    val normKey: String = "",
+    val title: String = "",
+    val knownMaxEpisode: Int = 0,
+    val latestEpisodeCount: Int = 0,
+    val latestEpisodeName: String = "",
+    val hasUpdate: Boolean = false,
+    val bestSiteKey: String? = null,
+    val bestSiteName: String? = null,
+    val bestVodId: String? = null,
+    val checkedSites: Int = 0,
+    val checkedAtMs: Long = 0L,
+)
+
+// =========================================================================
+// Zero-Account 6-Digit Pairing & AES-256-GCM E2EE Sync Protocol (SyncStateV1)
+// =========================================================================
+
+@Serializable
+data class NativeSyncStatus(
+    val configured: Boolean = false,
+    val apiBase: String = "https://sync.auvtv.ccwu.cc",
+    val boxId: String? = null,
+    val lastVersion: Long = 0L,
+    val lastSyncedAtMs: Long = 0L,
+)
+
+@Serializable
+data class PairingCodeSession(
+    val code: String = "",
+    val qrPayload: String = "",
+    val expiresAtMs: Long = 0L,
+    val boxId: String = "",
+)
+
+@Serializable
+data class ClaimedSyncCredentials(
+    val boxId: String = "",
+    val masterKey: String = "",
+)
+
+@Serializable
+data class SyncPushAck(
+    val version: Long = 0L,
+    val updatedAt: Long = 0L,
+    val boxId: String = "",
+)
+
+@Serializable
+data class SyncPullOutcome(
+    val found: Boolean = false,
+    val notModified: Boolean = false,
+    val version: Long = 0L,
+    val updatedAt: Long = 0L,
+    val state: SyncStateV1? = null,
+)
+
+@Serializable
+data class SyncPullAndMergeOutcome(
+    val mergedState: SyncStateV1,
+    val remoteFound: Boolean = false,
+    val notModified: Boolean = false,
+    val version: Long = 0L,
+    val updatedAt: Long = 0L,
+)
+
+@Serializable
+data class SyncedSubscriptions(
+    val vodUrl: String = "",
+    val liveUrl: String = "",
+    val updatedAt: Long = 0L,
+)
+
+@Serializable
+data class SyncedHistoryItem(
+    val normKey: String = "",
+    val title: String = "",
+    val poster: String = "",
+    val siteKey: String = "",
+    val siteName: String = "",
+    val vodId: String = "",
+    val lineIndex: Int = 0,
+    val lineName: String = "",
+    val episodeIndex: Int = 0,
+    val episodeName: String = "",
+    val positionSec: Double = 0.0,
+    val durationSec: Double = 0.0,
+    val updatedAt: Long = 0L,
+    val deleted: Boolean = false,
+)
+
+@Serializable
+data class SyncedFollowItem(
+    val normKey: String = "",
+    val title: String = "",
+    val poster: String = "",
+    val knownMaxEpisode: Int = 0,
+    val latestEpisodeCount: Int = 0,
+    val latestEpisodeName: String = "",
+    val hasUnreadUpdate: Boolean = false,
+    val preferredSiteKeys: List<String> = emptyList(),
+    val lastBestSiteKey: String? = null,
+    val lastBestSiteName: String? = null,
+    val lastBestVodId: String? = null,
+    val addedAt: Long = 0L,
+    val updatedAt: Long = 0L,
+    val deleted: Boolean = false,
+)
+
+@Serializable
+data class SyncedSiteHealth(
+    val score: Int = 100,
+    val avgLatencyMs: Long = 0L,
+    val cooldownUntil: Long = 0L,
+    val updatedAt: Long = 0L,
+)
+
+@Serializable
+data class SyncStateV1(
+    val schemaVersion: Int = 1,
+    val updatedAt: Long = 0L,
+    val subscriptions: SyncedSubscriptions? = null,
+    val history: List<SyncedHistoryItem> = emptyList(),
+    val follows: List<SyncedFollowItem> = emptyList(),
+    val siteHealth: Map<String, SyncedSiteHealth> = emptyMap(),
+)
+
+data class SyncApplySummary(
+    val vodUrlToReload: String? = null,
+    val liveUrlToReload: String? = null,
+    val historyCount: Int = 0,
+    val followCount: Int = 0,
+    val version: Long = 0L,
+    val syncedAtMs: Long = 0L,
 )

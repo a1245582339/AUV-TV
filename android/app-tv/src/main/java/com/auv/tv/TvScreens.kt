@@ -27,23 +27,27 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.LiveTv
 import androidx.compose.material.icons.rounded.Movie
+import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.NotificationsNone
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -66,6 +70,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
@@ -73,7 +79,6 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -83,6 +88,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -95,9 +101,13 @@ import coil.request.ImageRequest
 import com.auv.core.AmbientPalette
 import com.auv.core.ApkUpdater
 import com.auv.core.AuvMediaPlayer
+import com.auv.core.FollowedSeriesItem
+import com.auv.core.PairingCodeSession
 import com.auv.core.QrCodeBitmap
+import com.auv.core.SiteWithHealth
 import com.auv.core.VodDetail
 import com.auv.core.VodItem
+import com.auv.core.WatchHistoryItem
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -115,16 +125,20 @@ fun TvRootScreen(vm: TvViewModel) {
     val availableUpdate by vm.availableUpdate.collectAsState()
     val focusedItem by vm.focusedPreviewItem.collectAsState()
     val payload by vm.homePayload.collectAsState()
+    val pairingSession by vm.pairingSession.collectAsState()
+    val syncBusy by vm.syncBusy.collectAsState()
+    val relayTitle by vm.relayResolvingTitle.collectAsState()
 
     val context = LocalContext.current
     val activity = context as? Activity
     val scope = rememberCoroutineScope()
     var lastBackMs by remember { mutableLongStateOf(0L) }
     var downloadProgress by remember { mutableStateOf<Float?>(null) }
+    var showTvPairKeypad by remember { mutableStateOf(false) }
 
-    // Dynamic ambient hue extracted from focused/hero artwork (Fire TV 2026 signature!)
+    // Cool frosted cinema ambient hue extracted from focused/hero artwork (zero golden/amber tint)
     val heroCandidate = focusedItem ?: payload.recommend.firstOrNull()
-    var targetAmbientColor by remember { mutableStateOf(Color(0xFF9F3B09)) }
+    var targetAmbientColor by remember { mutableStateOf(Color(0xFF1B3B6F)) }
     LaunchedEffect(heroCandidate?.vodId) {
         if (heroCandidate != null) {
             targetAmbientColor = Color(AmbientPalette.fallbackColorInt("${heroCandidate.vodId}:${heroCandidate.vodName}"))
@@ -136,7 +150,7 @@ fun TvRootScreen(vm: TvViewModel) {
         label = "tvAmbientWash",
     )
 
-    BackHandler(enabled = overlay == TvOverlay.None) {
+    BackHandler(enabled = overlay == TvOverlay.None && !showTvPairKeypad && pairingSession == null) {
         if (activeTab != TvTab.HOME) {
             vm.selectTab(TvTab.HOME)
         } else {
@@ -180,39 +194,47 @@ fun TvRootScreen(vm: TvViewModel) {
             }
             TvOverlay.None -> {
                 if (activeTab == TvTab.LIVE) {
-                    // Instant full-screen living-room TV experience (OK影视 style!)
                     TvLiveStage(vm = vm, onExitLive = { vm.selectTab(TvTab.HOME) })
                 } else {
-                    // Living ambient wash layer covering top stage (Fire TV 2026 look!)
                     Box(modifier = Modifier.fillMaxSize()) {
+                        // Blurred poster ambient atmosphere beneath frosted glass UI
+                        if (heroCandidate != null && heroCandidate.vodPic.isNotBlank()) {
+                            AsyncImage(
+                                model = vm.repo.buildPosterProxyUrl(heroCandidate.vodPic),
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .blur(44.dp)
+                                    .alpha(0.26f),
+                            )
+                        }
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .fillMaxHeight(0.68f)
+                                .fillMaxHeight(0.72f)
                                 .background(
                                     Brush.verticalGradient(
-                                        0f to ambientColor.copy(alpha = 0.88f),
-                                        0.58f to ambientColor.copy(alpha = 0.42f),
+                                        0f to ambientColor.copy(alpha = 0.80f),
+                                        0.58f to ambientColor.copy(alpha = 0.36f),
                                         1f to TvCinema.BgCanvas,
                                     ),
                                 ),
                         )
-                        // Subtle left-to-right theater contrast gradient
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .fillMaxHeight(0.68f)
+                                .fillMaxHeight(0.72f)
                                 .background(
                                     Brush.horizontalGradient(
-                                        0f to Color(0x8A050609),
-                                        0.55f to Color(0x28050609),
+                                        0f to Color(0x8E050609),
+                                        0.55f to Color(0x2E050609),
                                         1f to Color.Transparent,
                                     ),
                                 ),
                         )
 
                         Column(modifier = Modifier.fillMaxSize()) {
-                            // Fire TV Floating Minimal Top Icon Bar
                             TvFloatingTopNavBar(
                                 activeTab = activeTab,
                                 onSelectTab = { vm.selectTab(it) },
@@ -228,11 +250,18 @@ fun TvRootScreen(vm: TvViewModel) {
                                         vm = vm,
                                         ambientColor = ambientColor,
                                         onAmbientSampled = { targetAmbientColor = it },
+                                        onOpenPairKeypad = { showTvPairKeypad = true },
                                     )
                                     TvTab.SEARCH -> TvSearchStage(vm)
-                                    TvTab.HISTORY -> TvHistoryStage(vm)
+                                    TvTab.HISTORY -> TvHistoryStage(
+                                        vm = vm,
+                                        onOpenPairKeypad = { showTvPairKeypad = true },
+                                    )
                                     TvTab.CLOUD -> TvCloudStage(vm)
-                                    TvTab.SETTINGS -> TvSettingsStage(vm)
+                                    TvTab.SETTINGS -> TvSettingsStage(
+                                        vm = vm,
+                                        onOpenPairKeypad = { showTvPairKeypad = true },
+                                    )
                                     TvTab.LIVE -> {}
                                 }
                             }
@@ -242,15 +271,57 @@ fun TvRootScreen(vm: TvViewModel) {
             }
         }
 
-        // Sleek floating pill toast
+        // Cross-source relay resolving frosted overlay
+        relayTitle?.let { title ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0xA6040508)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .tvFrostedModal(RoundedCornerShape(24.dp))
+                        .padding(horizontal = 36.dp, vertical = 28.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    CircularProgressIndicator(color = TvCinema.FocusWhite, strokeWidth = 3.dp, modifier = Modifier.size(38.dp))
+                    Spacer(Modifier.height(16.dp))
+                    Text("正在为您匹配最快活源接力续播", color = TvCinema.TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(6.dp))
+                    Text("《$title》", color = TvCinema.IceCrystal, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+
+        // Pure D-Pad 10ft 6-Digit Remote Keypad Modal (zero system IME needed!)
+        if (showTvPairKeypad) {
+            TvRemotePairKeypadModal(
+                busy = syncBusy,
+                onSubmit = { digits ->
+                    vm.claimPairingCode(digits) {
+                        showTvPairKeypad = false
+                    }
+                },
+                onDismiss = { if (!syncBusy) showTvPairKeypad = false },
+            )
+        }
+
+        // Generated 6-Digit Pairing Code Display Modal
+        pairingSession?.let { session ->
+            TvGeneratedPairCodeModal(
+                session = session,
+                onDismiss = { vm.dismissPairingSession() },
+            )
+        }
+
+        // Sleek floating frosted pill toast
         banner?.let { msg ->
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .padding(bottom = 28.dp)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(Color(0xE6141720))
-                    .border(1.dp, TvCinema.GlassBorder, RoundedCornerShape(999.dp))
+                    .tvFrostedModal(RoundedCornerShape(999.dp))
                     .padding(horizontal = 24.dp, vertical = 12.dp),
             ) {
                 Text(msg, color = TvCinema.TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
@@ -288,7 +359,7 @@ fun TvRootScreen(vm: TvViewModel) {
                                     )
                                     Text(
                                         entry.url,
-                                        color = if (focused) Color(0xAA090A0F) else TvCinema.TextMuted,
+                                        color = if (focused) Color(0xAA08090E) else TvCinema.TextMuted,
                                         fontSize = 12.sp,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
@@ -400,7 +471,330 @@ fun TvRootScreen(vm: TvViewModel) {
 }
 
 // =========================================================================
-// FIRE TV FLOATING MINIMAL ICON TOP BAR
+// 10FT D-PAD FRIENDLY 6-DIGIT PAIRING MODALS (TV REMOTE OPTIMIZED)
+// =========================================================================
+
+@Composable
+private fun TvRemotePairKeypadModal(
+    busy: Boolean,
+    onSubmit: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var digits by remember { mutableStateOf("") }
+    val centerKeyFocus = remember { FocusRequester() }
+
+    fun appendDigit(d: Char) {
+        if (busy || digits.length >= 6) return
+        val next = digits + d
+        digits = next
+        if (next.length == 6) {
+            onSubmit(next)
+        }
+    }
+
+    BackHandler(enabled = !busy) { onDismiss() }
+
+    LaunchedEffect(Unit) {
+        delay(80)
+        runCatching { centerKeyFocus.requestFocus() }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xCC040508))
+            .onPreviewKeyEvent { evt ->
+                if (evt.type != KeyEventType.KeyDown || busy) return@onPreviewKeyEvent false
+                when (evt.key) {
+                    Key.Zero, Key.NumPad0 -> { appendDigit('0'); true }
+                    Key.One, Key.NumPad1 -> { appendDigit('1'); true }
+                    Key.Two, Key.NumPad2 -> { appendDigit('2'); true }
+                    Key.Three, Key.NumPad3 -> { appendDigit('3'); true }
+                    Key.Four, Key.NumPad4 -> { appendDigit('4'); true }
+                    Key.Five, Key.NumPad5 -> { appendDigit('5'); true }
+                    Key.Six, Key.NumPad6 -> { appendDigit('6'); true }
+                    Key.Seven, Key.NumPad7 -> { appendDigit('7'); true }
+                    Key.Eight, Key.NumPad8 -> { appendDigit('8'); true }
+                    Key.Nine, Key.NumPad9 -> { appendDigit('9'); true }
+                    Key.Backspace, Key.Delete -> {
+                        if (digits.isNotEmpty()) digits = digits.dropLast(1)
+                        true
+                    }
+                    else -> false
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            modifier = Modifier
+                .width(740.dp)
+                .tvFrostedModal(RoundedCornerShape(26.dp))
+                .padding(horizontal = 36.dp, vertical = 30.dp),
+            horizontalArrangement = Arrangement.spacedBy(34.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            // Left: 6 Large Digit Slots + Explanation + Actions
+            Column(
+                modifier = Modifier.weight(1.1f),
+                horizontalAlignment = Alignment.Start,
+            ) {
+                Text(
+                    text = "输入 6 位多端接力码",
+                    color = TvCinema.TextPrimary,
+                    fontSize = 24.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "用遥控器方向键点选右侧数字，输满 6 位自动完成端到端加密配对，一次同步点播源、直播源、观看进度与追更列表。",
+                    color = TvCinema.TextMuted,
+                    fontSize = 13.5.sp,
+                    lineHeight = 19.sp,
+                )
+                Spacer(Modifier.height(22.dp))
+
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    repeat(6) { idx ->
+                        val ch = digits.getOrNull(idx)?.toString().orEmpty()
+                        val isActiveSlot = idx == digits.length && !busy
+                        Box(
+                            modifier = Modifier
+                                .width(50.dp)
+                                .height(62.dp)
+                                .tvFrostedGlass(
+                                    shape = RoundedCornerShape(14.dp),
+                                    elevated = ch.isNotEmpty() || isActiveSlot,
+                                    borderWidth = if (isActiveSlot) 2.dp else 0.9.dp,
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = ch.ifEmpty { "·" },
+                                color = if (ch.isNotEmpty()) TvCinema.FocusWhite else Color(0x48FFFFFF),
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 28.sp,
+                            )
+                        }
+                        if (idx == 2) {
+                            Spacer(Modifier.width(4.dp))
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(22.dp))
+
+                if (busy) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(color = TvCinema.FocusWhite, strokeWidth = 2.5.dp, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(10.dp))
+                        Text("正在解密并同步多端数据...", color = TvCinema.IceCrystal, fontSize = 14.5.sp)
+                    }
+                } else {
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        TvFocusCard(
+                            onClick = { if (digits.length == 6) onSubmit(digits) },
+                            invertOnFocus = true,
+                            idleBg = if (digits.length == 6) TvCinema.FocusWhite else TvCinema.GlassIdle,
+                            cornerRadius = 999.dp,
+                        ) { focused ->
+                            val active = focused || digits.length == 6
+                            Text(
+                                text = "确认配对",
+                                color = if (active) TvCinema.OnFocusWhite else TvCinema.TextSecondary,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 24.dp, vertical = 11.dp),
+                            )
+                        }
+                        TvFocusCard(
+                            onClick = onDismiss,
+                            invertOnFocus = true,
+                            cornerRadius = 999.dp,
+                        ) { focused ->
+                            Text(
+                                text = "取消",
+                                color = if (focused) TvCinema.OnFocusWhite else TvCinema.TextPrimary,
+                                fontSize = 15.sp,
+                                modifier = Modifier.padding(horizontal = 22.dp, vertical = 11.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Right: Large 3x4 D-Pad Keypad Grid
+            val keypadRows = listOf(
+                listOf("1", "2", "3"),
+                listOf("4", "5", "6"),
+                listOf("7", "8", "9"),
+                listOf("清空", "0", "退格"),
+            )
+            Column(
+                modifier = Modifier.width(268.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                keypadRows.forEach { row ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        row.forEach { keyLabel ->
+                            val isCenterFive = keyLabel == "5"
+                            TvFocusCard(
+                                onClick = {
+                                    when (keyLabel) {
+                                        "清空" -> if (!busy) digits = ""
+                                        "退格" -> if (!busy && digits.isNotEmpty()) digits = digits.dropLast(1)
+                                        else -> appendDigit(keyLabel.first())
+                                    }
+                                },
+                                invertOnFocus = true,
+                                cornerRadius = 14.dp,
+                                scaleOnFocus = 1.07f,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(56.dp)
+                                    .then(if (isCenterFive) Modifier.focusRequester(centerKeyFocus) else Modifier),
+                            ) { focused ->
+                                val isDigit = keyLabel.length == 1
+                                Text(
+                                    text = keyLabel,
+                                    color = if (focused) TvCinema.OnFocusWhite else if (isDigit) TvCinema.TextPrimary else TvCinema.IceCrystal,
+                                    fontFamily = if (isDigit) FontFamily.Monospace else FontFamily.Default,
+                                    fontSize = if (isDigit) 22.sp else 14.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.align(Alignment.Center),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TvGeneratedPairCodeModal(
+    session: PairingCodeSession,
+    onDismiss: () -> Unit,
+) {
+    val clean = session.code.filter { it.isDigit() }.padEnd(6, '0').take(6)
+    val spacedCode = "${clean.take(3)} ${clean.drop(3)}"
+    val qrBitmap = remember(session.qrPayload) {
+        QrCodeBitmap.generate(session.qrPayload.ifBlank { "auvsync://pair?code=$clean" }, 520)
+    }
+    val closeFocus = remember { FocusRequester() }
+    var remainSec by remember(session.expiresAtMs) {
+        mutableLongStateOf(((session.expiresAtMs - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L))
+    }
+
+    BackHandler { onDismiss() }
+
+    LaunchedEffect(Unit) {
+        delay(80)
+        runCatching { closeFocus.requestFocus() }
+    }
+    LaunchedEffect(session.expiresAtMs) {
+        while (remainSec > 0L) {
+            delay(1000L)
+            remainSec = ((session.expiresAtMs - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L)
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xCC040508)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            modifier = Modifier
+                .width(680.dp)
+                .tvFrostedModal(RoundedCornerShape(26.dp))
+                .padding(horizontal = 36.dp, vertical = 32.dp),
+            horizontalArrangement = Arrangement.spacedBy(32.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (qrBitmap != null) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(Color.White)
+                        .padding(14.dp),
+                ) {
+                    Image(
+                        bitmap = qrBitmap.asImageBitmap(),
+                        contentDescription = "同步二维码",
+                        modifier = Modifier.size(196.dp),
+                    )
+                }
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text("6 位多端接力码", color = TvCinema.TextPrimary, fontSize = 24.sp, fontWeight = FontWeight.ExtraBold)
+                Spacer(Modifier.height(12.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .tvFrostedGlass(RoundedCornerShape(16.dp), elevated = true)
+                        .padding(vertical = 14.dp, horizontal = 18.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = spacedCode,
+                        color = TvCinema.FocusWhite,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 42.sp,
+                        letterSpacing = 4.sp,
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+                val mm = remainSec / 60L
+                val ss = remainSec % 60L
+                Text(
+                    text = if (remainSec > 0L) {
+                        "10 分钟内有效（剩余 %02d:%02d）· 一次使用后自动失效".format(mm, ss)
+                    } else {
+                        "该接力码已过期，请关闭后重新生成"
+                    },
+                    color = if (remainSec > 0L) TvCinema.IceCrystal else TvCinema.Danger,
+                    fontSize = 13.5.sp,
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "在手机或电脑端输入上方 6 位数字，即可将本机配置与观看记录端到端加密同步到位。",
+                    color = TvCinema.TextMuted,
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp,
+                )
+                Spacer(Modifier.height(18.dp))
+                TvFocusCard(
+                    onClick = onDismiss,
+                    invertOnFocus = true,
+                    idleBg = TvCinema.FocusWhite,
+                    cornerRadius = 999.dp,
+                    modifier = Modifier.focusRequester(closeFocus),
+                ) {
+                    Text(
+                        text = "完成",
+                        color = TvCinema.OnFocusWhite,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp,
+                        modifier = Modifier.padding(horizontal = 28.dp, vertical = 11.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+// =========================================================================
+// FLOATING FROSTED TOP NAV BAR
 // =========================================================================
 
 @Composable
@@ -433,7 +827,6 @@ private fun TvFloatingTopNavBar(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-        // Left minimalist icon row (pure floating monochrome icons; active/focused pops in crisp white square)
         Row(
             horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalAlignment = Alignment.Top,
@@ -445,18 +838,18 @@ private fun TvFloatingTopNavBar(
                         onClick = { onSelectTab(tab) },
                         cornerRadius = 12.dp,
                         scaleOnFocus = 1.08f,
-                        idleBg = if (isSelected) TvCinema.FocusWhite else Color.Transparent,
+                        idleBg = if (isSelected) TvCinema.FocusWhite else TvCinema.GlassSubtle,
                         focusedBg = TvCinema.FocusWhite,
                         invertOnFocus = true,
                         selected = isSelected,
-                        showIdleBorder = false,
+                        showIdleBorder = !isSelected,
                         modifier = Modifier.size(42.dp),
                     ) { focused ->
                         val active = focused || isSelected
                         Icon(
                             imageVector = icon,
                             contentDescription = label,
-                            tint = if (active) TvCinema.OnFocusWhite else Color(0xDCFFFFFF),
+                            tint = if (active) TvCinema.OnFocusWhite else Color(0xE0FFFFFF),
                             modifier = Modifier
                                 .align(Alignment.Center)
                                 .size(22.dp),
@@ -473,7 +866,6 @@ private fun TvFloatingTopNavBar(
             }
         }
 
-        // Right refined brand signature + crisp tabular clock
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -499,12 +891,10 @@ private fun TvFloatingTopNavBar(
                 Spacer(Modifier.width(8.dp))
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(Color(0x22FFFFFF))
-                        .border(0.75.dp, Color(0x38FFFFFF), RoundedCornerShape(999.dp))
+                        .tvFrostedGlass(RoundedCornerShape(999.dp), elevated = true, borderWidth = 0.75.dp)
                         .padding(horizontal = 9.dp, vertical = 3.dp),
                 ) {
-                    Text("永久免费", color = TvCinema.TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                    Text("永久免费", color = TvCinema.IceCrystal, fontSize = 11.sp, fontWeight = FontWeight.Medium)
                 }
             }
             if (clock.isNotEmpty()) {
@@ -521,7 +911,7 @@ private fun TvFloatingTopNavBar(
 }
 
 // =========================================================================
-// TV HOME STAGE — Fire TV Dynamic Ambient Hero + Wide Spotlight + Hub Tiles + Poster Rows
+// TV HOME STAGE — Frosted Ambient Hero + Follow Alert Capsule + Relay & Follow Shelves
 // =========================================================================
 
 @Composable
@@ -529,6 +919,7 @@ private fun TvHomeStage(
     vm: TvViewModel,
     ambientColor: Color,
     onAmbientSampled: (Color) -> Unit,
+    onOpenPairKeypad: () -> Unit,
 ) {
     val sub by vm.subscription.collectAsState()
     val activeSiteKey by vm.activeSiteKey.collectAsState()
@@ -537,15 +928,29 @@ private fun TvHomeStage(
     val catItems by vm.categoryItems.collectAsState()
     val loading by vm.homeLoading.collectAsState()
     val focusedItem by vm.focusedPreviewItem.collectAsState()
+    val history by vm.history.collectAsState()
+    val follows by vm.follows.collectAsState()
+    val healthySites by vm.healthySites.collectAsState()
+    val allSitesHealth by vm.allSitesHealth.collectAsState()
+    val siteProbing by vm.siteProbing.collectAsState()
 
-    val availableSites = remember(sub) {
+    val allConfiguredSites = remember(sub) {
         sub?.sites?.filter { it.capability != "config" && it.capability != "notice" }.orEmpty()
     }
+    val visibleHealthySites = remember(healthySites, allConfiguredSites) {
+        if (healthySites.isNotEmpty()) healthySites
+        else allConfiguredSites.map { SiteWithHealth(site = it, alive = true) }
+    }
+    val filteredDeadCount = (allSitesHealth.size - visibleHealthySites.size).coerceAtLeast(0)
+
+    val unreadFollowAlerts = remember(follows) {
+        follows.filter { it.hasUnreadUpdate && it.latestEpisodeCount > 0 }
+    }
+
     val displayItems = if (activeCat == null) payload.recommend else catItems
     val heroItem = focusedItem ?: displayItems.firstOrNull()
     val context = LocalContext.current
 
-    // Sample real dominant color from focused hero poster when loaded
     val heroPosterUrl = heroItem?.vodPic?.let { vm.repo.buildPosterProxyUrl(it) }.orEmpty()
     var showSiteDialog by remember { mutableStateOf(false) }
 
@@ -554,7 +959,50 @@ private fun TvHomeStage(
         contentPadding = PaddingValues(bottom = 44.dp),
         verticalArrangement = Arrangement.spacedBy(18.dp),
     ) {
-        // BAND 1: Dynamic Ambient Hero Billboard
+        // TOP FOLLOW UPDATE REMINDER CAPSULE (10ft D-Pad One-Click Play!)
+        if (unreadFollowAlerts.isNotEmpty()) {
+            val topAlert = unreadFollowAlerts.first()
+            item(key = "tv_follow_alert_${topAlert.normKey}") {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 44.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TvFocusCard(
+                        onClick = { vm.jumpToFollowedLatestEpisode(topAlert) },
+                        invertOnFocus = true,
+                        cornerRadius = 999.dp,
+                        scaleOnFocus = 1.03f,
+                        idleBg = Color(0x28FFFFFF),
+                    ) { focused ->
+                        Text(
+                            text = "🔔《${topAlert.title}》已更新至第 ${topAlert.latestEpisodeCount} 集 · 立即观看",
+                            color = if (focused) TvCinema.OnFocusWhite else TvCinema.FocusWhite,
+                            fontSize = 14.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 22.dp, vertical = 10.dp),
+                        )
+                    }
+                    TvFocusCard(
+                        onClick = { vm.dismissFollowUpdateAlert(topAlert.normKey) },
+                        invertOnFocus = true,
+                        cornerRadius = 999.dp,
+                        scaleOnFocus = 1.05f,
+                    ) { focused ->
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "关闭提醒",
+                            tint = if (focused) TvCinema.OnFocusWhite else TvCinema.TextSecondary,
+                            modifier = Modifier.padding(9.dp).size(16.dp),
+                        )
+                    }
+                }
+            }
+        }
+
+        // BAND 1: Dynamic Frosted Ambient Hero Billboard
         item(key = "hero_billboard") {
             Box(
                 modifier = Modifier
@@ -569,7 +1017,6 @@ private fun TvHomeStage(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        // Left typography & pure-white / frosted-glass CTAs
                         Column(
                             modifier = Modifier
                                 .weight(1.15f)
@@ -580,7 +1027,7 @@ private fun TvHomeStage(
                                     append(if (sub == null) "今日为您精选" else "正在聚焦")
                                     if (score != null) append("  ·  ★ $score")
                                 },
-                                color = TvCinema.AccentWarm,
+                                color = TvCinema.IceCrystal,
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 letterSpacing = 0.6.sp,
@@ -607,7 +1054,6 @@ private fun TvHomeStage(
                             }
                             Spacer(Modifier.height(20.dp))
                             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                // Primary Pure White Pill CTA
                                 TvFocusCard(
                                     onClick = { vm.openVodItem(heroItem) },
                                     cornerRadius = 999.dp,
@@ -630,18 +1076,16 @@ private fun TvHomeStage(
                                         )
                                     }
                                 }
-                                // Secondary Frosted Charcoal Glass Pill
                                 TvFocusCard(
                                     onClick = {
-                                        if (availableSites.isEmpty()) vm.selectTab(TvTab.SETTINGS) else showSiteDialog = true
+                                        if (allConfiguredSites.isEmpty()) onOpenPairKeypad() else showSiteDialog = true
                                     },
                                     cornerRadius = 999.dp,
                                     scaleOnFocus = 1.07f,
-                                    idleBg = Color(0x6B181A22),
                                     invertOnFocus = true,
                                 ) { focused ->
                                     Text(
-                                        text = if (availableSites.isEmpty()) "扫码配源" else "切换片源",
+                                        text = if (allConfiguredSites.isEmpty()) "6 位码接力配源" else "切换片源",
                                         color = if (focused) TvCinema.OnFocusWhite else TvCinema.TextPrimary,
                                         fontSize = 14.5.sp,
                                         fontWeight = FontWeight.SemiBold,
@@ -651,19 +1095,17 @@ private fun TvHomeStage(
                             }
                         }
 
-                        // Right floating Key-Art Poster + soft atmospheric wide visual (Fire TV Penguin Town composition!)
                         Box(
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxHeight(),
                             contentAlignment = Alignment.CenterEnd,
                         ) {
-                            // Atmospheric wide backdrop card softly fading into ambient color
                             Box(
                                 modifier = Modifier
                                     .width(340.dp)
                                     .height(194.dp)
-                                    .clip(RoundedCornerShape(18.dp)),
+                                    .tvFrostedGlass(RoundedCornerShape(18.dp)),
                             ) {
                                 AsyncImage(
                                     model = ImageRequest.Builder(context)
@@ -686,25 +1128,14 @@ private fun TvHomeStage(
                                         .fillMaxSize()
                                         .background(
                                             Brush.horizontalGradient(
-                                                0f to ambientColor.copy(alpha = 0.86f),
+                                                0f to ambientColor.copy(alpha = 0.84f),
                                                 0.42f to ambientColor.copy(alpha = 0.25f),
                                                 1f to Color.Transparent,
                                             ),
                                         ),
                                 )
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .background(
-                                            Brush.verticalGradient(
-                                                0.6f to Color.Transparent,
-                                                1f to TvCinema.BgCanvas.copy(alpha = 0.72f),
-                                            ),
-                                        ),
-                                )
                             }
 
-                            // Crisp floating 2:3 Key-Art Poster overlapping left-center of backdrop
                             AsyncImage(
                                 model = heroPosterUrl,
                                 contentDescription = heroItem.vodName,
@@ -715,8 +1146,7 @@ private fun TvHomeStage(
                                     .width(132.dp)
                                     .height(194.dp)
                                     .shadow(24.dp, RoundedCornerShape(16.dp))
-                                    .clip(RoundedCornerShape(16.dp))
-                                    .border(1.dp, Color(0x38FFFFFF), RoundedCornerShape(16.dp)),
+                                    .tvFrostedGlass(RoundedCornerShape(16.dp), elevated = true),
                             )
                         }
                     }
@@ -728,7 +1158,154 @@ private fun TvHomeStage(
             }
         }
 
-        // BAND 2: Fire TV Spotlight Wide Cinema Row (5 crisp landscape cards right under Hero!)
+        // BAND 1.5: MULTI-DEVICE RELAY WATCHING SHELF
+        if (activeCat == null && history.isNotEmpty()) {
+            item(key = "tv_relay_watching_shelf") {
+                val localSiteSet = remember(allConfiguredSites) { allConfiguredSites.map { it.key }.toSet() }
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 44.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("接力观看", color = TvCinema.TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                        Text("自动匹配高分活源无缝续播", color = TvCinema.TextMuted, fontSize = 12.5.sp)
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 44.dp),
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    ) {
+                        items(history.take(10), key = { "tv_hist_${it.id}" }) { h ->
+                            val progress = if (h.durationMs > 0L) (h.positionMs.toFloat() / h.durationMs.toFloat()).coerceIn(0.05f, 1f) else 0.2f
+                            val isCrossDevice = h.episodeUrl.isBlank() || (localSiteSet.isNotEmpty() && h.siteKey !in localSiteSet)
+                            TvFocusCard(
+                                onClick = { vm.openHistoryItem(h) },
+                                cornerRadius = 14.dp,
+                                scaleOnFocus = 1.06f,
+                                modifier = Modifier.width(220.dp).height(124.dp),
+                            ) {
+                                AsyncImage(
+                                    model = vm.repo.buildPosterProxyUrl(h.vodPic),
+                                    contentDescription = h.vodName,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(Brush.verticalGradient(listOf(Color(0x28000000), Color(0xEA050609)))),
+                                )
+                                if (isCrossDevice) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .padding(8.dp)
+                                            .tvFrostedGlass(RoundedCornerShape(6.dp), elevated = true)
+                                            .padding(horizontal = 7.dp, vertical = 2.5.dp),
+                                    ) {
+                                        Text("多端接力", color = TvCinema.FocusWhite, fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                                Column(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomStart)
+                                        .fillMaxWidth()
+                                        .padding(12.dp),
+                                ) {
+                                    Text(h.vodName, color = TvCinema.TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    val subText = buildString {
+                                        append(h.episodeName.ifBlank { "续播" })
+                                        if (h.positionMs > 0L) {
+                                            append(" · %02d:%02d".format((h.positionMs / 60000L), (h.positionMs / 1000L) % 60L))
+                                        }
+                                    }
+                                    Text(subText, color = TvCinema.IceCrystal, fontSize = 11.5.sp, maxLines = 1)
+                                    Spacer(Modifier.height(6.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(3.dp)
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(Color(0x38FFFFFF)),
+                                    ) {
+                                        Box(modifier = Modifier.fillMaxWidth(progress).fillMaxHeight().background(TvCinema.FocusWhite))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // BAND 1.8: MY FOLLOWED SERIES SHELF
+        if (activeCat == null && follows.isNotEmpty()) {
+            item(key = "tv_follows_shelf") {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 44.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("我的追更", color = TvCinema.TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                        Text("${follows.size} 部在追", color = TvCinema.TextMuted, fontSize = 12.5.sp)
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 44.dp),
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    ) {
+                        items(follows.take(12), key = { "tv_follow_${it.normKey}" }) { f ->
+                            Column(modifier = Modifier.width(146.dp)) {
+                                TvFocusCard(
+                                    onClick = { vm.openFollowedSeries(f) },
+                                    cornerRadius = 14.dp,
+                                    scaleOnFocus = 1.06f,
+                                    modifier = Modifier.fillMaxWidth().aspectRatio(2f / 3f),
+                                ) {
+                                    AsyncImage(
+                                        model = vm.repo.buildPosterProxyUrl(f.poster),
+                                        contentDescription = f.title,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                    if (f.latestEpisodeCount > 0) {
+                                        val badgeBg = if (f.hasUnreadUpdate) TvCinema.FocusWhite else Color(0xCC0A0D15)
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.TopEnd)
+                                                .padding(7.dp)
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(badgeBg)
+                                                .padding(horizontal = 7.dp, vertical = 3.dp),
+                                        ) {
+                                            Text(
+                                                text = "更新至第${f.latestEpisodeCount}集",
+                                                color = if (f.hasUnreadUpdate) TvCinema.OnFocusWhite else TvCinema.IceCrystal,
+                                                fontSize = 10.5.sp,
+                                                fontWeight = FontWeight.Bold,
+                                            )
+                                        }
+                                    }
+                                }
+                                Spacer(Modifier.height(7.dp))
+                                Text(
+                                    text = f.title,
+                                    color = TvCinema.TextPrimary,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // BAND 2: Spotlight Wide Cinema Row
         if (displayItems.isNotEmpty()) {
             item(key = "spotlight_row") {
                 LazyRow(
@@ -768,10 +1345,10 @@ private fun TvHomeStage(
                                         .align(Alignment.TopEnd)
                                         .padding(7.dp)
                                         .clip(RoundedCornerShape(6.dp))
-                                        .background(Color(0xB8090A0F))
+                                        .background(Color(0xC8090B12))
                                         .padding(horizontal = 6.dp, vertical = 2.dp),
                                 ) {
-                                    Text("★ $score", color = TvCinema.AccentWarm, fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
+                                    Text("★ $score", color = TvCinema.IceCrystal, fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
                                 }
                             }
                             Text(
@@ -791,7 +1368,7 @@ private fun TvHomeStage(
             }
         }
 
-        // BAND 3: Clean Editorial Category Filter Pills
+        // BAND 3: Clean Frosted Category Filter Pills
         if (payload.categories.isNotEmpty()) {
             item(key = "categories_row") {
                 LazyRow(
@@ -808,7 +1385,7 @@ private fun TvHomeStage(
             }
         }
 
-        // BAND 4: Crisp 5-Column Frameless Poster Wall (chunked rows inside LazyColumn for buttery TV scroll!)
+        // BAND 4: 5-Column Frosted Poster Wall
         val wallItems = if (displayItems.size > 10 && activeCat == null) displayItems.drop(4) else displayItems
         val rows = wallItems.chunked(5)
         itemsIndexed(rows, key = { idx, _ -> "wall_row_$idx" }) { _, rowItems ->
@@ -838,8 +1415,34 @@ private fun TvHomeStage(
         AlertDialog(
             onDismissRequest = { showSiteDialog = false },
             containerColor = TvCinema.SurfaceCard,
-            shape = RoundedCornerShape(20.dp),
-            title = { Text("切换片源站点", color = TvCinema.TextPrimary, fontWeight = FontWeight.Bold) },
+            shape = RoundedCornerShape(22.dp),
+            title = {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column {
+                        Text("切换片源站点", color = TvCinema.TextPrimary, fontWeight = FontWeight.Bold)
+                        if (filteredDeadCount > 0) {
+                            Text("已自动隐藏 $filteredDeadCount 个离线站点", color = TvCinema.TextMuted, fontSize = 12.sp)
+                        }
+                    }
+                    TvFocusCard(
+                        onClick = { if (!siteProbing) vm.triggerSiteHealthPatrol(forceRefresh = true, manual = true) },
+                        invertOnFocus = true,
+                        cornerRadius = 999.dp,
+                    ) { focused ->
+                        Text(
+                            text = if (siteProbing) "测速中..." else "重新测速",
+                            color = if (focused) TvCinema.OnFocusWhite else TvCinema.IceCrystal,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp),
+                        )
+                    }
+                }
+            },
             text = {
                 LazyColumn(
                     modifier = Modifier.height(320.dp),
@@ -864,7 +1467,8 @@ private fun TvHomeStage(
                             )
                         }
                     }
-                    items(availableSites) { site ->
+                    items(visibleHealthySites, key = { it.site.key }) { entry ->
+                        val site = entry.site
                         val active = activeSiteKey == site.key
                         TvFocusCard(
                             onClick = {
@@ -877,14 +1481,28 @@ private fun TvHomeStage(
                             cornerRadius = 12.dp,
                             modifier = Modifier.fillMaxWidth(),
                         ) { focused ->
-                            Text(
-                                site.name,
-                                color = if (focused || active) TvCinema.OnFocusWhite else TvCinema.TextPrimary,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.padding(14.dp),
-                            )
+                            val inverted = focused || active
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(14.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    site.name,
+                                    color = if (inverted) TvCinema.OnFocusWhite else TvCinema.TextPrimary,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (entry.avgLatencyMs > 0L) {
+                                    Text(
+                                        "${entry.avgLatencyMs}ms",
+                                        color = if (inverted) Color(0xAA08090E) else TvCinema.IceCrystal,
+                                        fontSize = 12.sp,
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -954,13 +1572,13 @@ private fun TvPosterTile(
                         .align(Alignment.TopEnd)
                         .padding(7.dp)
                         .clip(RoundedCornerShape(6.dp))
-                        .background(Color(0xBC090A0F))
+                        .background(Color(0xC8090B12))
                         .padding(horizontal = 6.dp, vertical = 2.5.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(Icons.Rounded.Star, null, tint = TvCinema.AccentWarm, modifier = Modifier.size(11.dp))
+                    Icon(Icons.Rounded.Star, null, tint = TvCinema.FocusWhite, modifier = Modifier.size(10.5.dp))
                     Spacer(Modifier.width(2.dp))
-                    Text(score, color = TvCinema.TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Text(score, color = TvCinema.IceCrystal, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                 }
             }
             item.vodRemarks?.takeIf { it.isNotBlank() }?.let { rem ->
@@ -968,7 +1586,7 @@ private fun TvPosterTile(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
-                        .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xD8050609))))
+                        .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xDC050609))))
                         .padding(horizontal = 8.dp, vertical = 6.dp),
                 ) {
                     Text(rem, color = TvCinema.TextSecondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -988,7 +1606,7 @@ private fun TvPosterTile(
 }
 
 // =========================================================================
-// TV LIVE STAGE — Instant Full-Screen Living-Room TV + OK影视 Translucent Channel Drawer
+// TV LIVE STAGE — Instant Full-Screen Living-Room TV + Frosted Channel Drawer
 // =========================================================================
 
 @androidx.annotation.OptIn(UnstableApi::class)
@@ -1058,7 +1676,7 @@ private fun TvLiveStage(vm: TvViewModel, onExitLive: () -> Unit) {
                 Spacer(Modifier.height(14.dp))
                 Text("暂未配置电视直播源", color = TvCinema.TextPrimary, fontSize = 24.sp, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(8.dp))
-                Text("前往「设置」用手机扫码一键推送直播源，即开即播", color = TvCinema.TextMuted, fontSize = 15.sp)
+                Text("前往「设置」输入 6 位接力码或手机扫码推送，即刻同步直播频道", color = TvCinema.TextMuted, fontSize = 15.sp)
                 Spacer(Modifier.height(22.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                     TvFocusCard(
@@ -1067,7 +1685,7 @@ private fun TvLiveStage(vm: TvViewModel, onExitLive: () -> Unit) {
                         cornerRadius = 999.dp,
                     ) { focused ->
                         Text(
-                            "前往扫码配源",
+                            "前往同步配置",
                             color = if (focused) TvCinema.OnFocusWhite else TvCinema.TextPrimary,
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.padding(horizontal = 24.dp, vertical = 12.dp),
@@ -1126,15 +1744,12 @@ private fun TvLiveStage(vm: TvViewModel, onExitLive: () -> Unit) {
             )
         }
 
-        // Sleek bottom-left Live Channel OSD
         if (infoVisible && currentChannel != null && !drawerVisible) {
             Row(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
                     .padding(36.dp)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(TvCinema.GlassDark)
-                    .border(1.dp, TvCinema.GlassBorder, RoundedCornerShape(16.dp))
+                    .tvFrostedModal(RoundedCornerShape(16.dp))
                     .padding(horizontal = 22.dp, vertical = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -1163,7 +1778,6 @@ private fun TvLiveStage(vm: TvViewModel, onExitLive: () -> Unit) {
             }
         }
 
-        // OK影视-inspired translucent two-column channel drawer
         if (drawerVisible && groups.isNotEmpty()) {
             Row(
                 modifier = Modifier
@@ -1171,7 +1785,7 @@ private fun TvLiveStage(vm: TvViewModel, onExitLive: () -> Unit) {
                     .fillMaxHeight()
                     .width(500.dp)
                     .background(
-                        Brush.horizontalGradient(listOf(Color(0xEB07080D), Color(0xCC07080D), Color.Transparent)),
+                        Brush.horizontalGradient(listOf(Color(0xEE080A12), Color(0xD4080A12), Color.Transparent)),
                     )
                     .padding(horizontal = 24.dp, vertical = 28.dp),
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
@@ -1219,7 +1833,7 @@ private fun TvLiveStage(vm: TvViewModel, onExitLive: () -> Unit) {
                             ) {
                                 Text(
                                     "%03d".format(cIdx + 1),
-                                    color = if (focused || cIdx == channelIdx) Color(0x99090A0F) else TvCinema.TextMuted,
+                                    color = if (focused || cIdx == channelIdx) Color(0x9908090E) else TvCinema.TextMuted,
                                     fontFamily = FontFamily.Monospace,
                                     fontSize = 13.5.sp,
                                 )
@@ -1254,9 +1868,29 @@ private fun TvDetailStage(vm: TvViewModel, titleHint: String, onBack: () -> Unit
     val loading by vm.detailLoading.collectAsState()
     val detail by vm.currentDetail.collectAsState()
     val error by vm.detailError.collectAsState()
-    var lineIdx by remember { mutableIntStateOf(0) }
+    val lineProbes by vm.lineProbes.collectAsState()
+    val lineProbing by vm.lineProbing.collectAsState()
+    val follows by vm.follows.collectAsState()
+
+    var lineIdx by remember(detail?.vodId) { mutableIntStateOf(0) }
+    var userManuallyPickedLine by remember(detail?.vodId) { mutableStateOf(false) }
 
     BackHandler { onBack() }
+
+    // Auto-select fastest alive probed line unless user manually navigated & selected another line
+    LaunchedEffect(lineProbes, detail?.playLines?.size, userManuallyPickedLine) {
+        val det = detail ?: return@LaunchedEffect
+        if (userManuallyPickedLine || lineProbes.isEmpty()) return@LaunchedEffect
+        val bestAlive = lineProbes.entries
+            .filter { it.key in det.playLines.indices && it.value.alive && it.value.speedKbps > 0L }
+            .maxByOrNull { it.value.speedKbps }
+        if (bestAlive != null && bestAlive.key != lineIdx) {
+            lineIdx = bestAlive.key
+        } else if (lineProbes[lineIdx]?.alive == false) {
+            val firstNotDead = det.playLines.indices.firstOrNull { lineProbes[it]?.alive != false }
+            if (firstNotDead != null) lineIdx = firstNotDead
+        }
+    }
 
     Box(modifier = Modifier.fillMaxSize().background(TvCinema.BgCanvas)) {
         if (loading) {
@@ -1277,21 +1911,26 @@ private fun TvDetailStage(vm: TvViewModel, titleHint: String, onBack: () -> Unit
             val det: VodDetail = detail!!
             val posterUrl = vm.repo.buildPosterProxyUrl(det.vodPic)
             val ambient = Color(AmbientPalette.fallbackColorInt("${det.vodId}:${det.vodName}"))
+            val safeLineIdx = lineIdx.coerceIn(0, (det.playLines.size - 1).coerceAtLeast(0))
+            val normTitle = remember(det.vodName) { vm.repo.normalizeTitle(det.vodName) }
+            val isFollowed = remember(follows, normTitle) {
+                follows.any { !it.deleted && it.normKey == normTitle }
+            }
 
-            // Full-screen atmospheric backdrop
+            // Blurred poster backdrop + frosted atmosphere
             AsyncImage(
                 model = posterUrl,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier.fillMaxSize().blur(38.dp).alpha(0.45f),
             )
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(
                         Brush.verticalGradient(
-                            0f to ambient.copy(alpha = 0.72f),
-                            0.45f to Color(0xD807080C),
+                            0f to ambient.copy(alpha = 0.66f),
+                            0.45f to Color(0xDC07080C),
                             1f to TvCinema.BgCanvas,
                         ),
                     ),
@@ -1311,8 +1950,7 @@ private fun TvDetailStage(vm: TvViewModel, titleHint: String, onBack: () -> Unit
                             .width(180.dp)
                             .height(262.dp)
                             .shadow(24.dp, RoundedCornerShape(16.dp))
-                            .clip(RoundedCornerShape(16.dp))
-                            .border(1.dp, TvCinema.GlassBorder, RoundedCornerShape(16.dp)),
+                            .tvFrostedGlass(RoundedCornerShape(16.dp), elevated = true),
                     )
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
@@ -1330,7 +1968,7 @@ private fun TvDetailStage(vm: TvViewModel, titleHint: String, onBack: () -> Unit
                                 det.vodArea?.takeIf { it.isNotBlank() },
                                 det.siteName.takeIf { it.isNotBlank() },
                             ).joinToString("  ·  "),
-                            color = TvCinema.AccentWarm,
+                            color = TvCinema.IceCrystal,
                             fontSize = 15.sp,
                             fontWeight = FontWeight.Medium,
                         )
@@ -1346,11 +1984,11 @@ private fun TvDetailStage(vm: TvViewModel, titleHint: String, onBack: () -> Unit
                             )
                         }
                         Spacer(Modifier.height(18.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            val firstEps = det.playLines.getOrNull(lineIdx)?.episodes.orEmpty()
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            val firstEps = det.playLines.getOrNull(safeLineIdx)?.episodes.orEmpty()
                             if (firstEps.isNotEmpty()) {
                                 TvFocusCard(
-                                    onClick = { vm.openPlayer(det, lineIdx, 0) },
+                                    onClick = { vm.openPlayer(det, safeLineIdx, 0) },
                                     invertOnFocus = true,
                                     idleBg = TvCinema.FocusWhite,
                                     focusedBg = TvCinema.FocusWhite,
@@ -1366,6 +2004,34 @@ private fun TvDetailStage(vm: TvViewModel, titleHint: String, onBack: () -> Unit
                                     }
                                 }
                             }
+                            // Follow / Followed Button (Pure white highlight & dark ink inversion on focus)
+                            TvFocusCard(
+                                onClick = { vm.toggleFollow(det) },
+                                invertOnFocus = true,
+                                selected = isFollowed,
+                                idleBg = TvCinema.GlassIdle,
+                                cornerRadius = 999.dp,
+                            ) { focused ->
+                                val active = focused || isFollowed
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Icon(
+                                        imageVector = if (isFollowed) Icons.Rounded.NotificationsActive else Icons.Rounded.NotificationsNone,
+                                        contentDescription = null,
+                                        tint = if (active) TvCinema.OnFocusWhite else TvCinema.IceCrystal,
+                                        modifier = Modifier.size(17.dp),
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        text = if (isFollowed) "已追更" else "追更",
+                                        color = if (active) TvCinema.OnFocusWhite else TvCinema.TextPrimary,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 15.sp,
+                                    )
+                                }
+                            }
                             TvFocusCard(onClick = onBack, invertOnFocus = true, idleBg = TvCinema.GlassIdle, cornerRadius = 999.dp) { focused ->
                                 Text(
                                     "返回",
@@ -1378,17 +2044,48 @@ private fun TvDetailStage(vm: TvViewModel, titleHint: String, onBack: () -> Unit
                     }
                 }
 
-                Spacer(Modifier.height(22.dp))
+                Spacer(Modifier.height(18.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("播放线路", color = TvCinema.TextSecondary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    if (lineProbing) {
+                        Text("正在对候选线路测速优选...", color = TvCinema.IceCrystal, fontSize = 12.5.sp)
+                    } else if (lineProbes.isNotEmpty()) {
+                        Text("已自动优选实测最快线路", color = TvCinema.TextMuted, fontSize = 12.5.sp)
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
 
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     itemsIndexed(det.playLines) { idx, line ->
-                        TvCategoryPill(line.name, idx == lineIdx) { lineIdx = idx }
+                        val probe = lineProbes[idx]
+                        val isDead = probe != null && !probe.alive
+                        val label = when {
+                            probe == null && lineProbing -> "${line.name} · 测速中"
+                            probe == null -> line.name
+                            probe.alive && probe.speedKbps > 0L -> "${line.name} · ⚡ ${probe.speedLabel}"
+                            else -> "${line.name} · 不可用"
+                        }
+                        Box(modifier = Modifier.alpha(if (isDead) 0.45f else 1f)) {
+                            TvCategoryPill(label, idx == safeLineIdx) {
+                                if (!isDead) {
+                                    userManuallyPickedLine = true
+                                    lineIdx = idx
+                                } else {
+                                    vm.showBanner("该线路暂不可用，请选择其他线路")
+                                }
+                            }
+                        }
                     }
                 }
 
-                Spacer(Modifier.height(16.dp))
+                Spacer(Modifier.height(14.dp))
 
-                val eps = det.playLines.getOrNull(lineIdx)?.episodes.orEmpty()
+                val eps = det.playLines.getOrNull(safeLineIdx)?.episodes.orEmpty()
                 val epRows = eps.chunked(6)
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.weight(1f)) {
                     itemsIndexed(epRows) { rowIdx, chunk ->
@@ -1396,7 +2093,7 @@ private fun TvDetailStage(vm: TvViewModel, titleHint: String, onBack: () -> Unit
                             chunk.forEachIndexed { colIdx, ep ->
                                 val epIdx = rowIdx * 6 + colIdx
                                 TvFocusCard(
-                                    onClick = { vm.openPlayer(det, lineIdx, epIdx) },
+                                    onClick = { vm.openPlayer(det, safeLineIdx, epIdx) },
                                     invertOnFocus = true,
                                     cornerRadius = 11.dp,
                                     modifier = Modifier.weight(1f),
@@ -1413,7 +2110,7 @@ private fun TvDetailStage(vm: TvViewModel, titleHint: String, onBack: () -> Unit
                                             maxLines = 1,
                                         )
                                         ep.subLabel?.takeIf { it.isNotBlank() }?.let {
-                                            Text(it, color = if (focused) TvCinema.OnFocusWhite else TvCinema.AccentWarm, fontSize = 11.sp, maxLines = 1)
+                                            Text(it, color = if (focused) TvCinema.OnFocusWhite else TvCinema.SilverMist, fontSize = 11.sp, maxLines = 1)
                                         }
                                     }
                                 }
@@ -1575,10 +2272,10 @@ private fun TvAggregatePanStage(
                             modifier = Modifier.fillMaxSize().padding(20.dp),
                             verticalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            Icon(Icons.Rounded.Cloud, null, tint = if (focused) TvCinema.OnFocusWhite else TvCinema.AccentWarm, modifier = Modifier.size(30.dp))
+                            Icon(Icons.Rounded.Cloud, null, tint = if (focused) TvCinema.OnFocusWhite else TvCinema.IceCrystal, modifier = Modifier.size(30.dp))
                             Column {
                                 Text(grp.brandName, color = if (focused) TvCinema.OnFocusWhite else TvCinema.TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                                Text("${grp.items.size} 条分享资源", color = if (focused) Color(0xAA090A0F) else TvCinema.TextMuted, fontSize = 13.sp)
+                                Text("${grp.items.size} 条分享资源", color = if (focused) Color(0xAA08090E) else TvCinema.TextMuted, fontSize = 13.sp)
                             }
                         }
                     }
@@ -1599,7 +2296,7 @@ private fun TvAggregatePanStage(
                     ) { focused ->
                         Column(modifier = Modifier.padding(16.dp)) {
                             Text(res.title, color = if (focused) TvCinema.OnFocusWhite else TvCinema.TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-                            Text(res.source ?: res.url, color = if (focused) Color(0xAA090A0F) else TvCinema.TextMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(res.source ?: res.url, color = if (focused) Color(0xAA08090E) else TvCinema.TextMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }
@@ -1609,8 +2306,13 @@ private fun TvAggregatePanStage(
 }
 
 @Composable
-private fun TvHistoryStage(vm: TvViewModel) {
+private fun TvHistoryStage(
+    vm: TvViewModel,
+    onOpenPairKeypad: () -> Unit,
+) {
     val history by vm.history.collectAsState()
+    val syncStatus by vm.syncStatus.collectAsState()
+    val syncBusy by vm.syncBusy.collectAsState()
     var confirmClear by remember { mutableStateOf(false) }
 
     Column(modifier = Modifier.fillMaxSize().padding(horizontal = 44.dp)) {
@@ -1619,17 +2321,70 @@ private fun TvHistoryStage(vm: TvViewModel) {
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text("观看历史", color = TvCinema.TextPrimary, fontSize = 26.sp, fontWeight = FontWeight.Bold)
-            if (history.isNotEmpty()) {
-                TvFocusCard(onClick = { confirmClear = true }, invertOnFocus = true, cornerRadius = 999.dp) { focused ->
-                    Text("清空历史", color = if (focused) TvCinema.OnFocusWhite else TvCinema.Danger, modifier = Modifier.padding(horizontal = 18.dp, vertical = 9.dp))
+            Column {
+                Text("观看历史与多端接力", color = TvCinema.TextPrimary, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    text = if (syncStatus.configured) {
+                        "已开启端到端加密同步 · ${formatTvSyncTime(syncStatus.lastSyncedAtMs)}"
+                    } else {
+                        "使用遥控器输入 6 位接力码，即可将手机或网页端观看记录与订阅源一键同步到电视"
+                    },
+                    color = if (syncStatus.configured) TvCinema.Success else TvCinema.TextMuted,
+                    fontSize = 13.sp,
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                TvFocusCard(
+                    onClick = onOpenPairKeypad,
+                    invertOnFocus = true,
+                    idleBg = TvCinema.FocusWhite,
+                    cornerRadius = 999.dp,
+                ) {
+                    Text(
+                        "输入 6 位接力码",
+                        color = TvCinema.OnFocusWhite,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp,
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 9.dp),
+                    )
+                }
+                TvFocusCard(
+                    onClick = { if (!syncBusy) vm.generatePairingCode() },
+                    invertOnFocus = true,
+                    cornerRadius = 999.dp,
+                ) { focused ->
+                    Text(
+                        "生成接力码",
+                        color = if (focused) TvCinema.OnFocusWhite else TvCinema.TextPrimary,
+                        fontSize = 14.sp,
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 9.dp),
+                    )
+                }
+                if (syncStatus.configured) {
+                    TvFocusCard(
+                        onClick = { if (!syncBusy) vm.syncNow(silent = false) },
+                        invertOnFocus = true,
+                        cornerRadius = 999.dp,
+                    ) { focused ->
+                        Text(
+                            "立即同步",
+                            color = if (focused) TvCinema.OnFocusWhite else TvCinema.IceCrystal,
+                            fontSize = 14.sp,
+                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 9.dp),
+                        )
+                    }
+                }
+                if (history.isNotEmpty()) {
+                    TvFocusCard(onClick = { confirmClear = true }, invertOnFocus = true, cornerRadius = 999.dp) { focused ->
+                        Text("清空历史", color = if (focused) TvCinema.OnFocusWhite else TvCinema.Danger, fontSize = 14.sp, modifier = Modifier.padding(horizontal = 18.dp, vertical = 9.dp))
+                    }
                 }
             }
         }
         Spacer(Modifier.height(18.dp))
         if (history.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("暂无观看记录", color = TvCinema.TextMuted, fontSize = 17.sp)
+                Text("暂无观看记录，点击右上角「输入 6 位接力码」即可跨端无缝续播", color = TvCinema.TextMuted, fontSize = 16.sp)
             }
         } else {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -1650,7 +2405,13 @@ private fun TvHistoryStage(vm: TvViewModel) {
                             Spacer(Modifier.width(16.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(item.vodName, color = if (focused) TvCinema.OnFocusWhite else TvCinema.TextPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-                                Text("${item.lineName} · ${item.episodeName}", color = if (focused) Color(0xCC090A0F) else TvCinema.AccentWarm, fontSize = 13.5.sp)
+                                val sub = listOfNotNull(
+                                    item.siteName.takeIf { it.isNotBlank() },
+                                    item.lineName.takeIf { it.isNotBlank() },
+                                    item.episodeName.takeIf { it.isNotBlank() },
+                                    item.positionMs.takeIf { it > 0L }?.let { "看到 ${it / 60000} 分 ${(it / 1000) % 60} 秒" },
+                                ).joinToString(" · ")
+                                Text(sub, color = if (focused) Color(0xCC08090E) else TvCinema.IceCrystal, fontSize = 13.5.sp)
                             }
                             Icon(Icons.Rounded.PlayArrow, null, tint = if (focused) TvCinema.OnFocusWhite else TvCinema.TextPrimary)
                         }
@@ -1665,7 +2426,7 @@ private fun TvHistoryStage(vm: TvViewModel) {
             onDismissRequest = { confirmClear = false },
             containerColor = TvCinema.SurfaceCard,
             title = { Text("清空观看历史？", color = TvCinema.TextPrimary, fontWeight = FontWeight.Bold) },
-            text = { Text("清空后无法恢复历史续播进度。", color = TvCinema.TextSecondary) },
+            text = { Text("清空后将同步清除多端历史续播进度。", color = TvCinema.TextSecondary) },
             confirmButton = {
                 TextButton(onClick = { confirmClear = false; vm.clearWatchHistory() }) {
                     Text("确认清空", color = TvCinema.Danger)
@@ -1759,7 +2520,7 @@ private fun TvCloudStage(vm: TvViewModel) {
                         modifier = Modifier.fillMaxWidth(),
                     ) { focused ->
                         Row(modifier = Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Icon(if (file.isDir) Icons.Rounded.Folder else Icons.Rounded.Movie, null, tint = if (focused) TvCinema.OnFocusWhite else TvCinema.AccentWarm)
+                            Icon(if (file.isDir) Icons.Rounded.Folder else Icons.Rounded.Movie, null, tint = if (focused) TvCinema.OnFocusWhite else TvCinema.IceCrystal)
                             Spacer(Modifier.width(12.dp))
                             Text(file.fileName, color = if (focused) TvCinema.OnFocusWhite else TvCinema.TextPrimary, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
@@ -1771,12 +2532,23 @@ private fun TvCloudStage(vm: TvViewModel) {
 }
 
 @Composable
-private fun TvSettingsStage(vm: TvViewModel) {
+private fun TvSettingsStage(
+    vm: TvViewModel,
+    onOpenPairKeypad: () -> Unit,
+) {
     val lanInfo by vm.lanPushInfo.collectAsState()
     val lanStatus by vm.lanPushStatus.collectAsState()
     val cacheCount by vm.cacheCount.collectAsState()
     val sub by vm.subscription.collectAsState()
     val liveSources by vm.liveSources.collectAsState()
+    val syncStatus by vm.syncStatus.collectAsState()
+    val syncSourcesEnabled by vm.syncSourcesEnabled.collectAsState()
+    val syncBusy by vm.syncBusy.collectAsState()
+    val healthySites by vm.healthySites.collectAsState()
+    val siteProbing by vm.siteProbing.collectAsState()
+    val history by vm.history.collectAsState()
+    val follows by vm.follows.collectAsState()
+
     var confirmClearCache by remember { mutableStateOf(false) }
 
     DisposableEffect(Unit) {
@@ -1785,118 +2557,290 @@ private fun TvSettingsStage(vm: TvViewModel) {
     }
 
     Row(
-        modifier = Modifier.fillMaxSize().padding(horizontal = 44.dp, vertical = 10.dp),
-        horizontalArrangement = Arrangement.spacedBy(28.dp),
+        modifier = Modifier.fillMaxSize().padding(horizontal = 44.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(24.dp),
     ) {
-        // Left: Crisp Zero-Typing Phone QR Push Card
+        // Left Column: Multi-Device 6-Digit E2EE Sync + LAN QR Push
         Column(
-            modifier = Modifier
-                .weight(1.1f)
-                .fillMaxHeight()
-                .clip(RoundedCornerShape(22.dp))
-                .background(Color(0xD811131B))
-                .border(1.dp, TvCinema.GlassBorder, RoundedCornerShape(22.dp))
-                .padding(28.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
+            modifier = Modifier.weight(1.08f).fillMaxHeight(),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            Text("手机扫码 · 一键配源", color = TvCinema.TextPrimary, fontSize = 24.sp, fontWeight = FontWeight.Bold)
-            Spacer(Modifier.height(6.dp))
-            Text("告别遥控器打字，扫码直接发送点播源、直播源与网盘 Cookie", color = TvCinema.TextMuted, fontSize = 13.5.sp)
-            Spacer(Modifier.height(20.dp))
-            if (lanInfo != null) {
-                val qrBmp = remember(lanInfo!!.url) { QrCodeBitmap.generate(lanInfo!!.url, 520) }
-                if (qrBmp != null) {
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(18.dp))
-                            .background(Color.White)
-                            .padding(14.dp),
-                    ) {
-                        Image(
-                            bitmap = qrBmp.asImageBitmap(),
-                            contentDescription = "LAN QR",
-                            modifier = Modifier.size(204.dp),
+            // Card 1: 6-Digit Multi-Device Relay Sync (Primary TV Setup Hero!)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .tvFrostedGlass(RoundedCornerShape(22.dp), elevated = true)
+                    .padding(22.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.Devices, null, tint = TvCinema.IceCrystal, modifier = Modifier.size(24.dp))
+                    Spacer(Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("多端接力同步（6 位数字配对）", color = TvCinema.TextPrimary, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold)
+                        Text(
+                            text = if (syncStatus.configured) {
+                                "已开启端到端加密同步 · ${formatTvSyncTime(syncStatus.lastSyncedAtMs)} · 历史 ${history.size} 条 · 追更 ${follows.size} 部"
+                            } else {
+                                "用遥控器输入手机或网页端的 6 位数字，点播源、直播源、观看记录与追更列表一次配齐"
+                            },
+                            color = if (syncStatus.configured) TvCinema.Success else TvCinema.TextMuted,
+                            fontSize = 12.5.sp,
                         )
                     }
                 }
-                Spacer(Modifier.height(16.dp))
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(TvCinema.GlassSubtle)
-                        .border(0.75.dp, TvCinema.GlassBorder, RoundedCornerShape(999.dp))
-                        .padding(horizontal = 18.dp, vertical = 8.dp),
-                ) {
-                    Text(
-                        text = lanInfo!!.url,
-                        color = TvCinema.TextPrimary,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
+                Spacer(Modifier.height(14.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    TvFocusCard(
+                        onClick = onOpenPairKeypad,
+                        invertOnFocus = true,
+                        idleBg = TvCinema.FocusWhite,
+                        focusedBg = TvCinema.FocusWhite,
+                        cornerRadius = 999.dp,
+                    ) {
+                        Text(
+                            text = "输入 6 位接力码",
+                            color = TvCinema.OnFocusWhite,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 14.5.sp,
+                            modifier = Modifier.padding(horizontal = 22.dp, vertical = 10.dp),
+                        )
+                    }
+                    TvFocusCard(
+                        onClick = { if (!syncBusy) vm.generatePairingCode() },
+                        invertOnFocus = true,
+                        cornerRadius = 999.dp,
+                    ) { focused ->
+                        Text(
+                            text = if (syncBusy) "处理中..." else "生成 6 位接力码",
+                            color = if (focused) TvCinema.OnFocusWhite else TvCinema.TextPrimary,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 14.5.sp,
+                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
+                        )
+                    }
+                    if (syncStatus.configured) {
+                        TvFocusCard(
+                            onClick = { if (!syncBusy) vm.syncNow(silent = false) },
+                            invertOnFocus = true,
+                            cornerRadius = 999.dp,
+                        ) { focused ->
+                            Text(
+                                text = "立即同步",
+                                color = if (focused) TvCinema.OnFocusWhite else TvCinema.IceCrystal,
+                                fontSize = 14.sp,
+                                modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+                            )
+                        }
+                        TvFocusCard(
+                            onClick = { vm.disconnectSync() },
+                            invertOnFocus = true,
+                            cornerRadius = 999.dp,
+                        ) { focused ->
+                            Text(
+                                text = "断开",
+                                color = if (focused) TvCinema.OnFocusWhite else TvCinema.TextMuted,
+                                fontSize = 14.sp,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                            )
+                        }
+                    }
                 }
-            } else {
-                CircularProgressIndicator(color = TvCinema.FocusWhite)
+                Spacer(Modifier.height(10.dp))
+                TvFocusCard(
+                    onClick = { vm.setSyncSourcesEnabled(!syncSourcesEnabled) },
+                    invertOnFocus = true,
+                    cornerRadius = 12.dp,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { focused ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "同步点播源与直播源配置",
+                            color = if (focused) TvCinema.OnFocusWhite else TvCinema.TextPrimary,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            text = if (syncSourcesEnabled) "已开启 ✓" else "已关闭",
+                            color = if (focused) TvCinema.OnFocusWhite else if (syncSourcesEnabled) TvCinema.Success else TvCinema.TextMuted,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
             }
-            Spacer(Modifier.height(14.dp))
-            Text(lanStatus, color = TvCinema.Success, fontSize = 13.sp, maxLines = 2)
+
+            // Card 2: Compact LAN QR Push Card
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .tvFrostedGlass(RoundedCornerShape(22.dp))
+                    .padding(20.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(18.dp),
+            ) {
+                if (lanInfo != null) {
+                    val qrBmp = remember(lanInfo!!.url) { QrCodeBitmap.generate(lanInfo!!.url, 420) }
+                    if (qrBmp != null) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Color.White)
+                                .padding(10.dp),
+                        ) {
+                            Image(
+                                bitmap = qrBmp.asImageBitmap(),
+                                contentDescription = "LAN QR",
+                                modifier = Modifier.size(124.dp),
+                            )
+                        }
+                    }
+                } else {
+                    CircularProgressIndicator(color = TvCinema.FocusWhite, modifier = Modifier.size(32.dp))
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("局域网扫码推送（附加网盘凭证）", color = TvCinema.TextPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        lanStatus.ifBlank { "同一局域网下手机扫码可推送订阅地址与个人网盘 Cookie" },
+                        color = TvCinema.TextMuted,
+                        fontSize = 12.5.sp,
+                        maxLines = 2,
+                    )
+                    lanInfo?.let { info ->
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = info.url,
+                            color = TvCinema.IceCrystal,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+            }
         }
 
-        // Right: Clean Status & System Controls
-        Column(
-            modifier = Modifier.weight(1f).fillMaxHeight(),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+        // Right Column: Source Status, Speed Patrol, Follow Patrol & System Controls
+        LazyColumn(
+            modifier = Modifier.weight(0.95f).fillMaxHeight(),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            TvInfoGlassCard(
-                label = "当前点播订阅源",
-                value = sub?.let { "${it.sourceUrl}（${it.sites.size} 个站点）" }
-                    ?: vm.repo.store.vodSubUrl.ifBlank { "未配置（使用手机扫码推送）" },
-            )
-            TvInfoGlassCard(
-                label = "当前电视直播源（独立配置）",
-                value = if (liveSources.isNotEmpty()) {
-                    "已就绪 ${liveSources.size} 条直播路线 · ${vm.repo.store.liveSubUrl.ifBlank { "跟随点播源" }}"
-                } else {
-                    vm.repo.store.liveSubUrl.ifBlank { "跟随点播源或单独推送" }
-                },
-            )
-            TvInfoGlassCard(
-                label = "客户端内核信息",
-                value = "地道影视 TV v${BuildConfig.VERSION_NAME} · ${Build.SUPPORTED_ABIS.firstOrNull() ?: "arm"} · Rust + Media3 纯原生",
-            )
-
-            Spacer(Modifier.height(4.dp))
-
-            TvFocusCard(
-                onClick = { vm.checkAppUpdate(silent = false) },
-                invertOnFocus = true,
-                cornerRadius = 14.dp,
-                modifier = Modifier.fillMaxWidth(),
-            ) { focused ->
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(Icons.Rounded.SystemUpdate, null, tint = if (focused) TvCinema.OnFocusWhite else TvCinema.TextPrimary)
-                    Spacer(Modifier.width(12.dp))
-                    Text("检查新版本更新", color = if (focused) TvCinema.OnFocusWhite else TvCinema.TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Medium)
+            item {
+                TvInfoGlassCard(
+                    label = "当前点播订阅源",
+                    value = sub?.let { "${it.sourceUrl}（可用活源 ${healthySites.size}/${it.sites.size}）" }
+                        ?: vm.repo.store.vodSubUrl.ifBlank { "未配置（输入 6 位接力码自动同步）" },
+                )
+            }
+            item {
+                TvInfoGlassCard(
+                    label = "当前电视直播源",
+                    value = if (liveSources.isNotEmpty()) {
+                        "已就绪 ${liveSources.size} 条直播路线 · ${vm.repo.store.liveSubUrl.ifBlank { "跟随点播源" }}"
+                    } else {
+                        vm.repo.store.liveSubUrl.ifBlank { "跟随点播源或通过接力码同步" }
+                    },
+                )
+            }
+            item {
+                TvFocusCard(
+                    onClick = { if (!siteProbing) vm.triggerSiteHealthPatrol(forceRefresh = true, manual = true) },
+                    invertOnFocus = true,
+                    cornerRadius = 14.dp,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { focused ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Rounded.Speed, null, tint = if (focused) TvCinema.OnFocusWhite else TvCinema.IceCrystal)
+                            Spacer(Modifier.width(12.dp))
+                            Text(
+                                if (siteProbing) "正在并发测速巡检全部站点..." else "重新测速刷新站点（隐藏离线站点）",
+                                color = if (focused) TvCinema.OnFocusWhite else TvCinema.TextPrimary,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                        if (sub != null) {
+                            Text(
+                                "${healthySites.size}/${sub!!.sites.size}",
+                                color = if (focused) TvCinema.OnFocusWhite else TvCinema.IceCrystal,
+                                fontSize = 13.sp,
+                            )
+                        }
+                    }
                 }
             }
-
-            TvFocusCard(
-                onClick = { confirmClearCache = true },
-                invertOnFocus = true,
-                cornerRadius = 14.dp,
-                modifier = Modifier.fillMaxWidth(),
-            ) { focused ->
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(Icons.Rounded.DeleteOutline, null, tint = if (focused) TvCinema.OnFocusWhite else TvCinema.Danger)
-                    Spacer(Modifier.width(12.dp))
-                    Text("清空本地页面缓存（已缓存 $cacheCount 项）", color = if (focused) TvCinema.OnFocusWhite else TvCinema.Danger, fontSize = 16.sp, fontWeight = FontWeight.Medium)
+            item {
+                TvFocusCard(
+                    onClick = {
+                        vm.checkFollowedSeriesSilently()
+                        vm.showBanner("正在后台检查 ${follows.size} 部追更剧集最新正片")
+                    },
+                    invertOnFocus = true,
+                    cornerRadius = 14.dp,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { focused ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(Icons.Rounded.NotificationsActive, null, tint = if (focused) TvCinema.OnFocusWhite else TvCinema.TextPrimary)
+                        Spacer(Modifier.width(12.dp))
+                        Text(
+                            "检查追更剧集更新（当前 ${follows.size} 部在追）",
+                            color = if (focused) TvCinema.OnFocusWhite else TvCinema.TextPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
+            }
+            item {
+                TvFocusCard(
+                    onClick = { vm.checkAppUpdate(silent = false) },
+                    invertOnFocus = true,
+                    cornerRadius = 14.dp,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { focused ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(Icons.Rounded.SystemUpdate, null, tint = if (focused) TvCinema.OnFocusWhite else TvCinema.TextPrimary)
+                        Spacer(Modifier.width(12.dp))
+                        Text(
+                            "检查新版本更新（当前 v${BuildConfig.VERSION_NAME}）",
+                            color = if (focused) TvCinema.OnFocusWhite else TvCinema.TextPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
+            }
+            item {
+                TvFocusCard(
+                    onClick = { confirmClearCache = true },
+                    invertOnFocus = true,
+                    cornerRadius = 14.dp,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { focused ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(Icons.Rounded.DeleteOutline, null, tint = if (focused) TvCinema.OnFocusWhite else TvCinema.Danger)
+                        Spacer(Modifier.width(12.dp))
+                        Text("清空本地页面缓存（已缓存 $cacheCount 项）", color = if (focused) TvCinema.OnFocusWhite else TvCinema.Danger, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                    }
                 }
             }
         }
@@ -1923,18 +2867,26 @@ private fun TvSettingsStage(vm: TvViewModel) {
     }
 }
 
+private fun formatTvSyncTime(tsMs: Long): String {
+    if (tsMs <= 0L) return "已绑定"
+    val diffSec = (System.currentTimeMillis() - tsMs) / 1000L
+    return when {
+        diffSec < 60L -> "刚刚已同步"
+        diffSec < 3600L -> "${diffSec / 60L} 分钟前同步"
+        else -> SimpleDateFormat("MM-dd HH:mm 同步", Locale.getDefault()).format(Date(tsMs))
+    }
+}
+
 @Composable
 private fun TvInfoGlassCard(label: String, value: String) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .background(Color(0xC811131B))
-            .border(0.75.dp, TvCinema.GlassBorder, RoundedCornerShape(16.dp))
+            .tvFrostedGlass(RoundedCornerShape(16.dp))
             .padding(horizontal = 20.dp, vertical = 14.dp),
     ) {
-        Text(label, color = TvCinema.TextMuted, fontSize = 12.5.sp)
+        Text(label, color = TvCinema.TextMuted, fontSize = 12.sp)
         Spacer(Modifier.height(4.dp))
-        Text(value, color = TvCinema.TextPrimary, fontSize = 14.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(value, color = TvCinema.TextPrimary, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }

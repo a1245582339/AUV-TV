@@ -1,6 +1,11 @@
 package com.auv.mobile
 
+import android.Manifest
 import android.app.Activity
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
@@ -42,9 +47,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.History
@@ -53,12 +60,16 @@ import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.LiveTv
 import androidx.compose.material.icons.rounded.Movie
+import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.NotificationsNone
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
@@ -83,15 +94,19 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -105,10 +120,12 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
 import androidx.core.graphics.drawable.toBitmap
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.PlayerView
@@ -117,12 +134,19 @@ import coil.request.ImageRequest
 import com.auv.core.AmbientPalette
 import com.auv.core.ApkUpdater
 import com.auv.core.AuvMediaPlayer
+import com.auv.core.FollowedSeriesItem
+import com.auv.core.PairingCodeSession
 import com.auv.core.QrCodeBitmap
+import com.auv.core.SiteWithHealth
 import com.auv.core.TvBoxSite
 import com.auv.core.VodDetail
 import com.auv.core.VodItem
 import com.auv.core.WatchHistoryItem
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 private val DOCK_TABS = listOf(
     MobileTab.HOME,
@@ -141,6 +165,9 @@ fun MobileRootScreen(vm: MobileViewModel) {
     val qrStatus by vm.qrStatusText.collectAsState()
     val availableUpdate by vm.availableUpdate.collectAsState()
     val multiRepos by vm.multiRepos.collectAsState()
+    val pairingSession by vm.pairingSession.collectAsState()
+    val syncBusy by vm.syncBusy.collectAsState()
+    val relayTitle by vm.relayResolvingTitle.collectAsState()
 
     val snackbarHostState = remember { SnackbarHostState() }
     val cfg = LocalConfiguration.current
@@ -148,6 +175,7 @@ fun MobileRootScreen(vm: MobileViewModel) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var downloadProgress by remember { mutableStateOf<Float?>(null) }
+    var showClaimCodeModal by remember { mutableStateOf(false) }
 
     LaunchedEffect(toastMsg) {
         if (!toastMsg.isNullOrBlank()) {
@@ -195,9 +223,16 @@ fun MobileRootScreen(vm: MobileViewModel) {
                             MobileTab.HOME -> MobileHomeScreen(vm)
                             MobileTab.LIVE -> MobileLiveScreen(vm)
                             MobileTab.SEARCH -> MobileSearchScreen(vm)
-                            MobileTab.HISTORY -> MobileHistoryScreen(vm, onBack = { vm.selectTab(MobileTab.HOME) })
+                            MobileTab.HISTORY -> MobileHistoryScreen(
+                                vm = vm,
+                                onOpenClaimModal = { showClaimCodeModal = true },
+                                onBack = { vm.selectTab(MobileTab.HOME) },
+                            )
                             MobileTab.CLOUD -> MobileCloudScreen(vm)
-                            MobileTab.SETTINGS -> MobileSettingsScreen(vm)
+                            MobileTab.SETTINGS -> MobileSettingsScreen(
+                                vm = vm,
+                                onOpenClaimModal = { showClaimCodeModal = true },
+                            )
                         }
                     }
                 }
@@ -218,6 +253,31 @@ fun MobileRootScreen(vm: MobileViewModel) {
             }
         }
 
+        // Cross-source relay resolving frosted overlay
+        relayTitle?.let { title ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0x99040508))
+                    .clickable(enabled = false) {},
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .padding(28.dp)
+                        .frostedModalSurface(RoundedCornerShape(22.dp))
+                        .padding(horizontal = 26.dp, vertical = 22.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    CircularProgressIndicator(color = CinemaTheme.PureWhite, strokeWidth = 2.5.dp, modifier = Modifier.size(32.dp))
+                    Spacer(Modifier.height(14.dp))
+                    Text("正在为您跨源接力续播", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    Spacer(Modifier.height(4.dp))
+                    Text("《$title》", color = CinemaTheme.IceCrystal, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+
         SnackbarHost(
             hostState = snackbarHostState,
             modifier = Modifier
@@ -227,9 +287,30 @@ fun MobileRootScreen(vm: MobileViewModel) {
         ) { data ->
             Snackbar(
                 snackbarData = data,
-                containerColor = CinemaTheme.SurfaceElevated,
+                containerColor = Color(0xEB181C28),
                 contentColor = CinemaTheme.TextPrimary,
-                shape = RoundedCornerShape(14.dp),
+                shape = RoundedCornerShape(16.dp),
+            )
+        }
+
+        // Generated 6-digit pairing code modal
+        pairingSession?.let { session ->
+            MobileGeneratedPairCodeDialog(
+                session = session,
+                onDismiss = { vm.dismissPairingSession() },
+            )
+        }
+
+        // Input 6-digit pairing code modal
+        if (showClaimCodeModal) {
+            MobileClaimPairCodeDialog(
+                busy = syncBusy,
+                onClaim = { digits ->
+                    vm.claimPairingCode(digits) {
+                        showClaimCodeModal = false
+                    }
+                },
+                onDismiss = { if (!syncBusy) showClaimCodeModal = false },
             )
         }
 
@@ -245,9 +326,7 @@ fun MobileRootScreen(vm: MobileViewModel) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(CinemaTheme.SurfaceCard)
-                                    .border(0.75.dp, CinemaTheme.Hairline, RoundedCornerShape(14.dp))
+                                    .frostedGlass(RoundedCornerShape(14.dp))
                                     .clickable {
                                         vm.clearMultiRepos()
                                         vm.applyVodSubscription(entry.url)
@@ -357,6 +436,218 @@ fun MobileRootScreen(vm: MobileViewModel) {
     }
 }
 
+@Composable
+private fun MobileGeneratedPairCodeDialog(
+    session: PairingCodeSession,
+    onDismiss: () -> Unit,
+) {
+    val clean = session.code.filter { it.isDigit() }.padEnd(6, '0').take(6)
+    val spacedCode = "${clean.take(3)} ${clean.drop(3)}"
+    val qrBitmap = remember(session.qrPayload) {
+        QrCodeBitmap.generate(session.qrPayload.ifBlank { "auvsync://pair?code=$clean" }, 480)
+    }
+    var remainSec by remember(session.expiresAtMs) {
+        mutableLongStateOf(((session.expiresAtMs - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L))
+    }
+    LaunchedEffect(session.expiresAtMs) {
+        while (remainSec > 0L) {
+            delay(1000L)
+            remainSec = ((session.expiresAtMs - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L)
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CinemaTheme.SurfacePanel,
+        shape = RoundedCornerShape(24.dp),
+        title = {
+            Text("6 位多端接力码", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .frostedGlass(RoundedCornerShape(16.dp), elevated = true)
+                        .padding(vertical = 16.dp, horizontal = 12.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = spacedCode,
+                        color = CinemaTheme.PureWhite,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 34.sp,
+                        letterSpacing = 3.sp,
+                    )
+                }
+                Spacer(Modifier.height(14.dp))
+                if (qrBitmap != null) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Color.White)
+                            .padding(10.dp),
+                    ) {
+                        Image(
+                            bitmap = qrBitmap.asImageBitmap(),
+                            contentDescription = "同步接力二维码",
+                            modifier = Modifier.size(168.dp),
+                        )
+                    }
+                    Spacer(Modifier.height(12.dp))
+                }
+                val mm = remainSec / 60L
+                val ss = remainSec % 60L
+                Text(
+                    text = if (remainSec > 0L) {
+                        "10 分钟内有效（剩余 %02d:%02d）· 一次使用后自动失效".format(mm, ss)
+                    } else {
+                        "该接力码已过期，请关闭后重新生成"
+                    },
+                    color = if (remainSec > 0L) CinemaTheme.IceCrystal else CinemaTheme.Danger,
+                    fontSize = 12.sp,
+                    textAlign = TextAlign.Center,
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "在电视、电脑或另一台手机输入此 6 位数字，即可端到端加密同步片源、观看进度与追更列表",
+                    color = CinemaTheme.TextMuted,
+                    fontSize = 11.5.sp,
+                    textAlign = TextAlign.Center,
+                    lineHeight = 16.sp,
+                )
+            }
+        },
+        confirmButton = {
+            WhitePrimaryPill("完成", onClick = onDismiss)
+        },
+    )
+}
+
+@Composable
+private fun MobileClaimPairCodeDialog(
+    busy: Boolean,
+    onClaim: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var codeInput by remember { mutableStateOf("") }
+    val focusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(Unit) {
+        delay(120)
+        runCatching { focusRequester.requestFocus() }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CinemaTheme.SurfacePanel,
+        shape = RoundedCornerShape(24.dp),
+        title = {
+            Text("输入 6 位接力码", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text(
+                    text = "输入其他设备上生成的 6 位数字，一键加密同步订阅源、观看历史与追更列表",
+                    color = CinemaTheme.TextMuted,
+                    fontSize = 12.5.sp,
+                    lineHeight = 18.sp,
+                )
+                Spacer(Modifier.height(16.dp))
+
+                Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxWidth()) {
+                    BasicTextField(
+                        value = codeInput,
+                        onValueChange = { next ->
+                            if (busy) return@BasicTextField
+                            val digits = next.filter { it.isDigit() }.take(6)
+                            val changed = digits != codeInput
+                            codeInput = digits
+                            if (changed && digits.length == 6) {
+                                onClaim(digits)
+                            }
+                        },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Number,
+                            imeAction = ImeAction.Done,
+                        ),
+                        keyboardActions = KeyboardActions(
+                            onDone = { if (codeInput.length == 6 && !busy) onClaim(codeInput) },
+                        ),
+                        textStyle = TextStyle(color = Color.Transparent, fontSize = 1.sp),
+                        cursorBrush = SolidColor(Color.Transparent),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(54.dp)
+                            .focusRequester(focusRequester),
+                        decorationBox = { inner ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                repeat(6) { idx ->
+                                    val ch = codeInput.getOrNull(idx)?.toString().orEmpty()
+                                    val isCurrent = idx == codeInput.length
+                                    Box(
+                                        modifier = Modifier
+                                            .width(40.dp)
+                                            .height(50.dp)
+                                            .frostedGlass(
+                                                shape = RoundedCornerShape(12.dp),
+                                                elevated = ch.isNotEmpty() || isCurrent,
+                                                borderWidth = if (isCurrent) 1.4.dp else 0.85.dp,
+                                            ),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = ch,
+                                            color = CinemaTheme.PureWhite,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 22.sp,
+                                        )
+                                    }
+                                }
+                            }
+                            inner()
+                        },
+                    )
+                }
+
+                if (busy) {
+                    Spacer(Modifier.height(14.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(color = CinemaTheme.PureWhite, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("正在解密并合并多端数据...", color = CinemaTheme.IceCrystal, fontSize = 12.5.sp)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            WhitePrimaryPill(
+                label = if (busy) "同步中..." else "立即配对",
+                enabled = !busy && codeInput.length == 6,
+                onClick = { onClaim(codeInput) },
+            )
+        },
+        dismissButton = {
+            TextButton(enabled = !busy, onClick = onDismiss) {
+                Text("取消", color = CinemaTheme.TextSecondary)
+            }
+        },
+    )
+}
+
 private fun tabIcon(tab: MobileTab): ImageVector = when (tab) {
     MobileTab.HOME -> Icons.Rounded.Home
     MobileTab.LIVE -> Icons.Rounded.LiveTv
@@ -368,8 +659,16 @@ private fun tabIcon(tab: MobileTab): ImageVector = when (tab) {
 
 @Composable
 private fun PhoneBottomDock(activeTab: MobileTab, onSelect: (MobileTab) -> Unit) {
-    Column(modifier = Modifier.fillMaxWidth().background(CinemaTheme.DockBg)) {
-        HorizontalDivider(thickness = 0.5.dp, color = CinemaTheme.Hairline)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(
+                Brush.verticalGradient(
+                    listOf(Color(0xD6121520), Color(0xF0090B11)),
+                ),
+            ),
+    ) {
+        HorizontalDivider(thickness = 0.75.dp, color = CinemaTheme.GlassStrokeTop)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -468,12 +767,12 @@ private fun TabletSideDock(activeTab: MobileTab, onSelect: (MobileTab) -> Unit) 
                 }
             }
         }
-        Box(modifier = Modifier.width(0.5.dp).fillMaxHeight().background(CinemaTheme.Hairline))
+        Box(modifier = Modifier.width(0.75.dp).fillMaxHeight().background(CinemaTheme.GlassStrokeTop))
     }
 }
 
 // =========================================================================
-// HOME SCREEN — Full-Bleed Dynamic Ambient Hero + Fire TV Hub Strip + Frameless Grid
+// HOME SCREEN — Frosted Glass Ambient Hero + Follow Alert Capsule + Relay & Follow Shelves
 // =========================================================================
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -487,22 +786,36 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
     val loading by vm.homeLoading.collectAsState()
     val error by vm.homeError.collectAsState()
     val history by vm.history.collectAsState()
+    val follows by vm.follows.collectAsState()
+    val healthySites by vm.healthySites.collectAsState()
+    val allSitesHealth by vm.allSitesHealth.collectAsState()
+    val siteProbing by vm.siteProbing.collectAsState()
 
     var showSiteSheet by remember { mutableStateOf(false) }
 
-    val availableSites = remember(sub) {
+    val allConfiguredSites = remember(sub) {
         sub?.sites?.filter { it.capability != "config" && it.capability != "notice" }.orEmpty()
     }
-    val activeSiteName = remember(availableSites, activeSiteKey) {
+    val visibleHealthySites = remember(healthySites, allConfiguredSites) {
+        if (healthySites.isNotEmpty()) healthySites
+        else allConfiguredSites.map { SiteWithHealth(site = it, alive = true) }
+    }
+    val filteredDeadCount = (allSitesHealth.size - visibleHealthySites.size).coerceAtLeast(0)
+
+    val activeSiteName = remember(allConfiguredSites, activeSiteKey) {
         if (activeSiteKey == "__douban__" || activeSiteKey.isBlank()) "豆瓣热播"
-        else availableSites.firstOrNull { it.key == activeSiteKey }?.name ?: "片单"
+        else allConfiguredSites.firstOrNull { it.key == activeSiteKey }?.name ?: "片单"
+    }
+
+    val unreadFollowAlerts = remember(follows) {
+        follows.filter { it.hasUnreadUpdate && it.latestEpisodeCount > 0 }
     }
 
     val allItems = if (activeCat == null) payload.recommend else catItems
     val heroItem = if (activeCat == null) allItems.firstOrNull() else null
     val gridItems = if (heroItem != null && allItems.size > 3) allItems.drop(1) else allItems
 
-    var targetAmbient by remember { mutableStateOf(Color(0xFF9F3B09)) }
+    var targetAmbient by remember { mutableStateOf(Color(0xFF1B3B6F)) }
     LaunchedEffect(heroItem?.vodId) {
         if (heroItem != null) {
             targetAmbient = Color(AmbientPalette.fallbackColorInt("${heroItem.vodId}:${heroItem.vodName}"))
@@ -514,11 +827,11 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
     val columns = if (cfg.screenWidthDp >= 720) 5 else if (cfg.screenWidthDp >= 540) 4 else 3
     val context = LocalContext.current
 
-    if (loading && allItems.isEmpty()) {
+    if (loading && allItems.isEmpty() && history.isEmpty() && follows.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             CircularProgressIndicator(color = CinemaTheme.PureWhite, strokeWidth = 2.5.dp)
         }
-    } else if (error != null && allItems.isEmpty()) {
+    } else if (error != null && allItems.isEmpty() && history.isEmpty() && follows.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(28.dp)) {
                 Text(error!!, color = CinemaTheme.TextSecondary, fontSize = 14.sp)
@@ -532,21 +845,20 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
             verticalArrangement = Arrangement.spacedBy(16.dp),
             modifier = Modifier.fillMaxSize(),
         ) {
-            // FULL-BLEED EDGE-TO-EDGE IMMERSIVE CINEMA HERO
+            // FULL-BLEED FROSTED GLASS AMBIENT HERO
             item(key = "cinema_hero") {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(if (heroItem != null) 418.dp else 112.dp),
                 ) {
-                    // Ambient color radiance + Hero backdrop
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .background(
                                 Brush.verticalGradient(
-                                    0f to ambientColor.copy(alpha = 0.85f),
-                                    0.65f to ambientColor.copy(alpha = 0.35f),
+                                    0f to ambientColor.copy(alpha = 0.82f),
+                                    0.65f to ambientColor.copy(alpha = 0.32f),
                                     1f to CinemaTheme.BgCanvas,
                                 ),
                             ),
@@ -571,7 +883,6 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize(),
                         )
-                        // Atmospheric cinema scrim blending artwork seamlessly into ambient + obsidian canvas
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
@@ -579,13 +890,12 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
                                     Brush.verticalGradient(
                                         0f to Color(0x8806070B),
                                         0.32f to ambientColor.copy(alpha = 0.22f),
-                                        0.68f to Color(0xCC07080C),
+                                        0.68f to Color(0xD407080C),
                                         1f to CinemaTheme.BgCanvas,
                                     ),
                                 ),
                         )
 
-                        // Hero Bottom Overlay: Editorial Typography + Crisp White/Glass CTAs
                         Column(
                             modifier = Modifier
                                 .align(Alignment.BottomStart)
@@ -597,7 +907,7 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
                                     append(if (sub == null) "今日榜首" else "$activeSiteName · 精选")
                                     if (score != null) append("  ·  ★ $score")
                                 },
-                                color = CinemaTheme.AccentWarm,
+                                color = CinemaTheme.IceCrystal,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 letterSpacing = 0.6.sp,
@@ -631,7 +941,7 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
                         }
                     }
 
-                    // Transparent Floating Top Navigation Bar directly over the Hero!
+                    // Floating Frosted Top Navigation Bar
                     Row(
                         modifier = Modifier
                             .align(Alignment.TopCenter)
@@ -648,9 +958,7 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
                         ) {
                             Row(
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .background(Color(0x7A0A0C12))
-                                    .border(0.75.dp, Color(0x36FFFFFF), RoundedCornerShape(999.dp))
+                                    .frostedGlass(RoundedCornerShape(999.dp), elevated = true)
                                     .clickable { showSiteSheet = true }
                                     .padding(horizontal = 11.dp, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -659,7 +967,7 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
                                     modifier = Modifier
                                         .size(6.dp)
                                         .clip(CircleShape)
-                                        .background(if (sub != null) CinemaTheme.Success else CinemaTheme.AccentWarm),
+                                        .background(if (sub != null) CinemaTheme.Success else CinemaTheme.IceCrystal),
                                 )
                                 Spacer(Modifier.width(6.dp))
                                 Text(
@@ -675,9 +983,7 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
                             Box(
                                 modifier = Modifier
                                     .size(34.dp)
-                                    .clip(CircleShape)
-                                    .background(Color(0x7A0A0C12))
-                                    .border(0.75.dp, Color(0x36FFFFFF), CircleShape)
+                                    .frostedGlass(CircleShape, elevated = true)
                                     .clickable { vm.selectTab(MobileTab.HISTORY) },
                                 contentAlignment = Alignment.Center,
                             ) {
@@ -688,14 +994,64 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
                 }
             }
 
-            // CONTINUE WATCHING SHELF
+            // TOP PROMINENT FOLLOW UPDATE REMINDER CAPSULE
+            if (unreadFollowAlerts.isNotEmpty()) {
+                val topAlert = unreadFollowAlerts.first()
+                item(key = "follow_update_capsule_${topAlert.normKey}") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp)
+                            .frostedGlass(RoundedCornerShape(999.dp), elevated = true, borderWidth = 1.dp)
+                            .clickable { vm.jumpToFollowedLatestEpisode(topAlert) }
+                            .padding(start = 14.dp, end = 8.dp, top = 9.dp, bottom = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "🔔《${topAlert.title}》已更新至第 ${topAlert.latestEpisodeCount} 集 · 立即观看",
+                            color = CinemaTheme.PureWhite,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 12.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Box(
+                            modifier = Modifier
+                                .size(26.dp)
+                                .clip(CircleShape)
+                                .background(Color(0x22FFFFFF))
+                                .clickable { vm.dismissFollowUpdateAlert(topAlert.normKey) },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(Icons.Rounded.Close, "关闭提醒", tint = CinemaTheme.TextSecondary, modifier = Modifier.size(14.dp))
+                        }
+                    }
+                }
+            }
+
+            // RELAY & CONTINUE WATCHING SHELF
             if (activeCat == null && history.isNotEmpty()) {
                 item(key = "continue_watching") {
+                    val localSiteSet = remember(allConfiguredSites) { allConfiguredSites.map { it.key }.toSet() }
                     ContinueWatchingShelf(
-                        items = history.take(8),
+                        items = history.take(10),
+                        localSiteKeys = localSiteSet,
                         posterMapper = { vm.repo.buildPosterProxyUrl(it) },
                         onResume = { vm.openHistoryItem(it) },
                         onSeeAll = { vm.selectTab(MobileTab.HISTORY) },
+                    )
+                }
+            }
+
+            // FOLLOWED SERIES SHELF
+            if (activeCat == null && follows.isNotEmpty()) {
+                item(key = "my_follows_shelf") {
+                    FollowedSeriesShelf(
+                        items = follows.take(12),
+                        posterMapper = { vm.repo.buildPosterProxyUrl(it) },
+                        onOpen = { vm.openFollowedSeries(it) },
                     )
                 }
             }
@@ -744,7 +1100,7 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
                 }
             }
 
-            // PERFECTLY ALIGNED 3-COLUMN FRAMELESS POSTER ROWS
+            // 3-COLUMN POSTER ROWS
             val posterRows = gridItems.chunked(columns)
             itemsIndexed(posterRows, key = { rowIdx, _ -> "m_row_$rowIdx" }) { _, rowItems ->
                 Row(
@@ -781,7 +1137,7 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
                         .width(38.dp)
                         .height(4.dp)
                         .clip(RoundedCornerShape(999.dp))
-                        .background(Color(0x33FFFFFF)),
+                        .background(Color(0x38FFFFFF)),
                 )
             },
         ) {
@@ -796,10 +1152,22 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("切换片源站点", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 17.sp)
-                    WhitePrimaryPill("配置订阅源") {
-                        showSiteSheet = false
-                        vm.selectTab(MobileTab.SETTINGS)
+                    Column {
+                        Text("切换片源站点", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                        if (filteredDeadCount > 0) {
+                            Text("已自动隐藏 $filteredDeadCount 个离线站点", color = CinemaTheme.TextMuted, fontSize = 11.5.sp)
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (sub != null) {
+                            FrostedGlassPill(if (siteProbing) "测速中..." else "重新测速") {
+                                if (!siteProbing) vm.triggerSiteHealthPatrol(forceRefresh = true, manual = true)
+                            }
+                        }
+                        WhitePrimaryPill("订阅设置") {
+                            showSiteSheet = false
+                            vm.selectTab(MobileTab.SETTINGS)
+                        }
                     }
                 }
                 Spacer(Modifier.height(14.dp))
@@ -810,8 +1178,14 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
                             vm.selectSite("__douban__")
                         }
                     }
-                    items(availableSites) { site ->
-                        SiteSheetRow(site.name, site.api, activeSiteKey == site.key, siteBadgeText(site)) {
+                    items(visibleHealthySites, key = { it.site.key }) { entry ->
+                        val site = entry.site
+                        val healthBadge = if (entry.avgLatencyMs > 0L) {
+                            "${siteBadgeText(site)} · ${entry.avgLatencyMs}ms"
+                        } else {
+                            siteBadgeText(site)
+                        }
+                        SiteSheetRow(site.name, site.api, activeSiteKey == site.key, healthBadge) {
                             showSiteSheet = false
                             if (site.isAggregatePan) vm.openAggregatePan(site.key, site.name, "") else vm.selectSite(site.key)
                         }
@@ -832,28 +1206,34 @@ private fun siteBadgeText(site: TvBoxSite): String = when {
 
 @Composable
 private fun SiteSheetRow(title: String, subtitle: String, selected: Boolean, badge: String, onClick: () -> Unit) {
-    Row(
-        modifier = Modifier
+    val mod = if (selected) {
+        Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
-            .background(if (selected) CinemaTheme.PureWhite else CinemaTheme.SurfaceCard)
-            .border(0.75.dp, if (selected) CinemaTheme.PureWhite else CinemaTheme.Hairline, RoundedCornerShape(14.dp))
+            .background(CinemaTheme.PureWhite)
+    } else {
+        Modifier
+            .fillMaxWidth()
+            .frostedGlass(RoundedCornerShape(14.dp))
+    }
+    Row(
+        modifier = mod
             .clickable(onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(modifier = Modifier.weight(1f)) {
             Text(title, color = if (selected) CinemaTheme.OnWhite else CinemaTheme.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(subtitle, color = if (selected) Color(0x99090A0F) else CinemaTheme.TextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(subtitle, color = if (selected) Color(0x9908090E) else CinemaTheme.TextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         Spacer(Modifier.width(10.dp))
         Box(
             modifier = Modifier
                 .clip(RoundedCornerShape(6.dp))
-                .background(if (selected) Color(0x20090A0F) else CinemaTheme.GlassFill)
+                .background(if (selected) Color(0x2008090E) else CinemaTheme.GlassFill)
                 .padding(horizontal = 8.dp, vertical = 3.dp),
         ) {
-            Text(badge, color = if (selected) CinemaTheme.OnWhite else CinemaTheme.TextSecondary, fontSize = 10.5.sp, fontWeight = FontWeight.Medium)
+            Text(badge, color = if (selected) CinemaTheme.OnWhite else CinemaTheme.IceCrystal, fontSize = 10.5.sp, fontWeight = FontWeight.Medium)
         }
     }
 }
@@ -861,6 +1241,7 @@ private fun SiteSheetRow(title: String, subtitle: String, selected: Boolean, bad
 @Composable
 private fun ContinueWatchingShelf(
     items: List<WatchHistoryItem>,
+    localSiteKeys: Set<String>,
     posterMapper: (String) -> String,
     onResume: (WatchHistoryItem) -> Unit,
     onSeeAll: () -> Unit,
@@ -871,32 +1252,125 @@ private fun ContinueWatchingShelf(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text("继续观看", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+            Text("接力观看", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
             Text("全部", color = CinemaTheme.TextMuted, fontSize = 12.sp, modifier = Modifier.clickable(onClick = onSeeAll))
         }
         Spacer(Modifier.height(8.dp))
         LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             items(items, key = { it.id }) { h ->
                 val progress = if (h.durationMs > 0L) (h.positionMs.toFloat() / h.durationMs.toFloat()).coerceIn(0.05f, 1f) else 0.2f
+                val isCrossDevice = h.episodeUrl.isBlank() || (localSiteKeys.isNotEmpty() && h.siteKey !in localSiteKeys)
                 Box(
                     modifier = Modifier
-                        .width(176.dp)
-                        .height(102.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(CinemaTheme.SurfaceCard)
-                        .border(0.75.dp, CinemaTheme.Hairline, RoundedCornerShape(14.dp))
+                        .width(184.dp)
+                        .height(106.dp)
+                        .frostedGlass(RoundedCornerShape(14.dp))
                         .clickable { onResume(h) },
                 ) {
                     AsyncImage(model = posterMapper(h.vodPic), contentDescription = h.vodName, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-                    Box(modifier = Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0x22000000), Color(0xE006070B)))))
+                    Box(modifier = Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0x28000000), Color(0xE606070B)))))
+                    if (isCrossDevice) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(7.dp)
+                                .frostedGlass(RoundedCornerShape(6.dp), elevated = true)
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                        ) {
+                            Text("多端接力", color = CinemaTheme.PureWhite, fontSize = 9.5.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
                     Column(modifier = Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(10.dp)) {
                         Text(h.vodName, color = CinemaTheme.TextPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(h.episodeName, color = CinemaTheme.AccentWarm, fontSize = 10.5.sp, maxLines = 1)
+                        val sub = buildString {
+                            append(h.episodeName.ifBlank { "续播" })
+                            if (h.positionMs > 0L) {
+                                append(" · %02d:%02d".format((h.positionMs / 60000L), (h.positionMs / 1000L) % 60L))
+                            }
+                        }
+                        Text(sub, color = CinemaTheme.IceCrystal, fontSize = 10.5.sp, maxLines = 1)
                         Spacer(Modifier.height(6.dp))
                         Box(modifier = Modifier.fillMaxWidth().height(2.5.dp).clip(RoundedCornerShape(999.dp)).background(Color(0x38FFFFFF))) {
                             Box(modifier = Modifier.fillMaxWidth(progress).fillMaxHeight().background(CinemaTheme.PureWhite))
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FollowedSeriesShelf(
+    items: List<FollowedSeriesItem>,
+    posterMapper: (String) -> String,
+    onOpen: (FollowedSeriesItem) -> Unit,
+) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("我的追更", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+            Text("${items.size} 部在追", color = CinemaTheme.TextMuted, fontSize = 12.sp)
+        }
+        Spacer(Modifier.height(8.dp))
+        LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            items(items, key = { it.normKey }) { f ->
+                Column(
+                    modifier = Modifier
+                        .width(114.dp)
+                        .clickable { onOpen(f) },
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(2f / 3f)
+                            .frostedGlass(RoundedCornerShape(14.dp)),
+                    ) {
+                        AsyncImage(
+                            model = posterMapper(f.poster),
+                            contentDescription = f.title,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                        if (f.latestEpisodeCount > 0) {
+                            val badgeMod = if (f.hasUnreadUpdate) {
+                                Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(CinemaTheme.PureWhite)
+                            } else {
+                                Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(Color(0xCC0A0C14))
+                                    .border(0.6.dp, CinemaTheme.GlassBorderBrush, RoundedCornerShape(6.dp))
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(6.dp)
+                                    .then(badgeMod)
+                                    .padding(horizontal = 6.dp, vertical = 2.5.dp),
+                            ) {
+                                Text(
+                                    text = "更新至第${f.latestEpisodeCount}集",
+                                    color = if (f.hasUnreadUpdate) CinemaTheme.OnWhite else CinemaTheme.IceCrystal,
+                                    fontSize = 9.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = f.title,
+                        color = CinemaTheme.TextPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
         }
@@ -920,9 +1394,7 @@ private fun CinemaPosterCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(2f / 3f)
-                .clip(RoundedCornerShape(14.dp))
-                .background(CinemaTheme.SurfaceCard)
-                .border(0.5.dp, Color(0x1CFFFFFF), RoundedCornerShape(14.dp)),
+                .frostedGlass(RoundedCornerShape(14.dp)),
         ) {
             AsyncImage(model = posterUrl, contentDescription = item.vodName, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
             if (score != null) {
@@ -931,13 +1403,14 @@ private fun CinemaPosterCard(
                         .align(Alignment.TopEnd)
                         .padding(6.dp)
                         .clip(RoundedCornerShape(6.dp))
-                        .background(Color(0xBD090A0F))
+                        .background(Color(0xC8090B12))
+                        .border(0.5.dp, CinemaTheme.GlassBorderBrush, RoundedCornerShape(6.dp))
                         .padding(horizontal = 6.dp, vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(Icons.Rounded.Star, null, tint = CinemaTheme.AccentWarm, modifier = Modifier.size(10.5.dp))
+                    Icon(Icons.Rounded.Star, null, tint = CinemaTheme.PureWhite, modifier = Modifier.size(10.dp))
                     Spacer(Modifier.width(2.dp))
-                    Text(score, color = CinemaTheme.TextPrimary, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                    Text(score, color = CinemaTheme.IceCrystal, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                 }
             }
             item.vodRemarks?.takeIf { it.isNotBlank() }?.let { rem ->
@@ -945,7 +1418,7 @@ private fun CinemaPosterCard(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
-                        .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xD8050609))))
+                        .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xDC050609))))
                         .padding(horizontal = 7.dp, vertical = 5.dp),
                 ) {
                     Text(rem, color = CinemaTheme.TextSecondary, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -1021,9 +1494,7 @@ private fun MobileLiveScreen(vm: MobileViewModel) {
                     Box(
                         modifier = Modifier
                             .size(58.dp)
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(CinemaTheme.GlassFill)
-                            .border(0.75.dp, CinemaTheme.HairlineStrong, RoundedCornerShape(16.dp)),
+                            .frostedGlass(RoundedCornerShape(16.dp), elevated = true),
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(Icons.Rounded.LiveTv, null, tint = CinemaTheme.TextPrimary, modifier = Modifier.size(28.dp))
@@ -1031,7 +1502,7 @@ private fun MobileLiveScreen(vm: MobileViewModel) {
                     Spacer(Modifier.height(14.dp))
                     Text("尚未配置电视直播源", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 17.sp)
                     Spacer(Modifier.height(6.dp))
-                    Text("支持 M3U / TXT 直播表或独立 TVBox 直播地址", color = CinemaTheme.TextMuted, fontSize = 12.5.sp)
+                    Text("支持 M3U / TXT 直播表或通过 6 位接力码一键同步", color = CinemaTheme.TextMuted, fontSize = 12.5.sp)
                     Spacer(Modifier.height(18.dp))
                     WhitePrimaryPill("前往设置配置") { vm.selectTab(MobileTab.SETTINGS) }
                 }
@@ -1111,20 +1582,21 @@ private fun MobileLiveScreen(vm: MobileViewModel) {
                 LazyColumn(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.weight(1f)) {
                     itemsIndexed(channels) { idx, ch ->
                         val active = activeChannel?.id == ch.id
+                        val rowMod = if (active) {
+                            Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(CinemaTheme.PureWhite)
+                        } else {
+                            Modifier.fillMaxWidth().frostedGlass(RoundedCornerShape(12.dp))
+                        }
                         Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(if (active) CinemaTheme.PureWhite else CinemaTheme.SurfaceCard)
-                                .border(0.75.dp, if (active) CinemaTheme.PureWhite else CinemaTheme.Hairline, RoundedCornerShape(12.dp))
+                            modifier = rowMod
                                 .clickable { vm.selectLiveChannel(ch, 0) }
                                 .padding(horizontal = 14.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text("%03d".format(idx + 1), color = if (active) Color(0x99090A0F) else CinemaTheme.TextMuted, fontFamily = FontFamily.Monospace, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            Text("%03d".format(idx + 1), color = if (active) Color(0x9908090E) else CinemaTheme.TextMuted, fontFamily = FontFamily.Monospace, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                             Spacer(Modifier.width(12.dp))
                             Text(ch.name, color = if (active) CinemaTheme.OnWhite else CinemaTheme.TextPrimary, fontSize = 14.sp, fontWeight = if (active) FontWeight.Bold else FontWeight.Normal, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text("${ch.lines.size} 线路", color = if (active) Color(0x99090A0F) else CinemaTheme.TextMuted, fontSize = 11.sp)
+                            Text("${ch.lines.size} 线路", color = if (active) Color(0x9908090E) else CinemaTheme.IceCrystal, fontSize = 11.sp)
                         }
                     }
                 }
@@ -1154,9 +1626,7 @@ private fun MobileSearchScreen(vm: MobileViewModel) {
             modifier = Modifier
                 .fillMaxWidth()
                 .height(46.dp)
-                .clip(RoundedCornerShape(999.dp))
-                .background(CinemaTheme.SurfaceInput)
-                .border(0.75.dp, CinemaTheme.HairlineStrong, RoundedCornerShape(999.dp))
+                .frostedGlass(RoundedCornerShape(999.dp), elevated = true)
                 .padding(horizontal = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -1197,7 +1667,7 @@ private fun MobileSearchScreen(vm: MobileViewModel) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     CircularProgressIndicator(color = CinemaTheme.PureWhite, strokeWidth = 2.5.dp)
                     Spacer(Modifier.height(10.dp))
-                    Text("正在并发检索已配置片源与聚合盘...", color = CinemaTheme.TextMuted, fontSize = 12.5.sp)
+                    Text("正在并发检索高分活源与聚合盘...", color = CinemaTheme.TextMuted, fontSize = 12.5.sp)
                 }
             }
         } else if (results.isEmpty()) {
@@ -1255,7 +1725,7 @@ private fun MobileAggregatePanScreen(
             Spacer(Modifier.width(12.dp))
             Column {
                 Text(siteName.ifBlank { "聚合网盘" }, color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                Text(if (selectedDriveIdx < 0) "第 1 层 · 网盘分类" else "第 2 层 · ${groups.getOrNull(selectedDriveIdx)?.brandName.orEmpty()}", color = CinemaTheme.AccentWarm, fontSize = 11.5.sp)
+                Text(if (selectedDriveIdx < 0) "第 1 层 · 网盘分类" else "第 2 层 · ${groups.getOrNull(selectedDriveIdx)?.brandName.orEmpty()}", color = CinemaTheme.IceCrystal, fontSize = 11.5.sp)
             }
         }
 
@@ -1264,9 +1734,7 @@ private fun MobileAggregatePanScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(44.dp)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(CinemaTheme.SurfaceInput)
-                    .border(0.75.dp, CinemaTheme.Hairline, RoundedCornerShape(999.dp))
+                    .frostedGlass(RoundedCornerShape(999.dp))
                     .padding(horizontal = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -1303,16 +1771,14 @@ private fun MobileAggregatePanScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(CinemaTheme.SurfaceCard)
-                            .border(0.75.dp, CinemaTheme.Hairline, RoundedCornerShape(16.dp))
+                            .frostedGlass(RoundedCornerShape(16.dp))
                             .clickable { selectedDriveIdx = idx }
                             .padding(16.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(modifier = Modifier.size(40.dp).clip(RoundedCornerShape(12.dp)).background(CinemaTheme.GlassFill), contentAlignment = Alignment.Center) {
+                            Box(modifier = Modifier.size(40.dp).frostedGlass(RoundedCornerShape(12.dp), elevated = true), contentAlignment = Alignment.Center) {
                                 Icon(Icons.Rounded.Cloud, null, tint = CinemaTheme.TextPrimary, modifier = Modifier.size(22.dp))
                             }
                             Spacer(Modifier.width(12.dp))
@@ -1332,9 +1798,7 @@ private fun MobileAggregatePanScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(CinemaTheme.SurfaceCard)
-                            .border(0.75.dp, CinemaTheme.Hairline, RoundedCornerShape(14.dp))
+                            .frostedGlass(RoundedCornerShape(14.dp))
                             .clickable {
                                 val prov = res.provider ?: drive?.provider ?: "quark"
                                 vm.openAggregatePanShare(prov, res.url, res.title, siteKey, siteName)
@@ -1356,9 +1820,34 @@ private fun MobileDetailScreen(vm: MobileViewModel, titleHint: String, onBack: (
     val loading by vm.detailLoading.collectAsState()
     val detail by vm.currentDetail.collectAsState()
     val error by vm.detailError.collectAsState()
-    var selectedLineIdx by remember { mutableIntStateOf(0) }
+    val lineProbes by vm.lineProbes.collectAsState()
+    val lineProbing by vm.lineProbing.collectAsState()
+    val follows by vm.follows.collectAsState()
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    val context = LocalContext.current
+    val notifPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { _ -> }
+
+    var selectedLineIdx by remember(detail?.vodId) { mutableIntStateOf(0) }
+    var userManuallyPickedLine by remember(detail?.vodId) { mutableStateOf(false) }
+
+    // Auto-select fastest alive probed line unless user manually chose one
+    LaunchedEffect(lineProbes, detail?.playLines?.size, userManuallyPickedLine) {
+        val det = detail ?: return@LaunchedEffect
+        if (userManuallyPickedLine || lineProbes.isEmpty()) return@LaunchedEffect
+        val bestAlive = lineProbes.entries
+            .filter { it.key in det.playLines.indices && it.value.alive && it.value.speedKbps > 0L }
+            .maxByOrNull { it.value.speedKbps }
+        if (bestAlive != null && bestAlive.key != selectedLineIdx) {
+            selectedLineIdx = bestAlive.key
+        } else if (lineProbes[selectedLineIdx]?.alive == false) {
+            val firstNotDead = det.playLines.indices.firstOrNull { lineProbes[it]?.alive != false }
+            if (firstNotDead != null) selectedLineIdx = firstNotDead
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxSize().background(CinemaTheme.BgCanvas)) {
         if (loading) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = CinemaTheme.PureWhite) }
         } else if (error != null || detail == null) {
@@ -1372,70 +1861,148 @@ private fun MobileDetailScreen(vm: MobileViewModel, titleHint: String, onBack: (
             val det: VodDetail = detail!!
             val posterUrl = vm.repo.buildPosterProxyUrl(det.vodPic)
             val ambient = Color(AmbientPalette.fallbackColorInt("${det.vodId}:${det.vodName}"))
-            val firstLineEps = det.playLines.getOrNull(selectedLineIdx)?.episodes.orEmpty()
+            val safeLineIdx = selectedLineIdx.coerceIn(0, (det.playLines.size - 1).coerceAtLeast(0))
+            val firstLineEps = det.playLines.getOrNull(safeLineIdx)?.episodes.orEmpty()
+            val normTitle = remember(det.vodName) { vm.repo.normalizeTitle(det.vodName) }
+            val isFollowed = remember(follows, normTitle) {
+                follows.any { !it.deleted && it.normKey == normTitle }
+            }
+
+            // Full-screen blurred poster ambient backdrop under frosted glass panels
+            AsyncImage(
+                model = posterUrl,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize().blur(36.dp).alpha(0.45f),
+            )
+            Box(
+                modifier = Modifier.fillMaxSize().background(
+                    Brush.verticalGradient(
+                        0f to ambient.copy(alpha = 0.62f),
+                        0.48f to Color(0xD607080C),
+                        1f to CinemaTheme.BgCanvas,
+                    ),
+                ),
+            )
 
             Column(modifier = Modifier.fillMaxSize()) {
-                Box(modifier = Modifier.fillMaxWidth().height(286.dp)) {
-                    AsyncImage(model = posterUrl, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize().blur(18.dp))
-                    Box(
-                        modifier = Modifier.fillMaxSize().background(
-                            Brush.verticalGradient(0f to ambient.copy(alpha = 0.65f), 0.6f to Color(0xCC07080C), 1f to CinemaTheme.BgCanvas),
-                        ),
-                    )
-                    Column(modifier = Modifier.fillMaxSize().statusBarsPadding().padding(horizontal = 16.dp, vertical = 10.dp)) {
-                        CircularBackButton(onBack)
-                        Spacer(Modifier.height(16.dp))
-                        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
-                            AsyncImage(
-                                model = posterUrl,
-                                contentDescription = det.vodName,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier
-                                    .width(106.dp)
-                                    .height(154.dp)
-                                    .shadow(18.dp, RoundedCornerShape(14.dp))
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .border(0.75.dp, CinemaTheme.HairlineStrong, RoundedCornerShape(14.dp)),
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .statusBarsPadding()
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                ) {
+                    CircularBackButton(onBack)
+                    Spacer(Modifier.height(14.dp))
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
+                        AsyncImage(
+                            model = posterUrl,
+                            contentDescription = det.vodName,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .width(106.dp)
+                                .height(154.dp)
+                                .shadow(18.dp, RoundedCornerShape(14.dp))
+                                .frostedGlass(RoundedCornerShape(14.dp), elevated = true),
+                        )
+                        Spacer(Modifier.width(14.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(det.vodName.ifBlank { titleHint }, color = CinemaTheme.TextPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 20.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            Spacer(Modifier.height(6.dp))
+                            val tags = listOfNotNull(
+                                det.vodScore?.takeIf { it.isNotBlank() && it != "0" }?.let { "★ $it" },
+                                det.vodYear?.takeIf { it.isNotBlank() },
+                                det.vodArea?.takeIf { it.isNotBlank() },
+                                det.siteName.takeIf { it.isNotBlank() },
                             )
-                            Spacer(Modifier.width(14.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(det.vodName.ifBlank { titleHint }, color = CinemaTheme.TextPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 20.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                Spacer(Modifier.height(6.dp))
-                                val tags = listOfNotNull(
-                                    det.vodScore?.takeIf { it.isNotBlank() && it != "0" }?.let { "★ $it" },
-                                    det.vodYear?.takeIf { it.isNotBlank() },
-                                    det.vodArea?.takeIf { it.isNotBlank() },
-                                    det.siteName.takeIf { it.isNotBlank() },
-                                )
-                                if (tags.isNotEmpty()) Text(tags.joinToString(" · "), color = CinemaTheme.AccentWarm, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                                det.vodRemarks?.takeIf { it.isNotBlank() }?.let {
-                                    Spacer(Modifier.height(4.dp))
-                                    Text(it, color = CinemaTheme.TextMuted, fontSize = 11.5.sp, maxLines = 1)
-                                }
-                                Spacer(Modifier.height(12.dp))
+                            if (tags.isNotEmpty()) {
+                                Text(tags.joinToString(" · "), color = CinemaTheme.IceCrystal, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                            }
+                            det.vodRemarks?.takeIf { it.isNotBlank() }?.let {
+                                Spacer(Modifier.height(4.dp))
+                                Text(it, color = CinemaTheme.TextSecondary, fontSize = 11.5.sp, maxLines = 1)
+                            }
+                            Spacer(Modifier.height(12.dp))
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
                                 if (firstLineEps.isNotEmpty()) {
-                                    WhitePrimaryPill("立即播放 · ${firstLineEps.first().name}", icon = Icons.Rounded.PlayArrow) {
-                                        vm.openPlayer(det, selectedLineIdx, 0)
+                                    WhitePrimaryPill("立即播放", icon = Icons.Rounded.PlayArrow) {
+                                        vm.openPlayer(det, safeLineIdx, 0)
                                     }
                                 }
+                                FrostedIconPill(
+                                    label = if (isFollowed) "已追更" else "追更",
+                                    icon = if (isFollowed) Icons.Rounded.NotificationsActive else Icons.Rounded.NotificationsNone,
+                                    highlighted = isFollowed,
+                                    onClick = {
+                                        val nowFollowed = vm.toggleFollow(det)
+                                        if (nowFollowed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                            val granted = ContextCompat.checkSelfPermission(
+                                                context,
+                                                Manifest.permission.POST_NOTIFICATIONS,
+                                            ) == PackageManager.PERMISSION_GRANTED
+                                            if (!granted) {
+                                                notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                            }
+                                        }
+                                    },
+                                )
                             }
                         }
                     }
                 }
 
+                Spacer(Modifier.height(12.dp))
+
                 Column(modifier = Modifier.fillMaxWidth().weight(1f).navigationBarsPadding().padding(horizontal = 16.dp)) {
                     det.vodContent?.takeIf { it.isNotBlank() }?.let { desc ->
-                        Text(desc.replace(Regex("<[^>]+>"), "").trim(), color = CinemaTheme.TextMuted, fontSize = 12.5.sp, lineHeight = 18.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
-                        Spacer(Modifier.height(14.dp))
+                        Text(desc.replace(Regex("<[^>]+>"), "").trim(), color = CinemaTheme.TextSecondary, fontSize = 12.5.sp, lineHeight = 18.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                        Spacer(Modifier.height(12.dp))
                     }
                     if (det.playLines.isEmpty()) {
                         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             Text("该资源暂无可播选集，请切换其他片源", color = CinemaTheme.TextMuted, fontSize = 13.5.sp)
                         }
                     } else {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("播放线路", color = CinemaTheme.TextSecondary, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                            if (lineProbing) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    CircularProgressIndicator(color = CinemaTheme.IceCrystal, strokeWidth = 1.6.dp, modifier = Modifier.size(11.dp))
+                                    Spacer(Modifier.width(5.dp))
+                                    Text("线路测速中...", color = CinemaTheme.IceCrystal, fontSize = 11.sp)
+                                }
+                            } else if (lineProbes.isNotEmpty()) {
+                                Text("已按实测速度优选最快线路", color = CinemaTheme.TextMuted, fontSize = 11.sp)
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             itemsIndexed(det.playLines) { idx, line ->
-                                CinemaFilterPill(line.name, idx == selectedLineIdx) { selectedLineIdx = idx }
+                                val probe = lineProbes[idx]
+                                val isDead = probe != null && !probe.alive
+                                val pillText = when {
+                                    probe == null && lineProbing -> "${line.name} · 测速中"
+                                    probe == null -> line.name
+                                    probe.alive && probe.speedKbps > 0L -> "${line.name} · ⚡ ${probe.speedLabel}"
+                                    else -> "${line.name} · 不可用"
+                                }
+                                Box(modifier = Modifier.alpha(if (isDead) 0.45f else 1f)) {
+                                    CinemaFilterPill(pillText, idx == safeLineIdx) {
+                                        if (!isDead) {
+                                            userManuallyPickedLine = true
+                                            selectedLineIdx = idx
+                                        } else {
+                                            vm.showToast("该线路暂不可用，请选择其他线路")
+                                        }
+                                    }
+                                }
                             }
                         }
                         Spacer(Modifier.height(12.dp))
@@ -1449,16 +2016,14 @@ private fun MobileDetailScreen(vm: MobileViewModel, titleHint: String, onBack: (
                             gridItemsIndexed(firstLineEps) { epIdx, ep ->
                                 Column(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(CinemaTheme.SurfaceCard)
-                                        .border(0.75.dp, CinemaTheme.Hairline, RoundedCornerShape(10.dp))
-                                        .clickable { vm.openPlayer(det, selectedLineIdx, epIdx) }
+                                        .frostedGlass(RoundedCornerShape(11.dp))
+                                        .clickable { vm.openPlayer(det, safeLineIdx, epIdx) }
                                         .padding(horizontal = 10.dp, vertical = 10.dp),
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                 ) {
                                     Text(ep.name, color = CinemaTheme.TextPrimary, fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     ep.subLabel?.takeIf { it.isNotBlank() }?.let { sub ->
-                                        Text(sub, color = CinemaTheme.AccentWarm, fontSize = 10.sp, maxLines = 1)
+                                        Text(sub, color = CinemaTheme.SilverMist, fontSize = 10.sp, maxLines = 1)
                                     }
                                 }
                             }
@@ -1471,8 +2036,14 @@ private fun MobileDetailScreen(vm: MobileViewModel, titleHint: String, onBack: (
 }
 
 @Composable
-private fun MobileHistoryScreen(vm: MobileViewModel, onBack: () -> Unit) {
+private fun MobileHistoryScreen(
+    vm: MobileViewModel,
+    onOpenClaimModal: () -> Unit,
+    onBack: () -> Unit,
+) {
     val history by vm.history.collectAsState()
+    val syncStatus by vm.syncStatus.collectAsState()
+    val syncBusy by vm.syncBusy.collectAsState()
     var confirmClear by remember { mutableStateOf(false) }
 
     Column(modifier = Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(horizontal = 16.dp)) {
@@ -1491,9 +2062,48 @@ private fun MobileHistoryScreen(vm: MobileViewModel, onBack: () -> Unit) {
             }
         }
 
+        // Quick Multi-Device Relay Sync Entry Banner
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .frostedGlass(RoundedCornerShape(16.dp), elevated = true)
+                .padding(14.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.Devices, null, tint = CinemaTheme.IceCrystal, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = if (syncStatus.configured) "多端接力同步已开启" else "多端接力同步",
+                    color = CinemaTheme.TextPrimary,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 14.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                if (syncStatus.configured) {
+                    Text(
+                        text = formatSyncTimeText(syncStatus.lastSyncedAtMs),
+                        color = CinemaTheme.Success,
+                        fontSize = 11.sp,
+                    )
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                WhitePrimaryPill(if (syncBusy) "请稍候..." else "生成 6 位码", enabled = !syncBusy) {
+                    vm.generatePairingCode()
+                }
+                FrostedGlassPill("输入接力码", onClick = onOpenClaimModal)
+                if (syncStatus.configured) {
+                    FrostedGlassPill("同步") { vm.syncNow(silent = false) }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(14.dp))
+
         if (history.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("暂无观看记录", color = CinemaTheme.TextMuted, fontSize = 14.sp)
+                Text("暂无观看记录，可输入 6 位接力码同步其他设备进度", color = CinemaTheme.TextMuted, fontSize = 13.5.sp)
             }
         } else {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(bottom = 24.dp)) {
@@ -1501,9 +2111,7 @@ private fun MobileHistoryScreen(vm: MobileViewModel, onBack: () -> Unit) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(CinemaTheme.SurfaceCard)
-                            .border(0.75.dp, CinemaTheme.Hairline, RoundedCornerShape(14.dp))
+                            .frostedGlass(RoundedCornerShape(14.dp))
                             .clickable { vm.openHistoryItem(item) }
                             .padding(10.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -1513,7 +2121,13 @@ private fun MobileHistoryScreen(vm: MobileViewModel, onBack: () -> Unit) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(item.vodName, color = CinemaTheme.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Spacer(Modifier.height(4.dp))
-                            Text("${item.lineName} · ${item.episodeName}", color = CinemaTheme.AccentWarm, fontSize = 12.sp)
+                            Text(
+                                listOfNotNull(item.siteName.takeIf { it.isNotBlank() }, item.lineName.takeIf { it.isNotBlank() }, item.episodeName.takeIf { it.isNotBlank() }).joinToString(" · "),
+                                color = CinemaTheme.IceCrystal,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                             if (item.positionMs > 0L) {
                                 Text("上次看到 ${item.positionMs / 60000} 分 ${(item.positionMs / 1000) % 60} 秒", color = CinemaTheme.TextMuted, fontSize = 11.5.sp)
                             }
@@ -1531,7 +2145,7 @@ private fun MobileHistoryScreen(vm: MobileViewModel, onBack: () -> Unit) {
             containerColor = CinemaTheme.SurfacePanel,
             shape = RoundedCornerShape(20.dp),
             title = { Text("清空全部观看历史？", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold) },
-            text = { Text("清空后将无法恢复上次播放进度。", color = CinemaTheme.TextSecondary, fontSize = 13.5.sp) },
+            text = { Text("清空后将同步移除多端历史续播进度。", color = CinemaTheme.TextSecondary, fontSize = 13.5.sp) },
             confirmButton = {
                 TextButton(onClick = { confirmClear = false; vm.clearWatchHistory() }) {
                     Text("确认清空", color = CinemaTheme.Danger, fontWeight = FontWeight.Bold)
@@ -1567,10 +2181,13 @@ private fun MobileCloudScreen(vm: MobileViewModel) {
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             items(providers) { (key, label, authed) ->
                 val selected = activeProvider == key
+                val pillMod = if (selected) {
+                    Modifier.clip(RoundedCornerShape(999.dp)).background(CinemaTheme.PureWhite)
+                } else {
+                    Modifier.frostedGlass(RoundedCornerShape(999.dp))
+                }
                 Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(if (selected) CinemaTheme.PureWhite else CinemaTheme.GlassFill)
+                    modifier = pillMod
                         .clickable {
                             activeProvider = key
                             if (authed) vm.loadCloudDir(key, "0")
@@ -1604,9 +2221,7 @@ private fun MobileCloudScreen(vm: MobileViewModel) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(CinemaTheme.SurfaceCard)
-                            .border(0.75.dp, CinemaTheme.Hairline, RoundedCornerShape(14.dp))
+                            .frostedGlass(RoundedCornerShape(14.dp))
                             .clickable {
                                 if (file.isDir) {
                                     vm.loadCloudDir(activeProvider, file.fid)
@@ -1631,7 +2246,7 @@ private fun MobileCloudScreen(vm: MobileViewModel) {
                             .padding(14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Icon(if (file.isDir) Icons.Rounded.Folder else Icons.Rounded.Movie, null, tint = CinemaTheme.AccentWarm, modifier = Modifier.size(22.dp))
+                        Icon(if (file.isDir) Icons.Rounded.Folder else Icons.Rounded.Movie, null, tint = CinemaTheme.IceCrystal, modifier = Modifier.size(22.dp))
                         Spacer(Modifier.width(12.dp))
                         Text(file.fileName, color = CinemaTheme.TextPrimary, fontSize = 13.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                     }
@@ -1642,16 +2257,26 @@ private fun MobileCloudScreen(vm: MobileViewModel) {
 }
 
 @Composable
-private fun MobileSettingsScreen(vm: MobileViewModel) {
+private fun MobileSettingsScreen(
+    vm: MobileViewModel,
+    onOpenClaimModal: () -> Unit,
+) {
     val cacheCount by vm.cacheCount.collectAsState()
     val homeLoading by vm.homeLoading.collectAsState()
     val liveLoading by vm.liveLoading.collectAsState()
     val sub by vm.subscription.collectAsState()
     val liveSources by vm.liveSources.collectAsState()
     val history by vm.history.collectAsState()
+    val follows by vm.follows.collectAsState()
+    val syncStatus by vm.syncStatus.collectAsState()
+    val syncSourcesEnabled by vm.syncSourcesEnabled.collectAsState()
+    val syncBusy by vm.syncBusy.collectAsState()
+    val healthySites by vm.healthySites.collectAsState()
+    val allSitesHealth by vm.allSitesHealth.collectAsState()
+    val siteProbing by vm.siteProbing.collectAsState()
 
-    var vodInput by remember { mutableStateOf(vm.repo.store.vodSubUrl) }
-    var liveInput by remember { mutableStateOf(vm.repo.store.liveSubUrl) }
+    var vodInput by remember(sub?.sourceUrl, vm.repo.store.vodSubUrl) { mutableStateOf(vm.repo.store.vodSubUrl) }
+    var liveInput by remember(liveSources.size, vm.repo.store.liveSubUrl) { mutableStateOf(vm.repo.store.liveSubUrl) }
     var autoUpdate by remember { mutableStateOf(vm.repo.store.autoCheckUpdates) }
     var confirmClearCache by remember { mutableStateOf(false) }
 
@@ -1665,7 +2290,87 @@ private fun MobileSettingsScreen(vm: MobileViewModel) {
     ) {
         Text("设置", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 24.sp)
 
-        SettingsGroupSection(title = "片源配置") {
+        // 1. MULTI-DEVICE E2EE RELAY SYNC SECTION
+        SettingsGroupSection(title = "多端接力同步") {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    SettingsIconBadge(Icons.Rounded.Devices)
+                    Spacer(Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (syncStatus.configured) "已开启端到端加密同步" else "6 位数字无感配对同步",
+                            color = CinemaTheme.TextPrimary,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 15.sp,
+                        )
+                        Text(
+                            text = if (syncStatus.configured) {
+                                "${formatSyncTimeText(syncStatus.lastSyncedAtMs)} · 观看历史 ${history.size} 条 · 追更 ${follows.size} 部"
+                            } else {
+                                "在手机、电视、电脑间端到端加密同步片源、观看进度与追更列表"
+                            },
+                            color = if (syncStatus.configured) CinemaTheme.Success else CinemaTheme.TextMuted,
+                            fontSize = 11.5.sp,
+                        )
+                    }
+                }
+                Spacer(Modifier.height(14.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    WhitePrimaryPill(
+                        label = if (syncBusy) "处理中..." else "生成 6 位接力码",
+                        icon = Icons.Rounded.QrCode2,
+                        enabled = !syncBusy,
+                        onClick = { vm.generatePairingCode() },
+                    )
+                    FrostedGlassPill(
+                        label = "输入 6 位接力码",
+                        onClick = onOpenClaimModal,
+                    )
+                }
+                if (syncStatus.configured) {
+                    Spacer(Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        FrostedGlassPill(if (syncBusy) "同步中..." else "立即同步") {
+                            if (!syncBusy) vm.syncNow(silent = false)
+                        }
+                        FrostedGlassPill("断开本机同步") {
+                            vm.disconnectSync()
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(thickness = 0.5.dp, color = CinemaTheme.Hairline, modifier = Modifier.padding(horizontal = 16.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                    SettingsIconBadge(Icons.Rounded.Sync)
+                    Spacer(Modifier.width(12.dp))
+                    Column {
+                        Text("同步点播源与直播源配置", color = CinemaTheme.TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                        Text("新设备输入 6 位数字即可自动配齐全部订阅源", color = CinemaTheme.TextMuted, fontSize = 11.5.sp)
+                    }
+                }
+                Switch(
+                    checked = syncSourcesEnabled,
+                    onCheckedChange = { vm.setSyncSourcesEnabled(it) },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = CinemaTheme.OnWhite,
+                        checkedTrackColor = CinemaTheme.PureWhite,
+                        uncheckedThumbColor = CinemaTheme.TextMuted,
+                        uncheckedTrackColor = CinemaTheme.SurfaceElevated,
+                        uncheckedBorderColor = CinemaTheme.Hairline,
+                    ),
+                )
+            }
+        }
+
+        // 2. SUBSCRIPTION SOURCES & SITE SPEED PATROL
+        SettingsGroupSection(title = "片源配置与测速过滤") {
             Column(modifier = Modifier.padding(16.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     SettingsIconBadge(Icons.Rounded.Link)
@@ -1673,7 +2378,11 @@ private fun MobileSettingsScreen(vm: MobileViewModel) {
                     Column {
                         Text("点播订阅源", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.5.sp)
                         Text(
-                            if (sub != null) "已加载 ${sub!!.sites.size} 个站点" else "支持标准 TVBox JSON / 多仓 / 加密源",
+                            if (sub != null) {
+                                "已加载 ${sub!!.sites.size} 个站点 · 可用活源 ${healthySites.size} 个"
+                            } else {
+                                "支持标准 TVBox JSON / 多仓 / 加密源"
+                            },
                             color = if (sub != null) CinemaTheme.Success else CinemaTheme.TextMuted,
                             fontSize = 11.5.sp,
                         )
@@ -1682,8 +2391,20 @@ private fun MobileSettingsScreen(vm: MobileViewModel) {
                 Spacer(Modifier.height(12.dp))
                 SleekUrlInput(vodInput, { vodInput = it }, "粘贴点播订阅配置地址") { vm.applyVodSubscription(vodInput) }
                 Spacer(Modifier.height(10.dp))
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    WhitePrimaryPill(if (homeLoading) "正在解析..." else "保存并加载点播源", enabled = !homeLoading) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (sub != null) {
+                        FrostedGlassPill(if (siteProbing) "测速巡检中..." else "重新测速刷新") {
+                            if (!siteProbing) vm.triggerSiteHealthPatrol(forceRefresh = true, manual = true)
+                        }
+                        if (allSitesHealth.size > healthySites.size) {
+                            FrostedGlassPill("重置熔断") { vm.resetSiteCircuitBreakers() }
+                        }
+                    }
+                    WhitePrimaryPill(if (homeLoading) "正在解析..." else "保存并加载", enabled = !homeLoading) {
                         vm.applyVodSubscription(vodInput)
                     }
                 }
@@ -1715,6 +2436,7 @@ private fun MobileSettingsScreen(vm: MobileViewModel) {
             }
         }
 
+        // 3. APP & CACHE
         SettingsGroupSection(title = "应用与缓存") {
             Row(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
@@ -1743,7 +2465,12 @@ private fun MobileSettingsScreen(vm: MobileViewModel) {
             }
 
             HorizontalDivider(thickness = 0.5.dp, color = CinemaTheme.Hairline, modifier = Modifier.padding(horizontal = 16.dp))
-            SettingsClickableRow(Icons.Rounded.Tune, "立即检查更新", "v${BuildConfig.VERSION_NAME}") { vm.checkAppUpdate(silent = false) }
+            SettingsClickableRow(Icons.Rounded.NotificationsActive, "追更列表立即巡检", "${follows.size} 部在追") {
+                vm.checkFollowedSeriesSilently()
+                vm.showToast("正在后台检查追更剧集最新集数")
+            }
+            HorizontalDivider(thickness = 0.5.dp, color = CinemaTheme.Hairline, modifier = Modifier.padding(horizontal = 16.dp))
+            SettingsClickableRow(Icons.Rounded.Tune, "立即检查应用更新", "v${BuildConfig.VERSION_NAME}") { vm.checkAppUpdate(silent = false) }
             HorizontalDivider(thickness = 0.5.dp, color = CinemaTheme.Hairline, modifier = Modifier.padding(horizontal = 16.dp))
             SettingsClickableRow(Icons.Rounded.History, "观看历史记录", "${history.size} 条") { vm.selectTab(MobileTab.HISTORY) }
             HorizontalDivider(thickness = 0.5.dp, color = CinemaTheme.Hairline, modifier = Modifier.padding(horizontal = 16.dp))
@@ -1769,16 +2496,24 @@ private fun MobileSettingsScreen(vm: MobileViewModel) {
     }
 }
 
+private fun formatSyncTimeText(tsMs: Long): String {
+    if (tsMs <= 0L) return "已就绪"
+    val diffSec = (System.currentTimeMillis() - tsMs) / 1000L
+    return when {
+        diffSec < 60L -> "刚刚已同步"
+        diffSec < 3600L -> "${diffSec / 60L} 分钟前同步"
+        else -> SimpleDateFormat("MM-dd HH:mm 同步", Locale.getDefault()).format(Date(tsMs))
+    }
+}
+
 @Composable
 private fun SettingsGroupSection(title: String, content: @Composable () -> Unit) {
     Column(modifier = Modifier.fillMaxWidth()) {
-        Text(title, color = CinemaTheme.TextMuted, fontSize = 12.sp, fontWeight = FontWeight.Medium, letterSpacing = 0.6.sp, modifier = Modifier.padding(start = 6.dp, bottom = 8.dp))
+        Text(title, color = CinemaTheme.IceCrystal, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.6.sp, modifier = Modifier.padding(start = 6.dp, bottom = 8.dp))
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(18.dp))
-                .background(CinemaTheme.SurfacePanel)
-                .border(0.75.dp, CinemaTheme.Hairline, RoundedCornerShape(18.dp)),
+                .frostedGlass(RoundedCornerShape(18.dp)),
         ) { content() }
     }
 }
@@ -1789,7 +2524,8 @@ private fun SettingsIconBadge(icon: ImageVector, danger: Boolean = false) {
         modifier = Modifier
             .size(34.dp)
             .clip(RoundedCornerShape(10.dp))
-            .background(if (danger) CinemaTheme.DangerSoft else CinemaTheme.GlassFill),
+            .background(if (danger) CinemaTheme.DangerSoft else CinemaTheme.GlassFill)
+            .border(0.6.dp, CinemaTheme.GlassBorderBrush, RoundedCornerShape(10.dp)),
         contentAlignment = Alignment.Center,
     ) {
         Icon(icon, null, tint = if (danger) CinemaTheme.Danger else CinemaTheme.TextPrimary, modifier = Modifier.size(18.dp))
@@ -1817,9 +2553,7 @@ private fun SleekUrlInput(value: String, onValueChange: (String) -> Unit, placeh
         modifier = Modifier
             .fillMaxWidth()
             .height(44.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .background(CinemaTheme.SurfaceInput)
-            .border(0.75.dp, CinemaTheme.Hairline, RoundedCornerShape(12.dp))
+            .frostedGlass(RoundedCornerShape(12.dp))
             .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -1849,11 +2583,15 @@ private fun SleekUrlInput(value: String, onValueChange: (String) -> Unit, placeh
 
 @Composable
 fun CinemaFilterPill(label: String, selected: Boolean, onClick: () -> Unit) {
-    Box(
-        modifier = Modifier
+    val mod = if (selected) {
+        Modifier
             .clip(RoundedCornerShape(999.dp))
-            .background(if (selected) CinemaTheme.PureWhite else CinemaTheme.GlassFill)
-            .border(0.75.dp, if (selected) CinemaTheme.PureWhite else CinemaTheme.Hairline, RoundedCornerShape(999.dp))
+            .background(CinemaTheme.PureWhite)
+    } else {
+        Modifier.frostedGlass(RoundedCornerShape(999.dp))
+    }
+    Box(
+        modifier = mod
             .clickable(onClick = onClick)
             .padding(horizontal = 15.dp, vertical = 7.dp),
     ) {
@@ -1889,9 +2627,7 @@ fun WhitePrimaryPill(label: String, icon: ImageVector? = null, enabled: Boolean 
 fun FrostedGlassPill(label: String, onClick: () -> Unit) {
     Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(999.dp))
-            .background(Color(0x661C1F2B))
-            .border(0.75.dp, Color(0x36FFFFFF), RoundedCornerShape(999.dp))
+            .frostedGlass(RoundedCornerShape(999.dp), elevated = true)
             .clickable(onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 10.dp),
     ) {
@@ -1900,13 +2636,41 @@ fun FrostedGlassPill(label: String, onClick: () -> Unit) {
 }
 
 @Composable
+fun FrostedIconPill(
+    label: String,
+    icon: ImageVector,
+    highlighted: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val mod = if (highlighted) {
+        Modifier.frostedGlass(RoundedCornerShape(999.dp), elevated = true, borderWidth = 1.2.dp)
+    } else {
+        Modifier.frostedGlass(RoundedCornerShape(999.dp), elevated = false)
+    }
+    Row(
+        modifier = mod
+            .clickable(onClick = onClick)
+            .padding(horizontal = 15.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(icon, null, tint = if (highlighted) CinemaTheme.PureWhite else CinemaTheme.IceCrystal, modifier = Modifier.size(16.dp))
+        Spacer(Modifier.width(5.dp))
+        Text(
+            text = label,
+            color = if (highlighted) CinemaTheme.PureWhite else CinemaTheme.TextPrimary,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
 private fun CircularBackButton(onClick: () -> Unit) {
     Box(
         modifier = Modifier
             .size(36.dp)
-            .clip(CircleShape)
-            .background(Color(0x8810121B))
-            .border(0.75.dp, Color(0x30FFFFFF), CircleShape)
+            .frostedGlass(CircleShape, elevated = true)
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {

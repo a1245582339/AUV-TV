@@ -7,7 +7,6 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -32,11 +31,14 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -56,6 +58,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.auv.core.AuvMediaPlayer
+import com.auv.core.MediaTitleNormalizer
 import com.auv.core.VodDetail
 import kotlinx.coroutines.delay
 
@@ -73,25 +76,73 @@ fun TvPlayerScreen(
 ) {
     val context = LocalContext.current
     val resolve by vm.resolveState.collectAsState()
+    val liveDetail by vm.currentDetail.collectAsState()
+    val lineProbes by vm.lineProbes.collectAsState()
+
+    val activeDetail = remember(liveDetail, detail) {
+        liveDetail?.takeIf { it.vodId == detail.vodId && it.playLines.size >= detail.playLines.size } ?: detail
+    }
 
     var lineIndex by remember { mutableIntStateOf(initialLineIndex) }
     var episodeIndex by remember { mutableIntStateOf(initialEpisodeIndex) }
+    var pendingResumeMs by remember { mutableLongStateOf(startPositionMs) }
     var osdVisible by remember { mutableStateOf(true) }
     var drawer by remember { mutableStateOf(TvPlayerDrawer.NONE) }
     var resizeMode by remember { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
     var throughputText by remember { mutableStateOf("") }
+    var failoverHint by remember { mutableStateOf<String?>(null) }
+
+    val failedLines = remember(activeDetail.vodId, episodeIndex) { mutableStateListOf<Int>() }
 
     val player = remember { AuvMediaPlayer(context, isTvLowMem = true) }
     val pState by player.state.collectAsState()
 
-    val currentLine = detail.playLines.getOrNull(lineIndex)
+    val currentLine = activeDetail.playLines.getOrNull(lineIndex)
     val currentEp = currentLine?.episodes?.getOrNull(episodeIndex)
+
+    fun togglePauseWithSync() {
+        val wasPlaying = player.state.value.isPlaying
+        player.togglePlayPause()
+        if (wasPlaying) {
+            val st = player.state.value
+            if (st.positionMs > 2_000L) {
+                vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, st.positionMs, st.durationMs, triggerSync = true)
+            } else {
+                vm.onPlayerPausedOrSwitched()
+            }
+        }
+    }
+
+    fun switchToNextHealthyLine(reasonHint: String): Boolean {
+        if (activeDetail.playLines.size <= 1) return false
+        if (lineIndex !in failedLines) failedLines.add(lineIndex)
+        val candidates = activeDetail.playLines.indices
+            .filter { it !in failedLines && lineProbes[it]?.alive != false }
+            .sortedByDescending { lineProbes[it]?.speedKbps ?: 1L }
+        val nextIdx = candidates.firstOrNull() ?: return false
+        val nextLine = activeDetail.playLines[nextIdx]
+        val savedPos = player.state.value.positionMs.takeIf { it > 2_000L } ?: pendingResumeMs
+        val matchedEpIdx = MediaTitleNormalizer.findMatchingEpisodeIndex(
+            nextLine.episodes,
+            episodeIndex,
+            currentEp?.name.orEmpty(),
+        )
+        pendingResumeMs = savedPos
+        lineIndex = nextIdx
+        episodeIndex = matchedEpIdx
+        player.stop()
+        vm.resolveEpisode(activeDetail, nextIdx, matchedEpIdx)
+        failoverHint = "$reasonHint，已自动切至 ${nextLine.name}"
+        return true
+    }
 
     DisposableEffect(Unit) {
         onDispose {
             val st = player.state.value
             if (st.positionMs > 3_000L) {
-                vm.recordPlaybackProgress(detail, lineIndex, episodeIndex, st.positionMs, st.durationMs)
+                vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, st.positionMs, st.durationMs, triggerSync = true)
+            } else {
+                vm.onPlayerPausedOrSwitched()
             }
             player.release()
         }
@@ -109,11 +160,16 @@ fun TvPlayerScreen(
 
     LaunchedEffect(resolve.stream?.streamUrl) {
         val url = resolve.stream?.streamUrl ?: return@LaunchedEffect
-        val resumeMs = if (lineIndex == initialLineIndex && episodeIndex == initialEpisodeIndex) startPositionMs else 0L
+        val resumeMs = pendingResumeMs
+        pendingResumeMs = 0L
         player.open(url, resumeMs)
     }
 
-    LaunchedEffect(Unit) {
+    // 1s progress poll + 8s zero-progress stall / error failover watchdog
+    LaunchedEffect(activeDetail.playLines.size, lineIndex, episodeIndex) {
+        var stalledTicks = 0
+        var lastPosMs = -1L
+        var lastBufMs = -1L
         while (true) {
             delay(1000)
             player.pollProgress()
@@ -121,8 +177,36 @@ fun TvPlayerScreen(
             throughputText = formatTvSpeed(stats.bps.toLong())
             val st = player.state.value
             if (st.isPlaying && st.positionMs > 5_000L) {
-                vm.recordPlaybackProgress(detail, lineIndex, episodeIndex, st.positionMs, st.durationMs)
+                vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, st.positionMs, st.durationMs, triggerSync = false)
             }
+
+            val hasNonAuthError = !resolve.loading &&
+                resolve.authProvider == null &&
+                (resolve.error != null || st.errorMessage != null)
+            if (hasNonAuthError) {
+                if (switchToNextHealthyLine("当前线路不可用")) {
+                    stalledTicks = 0
+                    continue
+                }
+            }
+
+            if (st.isBuffering && !resolve.loading) {
+                if (st.positionMs == lastPosMs && st.bufferedMs <= lastBufMs) {
+                    stalledTicks += 1
+                    if (stalledTicks >= 8) {
+                        if (switchToNextHealthyLine("当前线路缓冲卡顿")) {
+                            stalledTicks = 0
+                            continue
+                        }
+                    }
+                } else {
+                    stalledTicks = 0
+                }
+            } else {
+                stalledTicks = 0
+            }
+            lastPosMs = st.positionMs
+            lastBufMs = st.bufferedMs
         }
     }
 
@@ -130,6 +214,13 @@ fun TvPlayerScreen(
         if (osdVisible && pState.isPlaying && drawer == TvPlayerDrawer.NONE) {
             delay(5000)
             osdVisible = false
+        }
+    }
+
+    LaunchedEffect(failoverHint) {
+        if (failoverHint != null) {
+            delay(2000)
+            failoverHint = null
         }
     }
 
@@ -142,7 +233,7 @@ fun TvPlayerScreen(
                 if (drawer != TvPlayerDrawer.NONE) return@onPreviewKeyEvent false
                 when (evt.key) {
                     Key.DirectionCenter, Key.Enter, Key.MediaPlayPause -> {
-                        player.togglePlayPause()
+                        togglePauseWithSync()
                         osdVisible = true
                         true
                     }
@@ -189,9 +280,7 @@ fun TvPlayerScreen(
             Column(
                 modifier = Modifier
                     .align(Alignment.Center)
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(TvCinema.GlassDark)
-                    .border(1.dp, TvCinema.GlassBorder, RoundedCornerShape(18.dp))
+                    .tvFrostedModal(RoundedCornerShape(18.dp))
                     .padding(horizontal = 28.dp, vertical = 20.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
@@ -205,6 +294,18 @@ fun TvPlayerScreen(
             }
         }
 
+        failoverHint?.let { msg ->
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 34.dp)
+                    .tvFrostedModal(RoundedCornerShape(999.dp))
+                    .padding(horizontal = 24.dp, vertical = 10.dp),
+            ) {
+                Text(msg, color = TvCinema.TextPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+
         val errMsg = resolve.error ?: pState.errorMessage
         if (errMsg != null && !resolve.loading) {
             Box(
@@ -215,9 +316,7 @@ fun TvPlayerScreen(
             ) {
                 Column(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(22.dp))
-                        .background(TvCinema.SurfaceCard)
-                        .border(1.dp, TvCinema.GlassBorder, RoundedCornerShape(22.dp))
+                        .tvFrostedModal(RoundedCornerShape(22.dp))
                         .padding(32.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
@@ -240,7 +339,10 @@ fun TvPlayerScreen(
                             }
                         } else {
                             TvFocusCard(
-                                onClick = { vm.resolveEpisode(detail, lineIndex, episodeIndex) },
+                                onClick = {
+                                    pendingResumeMs = player.state.value.positionMs
+                                    vm.resolveEpisode(activeDetail, lineIndex, episodeIndex)
+                                },
                                 invertOnFocus = true,
                                 cornerRadius = 999.dp,
                             ) { focused ->
@@ -253,13 +355,16 @@ fun TvPlayerScreen(
                                 )
                             }
                         }
-                        if (detail.playLines.size > 1) {
+                        if (activeDetail.playLines.size > 1) {
                             TvFocusCard(
                                 onClick = {
-                                    val next = (lineIndex + 1) % detail.playLines.size
-                                    lineIndex = next
-                                    episodeIndex = episodeIndex.coerceAtMost((detail.playLines[next].episodes.size - 1).coerceAtLeast(0))
-                                    vm.resolveEpisode(detail, lineIndex, episodeIndex)
+                                    if (!switchToNextHealthyLine("切换备用线路")) {
+                                        val next = (lineIndex + 1) % activeDetail.playLines.size
+                                        pendingResumeMs = player.state.value.positionMs
+                                        lineIndex = next
+                                        episodeIndex = episodeIndex.coerceAtMost((activeDetail.playLines[next].episodes.size - 1).coerceAtLeast(0))
+                                        vm.resolveEpisode(activeDetail, lineIndex, episodeIndex)
+                                    }
                                 },
                                 invertOnFocus = true,
                                 cornerRadius = 999.dp,
@@ -285,7 +390,7 @@ fun TvPlayerScreen(
             }
         }
 
-        // Apple TV+ Minimal Bottom & Top OSD
+        // Frosted Silver-White Bottom & Top OSD
         AnimatedVisibility(
             visible = osdVisible && drawer == TvPlayerDrawer.NONE && errMsg == null,
             enter = fadeIn(),
@@ -297,14 +402,14 @@ fun TvPlayerScreen(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .fillMaxWidth()
-                        .background(Brush.verticalGradient(listOf(Color(0xCC040508), Color.Transparent)))
+                        .background(Brush.verticalGradient(listOf(Color(0xD4040508), Color.Transparent)))
                         .padding(horizontal = 44.dp, vertical = 26.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column {
                         Text(
-                            text = "${detail.vodName} · ${currentEp?.name.orEmpty()}",
+                            text = "${activeDetail.vodName} · ${currentEp?.name.orEmpty()}",
                             color = TvCinema.TextPrimary,
                             fontSize = 24.sp,
                             fontWeight = FontWeight.Bold,
@@ -315,7 +420,7 @@ fun TvPlayerScreen(
                         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             Text(currentLine?.name.orEmpty(), color = TvCinema.TextSecondary, fontSize = 14.sp)
                             resolve.stream?.resolutionLabel?.let {
-                                Text(it, color = TvCinema.AccentWarm, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                Text(it, color = TvCinema.IceCrystal, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                             }
                             if (throughputText.isNotEmpty()) {
                                 Text(throughputText, color = TvCinema.TextSecondary, fontSize = 14.sp)
@@ -328,7 +433,7 @@ fun TvPlayerScreen(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
-                        .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xDC040508))))
+                        .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xE0040508))))
                         .padding(horizontal = 44.dp, vertical = 28.dp),
                 ) {
                     val dur = pState.durationMs.coerceAtLeast(1L)
@@ -336,7 +441,7 @@ fun TvPlayerScreen(
                     LinearProgressIndicator(
                         progress = { progress },
                         color = TvCinema.FocusWhite,
-                        trackColor = Color(0x38FFFFFF),
+                        trackColor = Color(0x36FFFFFF),
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(5.dp)
@@ -368,10 +473,9 @@ fun TvPlayerScreen(
             Box(
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
-                    .width(380.dp)
+                    .width(400.dp)
                     .fillMaxHeight()
-                    .background(Color(0xEB0B0D14))
-                    .border(1.dp, TvCinema.GlassBorder)
+                    .tvFrostedModal(RoundedCornerShape(topStart = 24.dp, bottomStart = 24.dp))
                     .padding(26.dp),
             ) {
                 Column(modifier = Modifier.fillMaxSize()) {
@@ -396,7 +500,9 @@ fun TvPlayerScreen(
                                     TvFocusCard(
                                         onClick = {
                                             episodeIndex = idx
-                                            vm.resolveEpisode(detail, lineIndex, episodeIndex)
+                                            pendingResumeMs = 0L
+                                            vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, 0L, 0L, triggerSync = true)
+                                            vm.resolveEpisode(activeDetail, lineIndex, episodeIndex)
                                             drawer = TvPlayerDrawer.NONE
                                         },
                                         selected = idx == episodeIndex,
@@ -404,18 +510,19 @@ fun TvPlayerScreen(
                                         cornerRadius = 12.dp,
                                         modifier = Modifier.fillMaxWidth(),
                                     ) { focused ->
+                                        val active = focused || idx == episodeIndex
                                         Row(
                                             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
                                             horizontalArrangement = Arrangement.SpaceBetween,
                                         ) {
                                             Text(
                                                 ep.name,
-                                                color = if (focused) TvCinema.OnFocusWhite else TvCinema.TextPrimary,
+                                                color = if (active) TvCinema.OnFocusWhite else TvCinema.TextPrimary,
                                                 fontSize = 15.sp,
                                                 fontWeight = FontWeight.Medium,
                                             )
                                             ep.subLabel?.let {
-                                                Text(it, color = if (focused) TvCinema.OnFocusWhite else TvCinema.AccentWarm, fontSize = 12.sp)
+                                                Text(it, color = if (active) TvCinema.OnFocusWhite else TvCinema.SilverMist, fontSize = 12.sp)
                                             }
                                         }
                                     }
@@ -424,25 +531,41 @@ fun TvPlayerScreen(
                         }
                         TvPlayerDrawer.LINES -> {
                             LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                itemsIndexed(detail.playLines) { idx, line ->
+                                itemsIndexed(activeDetail.playLines) { idx, line ->
+                                    val probe = lineProbes[idx]
+                                    val isDead = probe != null && !probe.alive
                                     TvFocusCard(
                                         onClick = {
+                                            val savedPos = player.state.value.positionMs.takeIf { it > 2_000L } ?: 0L
+                                            val matchedEp = MediaTitleNormalizer.findMatchingEpisodeIndex(
+                                                line.episodes,
+                                                episodeIndex,
+                                                currentEp?.name.orEmpty(),
+                                            )
+                                            pendingResumeMs = savedPos
                                             lineIndex = idx
-                                            episodeIndex = episodeIndex.coerceAtMost((line.episodes.size - 1).coerceAtLeast(0))
-                                            vm.resolveEpisode(detail, lineIndex, episodeIndex)
+                                            episodeIndex = matchedEp
+                                            vm.resolveEpisode(activeDetail, lineIndex, episodeIndex)
                                             drawer = TvPlayerDrawer.NONE
                                         },
                                         selected = idx == lineIndex,
                                         invertOnFocus = true,
                                         cornerRadius = 12.dp,
-                                        modifier = Modifier.fillMaxWidth(),
+                                        modifier = Modifier.fillMaxWidth().alpha(if (isDead) 0.5f else 1f),
                                     ) { focused ->
+                                        val active = focused || idx == lineIndex
+                                        val tag = when {
+                                            probe == null -> "${line.episodes.size} 集"
+                                            probe.alive && probe.speedKbps > 0L -> "⚡ ${probe.speedLabel}"
+                                            else -> "不可用"
+                                        }
                                         Row(
                                             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
                                             horizontalArrangement = Arrangement.SpaceBetween,
                                         ) {
-                                            Text(line.name, color = if (focused) TvCinema.OnFocusWhite else TvCinema.TextPrimary, fontSize = 15.sp)
-                                            Text("${line.episodes.size} 集", color = if (focused) TvCinema.OnFocusWhite else TvCinema.TextMuted, fontSize = 13.sp)
+                                            Text(line.name, color = if (active) TvCinema.OnFocusWhite else TvCinema.TextPrimary, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                            Spacer(Modifier.width(8.dp))
+                                            Text(tag, color = if (active) TvCinema.OnFocusWhite else if (isDead) TvCinema.Danger else TvCinema.IceCrystal, fontSize = 13.sp)
                                         }
                                     }
                                 }
@@ -455,15 +578,17 @@ fun TvPlayerScreen(
                                     Spacer(Modifier.height(8.dp))
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         listOf(1.0f, 1.25f, 1.5f, 2.0f).forEach { spd ->
+                                            val sel = pState.speed == spd
                                             TvFocusCard(
                                                 onClick = { player.setSpeed(spd) },
-                                                selected = pState.speed == spd,
+                                                selected = sel,
                                                 invertOnFocus = true,
                                                 cornerRadius = 999.dp,
                                             ) { focused ->
+                                                val active = focused || sel
                                                 Text(
                                                     "${spd}x",
-                                                    color = if (focused) TvCinema.OnFocusWhite else TvCinema.TextPrimary,
+                                                    color = if (active) TvCinema.OnFocusWhite else TvCinema.TextPrimary,
                                                     fontSize = 14.sp,
                                                     fontWeight = FontWeight.SemiBold,
                                                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
@@ -481,15 +606,17 @@ fun TvPlayerScreen(
                                             AspectRatioFrameLayout.RESIZE_MODE_ZOOM to "铺满",
                                             AspectRatioFrameLayout.RESIZE_MODE_FILL to "拉伸",
                                         ).forEach { (mode, label) ->
+                                            val sel = resizeMode == mode
                                             TvFocusCard(
                                                 onClick = { resizeMode = mode },
-                                                selected = resizeMode == mode,
+                                                selected = sel,
                                                 invertOnFocus = true,
                                                 cornerRadius = 999.dp,
                                             ) { focused ->
+                                                val active = focused || sel
                                                 Text(
                                                     label,
-                                                    color = if (focused) TvCinema.OnFocusWhite else TvCinema.TextPrimary,
+                                                    color = if (active) TvCinema.OnFocusWhite else TvCinema.TextPrimary,
                                                     fontSize = 14.sp,
                                                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                                                 )
@@ -505,7 +632,7 @@ fun TvPlayerScreen(
                                         modifier = Modifier.fillMaxWidth(),
                                     ) { focused ->
                                         Text(
-                                            "切换播放线路 (${detail.playLines.size} 条)",
+                                            "切换播放线路 (${activeDetail.playLines.size} 条)",
                                             color = if (focused) TvCinema.OnFocusWhite else TvCinema.TextPrimary,
                                             fontSize = 15.sp,
                                             modifier = Modifier.padding(14.dp),
@@ -525,9 +652,10 @@ fun TvPlayerScreen(
                                                     cornerRadius = 10.dp,
                                                     modifier = Modifier.fillMaxWidth(),
                                                 ) { focused ->
+                                                    val active = focused || trk.selected
                                                     Text(
                                                         trk.label,
-                                                        color = if (focused) TvCinema.OnFocusWhite else TvCinema.TextPrimary,
+                                                        color = if (active) TvCinema.OnFocusWhite else TvCinema.TextPrimary,
                                                         fontSize = 14.sp,
                                                         modifier = Modifier.padding(12.dp),
                                                     )
@@ -549,9 +677,10 @@ fun TvPlayerScreen(
                                                     cornerRadius = 10.dp,
                                                     modifier = Modifier.fillMaxWidth(),
                                                 ) { focused ->
+                                                    val active = focused || sub.selected
                                                     Text(
                                                         sub.label,
-                                                        color = if (focused) TvCinema.OnFocusWhite else TvCinema.TextPrimary,
+                                                        color = if (active) TvCinema.OnFocusWhite else TvCinema.TextPrimary,
                                                         fontSize = 14.sp,
                                                         modifier = Modifier.padding(12.dp),
                                                     )

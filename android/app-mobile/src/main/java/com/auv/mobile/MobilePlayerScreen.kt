@@ -9,7 +9,6 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -38,6 +37,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ViewList
 import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.Audiotrack
 import androidx.compose.material.icons.rounded.Forward10
@@ -50,7 +50,6 @@ import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material.icons.rounded.SwapHoriz
-import androidx.compose.material.icons.rounded.ViewList
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -63,16 +62,21 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -86,7 +90,10 @@ import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import coil.compose.AsyncImage
 import com.auv.core.AuvMediaPlayer
+import com.auv.core.MediaTitleNormalizer
+import com.auv.core.StreamProbeResult
 import com.auv.core.VodDetail
 import kotlinx.coroutines.delay
 
@@ -105,9 +112,16 @@ fun MobilePlayerScreen(
     val context = LocalContext.current
     val activity = context as? Activity
     val resolveState by vm.playerResolve.collectAsState()
+    val liveDetail by vm.currentDetail.collectAsState()
+    val lineProbes by vm.lineProbes.collectAsState()
+
+    val activeDetail = remember(liveDetail, detail) {
+        liveDetail?.takeIf { it.vodId == detail.vodId && it.playLines.size >= detail.playLines.size } ?: detail
+    }
 
     var lineIndex by remember { mutableIntStateOf(initialLineIndex) }
     var episodeIndex by remember { mutableIntStateOf(initialEpisodeIndex) }
+    var pendingResumeMs by remember { mutableLongStateOf(startPositionMs) }
     var controlsVisible by remember { mutableStateOf(true) }
     var isFullscreen by remember { mutableStateOf(false) }
     var resizeMode by remember { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
@@ -115,11 +129,49 @@ fun MobilePlayerScreen(
     var throughputText by remember { mutableStateOf("") }
     var gestureHint by remember { mutableStateOf<String?>(null) }
 
+    val failedLines = remember(activeDetail.vodId, episodeIndex) { mutableStateListOf<Int>() }
+
     val player = remember { AuvMediaPlayer(context, isTvLowMem = false) }
     val playbackState by player.state.collectAsState()
 
-    val currentLine = detail.playLines.getOrNull(lineIndex)
+    val currentLine = activeDetail.playLines.getOrNull(lineIndex)
     val currentEp = currentLine?.episodes?.getOrNull(episodeIndex)
+
+    fun togglePauseWithSync() {
+        val wasPlaying = player.state.value.isPlaying
+        player.togglePlayPause()
+        if (wasPlaying) {
+            val st = player.state.value
+            if (st.positionMs > 2_000L) {
+                vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, st.positionMs, st.durationMs, triggerSync = true)
+            } else {
+                vm.onPlayerPausedOrSwitched()
+            }
+        }
+    }
+
+    fun switchToNextHealthyLine(reasonHint: String): Boolean {
+        if (activeDetail.playLines.size <= 1) return false
+        if (lineIndex !in failedLines) failedLines.add(lineIndex)
+        val candidates = activeDetail.playLines.indices
+            .filter { it !in failedLines && lineProbes[it]?.alive != false }
+            .sortedByDescending { lineProbes[it]?.speedKbps ?: 1L }
+        val nextIdx = candidates.firstOrNull() ?: return false
+        val nextLine = activeDetail.playLines[nextIdx]
+        val savedPos = player.state.value.positionMs.takeIf { it > 2_000L } ?: pendingResumeMs
+        val matchedEpIdx = MediaTitleNormalizer.findMatchingEpisodeIndex(
+            nextLine.episodes,
+            episodeIndex,
+            currentEp?.name.orEmpty(),
+        )
+        pendingResumeMs = savedPos
+        lineIndex = nextIdx
+        episodeIndex = matchedEpIdx
+        player.stop()
+        vm.resolveCurrentEpisode(activeDetail, nextIdx, matchedEpIdx)
+        gestureHint = "$reasonHint，已切换至 ${nextLine.name}"
+        return true
+    }
 
     LaunchedEffect(isFullscreen) {
         if (activity != null) {
@@ -142,7 +194,9 @@ fun MobilePlayerScreen(
         onDispose {
             val st = player.state.value
             if (st.positionMs > 3_000L) {
-                vm.recordPlaybackProgress(detail, lineIndex, episodeIndex, st.positionMs, st.durationMs)
+                vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, st.positionMs, st.durationMs, triggerSync = true)
+            } else {
+                vm.onPlayerPausedOrSwitched()
             }
             player.release()
             if (activity != null) {
@@ -163,11 +217,16 @@ fun MobilePlayerScreen(
 
     LaunchedEffect(resolveState.stream?.streamUrl) {
         val url = resolveState.stream?.streamUrl ?: return@LaunchedEffect
-        val resumeMs = if (lineIndex == initialLineIndex && episodeIndex == initialEpisodeIndex) startPositionMs else 0L
+        val resumeMs = pendingResumeMs
+        pendingResumeMs = 0L
         player.open(url, resumeMs)
     }
 
-    LaunchedEffect(Unit) {
+    // Progress polling & 8-second zero-progress stall / error failover watchdog
+    LaunchedEffect(activeDetail.playLines.size, lineIndex, episodeIndex) {
+        var stalledTicks = 0
+        var lastPosMs = -1L
+        var lastBufMs = -1L
         while (true) {
             delay(1000)
             player.pollProgress()
@@ -175,8 +234,36 @@ fun MobilePlayerScreen(
             throughputText = formatSpeed(stats.bps.toLong())
             val st = player.state.value
             if (st.positionMs > 5_000L && st.isPlaying) {
-                vm.recordPlaybackProgress(detail, lineIndex, episodeIndex, st.positionMs, st.durationMs)
+                vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, st.positionMs, st.durationMs, triggerSync = false)
             }
+
+            val hasNonAuthError = !resolveState.loading &&
+                resolveState.authProvider == null &&
+                (resolveState.error != null || st.errorMessage != null)
+            if (hasNonAuthError) {
+                if (switchToNextHealthyLine("当前线路异常")) {
+                    stalledTicks = 0
+                    continue
+                }
+            }
+
+            if (st.isBuffering && !resolveState.loading) {
+                if (st.positionMs == lastPosMs && st.bufferedMs <= lastBufMs) {
+                    stalledTicks += 1
+                    if (stalledTicks >= 8) {
+                        if (switchToNextHealthyLine("当前线路缓冲卡顿")) {
+                            stalledTicks = 0
+                            continue
+                        }
+                    }
+                } else {
+                    stalledTicks = 0
+                }
+            } else {
+                stalledTicks = 0
+            }
+            lastPosMs = st.positionMs
+            lastBufMs = st.bufferedMs
         }
     }
 
@@ -189,7 +276,7 @@ fun MobilePlayerScreen(
 
     LaunchedEffect(gestureHint) {
         if (gestureHint != null) {
-            delay(900)
+            delay(1600)
             gestureHint = null
         }
     }
@@ -200,412 +287,447 @@ fun MobilePlayerScreen(
         else -> "适应"
     }
 
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(CinemaTheme.BgCanvas),
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .then(
-                    if (isFullscreen) {
-                        Modifier.fillMaxSize()
-                    } else {
-                        Modifier
-                            .statusBarsPadding()
-                            .aspectRatio(16f / 9f)
-                    },
-                )
-                .background(Color.Black)
-                // Mobile gesture rule: single tap toggles HUD, double tap toggles play/pause
-                .pointerInput(Unit) {
-                    detectTapGestures(
-                        onTap = { controlsVisible = !controlsVisible },
-                        onDoubleTap = {
-                            val willPause = player.state.value.isPlaying
-                            player.togglePlayPause()
-                            gestureHint = if (willPause) "已暂停" else "继续播放"
-                        },
-                    )
-                },
-        ) {
-            AndroidView(
-                factory = { ctx ->
-                    PlayerView(ctx).apply {
-                        useController = false
-                        keepScreenOn = true
-                        layoutParams = FrameLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                        )
-                        this.player = player.exoPlayer
-                        this.resizeMode = resizeMode
-                    }
-                },
-                update = { pv -> pv.resizeMode = resizeMode },
-                modifier = Modifier.fillMaxSize(),
+        if (!isFullscreen && activeDetail.vodPic.isNotBlank()) {
+            AsyncImage(
+                model = vm.repo.buildPosterProxyUrl(activeDetail.vodPic),
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .blur(32.dp)
+                    .alpha(0.28f),
             )
-
-            if (resolveState.loading || playbackState.isBuffering) {
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(CinemaTheme.GlassDark)
-                        .border(0.75.dp, CinemaTheme.Hairline, RoundedCornerShape(14.dp))
-                        .padding(horizontal = 20.dp, vertical = 14.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    CircularProgressIndicator(
-                        color = CinemaTheme.PureWhite,
-                        strokeWidth = 2.5.dp,
-                        modifier = Modifier.size(28.dp),
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        text = if (resolveState.loading) "正在解析高清直链..." else "缓冲中 $throughputText",
-                        color = CinemaTheme.TextPrimary,
-                        fontSize = 12.sp,
-                    )
-                }
-            }
-
-            gestureHint?.let { hint ->
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(CinemaTheme.GlassDark)
-                        .border(0.75.dp, CinemaTheme.HairlineStrong, RoundedCornerShape(999.dp))
-                        .padding(horizontal = 18.dp, vertical = 8.dp),
-                ) {
-                    Text(hint, color = CinemaTheme.TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                }
-            }
-
-            val errMsg = resolveState.error ?: playbackState.errorMessage
-            if (errMsg != null && !resolveState.loading) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color(0xDC06070B)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .padding(20.dp)
-                            .clip(RoundedCornerShape(18.dp))
-                            .background(CinemaTheme.SurfacePanel)
-                            .border(0.75.dp, CinemaTheme.HairlineStrong, RoundedCornerShape(18.dp))
-                            .padding(20.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        Text(errMsg, color = CinemaTheme.TextPrimary, fontSize = 13.5.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
-                        Spacer(Modifier.height(14.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            if (resolveState.authProvider != null) {
-                                WhitePrimaryPill("登录网盘") { vm.startCloudQr(resolveState.authProvider!!) }
-                            } else {
-                                WhitePrimaryPill("重试") { vm.resolveCurrentEpisode(detail, lineIndex, episodeIndex) }
-                            }
-                            if (detail.playLines.size > 1) {
-                                FrostedGlassPill("切换线路") {
-                                    val nextLine = (lineIndex + 1) % detail.playLines.size
-                                    lineIndex = nextLine
-                                    episodeIndex = episodeIndex.coerceAtMost(
-                                        (detail.playLines[nextLine].episodes.size - 1).coerceAtLeast(0),
-                                    )
-                                    vm.resolveCurrentEpisode(detail, lineIndex, episodeIndex)
-                                }
-                            }
-                            FrostedGlassPill("返回", onClick = onBack)
-                        }
-                    }
-                }
-            }
-
-            androidx.compose.animation.AnimatedVisibility(
-                visible = controlsVisible && errMsg == null,
-                enter = fadeIn(),
-                exit = fadeOut(),
-                modifier = Modifier.fillMaxSize(),
-            ) {
-                Box(modifier = Modifier.fillMaxSize()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .align(Alignment.TopCenter)
-                            .background(Brush.verticalGradient(listOf(Color(0xCC040508), Color.Transparent)))
-                            .padding(horizontal = 8.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        IconButton(onClick = { if (isFullscreen) isFullscreen = false else onBack() }) {
-                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回", tint = CinemaTheme.TextPrimary)
-                        }
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "${detail.vodName}${currentEp?.name?.let { " · $it" }.orEmpty()}",
-                                color = CinemaTheme.TextPrimary,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                resolveState.stream?.resolutionLabel?.let { lbl ->
-                                    Text(lbl, color = CinemaTheme.AccentWarm, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                                }
-                                if (throughputText.isNotEmpty()) {
-                                    Text(throughputText, color = CinemaTheme.TextSecondary, fontSize = 11.sp)
-                                }
-                            }
-                        }
-                        if (isFullscreen) {
-                            IconButton(onClick = { activeSheet = PlayerSheet.EPISODES }) {
-                                Icon(Icons.Rounded.ViewList, "选集", tint = CinemaTheme.TextPrimary)
-                            }
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier.align(Alignment.Center),
-                        horizontalArrangement = Arrangement.spacedBy(26.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(40.dp)
-                                .clip(CircleShape)
-                                .background(Color(0x6606070B))
-                                .clickable { player.seekBy(-10_000L) },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(Icons.Rounded.Replay10, "快退10秒", tint = CinemaTheme.TextPrimary, modifier = Modifier.size(22.dp))
-                        }
-                        Box(
-                            modifier = Modifier
-                                .size(54.dp)
-                                .clip(CircleShape)
-                                .background(Color(0xD6FFFFFF))
-                                .clickable { player.togglePlayPause() },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector = if (playbackState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                contentDescription = "播放暂停",
-                                tint = CinemaTheme.OnWhite,
-                                modifier = Modifier.size(30.dp),
-                            )
-                        }
-                        Box(
-                            modifier = Modifier
-                                .size(40.dp)
-                                .clip(CircleShape)
-                                .background(Color(0x6606070B))
-                                .clickable { player.seekBy(10_000L) },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(Icons.Rounded.Forward10, "快进10秒", tint = CinemaTheme.TextPrimary, modifier = Modifier.size(22.dp))
-                        }
-                    }
-
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .align(Alignment.BottomCenter)
-                            .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xDC040508))))
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                    ) {
-                        val dur = playbackState.durationMs.coerceAtLeast(1L)
-                        val progress = (playbackState.positionMs.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
-                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                            Text(formatClock(playbackState.positionMs), color = CinemaTheme.TextPrimary, fontSize = 11.sp)
-                            Slider(
-                                value = progress,
-                                onValueChange = { frac -> player.seekTo((frac * dur).toLong()) },
-                                colors = SliderDefaults.colors(
-                                    thumbColor = CinemaTheme.PureWhite,
-                                    activeTrackColor = CinemaTheme.PureWhite,
-                                    inactiveTrackColor = Color(0x38FFFFFF),
-                                ),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(28.dp)
-                                    .padding(horizontal = 6.dp),
-                            )
-                            Text(formatClock(playbackState.durationMs), color = CinemaTheme.TextMuted, fontSize = 11.sp)
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                IconButton(onClick = { player.togglePlayPause() }, modifier = Modifier.size(34.dp)) {
-                                    Icon(
-                                        if (playbackState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                        null,
-                                        tint = CinemaTheme.TextPrimary,
-                                        modifier = Modifier.size(20.dp),
-                                    )
-                                }
-                                val hasNext = currentLine != null && episodeIndex + 1 < currentLine.episodes.size
-                                if (hasNext) {
-                                    IconButton(
-                                        onClick = {
-                                            episodeIndex += 1
-                                            vm.resolveCurrentEpisode(detail, lineIndex, episodeIndex)
-                                        },
-                                        modifier = Modifier.size(34.dp),
-                                    ) {
-                                        Icon(Icons.Rounded.SkipNext, "下一集", tint = CinemaTheme.TextPrimary, modifier = Modifier.size(20.dp))
-                                    }
-                                }
-                            }
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                                CompactPlayerAction(Icons.Rounded.SwapHoriz, currentLine?.name?.take(4) ?: "线路") {
-                                    activeSheet = PlayerSheet.LINES
-                                }
-                                CompactPlayerAction(Icons.Rounded.Speed, "${playbackState.speed}x") {
-                                    activeSheet = PlayerSheet.SPEED
-                                }
-                                CompactPlayerAction(Icons.Rounded.AspectRatio, aspectLabel) {
-                                    resizeMode = when (resizeMode) {
-                                        AspectRatioFrameLayout.RESIZE_MODE_FIT -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                                        AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> AspectRatioFrameLayout.RESIZE_MODE_FILL
-                                        else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
-                                    }
-                                }
-                                if (playbackState.audioTracks.size > 1 || playbackState.subtitleTracks.isNotEmpty()) {
-                                    CompactPlayerAction(Icons.Rounded.Subtitles, "音字") {
-                                        activeSheet = PlayerSheet.TRACKS
-                                    }
-                                }
-                                IconButton(onClick = { isFullscreen = !isFullscreen }, modifier = Modifier.size(34.dp)) {
-                                    Icon(
-                                        if (isFullscreen) Icons.Rounded.FullscreenExit else Icons.Rounded.Fullscreen,
-                                        "全屏",
-                                        tint = CinemaTheme.TextPrimary,
-                                        modifier = Modifier.size(20.dp),
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(Color(0xCC07080C), Color(0xF007080C)),
+                        ),
+                    ),
+            )
         }
 
-        if (!isFullscreen) {
-            Column(
+        Column(modifier = Modifier.fillMaxSize()) {
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f)
-                    .navigationBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = detail.vodName,
-                            color = CinemaTheme.TextPrimary,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 18.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Spacer(Modifier.height(3.dp))
-                        val meta = listOfNotNull(
-                            detail.siteName.takeIf { it.isNotBlank() },
-                            detail.vodYear?.takeIf { it.isNotBlank() },
-                            detail.vodRemarks?.takeIf { it.isNotBlank() },
-                        ).joinToString(" · ")
-                        if (meta.isNotEmpty()) {
-                            Text(meta, color = CinemaTheme.TextMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                    }
-                    resolveState.stream?.resolutionLabel?.let { lbl ->
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(CinemaTheme.GlassFill)
-                                .border(0.75.dp, CinemaTheme.HairlineStrong, RoundedCornerShape(999.dp))
-                                .padding(horizontal = 10.dp, vertical = 4.dp),
-                        ) {
-                            Text(lbl, color = CinemaTheme.AccentWarm, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                        }
-                    }
-                }
-
-                Spacer(Modifier.height(14.dp))
-
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    rowItemsIndexed(detail.playLines) { idx, line ->
-                        CinemaFilterPill(
-                            label = line.name,
-                            selected = idx == lineIndex,
-                            onClick = {
-                                lineIndex = idx
-                                episodeIndex = episodeIndex.coerceAtMost((line.episodes.size - 1).coerceAtLeast(0))
-                                vm.resolveCurrentEpisode(detail, lineIndex, episodeIndex)
+                    .then(
+                        if (isFullscreen) {
+                            Modifier.fillMaxSize()
+                        } else {
+                            Modifier
+                                .statusBarsPadding()
+                                .aspectRatio(16f / 9f)
+                        },
+                    )
+                    .background(Color.Black)
+                    .pointerInput(Unit) {
+                        detectTapGestures(
+                            onTap = { controlsVisible = !controlsVisible },
+                            onDoubleTap = {
+                                val willPause = player.state.value.isPlaying
+                                togglePauseWithSync()
+                                gestureHint = if (willPause) "已暂停" else "继续播放"
                             },
                         )
+                    },
+            ) {
+                AndroidView(
+                    factory = { ctx ->
+                        PlayerView(ctx).apply {
+                            useController = false
+                            keepScreenOn = true
+                            layoutParams = FrameLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                            )
+                            this.player = player.exoPlayer
+                            this.resizeMode = resizeMode
+                        }
+                    },
+                    update = { pv -> pv.resizeMode = resizeMode },
+                    modifier = Modifier.fillMaxSize(),
+                )
+
+                if (resolveState.loading || playbackState.isBuffering) {
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .frostedModalSurface(RoundedCornerShape(16.dp))
+                            .padding(horizontal = 20.dp, vertical = 14.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        CircularProgressIndicator(
+                            color = CinemaTheme.PureWhite,
+                            strokeWidth = 2.5.dp,
+                            modifier = Modifier.size(28.dp),
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = if (resolveState.loading) "正在解析高清直链..." else "缓冲中 $throughputText",
+                            color = CinemaTheme.TextPrimary,
+                            fontSize = 12.sp,
+                        )
                     }
                 }
 
-                Spacer(Modifier.height(14.dp))
-                Text(
-                    text = "选集 (${currentLine?.episodes?.size ?: 0})",
-                    color = CinemaTheme.TextSecondary,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Spacer(Modifier.height(10.dp))
+                gestureHint?.let { hint ->
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 56.dp)
+                            .frostedModalSurface(RoundedCornerShape(999.dp))
+                            .padding(horizontal = 18.dp, vertical = 8.dp),
+                    ) {
+                        Text(hint, color = CinemaTheme.TextPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
 
-                val episodes = currentLine?.episodes.orEmpty()
-                LazyVerticalGrid(
-                    columns = GridCells.Adaptive(minSize = 86.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    contentPadding = PaddingValues(bottom = 16.dp),
-                    modifier = Modifier.weight(1f),
-                ) {
-                    itemsIndexed(episodes) { idx, ep ->
-                        val active = idx == episodeIndex
+                val errMsg = resolveState.error ?: playbackState.errorMessage
+                if (errMsg != null && !resolveState.loading) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color(0xDC06070B)),
+                        contentAlignment = Alignment.Center,
+                    ) {
                         Column(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(if (active) CinemaTheme.PureWhite else CinemaTheme.SurfaceCard)
-                                .border(
-                                    width = 0.75.dp,
-                                    color = if (active) CinemaTheme.PureWhite else CinemaTheme.Hairline,
-                                    shape = RoundedCornerShape(10.dp),
-                                )
-                                .clickable {
-                                    episodeIndex = idx
-                                    vm.resolveCurrentEpisode(detail, lineIndex, episodeIndex)
-                                }
-                                .padding(horizontal = 10.dp, vertical = 10.dp),
+                                .padding(20.dp)
+                                .frostedModalSurface(RoundedCornerShape(20.dp))
+                                .padding(20.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
+                            Text(errMsg, color = CinemaTheme.TextPrimary, fontSize = 13.5.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                            Spacer(Modifier.height(14.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                if (resolveState.authProvider != null) {
+                                    WhitePrimaryPill("登录网盘") { vm.startCloudQr(resolveState.authProvider!!) }
+                                } else {
+                                    WhitePrimaryPill("重试") {
+                                        pendingResumeMs = player.state.value.positionMs
+                                        vm.resolveCurrentEpisode(activeDetail, lineIndex, episodeIndex)
+                                    }
+                                }
+                                if (activeDetail.playLines.size > 1) {
+                                    FrostedGlassPill("切换线路") {
+                                        if (!switchToNextHealthyLine("手动切换线路")) {
+                                            val nextLine = (lineIndex + 1) % activeDetail.playLines.size
+                                            pendingResumeMs = player.state.value.positionMs
+                                            lineIndex = nextLine
+                                            episodeIndex = episodeIndex.coerceAtMost(
+                                                (activeDetail.playLines[nextLine].episodes.size - 1).coerceAtLeast(0),
+                                            )
+                                            vm.resolveCurrentEpisode(activeDetail, lineIndex, episodeIndex)
+                                        }
+                                    }
+                                }
+                                FrostedGlassPill("返回", onClick = onBack)
+                            }
+                        }
+                    }
+                }
+
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = controlsVisible && errMsg == null,
+                    enter = fadeIn(),
+                    exit = fadeOut(),
+                    modifier = Modifier.fillMaxSize(),
+                ) {
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .align(Alignment.TopCenter)
+                                .background(Brush.verticalGradient(listOf(Color(0xD0040508), Color.Transparent)))
+                                .padding(horizontal = 8.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            IconButton(onClick = { if (isFullscreen) isFullscreen = false else onBack() }) {
+                                Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回", tint = CinemaTheme.TextPrimary)
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "${activeDetail.vodName}${currentEp?.name?.let { " · $it" }.orEmpty()}",
+                                    color = CinemaTheme.TextPrimary,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    resolveState.stream?.resolutionLabel?.let { lbl ->
+                                        Text(lbl, color = CinemaTheme.IceCrystal, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                    }
+                                    if (throughputText.isNotEmpty()) {
+                                        Text(throughputText, color = CinemaTheme.TextSecondary, fontSize = 11.sp)
+                                    }
+                                }
+                            }
+                            if (isFullscreen) {
+                                IconButton(onClick = { activeSheet = PlayerSheet.EPISODES }) {
+                                    Icon(Icons.AutoMirrored.Rounded.ViewList, "选集", tint = CinemaTheme.TextPrimary)
+                                }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.align(Alignment.Center),
+                            horizontalArrangement = Arrangement.spacedBy(26.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .frostedGlass(CircleShape, elevated = true)
+                                    .clickable { player.seekBy(-10_000L) },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(Icons.Rounded.Replay10, "快退10秒", tint = CinemaTheme.TextPrimary, modifier = Modifier.size(22.dp))
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .size(54.dp)
+                                    .clip(CircleShape)
+                                    .background(CinemaTheme.PureWhite)
+                                    .clickable { togglePauseWithSync() },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = if (playbackState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                    contentDescription = "播放暂停",
+                                    tint = CinemaTheme.OnWhite,
+                                    modifier = Modifier.size(30.dp),
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .frostedGlass(CircleShape, elevated = true)
+                                    .clickable { player.seekBy(10_000L) },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(Icons.Rounded.Forward10, "快进10秒", tint = CinemaTheme.TextPrimary, modifier = Modifier.size(22.dp))
+                            }
+                        }
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .align(Alignment.BottomCenter)
+                                .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xE0040508))))
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            val dur = playbackState.durationMs.coerceAtLeast(1L)
+                            val progress = (playbackState.positionMs.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                                Text(formatClock(playbackState.positionMs), color = CinemaTheme.TextPrimary, fontSize = 11.sp)
+                                Slider(
+                                    value = progress,
+                                    onValueChange = { frac -> player.seekTo((frac * dur).toLong()) },
+                                    colors = SliderDefaults.colors(
+                                        thumbColor = CinemaTheme.PureWhite,
+                                        activeTrackColor = CinemaTheme.PureWhite,
+                                        inactiveTrackColor = Color(0x36FFFFFF),
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(28.dp)
+                                        .padding(horizontal = 6.dp),
+                                )
+                                Text(formatClock(playbackState.durationMs), color = CinemaTheme.TextMuted, fontSize = 11.sp)
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    IconButton(onClick = { togglePauseWithSync() }, modifier = Modifier.size(34.dp)) {
+                                        Icon(
+                                            if (playbackState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                            null,
+                                            tint = CinemaTheme.TextPrimary,
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                    }
+                                    val hasNext = currentLine != null && episodeIndex + 1 < currentLine.episodes.size
+                                    if (hasNext) {
+                                        IconButton(
+                                            onClick = {
+                                                episodeIndex += 1
+                                                pendingResumeMs = 0L
+                                                vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, 0L, 0L, triggerSync = true)
+                                                vm.resolveCurrentEpisode(activeDetail, lineIndex, episodeIndex)
+                                            },
+                                            modifier = Modifier.size(34.dp),
+                                        ) {
+                                            Icon(Icons.Rounded.SkipNext, "下一集", tint = CinemaTheme.TextPrimary, modifier = Modifier.size(20.dp))
+                                        }
+                                    }
+                                }
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    CompactPlayerAction(Icons.Rounded.SwapHoriz, currentLine?.name?.take(5) ?: "线路") {
+                                        activeSheet = PlayerSheet.LINES
+                                    }
+                                    CompactPlayerAction(Icons.Rounded.Speed, "${playbackState.speed}x") {
+                                        activeSheet = PlayerSheet.SPEED
+                                    }
+                                    CompactPlayerAction(Icons.Rounded.AspectRatio, aspectLabel) {
+                                        resizeMode = when (resizeMode) {
+                                            AspectRatioFrameLayout.RESIZE_MODE_FIT -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                                            AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+                                            else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+                                        }
+                                    }
+                                    if (playbackState.audioTracks.size > 1 || playbackState.subtitleTracks.isNotEmpty()) {
+                                        CompactPlayerAction(Icons.Rounded.Subtitles, "音字") {
+                                            activeSheet = PlayerSheet.TRACKS
+                                        }
+                                    }
+                                    IconButton(onClick = { isFullscreen = !isFullscreen }, modifier = Modifier.size(34.dp)) {
+                                        Icon(
+                                            if (isFullscreen) Icons.Rounded.FullscreenExit else Icons.Rounded.Fullscreen,
+                                            "全屏",
+                                            tint = CinemaTheme.TextPrimary,
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!isFullscreen) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .navigationBarsPadding()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = ep.name,
-                                color = if (active) CinemaTheme.OnWhite else CinemaTheme.TextPrimary,
-                                fontSize = 12.sp,
-                                fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                                text = activeDetail.vodName,
+                                color = CinemaTheme.TextPrimary,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 18.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            ep.subLabel?.takeIf { it.isNotBlank() }?.let { sub ->
-                                Text(sub, color = if (active) CinemaTheme.OnWhite else CinemaTheme.AccentWarm, fontSize = 10.sp, maxLines = 1)
+                            Spacer(Modifier.height(3.dp))
+                            val meta = listOfNotNull(
+                                activeDetail.siteName.takeIf { it.isNotBlank() },
+                                activeDetail.vodYear?.takeIf { it.isNotBlank() },
+                                activeDetail.vodRemarks?.takeIf { it.isNotBlank() },
+                            ).joinToString(" · ")
+                            if (meta.isNotEmpty()) {
+                                Text(meta, color = CinemaTheme.TextMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                        resolveState.stream?.resolutionLabel?.let { lbl ->
+                            Box(
+                                modifier = Modifier
+                                    .frostedGlass(RoundedCornerShape(999.dp), elevated = true)
+                                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                            ) {
+                                Text(lbl, color = CinemaTheme.IceCrystal, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.height(14.dp))
+
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        rowItemsIndexed(activeDetail.playLines) { idx, line ->
+                            val probe = lineProbes[idx]
+                            val isDead = probe != null && !probe.alive
+                            val label = formatLineSpeedLabel(line.name, probe)
+                            Box(modifier = Modifier.alpha(if (isDead) 0.45f else 1f)) {
+                                CinemaFilterPill(
+                                    label = label,
+                                    selected = idx == lineIndex,
+                                    onClick = {
+                                        val savedPos = player.state.value.positionMs.takeIf { it > 2_000L } ?: 0L
+                                        val matchedEp = MediaTitleNormalizer.findMatchingEpisodeIndex(
+                                            line.episodes,
+                                            episodeIndex,
+                                            currentEp?.name.orEmpty(),
+                                        )
+                                        pendingResumeMs = savedPos
+                                        lineIndex = idx
+                                        episodeIndex = matchedEp
+                                        vm.resolveCurrentEpisode(activeDetail, lineIndex, episodeIndex)
+                                    },
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.height(14.dp))
+                    Text(
+                        text = "选集 (${currentLine?.episodes?.size ?: 0})",
+                        color = CinemaTheme.TextSecondary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Spacer(Modifier.height(10.dp))
+
+                    val episodes = currentLine?.episodes.orEmpty()
+                    LazyVerticalGrid(
+                        columns = GridCells.Adaptive(minSize = 86.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        contentPadding = PaddingValues(bottom = 16.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        itemsIndexed(episodes) { idx, ep ->
+                            val active = idx == episodeIndex
+                            val epModifier = if (active) {
+                                Modifier
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(CinemaTheme.PureWhite)
+                            } else {
+                                Modifier.frostedGlass(RoundedCornerShape(12.dp))
+                            }
+                            Column(
+                                modifier = epModifier
+                                    .clickable {
+                                        episodeIndex = idx
+                                        pendingResumeMs = 0L
+                                        vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, 0L, 0L, triggerSync = true)
+                                        vm.resolveCurrentEpisode(activeDetail, lineIndex, episodeIndex)
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 10.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                Text(
+                                    text = ep.name,
+                                    color = if (active) CinemaTheme.OnWhite else CinemaTheme.TextPrimary,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                ep.subLabel?.takeIf { it.isNotBlank() }?.let { sub ->
+                                    Text(sub, color = if (active) CinemaTheme.OnWhite else CinemaTheme.SilverMist, fontSize = 10.sp, maxLines = 1)
+                                }
                             }
                         }
                     }
@@ -625,9 +747,7 @@ fun MobilePlayerScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
-                    .background(CinemaTheme.SurfacePanel)
-                    .border(0.75.dp, CinemaTheme.Hairline, RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
+                    .frostedModalSurface(RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp))
                     .clickable(enabled = false) {}
                     .navigationBarsPadding()
                     .padding(18.dp),
@@ -638,7 +758,7 @@ fun MobilePlayerScreen(
                         .width(36.dp)
                         .height(4.dp)
                         .clip(RoundedCornerShape(999.dp))
-                        .background(Color(0x33FFFFFF)),
+                        .background(Color(0x38FFFFFF)),
                 )
                 Spacer(Modifier.height(14.dp))
                 when (activeSheet) {
@@ -657,26 +777,50 @@ fun MobilePlayerScreen(
                     PlayerSheet.LINES -> {
                         Text("切换线路", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
                         Spacer(Modifier.height(12.dp))
-                        LazyColumn(modifier = Modifier.height(220.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            items(detail.playLines.indices.toList()) { idx ->
-                                val line = detail.playLines[idx]
+                        LazyColumn(modifier = Modifier.height(240.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(activeDetail.playLines.indices.toList()) { idx ->
+                                val line = activeDetail.playLines[idx]
                                 val active = idx == lineIndex
+                                val probe = lineProbes[idx]
+                                val isDead = probe != null && !probe.alive
+                                val rowMod = if (active) {
+                                    Modifier.clip(RoundedCornerShape(12.dp)).background(CinemaTheme.PureWhite)
+                                } else {
+                                    Modifier.frostedGlass(RoundedCornerShape(12.dp))
+                                }
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(if (active) CinemaTheme.PureWhite else CinemaTheme.SurfaceCard)
+                                        .alpha(if (isDead) 0.5f else 1f)
+                                        .then(rowMod)
                                         .clickable {
+                                            val savedPos = player.state.value.positionMs.takeIf { it > 2_000L } ?: 0L
+                                            val matchedEp = MediaTitleNormalizer.findMatchingEpisodeIndex(
+                                                line.episodes,
+                                                episodeIndex,
+                                                currentEp?.name.orEmpty(),
+                                            )
+                                            pendingResumeMs = savedPos
                                             lineIndex = idx
-                                            episodeIndex = episodeIndex.coerceAtMost((line.episodes.size - 1).coerceAtLeast(0))
-                                            vm.resolveCurrentEpisode(detail, lineIndex, episodeIndex)
+                                            episodeIndex = matchedEp
+                                            vm.resolveCurrentEpisode(activeDetail, lineIndex, episodeIndex)
                                             activeSheet = PlayerSheet.NONE
                                         }
                                         .padding(horizontal = 14.dp, vertical = 12.dp),
                                     horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Text(line.name, color = if (active) CinemaTheme.OnWhite else CinemaTheme.TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                                    Text("${line.episodes.size} 集", color = if (active) Color(0x99090A0F) else CinemaTheme.TextMuted, fontSize = 12.sp)
+                                    val rightTag = when {
+                                        probe == null -> "${line.episodes.size} 集"
+                                        probe.alive && probe.speedKbps > 0 -> "⚡ ${probe.speedLabel} · ${line.episodes.size} 集"
+                                        else -> "不可用"
+                                    }
+                                    Text(
+                                        rightTag,
+                                        color = if (active) Color(0xAA08090E) else if (isDead) CinemaTheme.Danger else CinemaTheme.IceCrystal,
+                                        fontSize = 12.sp,
+                                    )
                                 }
                             }
                         }
@@ -693,13 +837,18 @@ fun MobilePlayerScreen(
                         ) {
                             itemsIndexed(eps) { idx, ep ->
                                 val active = idx == episodeIndex
+                                val cellMod = if (active) {
+                                    Modifier.clip(RoundedCornerShape(10.dp)).background(CinemaTheme.PureWhite)
+                                } else {
+                                    Modifier.frostedGlass(RoundedCornerShape(10.dp))
+                                }
                                 Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(if (active) CinemaTheme.PureWhite else CinemaTheme.SurfaceCard)
+                                    modifier = cellMod
                                         .clickable {
                                             episodeIndex = idx
-                                            vm.resolveCurrentEpisode(detail, lineIndex, episodeIndex)
+                                            pendingResumeMs = 0L
+                                            vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, 0L, 0L, triggerSync = true)
+                                            vm.resolveCurrentEpisode(activeDetail, lineIndex, episodeIndex)
                                             activeSheet = PlayerSheet.NONE
                                         }
                                         .padding(10.dp),
@@ -752,6 +901,12 @@ fun MobilePlayerScreen(
             }
         }
     }
+}
+
+internal fun formatLineSpeedLabel(lineName: String, probe: StreamProbeResult?): String = when {
+    probe == null -> lineName
+    probe.alive && probe.speedKbps > 0L -> "$lineName · ⚡ ${probe.speedLabel}"
+    else -> "$lineName · 不可用"
 }
 
 @Composable

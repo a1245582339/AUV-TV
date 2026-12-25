@@ -5,19 +5,18 @@ import android.graphics.Color as AndroidColor
 import kotlin.math.abs
 
 /**
- * Extracts a rich, darkened cinema ambient wash color from a poster Bitmap (like Fire TV 2026 &
- * Infuse 8 Ambient Mode) with curated rich studio fallbacks so the hero backdrop is alive on frame 1.
+ * Extracts a rich, darkened cinema ambient wash color from a poster Bitmap with cool/neutral
+ * studio fallbacks so frosted glass layers stay crisp and completely free of golden/amber tint.
  */
 object AmbientPalette {
-    // Rich cinema studio tones inspired by Fire TV 2026 & Apple TV+ ambient lighting
     private val STUDIO_FALLBACKS = intArrayOf(
-        0xFF9F3B09.toInt(), // Burnt terracotta / warm amber (Fire TV signature)
-        0xFF1A3F78.toInt(), // Deep cinema cobalt
-        0xFF831D2D.toInt(), // Velvet crimson
-        0xFF115247.toInt(), // Deep emerald teal
-        0xFF4D246E.toInt(), // Twilight plum
-        0xFF7D4614.toInt(), // Warm smoked bronze
-        0xFF1E4C63.toInt(), // Nordic slate blue
+        0xFF1B3B6F.toInt(), // Deep cinema cobalt
+        0xFF312E6B.toInt(), // Twilight indigo
+        0xFF1E445C.toInt(), // Nordic slate blue
+        0xFF114B46.toInt(), // Deep emerald teal
+        0xFF4A255E.toInt(), // Velvet plum
+        0xFF164E63.toInt(), // Midnight cyan
+        0xFF23324A.toInt(), // Cool graphite blue
     )
 
     fun fallbackColorInt(seed: String): Int {
@@ -27,9 +26,9 @@ object AmbientPalette {
     }
 
     /**
-     * Downsamples & samples vibrant/dominant pixels from a loaded poster Bitmap and clamps HSL
-     * into the cinema sweet-spot (rich saturation, controlled darkness) so white hero typography
-     * always stays crisp and legible.
+     * Downsamples & samples dominant pixels from a loaded poster Bitmap and clamps HSV
+     * into a frosted-glass friendly cinema range (suppressing muddy yellow/gold hues)
+     * so pure white & silver-ice typography always stays crisp and legible.
      */
     fun extractAmbientColorInt(bitmap: Bitmap?, fallbackSeed: String): Int {
         if (bitmap == null || bitmap.width <= 0 || bitmap.height <= 0) {
@@ -39,8 +38,8 @@ object AmbientPalette {
             val scaled = Bitmap.createScaledBitmap(bitmap, 24, 36, true)
             val hsv = FloatArray(3)
             var bestScore = -1f
-            var bestH = 22f
-            var bestS = 0.72f
+            var bestH = 215f
+            var bestS = 0.62f
             var sumR = 0L
             var sumG = 0L
             var sumB = 0L
@@ -58,14 +57,16 @@ object AmbientPalette {
                     count++
 
                     AndroidColor.RGBToHSV(r, g, b, hsv)
+                    val hue = hsv[0]
                     val sat = hsv[1]
                     val value = hsv[2]
-                    // Prefer vivid mid-tone hues (avoid near-black or washed-out white pixels)
-                    if (value in 0.22f..0.92f && sat > 0.28f) {
-                        val score = sat * 1.4f + (1f - abs(value - 0.58f))
+                    // Deprioritize yellow/amber hues (28..68 deg) to keep frosted glass cool & clean
+                    val isGoldBand = hue in 28f..68f
+                    if (value in 0.22f..0.92f && sat > 0.25f && !isGoldBand) {
+                        val score = sat * 1.35f + (1f - abs(value - 0.56f))
                         if (score > bestScore) {
                             bestScore = score
-                            bestH = hsv[0]
+                            bestH = hue
                             bestS = sat
                         }
                     }
@@ -73,9 +74,9 @@ object AmbientPalette {
             }
             if (scaled !== bitmap) scaled.recycle()
 
-            if (bestScore > 0.45f) {
-                val clampedS = bestS.coerceIn(0.50f, 0.82f)
-                val clampedV = 0.56f
+            if (bestScore > 0.42f) {
+                val clampedS = bestS.coerceIn(0.42f, 0.76f)
+                val clampedV = 0.48f
                 AndroidColor.HSVToColor(floatArrayOf(bestH, clampedS, clampedV))
             } else if (count > 0) {
                 AndroidColor.RGBToHSV(
@@ -84,10 +85,10 @@ object AmbientPalette {
                     (sumB / count).toInt(),
                     hsv,
                 )
-                if (hsv[1] < 0.18f) {
+                if (hsv[1] < 0.18f || hsv[0] in 28f..68f) {
                     fallbackColorInt(fallbackSeed)
                 } else {
-                    AndroidColor.HSVToColor(floatArrayOf(hsv[0], hsv[1].coerceIn(0.42f, 0.72f), 0.50f))
+                    AndroidColor.HSVToColor(floatArrayOf(hsv[0], hsv[1].coerceIn(0.36f, 0.68f), 0.46f))
                 }
             } else {
                 fallbackColorInt(fallbackSeed)

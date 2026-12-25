@@ -8,7 +8,8 @@ import uniffi.auv_core_ffi.NativeSecretStoreCallback
 
 /**
  * Persistent SharedPreferences store implementing Rust `auv-core`'s `NativeSecretStoreCallback`,
- * plus SWR page caching (home/detail/live) and watch history persistence.
+ * plus SWR page caching (home/detail/live), tombstone-aware watch history & follows persistence,
+ * site health ledger storage, and E2EE sync metadata.
  */
 class AndroidSecretStore(context: Context) : NativeSecretStoreCallback {
     private val prefs: SharedPreferences =
@@ -37,11 +38,31 @@ class AndroidSecretStore(context: Context) : NativeSecretStoreCallback {
 
     var vodSubUrl: String
         get() = prefs.getString(KEY_VOD_SUB_URL, "") ?: ""
-        set(value) = prefs.edit().putString(KEY_VOD_SUB_URL, value.trim()).apply()
+        set(value) {
+            val clean = value.trim()
+            val prev = vodSubUrl
+            val editor = prefs.edit().putString(KEY_VOD_SUB_URL, clean)
+            if (clean != prev) {
+                editor.putLong(KEY_SUBS_UPDATED_AT, System.currentTimeMillis())
+            }
+            editor.apply()
+        }
 
     var liveSubUrl: String
         get() = prefs.getString(KEY_LIVE_SUB_URL, "") ?: ""
-        set(value) = prefs.edit().putString(KEY_LIVE_SUB_URL, value.trim()).apply()
+        set(value) {
+            val clean = value.trim()
+            val prev = liveSubUrl
+            val editor = prefs.edit().putString(KEY_LIVE_SUB_URL, clean)
+            if (clean != prev) {
+                editor.putLong(KEY_SUBS_UPDATED_AT, System.currentTimeMillis())
+            }
+            editor.apply()
+        }
+
+    var subscriptionsUpdatedAtMs: Long
+        get() = prefs.getLong(KEY_SUBS_UPDATED_AT, 0L)
+        set(value) = prefs.edit().putLong(KEY_SUBS_UPDATED_AT, value).apply()
 
     var activeSiteKey: String
         get() = prefs.getString(KEY_ACTIVE_SITE_KEY, "") ?: ""
@@ -54,6 +75,28 @@ class AndroidSecretStore(context: Context) : NativeSecretStoreCallback {
     var skippedUpdateVersion: String
         get() = prefs.getString(KEY_SKIPPED_VERSION, "") ?: ""
         set(value) = prefs.edit().putString(KEY_SKIPPED_VERSION, value).apply()
+
+    // --- E2EE Sync Preferences & Metadata ---
+
+    var syncSourcesEnabled: Boolean
+        get() = prefs.getBoolean(KEY_SYNC_SOURCES_ENABLED, true)
+        set(value) = prefs.edit().putBoolean(KEY_SYNC_SOURCES_ENABLED, value).apply()
+
+    var syncDirty: Boolean
+        get() = prefs.getBoolean(KEY_SYNC_DIRTY, false)
+        set(value) = prefs.edit().putBoolean(KEY_SYNC_DIRTY, value).apply()
+
+    var syncLastPullAtMs: Long
+        get() = prefs.getLong(KEY_SYNC_LAST_PULL_AT, 0L)
+        set(value) = prefs.edit().putLong(KEY_SYNC_LAST_PULL_AT, value).apply()
+
+    var syncLastSyncedAtMs: Long
+        get() = prefs.getLong(KEY_SYNC_LAST_SYNCED_AT, 0L)
+        set(value) = prefs.edit().putLong(KEY_SYNC_LAST_SYNCED_AT, value).apply()
+
+    var siteHealthLedgerJson: String
+        get() = prefs.getString(KEY_SITE_HEALTH_LEDGER, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_SITE_HEALTH_LEDGER, value).apply()
 
     // --- Cached subscription ---
 
@@ -95,38 +138,158 @@ class AndroidSecretStore(context: Context) : NativeSecretStoreCallback {
         cachePrefs.edit().clear().apply()
     }
 
-    // --- Watch History ---
+    // --- Watch History (with soft-delete tombstones for conflict-free E2EE sync) ---
 
-    fun loadWatchHistory(): List<WatchHistoryItem> {
+    fun loadAllWatchHistoryRaw(): List<WatchHistoryItem> {
         val raw = prefs.getString(KEY_WATCH_HISTORY, null) ?: return emptyList()
         return runCatching { json.decodeFromString<List<WatchHistoryItem>>(raw) }
             .getOrDefault(emptyList())
             .sortedByDescending { it.updatedAtMs }
     }
 
+    fun loadWatchHistory(): List<WatchHistoryItem> =
+        loadAllWatchHistoryRaw().filter { !it.deleted }
+
     fun upsertWatchHistory(item: WatchHistoryItem) {
-        val list = loadWatchHistory().toMutableList()
-        list.removeAll { it.id == item.id || (it.siteKey == item.siteKey && it.vodId == item.vodId) }
-        list.add(0, item)
+        val norm = item.normKey.ifBlank { MediaTitleNormalizer.normalizeTitle(item.vodName) }
+        val normalizedItem = item.copy(normKey = norm, deleted = false)
+        val list = loadAllWatchHistoryRaw().toMutableList()
+        list.removeAll {
+            it.id == normalizedItem.id ||
+                (it.siteKey == normalizedItem.siteKey && it.vodId == normalizedItem.vodId && normalizedItem.vodId.isNotBlank()) ||
+                (norm.isNotBlank() && (it.normKey.ifBlank { MediaTitleNormalizer.normalizeTitle(it.vodName) }) == norm)
+        }
+        list.add(0, normalizedItem)
         val trimmed = list.take(80)
         prefs.edit().putString(KEY_WATCH_HISTORY, json.encodeToString(trimmed)).apply()
     }
 
     fun clearWatchHistory() {
-        prefs.edit().remove(KEY_WATCH_HISTORY).apply()
+        val now = System.currentTimeMillis()
+        val tombstones = loadAllWatchHistoryRaw().map {
+            val norm = it.normKey.ifBlank { MediaTitleNormalizer.normalizeTitle(it.vodName) }
+            it.copy(normKey = norm, deleted = true, updatedAtMs = now)
+        }.take(80)
+        prefs.edit().putString(KEY_WATCH_HISTORY, json.encodeToString(tombstones)).apply()
+    }
+
+    fun saveMergedWatchHistory(items: List<WatchHistoryItem>) {
+        val trimmed = items.sortedByDescending { it.updatedAtMs }.take(80)
+        prefs.edit().putString(KEY_WATCH_HISTORY, json.encodeToString(trimmed)).apply()
+    }
+
+    // --- Followed Series (with soft-delete tombstones for E2EE sync) ---
+
+    fun loadAllFollowsRaw(): List<FollowedSeriesItem> {
+        val raw = prefs.getString(KEY_FOLLOW_SERIES, null) ?: return emptyList()
+        return runCatching { json.decodeFromString<List<FollowedSeriesItem>>(raw) }
+            .getOrDefault(emptyList())
+            .sortedByDescending { it.updatedAt }
+    }
+
+    fun loadFollows(): List<FollowedSeriesItem> =
+        loadAllFollowsRaw()
+            .filter { !it.deleted && it.title.isNotBlank() }
+            .sortedWith(
+                compareByDescending<FollowedSeriesItem> { it.hasUnreadUpdate }
+                    .thenByDescending { it.updatedAt },
+            )
+
+    fun findFollow(rawTitle: String, normKeyHint: String = ""): FollowedSeriesItem? {
+        val targetNorm = normKeyHint.ifBlank { MediaTitleNormalizer.normalizeTitle(rawTitle) }
+        if (targetNorm.isBlank()) return null
+        return loadAllFollowsRaw().firstOrNull {
+            !it.deleted && (it.normKey.ifBlank { MediaTitleNormalizer.normalizeTitle(it.title) }) == targetNorm
+        }
+    }
+
+    fun upsertFollow(item: FollowedSeriesItem) {
+        val norm = item.normKey.ifBlank { MediaTitleNormalizer.normalizeTitle(item.title) }
+        if (norm.isBlank()) return
+        val clean = item.copy(normKey = norm, deleted = false)
+        val list = loadAllFollowsRaw().toMutableList()
+        list.removeAll { (it.normKey.ifBlank { MediaTitleNormalizer.normalizeTitle(it.title) }) == norm }
+        list.add(0, clean)
+        val trimmed = list.take(50)
+        prefs.edit().putString(KEY_FOLLOW_SERIES, json.encodeToString(trimmed)).apply()
+    }
+
+    fun unfollowByTitle(rawTitle: String, normKeyHint: String = "") {
+        val norm = normKeyHint.ifBlank { MediaTitleNormalizer.normalizeTitle(rawTitle) }
+        if (norm.isBlank()) return
+        val now = System.currentTimeMillis()
+        val list = loadAllFollowsRaw().toMutableList()
+        val idx = list.indexOfFirst { (it.normKey.ifBlank { MediaTitleNormalizer.normalizeTitle(it.title) }) == norm }
+        if (idx >= 0) {
+            list[idx] = list[idx].copy(
+                normKey = norm,
+                deleted = true,
+                hasUnreadUpdate = false,
+                updatedAt = now,
+            )
+            prefs.edit().putString(KEY_FOLLOW_SERIES, json.encodeToString(list.take(50))).apply()
+        }
+    }
+
+    fun markFollowRead(normKey: String, watchedEpisodeNumber: Int? = null) {
+        if (normKey.isBlank()) return
+        val list = loadAllFollowsRaw().toMutableList()
+        val idx = list.indexOfFirst { !it.deleted && it.normKey == normKey }
+        if (idx >= 0) {
+            val cur = list[idx]
+            val nextKnown = maxOf(
+                cur.knownMaxEpisode,
+                watchedEpisodeNumber ?: cur.latestEpisodeCount,
+            )
+            val stillUnread = cur.latestEpisodeCount > nextKnown
+            list[idx] = cur.copy(
+                knownMaxEpisode = nextKnown,
+                hasUnreadUpdate = stillUnread,
+                updatedAt = System.currentTimeMillis(),
+            )
+            prefs.edit().putString(KEY_FOLLOW_SERIES, json.encodeToString(list)).apply()
+        }
+    }
+
+    fun dismissFollowAlert(normKey: String) {
+        if (normKey.isBlank()) return
+        val list = loadAllFollowsRaw().toMutableList()
+        val idx = list.indexOfFirst { !it.deleted && it.normKey == normKey }
+        if (idx >= 0) {
+            val cur = list[idx]
+            list[idx] = cur.copy(
+                knownMaxEpisode = maxOf(cur.knownMaxEpisode, cur.latestEpisodeCount),
+                hasUnreadUpdate = false,
+                updatedAt = System.currentTimeMillis(),
+            )
+            prefs.edit().putString(KEY_FOLLOW_SERIES, json.encodeToString(list)).apply()
+        }
+    }
+
+    fun saveMergedFollows(items: List<FollowedSeriesItem>) {
+        val trimmed = items.sortedByDescending { it.updatedAt }.take(50)
+        prefs.edit().putString(KEY_FOLLOW_SERIES, json.encodeToString(trimmed)).apply()
     }
 
     companion object {
         private const val KEY_VOD_SUB_URL = "auv_vod_sub_url"
         private const val KEY_LIVE_SUB_URL = "auv_live_sub_url"
+        private const val KEY_SUBS_UPDATED_AT = "auv_subs_updated_at_ms"
         private const val KEY_ACTIVE_SITE_KEY = "auv_active_site_key"
         private const val KEY_AUTO_CHECK_UPDATES = "auv_auto_check_updates"
         private const val KEY_SKIPPED_VERSION = "auv_skipped_update_version"
         private const val KEY_CACHED_SUB = "auv_cached_subscription_v1"
         private const val KEY_WATCH_HISTORY = "auv_watch_history_v1"
+        private const val KEY_FOLLOW_SERIES = "auv_follow_series_v1"
+        private const val KEY_SYNC_SOURCES_ENABLED = "auv_sync_sources_enabled_v1"
+        private const val KEY_SYNC_DIRTY = "auv_sync_dirty_v1"
+        private const val KEY_SYNC_LAST_PULL_AT = "auv_sync_last_pull_ms_v1"
+        private const val KEY_SYNC_LAST_SYNCED_AT = "auv_sync_last_synced_ms_v1"
+        private const val KEY_SITE_HEALTH_LEDGER = "auv_site_health_ledger_v1"
 
         const val HOME_FRESH_MS = 10 * 60 * 1000L
         const val DETAIL_FRESH_MS = 60 * 60 * 1000L
         const val LIVE_FRESH_MS = 30 * 60 * 1000L
+        const val FOREGROUND_SYNC_PULL_INTERVAL_MS = 5 * 60 * 1000L
     }
 }

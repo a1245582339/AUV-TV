@@ -11,13 +11,18 @@ import com.auv.core.CloudCredentials
 import com.auv.core.CloudFileItem
 import com.auv.core.CloudQrPollResult
 import com.auv.core.CloudQrSession
+import com.auv.core.FollowedSeriesItem
 import com.auv.core.HomePayload
 import com.auv.core.LiveChannel
 import com.auv.core.LiveGroup
 import com.auv.core.MultiRepoEntry
+import com.auv.core.NativeSyncStatus
+import com.auv.core.PairingCodeSession
 import com.auv.core.ResolvedStream
+import com.auv.core.SiteWithHealth
+import com.auv.core.StreamProbeResult
+import com.auv.core.SyncApplySummary
 import com.auv.core.TvBoxLiveSource
-import com.auv.core.TvBoxSite
 import com.auv.core.TvBoxSubscription
 import com.auv.core.VodDetail
 import com.auv.core.VodItem
@@ -60,7 +65,7 @@ data class PlayerResolveState(
 )
 
 class MobileViewModel(app: Application) : AndroidViewModel(app) {
-    val repo = AuvRepository(app.applicationContext, NativeProxyProfile.MOBILE)
+    val repo = AuvRepository.getOrCreate(app.applicationContext, NativeProxyProfile.MOBILE)
 
     private val _activeTab = MutableStateFlow(MobileTab.HOME)
     val activeTab: StateFlow<MobileTab> = _activeTab.asStateFlow()
@@ -92,6 +97,22 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     private val _homeError = MutableStateFlow<String?>(null)
     val homeError: StateFlow<String?> = _homeError.asStateFlow()
 
+    // Site Health Patrol & Detail 256KB Line Speed Probing
+    private val _healthySites = MutableStateFlow(repo.getHealthySites(includeDead = false))
+    val healthySites: StateFlow<List<SiteWithHealth>> = _healthySites.asStateFlow()
+
+    private val _allSitesHealth = MutableStateFlow(repo.getHealthySites(includeDead = true))
+    val allSitesHealth: StateFlow<List<SiteWithHealth>> = _allSitesHealth.asStateFlow()
+
+    private val _siteProbing = MutableStateFlow(false)
+    val siteProbing: StateFlow<Boolean> = _siteProbing.asStateFlow()
+
+    private val _lineProbes = MutableStateFlow<Map<Int, StreamProbeResult>>(emptyMap())
+    val lineProbes: StateFlow<Map<Int, StreamProbeResult>> = _lineProbes.asStateFlow()
+
+    private val _lineProbing = MutableStateFlow(false)
+    val lineProbing: StateFlow<Boolean> = _lineProbing.asStateFlow()
+
     // Search & Aggregate Pan
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
@@ -121,6 +142,9 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     private val _playerResolve = MutableStateFlow(PlayerResolveState())
     val playerResolve: StateFlow<PlayerResolveState> = _playerResolve.asStateFlow()
 
+    private val _relayResolvingTitle = MutableStateFlow<String?>(null)
+    val relayResolvingTitle: StateFlow<String?> = _relayResolvingTitle.asStateFlow()
+
     // Live TV
     private val _liveSources = MutableStateFlow<List<TvBoxLiveSource>>(emptyList())
     val liveSources: StateFlow<List<TvBoxLiveSource>> = _liveSources.asStateFlow()
@@ -143,10 +167,26 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     private val _activeLiveLineIdx = MutableStateFlow(0)
     val activeLiveLineIdx: StateFlow<Int> = _activeLiveLineIdx.asStateFlow()
 
-    // History & Cloud & Settings
+    // History, Follows & E2EE Sync
     private val _history = MutableStateFlow(repo.store.loadWatchHistory())
     val history: StateFlow<List<WatchHistoryItem>> = _history.asStateFlow()
 
+    private val _follows = MutableStateFlow(repo.store.loadFollows())
+    val follows: StateFlow<List<FollowedSeriesItem>> = _follows.asStateFlow()
+
+    private val _syncStatus = MutableStateFlow(repo.getSyncStatus())
+    val syncStatus: StateFlow<NativeSyncStatus> = _syncStatus.asStateFlow()
+
+    private val _syncSourcesEnabled = MutableStateFlow(repo.store.syncSourcesEnabled)
+    val syncSourcesEnabled: StateFlow<Boolean> = _syncSourcesEnabled.asStateFlow()
+
+    private val _pairingSession = MutableStateFlow<PairingCodeSession?>(null)
+    val pairingSession: StateFlow<PairingCodeSession?> = _pairingSession.asStateFlow()
+
+    private val _syncBusy = MutableStateFlow(false)
+    val syncBusy: StateFlow<Boolean> = _syncBusy.asStateFlow()
+
+    // Cloud & Settings
     private val _credentials = MutableStateFlow(repo.getCredentials())
     val credentials: StateFlow<CloudCredentials> = _credentials.asStateFlow()
 
@@ -172,11 +212,15 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     val cacheCount: StateFlow<Int> = _cacheCount.asStateFlow()
 
     private var qrPollJob: Job? = null
+    private var detailProbeJob: Job? = null
+    private var sitePatrolJob: Job? = null
+    private var syncPushDebounceJob: Job? = null
 
     init {
         viewModelScope.launch {
             repo.ensureProxyStarted()
-            // Sync initial live sources from cached sub or standalone live URL
+            refreshHealthySiteFlows()
+
             val cachedSub = _subscription.value
             if (cachedSub != null && cachedSub.lives.isNotEmpty() && repo.store.liveSubUrl.isBlank()) {
                 _liveSources.value = cachedSub.lives
@@ -186,11 +230,41 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                 runCatching { repo.resolveCustomLive(repo.store.liveSubUrl) }
                     .onSuccess { _liveSources.value = it.sources }
             }
+
+            // Silent E2EE pull & merge on startup if configured
+            launch {
+                runCatching { repo.syncPullAndMergeIfDue(force = true) }
+                    .getOrNull()
+                    ?.let { applySyncSummaryToUi(it, silent = true) }
+                _syncStatus.value = repo.getSyncStatus()
+            }
+
+            // Idle background site health patrol when subscription exists
+            if (cachedSub != null && cachedSub.sites.isNotEmpty()) {
+                triggerSiteHealthPatrol(forceRefresh = false, manual = false)
+            }
+
+            // Silent follow update check 2 seconds after startup
+            launch {
+                delay(2000L)
+                checkFollowedSeriesSilently()
+            }
+
             if (repo.store.autoCheckUpdates) {
-                delay(3000)
+                delay(3500L)
                 checkAppUpdate(silent = true)
             }
         }
+    }
+
+    private fun refreshHealthySiteFlows() {
+        _healthySites.value = repo.getHealthySites(includeDead = false)
+        _allSitesHealth.value = repo.getHealthySites(includeDead = true)
+    }
+
+    private fun refreshHistoryAndFollowFlows() {
+        _history.value = repo.store.loadWatchHistory()
+        _follows.value = repo.store.loadFollows()
     }
 
     fun showToast(msg: String) {
@@ -206,12 +280,17 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         if (tab == MobileTab.LIVE && _liveGroups.value.isEmpty() && _liveSources.value.isNotEmpty()) {
             loadLiveSource(0)
         }
-        if (tab == MobileTab.HISTORY) {
-            _history.value = repo.store.loadWatchHistory()
+        if (tab == MobileTab.HISTORY || tab == MobileTab.HOME) {
+            refreshHistoryAndFollowFlows()
+        }
+        if (tab == MobileTab.SETTINGS) {
+            _syncStatus.value = repo.getSyncStatus()
+            refreshHealthySiteFlows()
         }
     }
 
     fun dismissOverlay() {
+        detailProbeJob?.cancel()
         _overlayRoute.value = MobileOverlayRoute.None
     }
 
@@ -234,9 +313,11 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                 .onSuccess {
                     _homePayload.value = it
                     _cacheCount.value = repo.store.getPageCacheEntryCount()
+                    refreshHealthySiteFlows()
                 }
                 .onFailure {
-                    _homeError.value = it.message ?: "加载片单失败"
+                    _homeError.value = friendlyError(it, "加载片单失败")
+                    refreshHealthySiteFlows()
                 }
             _homeLoading.value = false
         }
@@ -252,12 +333,13 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
             _homeLoading.value = true
             runCatching { repo.vodCategory(_activeSiteKey.value, typeId, 1) }
                 .onSuccess { _categoryItems.value = it.list }
-                .onFailure { showToast(it.message ?: "分类加载失败") }
+                .onFailure { showToast(friendlyError(it, "分类加载失败")) }
             _homeLoading.value = false
         }
     }
 
-    fun applyVodSubscription(rawUrl: String) {
+    fun applyVodSubscription(rawUrl: String, fromSync: Boolean = false) {
+        if (rawUrl.isBlank()) return
         viewModelScope.launch {
             _homeLoading.value = true
             _homeError.value = null
@@ -266,24 +348,29 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                     val sub = env.subscription
                     if (env.kind == "multi") {
                         _multiRepos.value = env.repos
-                        showToast("检测到多仓订阅，请选择一个子仓库")
+                        if (!fromSync) showToast("检测到多仓订阅，请选择一个子仓库")
                     } else if (sub != null) {
                         _multiRepos.value = emptyList()
                         _subscription.value = sub
+                        refreshHealthySiteFlows()
                         if (repo.store.liveSubUrl.isBlank() && sub.lives.isNotEmpty()) {
                             _liveSources.value = sub.lives
                         }
-                        val first = sub.sites.firstOrNull {
-                            it.capability != "config" && it.capability != "notice"
-                        }
+                        val first = _healthySites.value.firstOrNull()?.site
+                            ?: sub.sites.firstOrNull { it.capability != "config" && it.capability != "notice" }
                         val nextKey = first?.key ?: "__douban__"
                         selectSite(nextKey)
-                        showToast("已加载点播源（${sub.sites.size} 个站点）")
+                        if (!fromSync) {
+                            showToast("已加载点播源（${sub.sites.size} 个站点）")
+                            scheduleDebouncedSyncPush()
+                        }
+                        triggerSiteHealthPatrol(forceRefresh = true, manual = false)
                     }
                 }
                 .onFailure {
-                    _homeError.value = it.message ?: "点播源加载失败"
-                    showToast(it.message ?: "点播源加载失败")
+                    val err = friendlyError(it, "点播源加载失败")
+                    _homeError.value = err
+                    if (!fromSync) showToast(err)
                 }
             _homeLoading.value = false
         }
@@ -293,7 +380,8 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         _multiRepos.value = emptyList()
     }
 
-    fun applyLiveSubscription(rawUrl: String) {
+    fun applyLiveSubscription(rawUrl: String, fromSync: Boolean = false) {
+        if (rawUrl.isBlank()) return
         viewModelScope.launch {
             _liveLoading.value = true
             _liveError.value = null
@@ -302,14 +390,61 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                     _liveSources.value = res.sources
                     _activeLiveSourceIdx.value = 0
                     loadLiveSource(0, forceRefresh = true)
-                    showToast("已加载直播源（${res.sources.size} 条路线）")
+                    if (!fromSync) {
+                        showToast("已加载直播源（${res.sources.size} 条路线）")
+                        scheduleDebouncedSyncPush()
+                    }
                 }
                 .onFailure {
-                    _liveError.value = it.message ?: "直播源解析失败"
-                    showToast(it.message ?: "直播源解析失败")
+                    val err = friendlyError(it, "直播源解析失败")
+                    _liveError.value = err
+                    if (!fromSync) showToast(err)
                 }
             _liveLoading.value = false
         }
+    }
+
+    // --- Site Health Patrol & Circuit Breaker ---
+
+    fun triggerSiteHealthPatrol(forceRefresh: Boolean = true, manual: Boolean = true) {
+        if (_subscription.value == null) {
+            if (manual) showToast("请先配置或同步点播订阅源")
+            return
+        }
+        sitePatrolJob?.cancel()
+        sitePatrolJob = viewModelScope.launch {
+            _siteProbing.value = true
+            if (manual && forceRefresh) {
+                repo.resetAllSiteCircuitBreakers()
+            }
+            runCatching { repo.probeSitesHealth(forceRefresh = forceRefresh, concurrency = 6) }
+                .onSuccess { outcomes ->
+                    refreshHealthySiteFlows()
+                    if (manual) {
+                        val aliveCnt = outcomes.count { it.alive }
+                        showToast("测速完成：可用活源 $aliveCnt / ${outcomes.size} 个")
+                    }
+                    // Auto-hop if current active site was found dead and home was empty
+                    val currentKey = _activeSiteKey.value
+                    if (currentKey != "__douban__" &&
+                        _healthySites.value.isNotEmpty() &&
+                        _healthySites.value.none { it.site.key == currentKey } &&
+                        _homePayload.value.recommend.isEmpty()
+                    ) {
+                        selectSite(_healthySites.value.first().site.key)
+                    }
+                }
+                .onFailure {
+                    if (manual) showToast(friendlyError(it, "站点测速巡检失败"))
+                }
+            _siteProbing.value = false
+        }
+    }
+
+    fun resetSiteCircuitBreakers() {
+        repo.resetAllSiteCircuitBreakers()
+        refreshHealthySiteFlows()
+        showToast("已重置离线源熔断状态")
     }
 
     private fun friendlyError(t: Throwable, fallback: String): String = when (t) {
@@ -361,8 +496,11 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             _searchLoading.value = true
             runCatching { repo.vodSearch(query.trim()) }
-                .onSuccess { _searchResults.value = it }
-                .onFailure { showToast(it.message ?: "搜索失败") }
+                .onSuccess {
+                    _searchResults.value = it
+                    refreshHealthySiteFlows()
+                }
+                .onFailure { showToast(friendlyError(it, "搜索失败")) }
             _searchLoading.value = false
         }
     }
@@ -388,7 +526,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
             _aggLoading.value = true
             runCatching { repo.aggregatePanDrives(keyword) }
                 .onSuccess { _aggGroups.value = it }
-                .onFailure { showToast(it.message ?: "聚合盘搜索失败") }
+                .onFailure { showToast(friendlyError(it, "聚合盘搜索失败")) }
             _aggLoading.value = false
         }
     }
@@ -399,62 +537,109 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
             _detailLoading.value = true
             _detailError.value = null
             _currentDetail.value = null
+            _lineProbes.value = emptyMap()
             runCatching { repo.aggregatePanShareDetail(provider, shareUrl, title, siteKey, siteName) }
                 .onSuccess { _currentDetail.value = it }
-                .onFailure { _detailError.value = it.message ?: "分享解析失败" }
+                .onFailure { _detailError.value = friendlyError(it, "分享解析失败") }
             _detailLoading.value = false
         }
     }
 
     fun loadDetail(siteKey: String, vodId: String, forceRefresh: Boolean = false) {
+        detailProbeJob?.cancel()
         viewModelScope.launch {
             _detailLoading.value = true
             _detailError.value = null
             _currentDetail.value = null
+            _lineProbes.value = emptyMap()
+            _lineProbing.value = false
             runCatching { repo.vodDetail(siteKey, vodId, forceRefresh) }
-                .onSuccess {
-                    _currentDetail.value = it
+                .onSuccess { baseDetail ->
+                    _currentDetail.value = baseDetail
                     _cacheCount.value = repo.store.getPageCacheEntryCount()
+                    startDetailCandidateProbing(baseDetail)
                 }
-                .onFailure { _detailError.value = it.message ?: "详情加载失败" }
+                .onFailure { _detailError.value = friendlyError(it, "详情加载失败") }
             _detailLoading.value = false
+        }
+    }
+
+    private fun startDetailCandidateProbing(initialDetail: VodDetail) {
+        if (initialDetail.playLines.isEmpty() || initialDetail.vodId.startsWith("ndshare::")) return
+        detailProbeJob?.cancel()
+        detailProbeJob = viewModelScope.launch {
+            _lineProbing.value = true
+            // 1) Immediately probe initial playLines
+            runCatching { repo.probeDetailPlayLines(initialDetail, 0) }
+                .onSuccess { map ->
+                    if (_currentDetail.value?.vodId == initialDetail.vodId) {
+                        _lineProbes.value = map
+                        refreshHealthySiteFlows()
+                    }
+                }
+            // 2) Enrich with cross-site healthy backup lines when available, then probe full set
+            val enriched = runCatching { repo.enrichCrossSitePlayLines(initialDetail) }.getOrDefault(initialDetail)
+            if (enriched.playLines.size > initialDetail.playLines.size &&
+                _currentDetail.value?.vodId == initialDetail.vodId
+            ) {
+                _currentDetail.value = enriched
+                runCatching { repo.probeDetailPlayLines(enriched, 0) }
+                    .onSuccess { fullMap ->
+                        if (_currentDetail.value?.vodId == initialDetail.vodId) {
+                            _lineProbes.value = fullMap
+                            refreshHealthySiteFlows()
+                        }
+                    }
+            }
+            _lineProbing.value = false
         }
     }
 
     fun openPlayer(detail: VodDetail, lineIndex: Int, episodeIndex: Int, startPositionMs: Long = 0L) {
         _overlayRoute.value = MobileOverlayRoute.Player(detail, lineIndex, episodeIndex, startPositionMs)
+        // Mark followed series read if user starts watching it
+        val norm = repo.normalizeTitle(detail.vodName)
+        repo.store.findFollow(detail.vodName, norm)?.let {
+            repo.store.markFollowRead(it.normKey, episodeIndex + 1)
+            refreshHistoryAndFollowFlows()
+        }
         resolveCurrentEpisode(detail, lineIndex, episodeIndex)
     }
 
     fun openHistoryItem(item: WatchHistoryItem) {
-        val syntheticDetail = VodDetail(
-            vodId = item.vodId,
-            vodName = item.vodName,
-            vodPic = item.vodPic,
-            siteKey = item.siteKey,
-            siteName = item.siteName,
-            playLines = listOf(
-                com.auv.core.VodPlayLine(
-                    name = item.lineName,
-                    siteKey = item.siteKey,
-                    siteName = item.siteName,
-                    episodes = listOf(
-                        com.auv.core.VodEpisode(name = item.episodeName, url = item.episodeUrl),
-                    ),
-                ),
-            ),
-        )
-        openPlayer(syntheticDetail, 0, 0, item.positionMs)
+        viewModelScope.launch {
+            _relayResolvingTitle.value = item.vodName
+            runCatching { repo.resolveRelayPlayback(item) }
+                .onSuccess { target ->
+                    _relayResolvingTitle.value = null
+                    if (target.switchedSite) {
+                        showToast("已跨源匹配「${target.detail.siteName}」接力续播")
+                    }
+                    // Prime candidate probes in background for smooth stall failover inside player
+                    startDetailCandidateProbing(target.detail)
+                    openPlayer(
+                        detail = target.detail,
+                        lineIndex = target.lineIndex,
+                        episodeIndex = target.episodeIndex,
+                        startPositionMs = target.startPositionMs,
+                    )
+                }
+                .onFailure {
+                    _relayResolvingTitle.value = null
+                    showToast(friendlyError(it, "跨源接力匹配失败"))
+                }
+        }
     }
 
     fun resolveCurrentEpisode(detail: VodDetail, lineIndex: Int, episodeIndex: Int) {
         val line = detail.playLines.getOrNull(lineIndex) ?: return
         val ep = line.episodes.getOrNull(episodeIndex) ?: return
+        val effectiveSiteKey = line.siteKey.ifBlank { detail.siteKey }
         val preferRaw = !line.name.contains("普画") && !ep.url.contains(":hls:")
         viewModelScope.launch {
             _playerResolve.value = PlayerResolveState(loading = true)
             try {
-                val stream = repo.resolvePlayableStream(ep.url, detail.siteKey, preferRaw)
+                val stream = repo.resolvePlayableStream(ep.url, effectiveSiteKey, preferRaw)
                 _playerResolve.value = PlayerResolveState(loading = false, stream = stream)
             } catch (e: NativeCoreException.AuthRequired) {
                 _playerResolve.value = PlayerResolveState(
@@ -487,17 +672,21 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         episodeIndex: Int,
         positionMs: Long,
         durationMs: Long,
+        triggerSync: Boolean = false,
     ) {
         val line = detail.playLines.getOrNull(lineIndex) ?: return
         val ep = line.episodes.getOrNull(episodeIndex) ?: return
+        val effectiveSiteKey = line.siteKey.ifBlank { detail.siteKey }
+        val effectiveSiteName = line.siteName.ifBlank { detail.siteName }
+        val norm = repo.normalizeTitle(detail.vodName)
         repo.store.upsertWatchHistory(
             WatchHistoryItem(
-                id = "${detail.siteKey}::${detail.vodId}",
+                id = "${effectiveSiteKey}::${detail.vodId}",
                 vodId = detail.vodId,
                 vodName = detail.vodName,
                 vodPic = detail.vodPic,
-                siteKey = detail.siteKey,
-                siteName = detail.siteName,
+                siteKey = effectiveSiteKey,
+                siteName = effectiveSiteName,
                 lineIndex = lineIndex,
                 lineName = line.name,
                 episodeIndex = episodeIndex,
@@ -506,9 +695,212 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                 positionMs = positionMs,
                 durationMs = durationMs,
                 updatedAtMs = System.currentTimeMillis(),
+                normKey = norm,
             ),
         )
+        repo.store.syncDirty = true
         _history.value = repo.store.loadWatchHistory()
+        if (triggerSync) {
+            scheduleDebouncedSyncPush()
+        }
+    }
+
+    fun onPlayerPausedOrSwitched() {
+        scheduleDebouncedSyncPush()
+    }
+
+    // --- Series Follow & Update Reminders ---
+
+    fun toggleFollow(detail: VodDetail): Boolean {
+        val nowFollowed = repo.toggleFollowSeries(detail)
+        refreshHistoryAndFollowFlows()
+        if (nowFollowed) {
+            FollowUpdateWorker.schedulePeriodic(getApplication())
+            showToast("已加入追更列表，更新正片时自动提醒")
+        } else {
+            showToast("已取消追更")
+        }
+        scheduleDebouncedSyncPush()
+        return nowFollowed
+    }
+
+    fun checkFollowedSeriesSilently() {
+        viewModelScope.launch {
+            runCatching { repo.checkFollowedUpdates(maxSitesPerItem = 4) }
+                .onSuccess { updated ->
+                    refreshHistoryAndFollowFlows()
+                    if (updated.isNotEmpty()) {
+                        scheduleDebouncedSyncPush()
+                    }
+                }
+        }
+    }
+
+    fun openFollowedSeries(follow: FollowedSeriesItem) {
+        if (follow.hasUnreadUpdate) {
+            jumpToFollowedLatestEpisode(follow)
+            return
+        }
+        val siteKey = follow.lastBestSiteKey.orEmpty()
+        val vodId = follow.lastBestVodId.orEmpty()
+        val siteAlive = siteKey.isNotBlank() && _healthySites.value.any { it.site.key == siteKey }
+        if (siteAlive && vodId.isNotBlank()) {
+            _overlayRoute.value = MobileOverlayRoute.Detail(siteKey, vodId, follow.title)
+            loadDetail(siteKey, vodId)
+        } else {
+            jumpToFollowedLatestEpisode(follow)
+        }
+    }
+
+    fun jumpToFollowedLatestEpisode(follow: FollowedSeriesItem) {
+        viewModelScope.launch {
+            _relayResolvingTitle.value = follow.title
+            val target = runCatching { repo.resolveFollowToLatestEpisode(follow) }.getOrNull()
+            _relayResolvingTitle.value = null
+            refreshHistoryAndFollowFlows()
+            if (target != null) {
+                startDetailCandidateProbing(target.detail)
+                openPlayer(
+                    detail = target.detail,
+                    lineIndex = target.lineIndex,
+                    episodeIndex = target.episodeIndex,
+                    startPositionMs = 0L,
+                )
+                scheduleDebouncedSyncPush()
+            } else {
+                _activeTab.value = MobileTab.SEARCH
+                searchVod(follow.title)
+            }
+        }
+    }
+
+    fun openFollowFromNotification(normKey: String) {
+        val match = repo.store.loadFollows().firstOrNull { it.normKey == normKey } ?: return
+        jumpToFollowedLatestEpisode(match)
+    }
+
+    fun dismissFollowUpdateAlert(normKey: String) {
+        repo.store.dismissFollowAlert(normKey)
+        repo.store.syncDirty = true
+        refreshHistoryAndFollowFlows()
+        scheduleDebouncedSyncPush()
+    }
+
+    // --- 6-Digit Pairing & E2EE Sync Lifecycle ---
+
+    fun setSyncSourcesEnabled(enabled: Boolean) {
+        repo.store.syncSourcesEnabled = enabled
+        _syncSourcesEnabled.value = enabled
+        if (enabled) {
+            syncNow(silent = true)
+        }
+    }
+
+    fun generatePairingCode() {
+        viewModelScope.launch {
+            _syncBusy.value = true
+            runCatching { repo.createPairingCode() }
+                .onSuccess { session ->
+                    _pairingSession.value = session
+                    _syncStatus.value = repo.getSyncStatus()
+                    refreshHistoryAndFollowFlows()
+                }
+                .onFailure {
+                    showToast(friendlyError(it, "生成 6 位接力码失败"))
+                }
+            _syncBusy.value = false
+        }
+    }
+
+    fun dismissPairingSession() {
+        _pairingSession.value = null
+    }
+
+    fun claimPairingCode(code: String, onCompleted: (() -> Unit)? = null) {
+        val digits = code.filter { it.isDigit() }
+        if (digits.length != 6) {
+            showToast("请输入完整的 6 位数字接力码")
+            return
+        }
+        viewModelScope.launch {
+            _syncBusy.value = true
+            runCatching { repo.claimPairingCode(digits) }
+                .onSuccess { summary ->
+                    _syncStatus.value = repo.getSyncStatus()
+                    applySyncSummaryToUi(summary, silent = false)
+                    onCompleted?.invoke()
+                }
+                .onFailure {
+                    showToast(friendlyError(it, "接力码无效或已过期"))
+                }
+            _syncBusy.value = false
+        }
+    }
+
+    fun syncNow(silent: Boolean = false) {
+        viewModelScope.launch {
+            if (!silent) _syncBusy.value = true
+            runCatching { repo.syncPullAndMergeIfDue(force = true) }
+                .onSuccess { summary ->
+                    _syncStatus.value = repo.getSyncStatus()
+                    if (summary != null) {
+                        applySyncSummaryToUi(summary, silent = silent)
+                    } else if (!silent) {
+                        showToast("请先生成或输入 6 位接力码开启同步")
+                    }
+                }
+                .onFailure {
+                    if (!silent) showToast(friendlyError(it, "同步服务暂时繁忙，稍后自动重试"))
+                }
+            if (!silent) _syncBusy.value = false
+        }
+    }
+
+    fun disconnectSync() {
+        repo.disconnectSync()
+        _pairingSession.value = null
+        _syncStatus.value = repo.getSyncStatus()
+        showToast("已断开本机多端同步，本地数据已保留")
+    }
+
+    private fun applySyncSummaryToUi(summary: SyncApplySummary, silent: Boolean) {
+        refreshHistoryAndFollowFlows()
+        summary.vodUrlToReload?.let { applyVodSubscription(it, fromSync = true) }
+        summary.liveUrlToReload?.let { applyLiveSubscription(it, fromSync = true) }
+        if (_follows.value.isNotEmpty()) {
+            FollowUpdateWorker.schedulePeriodic(getApplication())
+            checkFollowedSeriesSilently()
+        }
+        if (!silent) {
+            showToast("多端加密同步成功（历史 ${summary.historyCount} 条 · 追更 ${summary.followCount} 部）")
+        }
+    }
+
+    fun onAppForegrounded() {
+        viewModelScope.launch {
+            runCatching { repo.syncPullAndMergeIfDue(force = false) }
+                .getOrNull()
+                ?.let { applySyncSummaryToUi(it, silent = true) }
+            _syncStatus.value = repo.getSyncStatus()
+        }
+    }
+
+    fun onAppBackgrounded() {
+        syncPushDebounceJob?.cancel()
+        viewModelScope.launch {
+            repo.syncPushQuietly()
+            _syncStatus.value = repo.getSyncStatus()
+        }
+    }
+
+    fun scheduleDebouncedSyncPush() {
+        repo.store.syncDirty = true
+        syncPushDebounceJob?.cancel()
+        syncPushDebounceJob = viewModelScope.launch {
+            delay(1500L)
+            repo.syncPushQuietly()
+            _syncStatus.value = repo.getSyncStatus()
+        }
     }
 
     // --- Cloud auth & files ---
@@ -524,7 +916,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                     startQrPolling(session)
                 }
                 .onFailure {
-                    _qrStatusText.value = it.message ?: "获取二维码失败"
+                    _qrStatusText.value = friendlyError(it, "获取二维码失败")
                 }
         }
     }
@@ -565,7 +957,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
             _cloudLoading.value = true
             runCatching { repo.cloudListDir(provider, dirId) }
                 .onSuccess { _cloudFiles.value = it }
-                .onFailure { showToast(it.message ?: "加载网盘目录失败") }
+                .onFailure { showToast(friendlyError(it, "加载网盘目录失败")) }
             _cloudLoading.value = false
         }
     }
@@ -581,6 +973,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     fun clearWatchHistory() {
         repo.store.clearWatchHistory()
         _history.value = emptyList()
+        scheduleDebouncedSyncPush()
         showToast("已清空观看历史")
     }
 

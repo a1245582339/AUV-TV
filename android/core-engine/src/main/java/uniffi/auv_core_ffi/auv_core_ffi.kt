@@ -844,6 +844,44 @@ internal open class UniffiVTableCallbackInterfaceNativeSpiderCallback(
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -878,6 +916,8 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_auv_core_ffi_fn_method_auvnativecore_build_media_proxy_url(`ptr`: Pointer,`rawUrl`: RustBuffer.ByValue,`ua`: RustBuffer.ByValue,`referer`: RustBuffer.ByValue,`cookie`: RustBuffer.ByValue,`isLive`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_auv_core_ffi_fn_method_auvnativecore_check_followed_updates_json(`ptr`: Pointer,`followsJson`: RustBuffer.ByValue,`maxSitesPerItem`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_auv_core_ffi_fn_method_auvnativecore_cloud_list_dir_json(`ptr`: Pointer,`provider`: RustBuffer.ByValue,`dirId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_auv_core_ffi_fn_method_auvnativecore_cloud_pan123_login(`ptr`: Pointer,`passport`: RustBuffer.ByValue,`password`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -886,14 +926,32 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_auv_core_ffi_fn_method_auvnativecore_cloud_qr_start_json(`ptr`: Pointer,`provider`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_auv_core_ffi_fn_method_auvnativecore_count_real_episodes(`ptr`: Pointer,`vodPlayUrl`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_auv_core_ffi_fn_method_auvnativecore_get_credentials_json(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_auv_core_ffi_fn_method_auvnativecore_get_healthy_sites_json(`ptr`: Pointer,`includeDead`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_auv_core_ffi_fn_method_auvnativecore_get_proxy_stats(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_auv_core_ffi_fn_method_auvnativecore_get_site_health_ledger_json(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_auv_core_ffi_fn_method_auvnativecore_import_site_health_ledger_json(`ptr`: Pointer,`ledgerJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     fun uniffi_auv_core_ffi_fn_method_auvnativecore_load_live_groups_json(`ptr`: Pointer,`sourceJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_auv_core_ffi_fn_method_auvnativecore_load_subscription_json(`ptr`: Pointer,`rawUrl`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_auv_core_ffi_fn_method_auvnativecore_normalize_media_title(`ptr`: Pointer,`rawTitle`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_auv_core_ffi_fn_method_auvnativecore_probe_play_candidates_json(`ptr`: Pointer,`candidatesJson`: RustBuffer.ByValue,`concurrency`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_auv_core_ffi_fn_method_auvnativecore_probe_sites_health_json(`ptr`: Pointer,`forceRefresh`: Byte,`concurrency`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_auv_core_ffi_fn_method_auvnativecore_probe_stream_url_json(`ptr`: Pointer,`url`: RustBuffer.ByValue,`siteKey`: RustBuffer.ByValue,`headersJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_auv_core_ffi_fn_method_auvnativecore_reset_site_health(`ptr`: Pointer,`siteKey`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     fun uniffi_auv_core_ffi_fn_method_auvnativecore_resolve_custom_live_json(`ptr`: Pointer,`rawUrl`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_auv_core_ffi_fn_method_auvnativecore_resolve_playable_stream_json(`ptr`: Pointer,`episodeUrl`: RustBuffer.ByValue,`siteKey`: RustBuffer.ByValue,`preferRaw`: Byte,uniffi_out_err: UniffiRustCallStatus, 
@@ -907,6 +965,24 @@ internal interface UniffiLib : Library {
     fun uniffi_auv_core_ffi_fn_method_auvnativecore_start_local_proxy(`ptr`: Pointer,`profile`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Short
     fun uniffi_auv_core_ffi_fn_method_auvnativecore_stop_lan_config_push(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    fun uniffi_auv_core_ffi_fn_method_auvnativecore_sync_claim_pairing_code_json(`ptr`: Pointer,`code`: RustBuffer.ByValue,`apiBase`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_auv_core_ffi_fn_method_auvnativecore_sync_create_pairing_code_json(`ptr`: Pointer,`apiBase`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_auv_core_ffi_fn_method_auvnativecore_sync_disconnect(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    fun uniffi_auv_core_ffi_fn_method_auvnativecore_sync_get_status_json(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_auv_core_ffi_fn_method_auvnativecore_sync_merge_states_json(`ptr`: Pointer,`localJson`: RustBuffer.ByValue,`remoteJson`: RustBuffer.ByValue,`syncSources`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_auv_core_ffi_fn_method_auvnativecore_sync_pull_and_merge_json(`ptr`: Pointer,`localJson`: RustBuffer.ByValue,`syncSources`: Byte,`pushBack`: Byte,`apiBase`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_auv_core_ffi_fn_method_auvnativecore_sync_pull_state_json(`ptr`: Pointer,`sinceVersion`: RustBuffer.ByValue,`apiBase`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_auv_core_ffi_fn_method_auvnativecore_sync_push_state_json(`ptr`: Pointer,`stateJson`: RustBuffer.ByValue,`apiBase`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_auv_core_ffi_fn_method_auvnativecore_sync_set_api_base(`ptr`: Pointer,`apiBase`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_auv_core_ffi_fn_method_auvnativecore_vod_category_json(`ptr`: Pointer,`siteKey`: RustBuffer.ByValue,`typeId`: RustBuffer.ByValue,`page`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1040,6 +1116,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_auv_core_ffi_checksum_method_auvnativecore_build_media_proxy_url(
     ): Short
+    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_check_followed_updates_json(
+    ): Short
     fun uniffi_auv_core_ffi_checksum_method_auvnativecore_cloud_list_dir_json(
     ): Short
     fun uniffi_auv_core_ffi_checksum_method_auvnativecore_cloud_pan123_login(
@@ -1048,13 +1126,31 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_auv_core_ffi_checksum_method_auvnativecore_cloud_qr_start_json(
     ): Short
+    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_count_real_episodes(
+    ): Short
     fun uniffi_auv_core_ffi_checksum_method_auvnativecore_get_credentials_json(
     ): Short
+    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_get_healthy_sites_json(
+    ): Short
     fun uniffi_auv_core_ffi_checksum_method_auvnativecore_get_proxy_stats(
+    ): Short
+    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_get_site_health_ledger_json(
+    ): Short
+    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_import_site_health_ledger_json(
     ): Short
     fun uniffi_auv_core_ffi_checksum_method_auvnativecore_load_live_groups_json(
     ): Short
     fun uniffi_auv_core_ffi_checksum_method_auvnativecore_load_subscription_json(
+    ): Short
+    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_normalize_media_title(
+    ): Short
+    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_probe_play_candidates_json(
+    ): Short
+    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_probe_sites_health_json(
+    ): Short
+    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_probe_stream_url_json(
+    ): Short
+    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_reset_site_health(
     ): Short
     fun uniffi_auv_core_ffi_checksum_method_auvnativecore_resolve_custom_live_json(
     ): Short
@@ -1069,6 +1165,24 @@ internal interface UniffiLib : Library {
     fun uniffi_auv_core_ffi_checksum_method_auvnativecore_start_local_proxy(
     ): Short
     fun uniffi_auv_core_ffi_checksum_method_auvnativecore_stop_lan_config_push(
+    ): Short
+    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_claim_pairing_code_json(
+    ): Short
+    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_create_pairing_code_json(
+    ): Short
+    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_disconnect(
+    ): Short
+    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_get_status_json(
+    ): Short
+    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_merge_states_json(
+    ): Short
+    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_pull_and_merge_json(
+    ): Short
+    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_pull_state_json(
+    ): Short
+    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_push_state_json(
+    ): Short
+    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_set_api_base(
     ): Short
     fun uniffi_auv_core_ffi_checksum_method_auvnativecore_vod_category_json(
     ): Short
@@ -1118,6 +1232,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_build_media_proxy_url() != 28651.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_check_followed_updates_json() != 34851.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_cloud_list_dir_json() != 30550.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1130,16 +1247,43 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_cloud_qr_start_json() != 52134.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_count_real_episodes() != 54585.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_get_credentials_json() != 64222.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_get_healthy_sites_json() != 64358.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_get_proxy_stats() != 11984.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_get_site_health_ledger_json() != 38460.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_import_site_health_ledger_json() != 16791.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_load_live_groups_json() != 25868.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_load_subscription_json() != 60910.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_normalize_media_title() != 21177.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_probe_play_candidates_json() != 41265.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_probe_sites_health_json() != 50103.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_probe_stream_url_json() != 61343.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_reset_site_health() != 53692.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_resolve_custom_live_json() != 45292.toShort()) {
@@ -1161,6 +1305,33 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_stop_lan_config_push() != 30888.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_claim_pairing_code_json() != 46006.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_create_pairing_code_json() != 61713.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_disconnect() != 11774.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_get_status_json() != 11662.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_merge_states_json() != 41676.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_pull_and_merge_json() != 8401.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_pull_state_json() != 19433.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_push_state_json() != 63266.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_set_api_base() != 60307.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_vod_category_json() != 6274.toShort()) {
@@ -1562,6 +1733,8 @@ public interface AuvNativeCoreInterface {
     
     fun `buildMediaProxyUrl`(`rawUrl`: kotlin.String, `ua`: kotlin.String?, `referer`: kotlin.String?, `cookie`: kotlin.String?, `isLive`: kotlin.Boolean): kotlin.String
     
+    fun `checkFollowedUpdatesJson`(`followsJson`: kotlin.String, `maxSitesPerItem`: kotlin.UInt): kotlin.String
+    
     fun `cloudListDirJson`(`provider`: kotlin.String, `dirId`: kotlin.String): kotlin.String
     
     fun `cloudPan123Login`(`passport`: kotlin.String, `password`: kotlin.String): kotlin.String
@@ -1570,13 +1743,31 @@ public interface AuvNativeCoreInterface {
     
     fun `cloudQrStartJson`(`provider`: kotlin.String): kotlin.String
     
+    fun `countRealEpisodes`(`vodPlayUrl`: kotlin.String): NativeRealEpisodeCount
+    
     fun `getCredentialsJson`(): kotlin.String
     
+    fun `getHealthySitesJson`(`includeDead`: kotlin.Boolean): kotlin.String
+    
     fun `getProxyStats`(): NativeProxyStats
+    
+    fun `getSiteHealthLedgerJson`(): kotlin.String
+    
+    fun `importSiteHealthLedgerJson`(`ledgerJson`: kotlin.String)
     
     fun `loadLiveGroupsJson`(`sourceJson`: kotlin.String): kotlin.String
     
     fun `loadSubscriptionJson`(`rawUrl`: kotlin.String): kotlin.String
+    
+    fun `normalizeMediaTitle`(`rawTitle`: kotlin.String): kotlin.String
+    
+    fun `probePlayCandidatesJson`(`candidatesJson`: kotlin.String, `concurrency`: kotlin.UInt): kotlin.String
+    
+    fun `probeSitesHealthJson`(`forceRefresh`: kotlin.Boolean, `concurrency`: kotlin.UInt): kotlin.String
+    
+    fun `probeStreamUrlJson`(`url`: kotlin.String, `siteKey`: kotlin.String, `headersJson`: kotlin.String?): kotlin.String
+    
+    fun `resetSiteHealth`(`siteKey`: kotlin.String?)
     
     fun `resolveCustomLiveJson`(`rawUrl`: kotlin.String): kotlin.String
     
@@ -1591,6 +1782,24 @@ public interface AuvNativeCoreInterface {
     fun `startLocalProxy`(`profile`: NativeProxyProfile): kotlin.UShort
     
     fun `stopLanConfigPush`()
+    
+    fun `syncClaimPairingCodeJson`(`code`: kotlin.String, `apiBase`: kotlin.String?): kotlin.String
+    
+    fun `syncCreatePairingCodeJson`(`apiBase`: kotlin.String?): kotlin.String
+    
+    fun `syncDisconnect`()
+    
+    fun `syncGetStatusJson`(): kotlin.String
+    
+    fun `syncMergeStatesJson`(`localJson`: kotlin.String, `remoteJson`: kotlin.String, `syncSources`: kotlin.Boolean): kotlin.String
+    
+    fun `syncPullAndMergeJson`(`localJson`: kotlin.String, `syncSources`: kotlin.Boolean, `pushBack`: kotlin.Boolean, `apiBase`: kotlin.String?): kotlin.String
+    
+    fun `syncPullStateJson`(`sinceVersion`: kotlin.ULong?, `apiBase`: kotlin.String?): kotlin.String
+    
+    fun `syncPushStateJson`(`stateJson`: kotlin.String, `apiBase`: kotlin.String?): kotlin.String
+    
+    fun `syncSetApiBase`(`apiBase`: kotlin.String)
     
     fun `vodCategoryJson`(`siteKey`: kotlin.String, `typeId`: kotlin.String, `page`: kotlin.UInt): kotlin.String
     
@@ -1730,6 +1939,19 @@ open class AuvNativeCore: Disposable, AutoCloseable, AuvNativeCoreInterface {
     
 
     
+    @Throws(NativeCoreException::class)override fun `checkFollowedUpdatesJson`(`followsJson`: kotlin.String, `maxSitesPerItem`: kotlin.UInt): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeCoreException) { _status ->
+    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_check_followed_updates_json(
+        it, FfiConverterString.lower(`followsJson`),FfiConverterUInt.lower(`maxSitesPerItem`),_status)
+}
+    }
+    )
+    }
+    
+
+    
     @Throws(NativeCoreException::class)override fun `cloudListDirJson`(`provider`: kotlin.String, `dirId`: kotlin.String): kotlin.String {
             return FfiConverterString.lift(
     callWithPointer {
@@ -1781,6 +2003,18 @@ open class AuvNativeCore: Disposable, AutoCloseable, AuvNativeCoreInterface {
     }
     
 
+    override fun `countRealEpisodes`(`vodPlayUrl`: kotlin.String): NativeRealEpisodeCount {
+            return FfiConverterTypeNativeRealEpisodeCount.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_count_real_episodes(
+        it, FfiConverterString.lower(`vodPlayUrl`),_status)
+}
+    }
+    )
+    }
+    
+
     
     @Throws(NativeCoreException::class)override fun `getCredentialsJson`(): kotlin.String {
             return FfiConverterString.lift(
@@ -1788,6 +2022,19 @@ open class AuvNativeCore: Disposable, AutoCloseable, AuvNativeCoreInterface {
     uniffiRustCallWithError(NativeCoreException) { _status ->
     UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_get_credentials_json(
         it, _status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(NativeCoreException::class)override fun `getHealthySitesJson`(`includeDead`: kotlin.Boolean): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeCoreException) { _status ->
+    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_get_healthy_sites_json(
+        it, FfiConverterBoolean.lower(`includeDead`),_status)
 }
     }
     )
@@ -1804,6 +2051,31 @@ open class AuvNativeCore: Disposable, AutoCloseable, AuvNativeCoreInterface {
     }
     )
     }
+    
+
+    
+    @Throws(NativeCoreException::class)override fun `getSiteHealthLedgerJson`(): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeCoreException) { _status ->
+    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_get_site_health_ledger_json(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(NativeCoreException::class)override fun `importSiteHealthLedgerJson`(`ledgerJson`: kotlin.String)
+        = 
+    callWithPointer {
+    uniffiRustCallWithError(NativeCoreException) { _status ->
+    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_import_site_health_ledger_json(
+        it, FfiConverterString.lower(`ledgerJson`),_status)
+}
+    }
+    
     
 
     
@@ -1830,6 +2102,68 @@ open class AuvNativeCore: Disposable, AutoCloseable, AuvNativeCoreInterface {
     }
     )
     }
+    
+
+    override fun `normalizeMediaTitle`(`rawTitle`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_normalize_media_title(
+        it, FfiConverterString.lower(`rawTitle`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(NativeCoreException::class)override fun `probePlayCandidatesJson`(`candidatesJson`: kotlin.String, `concurrency`: kotlin.UInt): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeCoreException) { _status ->
+    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_probe_play_candidates_json(
+        it, FfiConverterString.lower(`candidatesJson`),FfiConverterUInt.lower(`concurrency`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(NativeCoreException::class)override fun `probeSitesHealthJson`(`forceRefresh`: kotlin.Boolean, `concurrency`: kotlin.UInt): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeCoreException) { _status ->
+    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_probe_sites_health_json(
+        it, FfiConverterBoolean.lower(`forceRefresh`),FfiConverterUInt.lower(`concurrency`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(NativeCoreException::class)override fun `probeStreamUrlJson`(`url`: kotlin.String, `siteKey`: kotlin.String, `headersJson`: kotlin.String?): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeCoreException) { _status ->
+    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_probe_stream_url_json(
+        it, FfiConverterString.lower(`url`),FfiConverterString.lower(`siteKey`),FfiConverterOptionalString.lower(`headersJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `resetSiteHealth`(`siteKey`: kotlin.String?)
+        = 
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_reset_site_health(
+        it, FfiConverterOptionalString.lower(`siteKey`),_status)
+}
+    }
+    
     
 
     
@@ -1914,6 +2248,119 @@ open class AuvNativeCore: Disposable, AutoCloseable, AuvNativeCoreInterface {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_stop_lan_config_push(
         it, _status)
+}
+    }
+    
+    
+
+    
+    @Throws(NativeCoreException::class)override fun `syncClaimPairingCodeJson`(`code`: kotlin.String, `apiBase`: kotlin.String?): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeCoreException) { _status ->
+    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_sync_claim_pairing_code_json(
+        it, FfiConverterString.lower(`code`),FfiConverterOptionalString.lower(`apiBase`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(NativeCoreException::class)override fun `syncCreatePairingCodeJson`(`apiBase`: kotlin.String?): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeCoreException) { _status ->
+    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_sync_create_pairing_code_json(
+        it, FfiConverterOptionalString.lower(`apiBase`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `syncDisconnect`()
+        = 
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_sync_disconnect(
+        it, _status)
+}
+    }
+    
+    
+
+    
+    @Throws(NativeCoreException::class)override fun `syncGetStatusJson`(): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeCoreException) { _status ->
+    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_sync_get_status_json(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(NativeCoreException::class)override fun `syncMergeStatesJson`(`localJson`: kotlin.String, `remoteJson`: kotlin.String, `syncSources`: kotlin.Boolean): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeCoreException) { _status ->
+    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_sync_merge_states_json(
+        it, FfiConverterString.lower(`localJson`),FfiConverterString.lower(`remoteJson`),FfiConverterBoolean.lower(`syncSources`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(NativeCoreException::class)override fun `syncPullAndMergeJson`(`localJson`: kotlin.String, `syncSources`: kotlin.Boolean, `pushBack`: kotlin.Boolean, `apiBase`: kotlin.String?): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeCoreException) { _status ->
+    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_sync_pull_and_merge_json(
+        it, FfiConverterString.lower(`localJson`),FfiConverterBoolean.lower(`syncSources`),FfiConverterBoolean.lower(`pushBack`),FfiConverterOptionalString.lower(`apiBase`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(NativeCoreException::class)override fun `syncPullStateJson`(`sinceVersion`: kotlin.ULong?, `apiBase`: kotlin.String?): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeCoreException) { _status ->
+    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_sync_pull_state_json(
+        it, FfiConverterOptionalULong.lower(`sinceVersion`),FfiConverterOptionalString.lower(`apiBase`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(NativeCoreException::class)override fun `syncPushStateJson`(`stateJson`: kotlin.String, `apiBase`: kotlin.String?): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeCoreException) { _status ->
+    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_sync_push_state_json(
+        it, FfiConverterString.lower(`stateJson`),FfiConverterOptionalString.lower(`apiBase`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `syncSetApiBase`(`apiBase`: kotlin.String)
+        = 
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_sync_set_api_base(
+        it, FfiConverterString.lower(`apiBase`),_status)
 }
     }
     
@@ -2072,6 +2519,38 @@ public object FfiConverterTypeNativeProxyStats: FfiConverterRustBuffer<NativePro
     override fun write(value: NativeProxyStats, buf: ByteBuffer) {
             FfiConverterULong.write(value.`bps`, buf)
             FfiConverterUInt.write(value.`activeWorkers`, buf)
+    }
+}
+
+
+
+data class NativeRealEpisodeCount (
+    var `count`: kotlin.UInt, 
+    var `latestName`: kotlin.String
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativeRealEpisodeCount: FfiConverterRustBuffer<NativeRealEpisodeCount> {
+    override fun read(buf: ByteBuffer): NativeRealEpisodeCount {
+        return NativeRealEpisodeCount(
+            FfiConverterUInt.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: NativeRealEpisodeCount) = (
+            FfiConverterUInt.allocationSize(value.`count`) +
+            FfiConverterString.allocationSize(value.`latestName`)
+    )
+
+    override fun write(value: NativeRealEpisodeCount, buf: ByteBuffer) {
+            FfiConverterUInt.write(value.`count`, buf)
+            FfiConverterString.write(value.`latestName`, buf)
     }
 }
 
@@ -2456,6 +2935,38 @@ internal object uniffiCallbackInterfaceNativeSpiderCallback {
  * @suppress
  */
 public object FfiConverterTypeNativeSpiderCallback: FfiConverterCallbackInterface<NativeSpiderCallback>()
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalULong: FfiConverterRustBuffer<kotlin.ULong?> {
+    override fun read(buf: ByteBuffer): kotlin.ULong? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterULong.read(buf)
+    }
+
+    override fun allocationSize(value: kotlin.ULong?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterULong.allocationSize(value)
+        }
+    }
+
+    override fun write(value: kotlin.ULong?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterULong.write(value, buf)
+        }
+    }
+}
 
 
 
