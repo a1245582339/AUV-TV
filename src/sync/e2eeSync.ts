@@ -30,6 +30,9 @@ import { normalizeMediaTitle } from '../utils/mediaTitle';
 export const DEFAULT_SYNC_API_BASE = 'https://sync.auvtv.ccwu.cc';
 export const FOREGROUND_PULL_MIN_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
 export const PUSH_DEBOUNCE_MS = 1400;
+export const SYNC_REQUEST_TIMEOUT_MS = 8000;
+export const SYNC_TIMEOUT_ERROR_MESSAGE = '连接同步服务超时，请稍后重试';
+export const PAIR_INITIAL_PUSH_GRACE_MS = 200;
 export const PAIR_CODE_TTL_SEC = 600; // 10 minutes
 export const PAIR_WAIT_POLL_INTERVAL_MS = 2500; // 2.5s lightweight poll while displaying 6-digit code
 export const PBKDF2_ITERATIONS = 100_000;
@@ -890,33 +893,172 @@ export function applyMergedSyncStateToLocal(
   return diff;
 }
 
+function createAbortError(message = '请求已取消'): Error {
+  if (typeof DOMException === 'function') {
+    return new DOMException(message, 'AbortError');
+  }
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
+
+export function isAbortError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  return (err as { name?: string }).name === 'AbortError';
+}
+
+/**
+ * Wraps sync HTTP requests with an 8-second timeout and optional external `AbortSignal`.
+ */
+export async function fetchWithTimeout(
+  input: RequestInfo | URL,
+  init: RequestInit = {},
+  options: {
+    fetchImpl?: typeof fetch;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  } = {}
+): Promise<Response> {
+  const fetchFn = options.fetchImpl ?? fetch;
+  const timeoutMs = options.timeoutMs ?? SYNC_REQUEST_TIMEOUT_MS;
+  const externalSignal = options.signal ?? (init.signal || undefined);
+
+  if (externalSignal?.aborted) {
+    throw createAbortError();
+  }
+
+  const controller = new AbortController();
+  let timedOut = false;
+
+  return new Promise<Response>((resolve, reject) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+    };
+
+    const onExternalAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      controller.abort();
+      reject(createAbortError());
+    };
+
+    if (externalSignal) {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        timedOut = true;
+        cleanup();
+        controller.abort();
+        reject(new Error(SYNC_TIMEOUT_ERROR_MESSAGE));
+      }, timeoutMs);
+    }
+
+    Promise.resolve()
+      .then(() =>
+        fetchFn(input, {
+          ...init,
+          signal: controller.signal,
+        })
+      )
+      .then(
+        (res) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(res);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          if (timedOut) {
+            reject(new Error(SYNC_TIMEOUT_ERROR_MESSAGE));
+            return;
+          }
+          if (externalSignal?.aborted) {
+            reject(createAbortError());
+            return;
+          }
+          reject(err);
+        }
+      );
+  });
+}
+
 /**
  * Encrypts and uploads `state` to `PUT /v1/box/:boxId`.
  */
 export async function pushSyncStateToBox(
   creds: SyncCredentials,
   state: SyncStateV1,
-  options: { fetchImpl?: typeof fetch; keepalive?: boolean } = {}
-): Promise<{ ok: boolean; version?: number; updatedAt?: number; rateLimitedOrOffline?: boolean }> {
-  const fetchFn = options.fetchImpl ?? fetch;
+  options: {
+    fetchImpl?: typeof fetch;
+    keepalive?: boolean;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  } = {}
+): Promise<{
+  ok: boolean;
+  version?: number;
+  updatedAt?: number;
+  rateLimitedOrOffline?: boolean;
+  timedOut?: boolean;
+  aborted?: boolean;
+}> {
+  if (options.signal?.aborted) {
+    if (getSyncCredentials()) {
+      updateSyncRuntimeMeta({ dirty: true });
+    }
+    return { ok: false, rateLimitedOrOffline: true, aborted: true };
+  }
+
   const apiBase = (creds.apiBase || DEFAULT_SYNC_API_BASE).replace(/\/+$/, '');
   const ciphertext = await encryptWithMasterKey(creds.masterKey, JSON.stringify(state));
   const authHeader = await computeBoxAuthHeader(creds.masterKey);
 
+  if (options.signal?.aborted) {
+    if (getSyncCredentials()) {
+      updateSyncRuntimeMeta({ dirty: true });
+    }
+    return { ok: false, rateLimitedOrOffline: true, aborted: true };
+  }
+
   try {
-    const res = await fetchFn(`${apiBase}/v1/box/${creds.boxId}`, {
-      method: 'PUT',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Box-Auth': authHeader,
+    const res = await fetchWithTimeout(
+      `${apiBase}/v1/box/${creds.boxId}`,
+      {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Box-Auth': authHeader,
+        },
+        body: JSON.stringify({
+          ciphertext,
+          updatedAt: Math.round(state.updatedAt),
+          schemaVersion: 1,
+        }),
+        keepalive: options.keepalive,
       },
-      body: JSON.stringify({
-        ciphertext,
-        updatedAt: Math.round(state.updatedAt),
-        schemaVersion: 1,
-      }),
-      keepalive: options.keepalive,
-    });
+      {
+        fetchImpl: options.fetchImpl,
+        signal: options.signal,
+        timeoutMs: options.timeoutMs,
+      }
+    );
 
     if (res.status === 429 || res.status >= 500) {
       updateSyncRuntimeMeta({ dirty: true });
@@ -943,10 +1085,17 @@ export async function pushSyncStateToBox(
       version: payload.version,
       updatedAt: payload.updatedAt,
     };
-  } catch {
+  } catch (err) {
+    if (options.signal?.aborted || isAbortError(err)) {
+      if (getSyncCredentials()) {
+        updateSyncRuntimeMeta({ dirty: true });
+      }
+      return { ok: false, rateLimitedOrOffline: true, aborted: true };
+    }
+    const timedOut = err instanceof Error && err.message === SYNC_TIMEOUT_ERROR_MESSAGE;
     // Quietly mark dirty when offline without throwing errors at the user
     updateSyncRuntimeMeta({ dirty: true });
-    return { ok: false, rateLimitedOrOffline: true };
+    return { ok: false, rateLimitedOrOffline: true, timedOut };
   }
 }
 
@@ -955,7 +1104,13 @@ export async function pushSyncStateToBox(
  */
 export async function pullSyncStateFromBox(
   creds: SyncCredentials,
-  options: { sinceVersion?: number; fetchImpl?: typeof fetch; dryRun?: boolean } = {}
+  options: {
+    sinceVersion?: number;
+    fetchImpl?: typeof fetch;
+    dryRun?: boolean;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  } = {}
 ): Promise<{
   ok: boolean;
   found: boolean;
@@ -963,22 +1118,53 @@ export async function pullSyncStateFromBox(
   version: number;
   state?: SyncStateV1;
   rateLimitedOrOffline?: boolean;
+  timedOut?: boolean;
+  aborted?: boolean;
 }> {
-  const fetchFn = options.fetchImpl ?? fetch;
+  if (options.signal?.aborted) {
+    return {
+      ok: false,
+      found: false,
+      notModified: false,
+      version: 0,
+      rateLimitedOrOffline: true,
+      aborted: true,
+    };
+  }
+
   const apiBase = (creds.apiBase || DEFAULT_SYNC_API_BASE).replace(/\/+$/, '');
   const authHeader = await computeBoxAuthHeader(creds.masterKey);
+  if (options.signal?.aborted) {
+    return {
+      ok: false,
+      found: false,
+      notModified: false,
+      version: 0,
+      rateLimitedOrOffline: true,
+      aborted: true,
+    };
+  }
+
   const qs =
     options.sinceVersion && options.sinceVersion > 0
       ? `?sinceVersion=${Math.round(options.sinceVersion)}`
       : '';
 
   try {
-    const res = await fetchFn(`${apiBase}/v1/box/${creds.boxId}${qs}`, {
-      method: 'GET',
-      headers: {
-        'X-Box-Auth': authHeader,
+    const res = await fetchWithTimeout(
+      `${apiBase}/v1/box/${creds.boxId}${qs}`,
+      {
+        method: 'GET',
+        headers: {
+          'X-Box-Auth': authHeader,
+        },
       },
-    });
+      {
+        fetchImpl: options.fetchImpl,
+        signal: options.signal,
+        timeoutMs: options.timeoutMs,
+      }
+    );
 
     if (res.status === 404) {
       if (!options.dryRun) {
@@ -1040,13 +1226,17 @@ export async function pullSyncStateFromBox(
       version,
       state: remoteState,
     };
-  } catch {
+  } catch (err) {
+    const aborted = Boolean(options.signal?.aborted || isAbortError(err));
+    const timedOut = err instanceof Error && err.message === SYNC_TIMEOUT_ERROR_MESSAGE;
     return {
       ok: false,
       found: false,
       notModified: false,
       version: 0,
       rateLimitedOrOffline: true,
+      timedOut,
+      aborted,
     };
   }
 }
@@ -1058,7 +1248,10 @@ export async function syncNow(options: {
   forceFullPull?: boolean;
   pushIfDirtyOrChanged?: boolean;
   fetchImpl?: typeof fetch;
+  signal?: AbortSignal;
+  timeoutMs?: number;
 } = {}): Promise<{ ok: boolean; diff?: AppliedSyncDiff }> {
+  if (options.signal?.aborted) return { ok: false };
   const creds = getSyncCredentials();
   if (!creds) return { ok: false };
 
@@ -1068,9 +1261,11 @@ export async function syncNow(options: {
   const pulled = await pullSyncStateFromBox(creds, {
     sinceVersion,
     fetchImpl: options.fetchImpl,
+    signal: options.signal,
+    timeoutMs: options.timeoutMs,
   });
 
-  if (!pulled.ok) {
+  if (!pulled.ok || options.signal?.aborted) {
     return { ok: false };
   }
 
@@ -1078,13 +1273,21 @@ export async function syncNow(options: {
 
   if (!pulled.found) {
     // Box doesn't exist on server yet -> push initial local snapshot
-    const pushed = await pushSyncStateToBox(creds, localState, { fetchImpl: options.fetchImpl });
+    const pushed = await pushSyncStateToBox(creds, localState, {
+      fetchImpl: options.fetchImpl,
+      signal: options.signal,
+      timeoutMs: options.timeoutMs,
+    });
     return { ok: pushed.ok };
   }
 
   if (pulled.notModified) {
     if ((meta.dirty || options.pushIfDirtyOrChanged) && meta.dirty) {
-      const pushed = await pushSyncStateToBox(creds, localState, { fetchImpl: options.fetchImpl });
+      const pushed = await pushSyncStateToBox(creds, localState, {
+        fetchImpl: options.fetchImpl,
+        signal: options.signal,
+        timeoutMs: options.timeoutMs,
+      });
       return { ok: pushed.ok };
     }
     return { ok: true };
@@ -1101,7 +1304,11 @@ export async function syncNow(options: {
   const shouldPushBack = options.pushIfDirtyOrChanged ?? (meta.dirty || hasPayloadAddition);
 
   if (shouldPushBack) {
-    await pushSyncStateToBox(creds, merged, { fetchImpl: options.fetchImpl });
+    await pushSyncStateToBox(creds, merged, {
+      fetchImpl: options.fetchImpl,
+      signal: options.signal,
+      timeoutMs: options.timeoutMs,
+    });
   }
 
   return { ok: true, diff };
@@ -1110,7 +1317,7 @@ export async function syncNow(options: {
 /**
  * Creates a 6-digit numeric pairing code:
  * - Auto-initializes sync credentials if none exist yet, and uploads initial encrypted box snapshot
- *   so the claiming device receives subscriptions, watch progress, and follows immediately
+ *   in parallel with `/v1/pair/create` without blocking code display if the snapshot upload is slow
  * - Derives temporary AES-256-GCM key via `PBKDF2-HMAC-SHA256(UTF8(code), rawSalt16Bytes, 100_000)`
  * - Retries automatically with a fresh 6-digit code upon HTTP 409 collision
  * - Generates a scannable QR code data URL (`auvsync://pair?code=xxxxxx`)
@@ -1118,100 +1325,229 @@ export async function syncNow(options: {
 export async function createPairingCode(options: {
   apiBase?: string;
   fetchImpl?: typeof fetch;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  initialPushGraceMs?: number;
 } = {}): Promise<PairingCodeSession> {
-  const fetchFn = options.fetchImpl ?? fetch;
-  const apiBase = (options.apiBase || getSyncCredentials()?.apiBase || DEFAULT_SYNC_API_BASE).replace(
+  if (options.signal?.aborted) {
+    throw createAbortError();
+  }
+
+  const existingCreds = getSyncCredentials();
+  const apiBase = (options.apiBase || existingCreds?.apiBase || DEFAULT_SYNC_API_BASE).replace(
     /\/+$/,
     ''
   );
 
-  let creds = getSyncCredentials();
-  if (!creds) {
+  let creds: SyncCredentials;
+  let isFreshUnpersistedCreds = false;
+  if (!existingCreds) {
     creds = generateSyncCredentials(apiBase);
+    isFreshUnpersistedCreds = true;
+  } else if (options.apiBase && existingCreds.apiBase !== apiBase) {
+    creds = { ...existingCreds, apiBase };
     saveSyncCredentials(creds);
-  } else if (options.apiBase && creds.apiBase !== apiBase) {
-    creds = { ...creds, apiBase };
-    saveSyncCredentials(creds);
+  } else {
+    creds = existingCreds;
   }
 
-  // Upload latest local encrypted snapshot first so any device claiming this code gets instant state
   const currentSnapshot = buildLocalSyncState(getSyncRuntimeMeta().syncSourcesEnabled);
-  const initialPush = await pushSyncStateToBox(creds, currentSnapshot, { fetchImpl: fetchFn });
-  const initialVersion = toInt(initialPush.version, getSyncRuntimeMeta().lastVersion);
+  const pushController = new AbortController();
+  const onExternalAbortForPush = () => {
+    pushController.abort();
+  };
+  if (options.signal) {
+    options.signal.addEventListener('abort', onExternalAbortForPush, { once: true });
+  }
 
-  const wc = getWebCrypto();
-  const credentialsJson = JSON.stringify({
-    boxId: creds.boxId,
-    masterKey: creds.masterKey,
+  const pushPromise = pushSyncStateToBox(creds, currentSnapshot, {
+    fetchImpl: options.fetchImpl,
+    signal: pushController.signal,
+    timeoutMs: options.timeoutMs,
+  }).finally(() => {
+    if (options.signal) {
+      options.signal.removeEventListener('abort', onExternalAbortForPush);
+    }
   });
 
-  for (let attempt = 0; attempt < 4; attempt++) {
-    const code = generateSixDigitPairingCode();
-    const codeHash = await computePairingCodeHash(code);
-    const rawSalt = wc.getRandomValues(new Uint8Array(16));
-    const saltB64 = base64UrlNoPadEncode(rawSalt);
-    const pairAesKey = await derivePairingAesKey(code, rawSalt, PBKDF2_ITERATIONS);
-    const encryptedCredentials = await encryptAes256GcmV1WithCryptoKey(
-      pairAesKey,
-      credentialsJson
+  let releaseSnapshotGrace: (() => void) | null = null;
+  const graceMs = options.initialPushGraceMs ?? PAIR_INITIAL_PUSH_GRACE_MS;
+
+  const nonBlockingPushTask = new Promise<Awaited<typeof pushPromise> | null>((resolve) => {
+    let settled = false;
+    let graceTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const finish = (val: Awaited<typeof pushPromise> | null) => {
+      if (settled) return;
+      settled = true;
+      if (graceTimer !== null) {
+        clearTimeout(graceTimer);
+        graceTimer = null;
+      }
+      resolve(val);
+    };
+
+    void pushPromise.then(
+      (res) => finish(res),
+      () => finish(null)
     );
 
-    const res = await fetchFn(`${apiBase}/v1/pair/create`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        codeHash,
-        salt: saltB64,
-        encryptedCredentials,
-        ttlSec: PAIR_CODE_TTL_SEC,
-      }),
+    releaseSnapshotGrace = () => {
+      if (settled) return;
+      if (graceMs <= 0) {
+        finish(null);
+        return;
+      }
+      graceTimer = setTimeout(() => {
+        finish(null);
+      }, graceMs);
+    };
+  });
+
+  const createPairAndQrTask = async () => {
+    const wc = getWebCrypto();
+    const credentialsJson = JSON.stringify({
+      boxId: creds.boxId,
+      masterKey: creds.masterKey,
     });
 
-    if (res.status === 409) {
-      // Code collision -> retry with another random 6-digit code
-      continue;
-    }
-
-    if (!res.ok) {
-      let errMsg = `创建接力码失败 (${res.status})`;
-      try {
-        const errBody = (await res.json()) as { error?: string };
-        if (errBody?.error) errMsg = `创建接力码失败：${errBody.error}`;
-      } catch {
-        // ignore
+    for (let attempt = 0; attempt < 4; attempt++) {
+      if (options.signal?.aborted) {
+        throw createAbortError();
       }
-      throw new Error(errMsg);
-    }
+      const code = generateSixDigitPairingCode();
+      const codeHash = await computePairingCodeHash(code);
+      if (options.signal?.aborted) {
+        throw createAbortError();
+      }
+      const rawSalt = wc.getRandomValues(new Uint8Array(16));
+      const saltB64 = base64UrlNoPadEncode(rawSalt);
+      const pairAesKey = await derivePairingAesKey(code, rawSalt, PBKDF2_ITERATIONS);
+      if (options.signal?.aborted) {
+        throw createAbortError();
+      }
+      const encryptedCredentials = await encryptAes256GcmV1WithCryptoKey(
+        pairAesKey,
+        credentialsJson
+      );
+      if (options.signal?.aborted) {
+        throw createAbortError();
+      }
 
-    const body = (await res.json()) as { ok?: boolean; expiresAt?: number };
-    const expiresAtMs = toInt(body.expiresAt, Date.now() + PAIR_CODE_TTL_SEC * 1000);
-    const qrPayload = `auvsync://pair?code=${code}`;
-    let qrDataUrl = '';
-    try {
-      qrDataUrl = await QRCode.toDataURL(qrPayload, {
+      const qrPayload = `auvsync://pair?code=${code}`;
+      const qrPromise = QRCode.toDataURL(qrPayload, {
         width: 160,
         margin: 1,
         color: {
           dark: '#0a0b10',
           light: '#ffffff',
         },
-      });
-    } catch {
-      qrDataUrl = '';
+      }).catch(() => '');
+
+      const [res, qrDataUrl] = await Promise.all([
+        fetchWithTimeout(
+          `${apiBase}/v1/pair/create`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              codeHash,
+              salt: saltB64,
+              encryptedCredentials,
+              ttlSec: PAIR_CODE_TTL_SEC,
+            }),
+          },
+          {
+            fetchImpl: options.fetchImpl,
+            signal: options.signal,
+            timeoutMs: options.timeoutMs,
+          }
+        ),
+        qrPromise,
+      ]);
+
+      if (res.status === 409) {
+        // Code collision -> retry with another random 6-digit code
+        continue;
+      }
+
+      if (!res.ok) {
+        let errMsg = `创建接力码失败 (${res.status})`;
+        try {
+          const errBody = (await res.json()) as { error?: string };
+          if (errBody?.error) errMsg = `创建接力码失败：${errBody.error}`;
+        } catch {
+          // ignore
+        }
+        throw new Error(errMsg);
+      }
+
+      const body = (await res.json()) as { ok?: boolean; expiresAt?: number };
+      if (options.signal?.aborted) {
+        throw createAbortError();
+      }
+      const expiresAtMs = toInt(body.expiresAt, Date.now() + PAIR_CODE_TTL_SEC * 1000);
+
+      releaseSnapshotGrace?.();
+
+      return {
+        code,
+        formattedCode: formatSixDigitCode(code),
+        qrPayload,
+        qrDataUrl,
+        expiresAtMs,
+      };
     }
 
+    throw new Error('接力码生成繁忙，请稍后重试');
+  };
+
+  try {
+    const [pairSessionBase, initialPush] = await Promise.all([
+      createPairAndQrTask(),
+      nonBlockingPushTask,
+    ]);
+
+    if (options.signal?.aborted) {
+      throw createAbortError();
+    }
+
+    if (options.signal) {
+      options.signal.removeEventListener('abort', onExternalAbortForPush);
+    }
+
+    if (isFreshUnpersistedCreds) {
+      saveSyncCredentials(creds);
+    }
+
+    if (!initialPush || !initialPush.ok) {
+      updateSyncRuntimeMeta({ dirty: true });
+      void pushPromise.then((eventualRes) => {
+        if (!eventualRes.ok && getSyncCredentials()?.boxId === creds.boxId) {
+          scheduleSyncPush('pair_initial_retry');
+        }
+      });
+    }
+
+    const initialVersion = toInt(initialPush?.version, getSyncRuntimeMeta().lastVersion);
+
     return {
-      code,
-      formattedCode: formatSixDigitCode(code),
-      qrPayload,
-      qrDataUrl,
-      expiresAtMs,
+      ...pairSessionBase,
       boxId: creds.boxId,
       initialVersion,
     };
+  } catch (err) {
+    pushController.abort();
+    if (isFreshUnpersistedCreds && !getSyncCredentials()) {
+      updateSyncRuntimeMeta({
+        lastVersion: 0,
+        lastPulledAt: 0,
+        lastSyncedAt: 0,
+        dirty: false,
+      });
+    }
+    throw err;
   }
-
-  throw new Error('接力码生成繁忙，请稍后重试');
 }
 
 export interface ClaimPairingResult {
@@ -1236,18 +1572,34 @@ export async function claimPairingCode(
     apiBase?: string;
     fetchImpl?: typeof fetch;
     deferOnSourceConflict?: boolean;
+    signal?: AbortSignal;
+    timeoutMs?: number;
   } = {}
 ): Promise<ClaimPairingResult> {
-  const fetchFn = options.fetchImpl ?? fetch;
+  if (options.signal?.aborted) {
+    throw createAbortError();
+  }
+
   const code = normalizeClaimCodeInput(rawCodeInput);
   const apiBase = (options.apiBase || DEFAULT_SYNC_API_BASE).replace(/\/+$/, '');
   const codeHash = await computePairingCodeHash(code);
+  if (options.signal?.aborted) {
+    throw createAbortError();
+  }
 
-  const res = await fetchFn(`${apiBase}/v1/pair/claim`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ codeHash }),
-  });
+  const res = await fetchWithTimeout(
+    `${apiBase}/v1/pair/claim`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ codeHash }),
+    },
+    {
+      fetchImpl: options.fetchImpl,
+      signal: options.signal,
+      timeoutMs: options.timeoutMs,
+    }
+  );
 
   if (res.status === 404) {
     throw new Error('接力码不存在或已过期（有效期 10 分钟，单次有效）');
@@ -1264,12 +1616,18 @@ export async function claimPairingCode(
     salt?: string;
     encryptedCredentials?: string;
   };
+  if (options.signal?.aborted) {
+    throw createAbortError();
+  }
   if (!payload.salt || !payload.encryptedCredentials) {
     throw new Error('服务端返回的加密凭证不完整');
   }
 
   const rawSalt = base64UrlNoPadDecode(payload.salt);
   const pairAesKey = await derivePairingAesKey(code, rawSalt, PBKDF2_ITERATIONS);
+  if (options.signal?.aborted) {
+    throw createAbortError();
+  }
   let decryptedJson: string;
   try {
     decryptedJson = await decryptAes256GcmV1WithCryptoKey(
@@ -1278,6 +1636,9 @@ export async function claimPairingCode(
     );
   } catch {
     throw new Error('接力码解密失败，请核对 6 位数字是否正确');
+  }
+  if (options.signal?.aborted) {
+    throw createAbortError();
   }
 
   const parsed = JSON.parse(decryptedJson) as { boxId?: string; masterKey?: string };
@@ -1298,9 +1659,18 @@ export async function claimPairingCode(
 
   // Pre-inspect remote sync box in memory BEFORE persisting credentials or mutating local stores
   const pulled = await pullSyncStateFromBox(creds, {
-    fetchImpl: fetchFn,
+    fetchImpl: options.fetchImpl,
     dryRun: true,
+    signal: options.signal,
+    timeoutMs: options.timeoutMs,
   });
+
+  if (pulled.aborted || options.signal?.aborted) {
+    throw createAbortError();
+  }
+  if (pulled.timedOut) {
+    throw new Error(SYNC_TIMEOUT_ERROR_MESSAGE);
+  }
 
   if (pulled.ok && pulled.found && pulled.state) {
     const branch = classifySyncSourceCompatibility(
@@ -1338,7 +1708,15 @@ export async function claimPairingCode(
     const localState = buildLocalSyncState(true);
     const merged = mergeSyncStates(localState, pulled.state, true);
     const diff = applyMergedSyncStateToLocal(merged, true);
-    await pushSyncStateToBox(creds, merged, { fetchImpl: fetchFn });
+    await pushSyncStateToBox(creds, merged, {
+      fetchImpl: options.fetchImpl,
+      signal: options.signal,
+      timeoutMs: options.timeoutMs,
+    });
+
+    if (options.signal?.aborted) {
+      throw createAbortError();
+    }
 
     return {
       status: 'paired',
@@ -1360,8 +1738,14 @@ export async function claimPairingCode(
   const syncRes = await syncNow({
     forceFullPull: true,
     pushIfDirtyOrChanged: true,
-    fetchImpl: fetchFn,
+    fetchImpl: options.fetchImpl,
+    signal: options.signal,
+    timeoutMs: options.timeoutMs,
   });
+
+  if (options.signal?.aborted) {
+    throw createAbortError();
+  }
 
   return {
     status: 'paired',
@@ -1381,8 +1765,12 @@ export async function claimPairingCode(
  */
 export async function confirmOverwriteWithRemoteSync(
   conflict: PendingSyncConflictSession,
-  options: { fetchImpl?: typeof fetch } = {}
+  options: { fetchImpl?: typeof fetch; signal?: AbortSignal; timeoutMs?: number } = {}
 ): Promise<{ creds: SyncCredentials; diff: AppliedSyncDiff }> {
+  if (options.signal?.aborted) {
+    throw createAbortError();
+  }
+
   wipeLocalHistoryAndSourcesForSyncOverwrite();
   wipeLocalFollowsForSyncOverwrite();
 
@@ -1410,6 +1798,8 @@ export async function confirmOverwriteWithRemoteSync(
 
   await pushSyncStateToBox(conflict.creds, authoritative, {
     fetchImpl: options.fetchImpl,
+    signal: options.signal,
+    timeoutMs: options.timeoutMs,
   });
 
   return {
