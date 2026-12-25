@@ -330,6 +330,9 @@ a:focus-visible {
 .tv-poster-card {
   display: flex;
   flex-direction: column;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
   padding: 0;
   border: none;
   background: transparent;
@@ -348,6 +351,7 @@ a:focus-visible {
 .tv-poster-frame {
   position: relative;
   width: 100%;
+  min-width: 0;
   aspect-ratio: 2 / 3;
   border-radius: var(--tv-radius-card);
   overflow: hidden;
@@ -372,6 +376,9 @@ a:focus-visible {
 }
 
 .tv-poster-frame img {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
   width: 100%;
   height: 100%;
   object-fit: cover;
@@ -379,6 +386,9 @@ a:focus-visible {
 }
 
 .tv-poster-placeholder {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
   width: 100%;
   height: 100%;
   display: flex;
@@ -412,6 +422,7 @@ a:focus-visible {
   position: absolute;
   top: 8px;
   right: 8px;
+  z-index: 3;
   max-width: 82%;
   padding: 2px 8px;
   border-radius: 6px;
@@ -428,6 +439,7 @@ a:focus-visible {
 .tv-poster-remark {
   position: absolute;
   inset: auto 0 0 0;
+  z-index: 1;
   padding: 22px 10px 8px;
   background: linear-gradient(180deg, transparent 0%, rgba(6, 6, 8, 0.9) 100%);
   font-size: 12px;
@@ -439,6 +451,9 @@ a:focus-visible {
 
 .tv-poster-title {
   margin-top: 8px;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
   font-size: 14px;
   font-weight: 500;
   color: rgba(255, 255, 255, 0.93);
@@ -7270,6 +7285,10 @@ body,
 
 .tv-history-card-wrap {
   position: relative;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
 }
 
 .tv-history-remove-btn {
