@@ -1,70 +1,109 @@
 ---
-title: TVBox 电脑版下载：Mac (M1–M4 / Intel)、Windows 与 Linux 客户端安装指南
-description: 地道影视 · AUV 桌面客户端官方下载与安装指南，支持 Windows 10/11、苹果 Mac（M1/M2/M3/M4 与 Intel 芯片）及 Linux，提供 10 秒选包表与系统安全提醒一步解决方法。
+title: 全平台客户端下载：安卓手机/平板、电视盒子 (64位/32位)、Mac、Windows 与 Linux 安装指南
+description: 地道影视 · AUV 官方客户端下载中心：提供原生 Android 手机/平板版 APK、Android 电视/老盒子版（64位与32位）APK、苹果 Mac（M1–M4 / Intel）、Windows 10/11 与 Linux 安装包 10 秒选包表与新手安装教程。
 ---
 
-# 下载与安装桌面客户端（Mac / Windows / Linux）
+# 全平台客户端下载（安卓手机 · 电视盒子 · Mac · Windows · Linux）
 
-想在 **苹果 Mac（M1 / M2 / M3 / M4 或 Intel）**、**Windows 10 / 11** 或 **Linux** 电脑上像 TVBox 一样看片追剧？直接安装 **地道影视 · AUV** 电脑桌面客户端即可：**不用登录网站账号**，直接走你自己的宽带加载视频，支持在线点播源、电视直播，绑定夸克、UC、百度、阿里、123 云盘后更可流畅播放 4K 超清大片。
-
----
-
-## 第 1 步：打开官方下载页面
-
-- **[前往下载最新版本 (Latest)](https://github.com/a1245582339/AUV-TV/releases/latest)**
-- **[查看全部历史版本](https://github.com/a1245582339/AUV-TV/releases)**
-- **[访问 GitHub 开源仓库](https://github.com/a1245582339/AUV-TV)**
+无论你用的是 **安卓手机/平板**、**客厅智能电视/老机顶盒**，还是 **苹果 Mac（M1–M4 / Intel）**、**Windows 10/11**、**Linux** 电脑，都可以在这里找到最适合你的 **地道影视 · AUV** 版本：**无需注册账号**，支持点播源、电视直播、**6 位数字多端接力同步**，扫码绑定夸克、UC、百度、阿里、123 云盘后还能直接走自家宽带流畅播放 4K 超清大片。
 
 > [!TIP]
-> 本项目已在 GitHub 公开开源（[MIT License](https://github.com/a1245582339/AUV-TV/blob/main/LICENSE)），所有桌面安装包均公开托管在 GitHub Releases 页面，**无需登录账号即可直接免费下载**。如果偶尔打开较慢，刷新重试即可；安装完成后，后续版本支持在应用内 **「设置」** 页面自动检查更新。
+> 如果你用的是 **苹果 iPhone / iPad**，或者临时在别人电脑上不想装软件，直接用浏览器打开 **[免安装在线网页版（auvtv.bbroot.com）](https://auvtv.bbroot.com)** 就能看！
+
+---
+
+## 第 1 步：打开官方免费下载页
+
+所有客户端安装包均公开托管在 GitHub Releases 页面，**不用登录账号即可直接免费下载**：
+
+- **[前往下载最新版本（GitHub Releases Latest）](https://github.com/a1245582339/AUV-TV/releases/latest)**
+- **[查看全部历史版本](https://github.com/a1245582339/AUV-TV/releases)**
+- **[不想装软件？直接打开在线网页版](https://auvtv.bbroot.com)**
+
+安装过一次之后，后续电脑桌面端与安卓客户端都支持在软件 **「设置」** 页检查新版本并升级。
+
+---
+
+## 第 2 步：对照你的设备，10 秒选对安装包
+
+点开最新版本页面下方的 **Assets（文件列表）**，找到你的设备对应的那一个文件下载即可（文件名里的 `<版本号>` 例如 `v1.5.0`）：
+
+### 1）安卓手机 / 安卓平板（触屏专用版） {#android}
+
+| 你的设备 | 下载这个文件 | 小白选包说明 |
+| :--- | :--- | :--- |
+| **安卓手机 / 安卓平板**（华为 / 小米 / OPPO / vivo / 荣耀 / 三星等） | `AUV-<版本号>-Android-Phone-Tablet-arm64.apk` | **所有主流安卓手机和平板直接下这一个**（64 位原生触屏版）。支持单手触控、上下滑调亮度音量、画中画播放与 Wi-Fi 追更通知栏提醒 |
+
+### 2）安卓智能电视 / 投影仪 / 电视盒子（遥控器大屏专用版） {#android-tv}
+
+> [!IMPORTANT]
+> **手机版和电视版是分开专门设计的**：给电视或机顶盒安装时，一定要选下面带 **`AndroidTV`** 字样的电视版，界面才是遥控器大字海报墙！
+
+| 你的电视或盒子 | 下载这个文件 | 小白选包说明 |
+| :--- | :--- | :--- |
+| **新款智能电视 / 4K 投影仪 / 高配盒子**（64 位） | `AUV-<版本号>-AndroidTV-64bit-arm64.apk` | 近两三年买的新款智能电视（索尼、TCL、海信、小米新款等）、当贝/极米投影仪优先装这个 |
+| **老款智能电视 / 老机顶盒 / 不确定型号**（32 位通用版） | `AUV-<版本号>-AndroidTV-32bit-armv7.apk` | **家里用了好几年的老电视、1G/2G 小内存老盒子选这个最稳！** 如果装上面 64 位版提示「解析包错误」或「无法安装」，换装这个 32 位版就能正常装上 |
+
+<div class="auv-shot-grid">
+  <figure class="auv-shot-figure">
+    <img class="auv-shot" src="/screenshots/tv-synced-home.png" alt="地道影视 · AUV Android 电视版大屏界面预览，展示遥控器导航栏、顶部追更提醒胶囊与接力观看栏" width="1920" height="1080" decoding="async" />
+    <figcaption class="auv-shot-caption">Android 电视/盒子版实拍：原生遥控器大屏海报墙，老盒子也流畅不卡</figcaption>
+  </figure>
+  <figure class="auv-shot-figure">
+    <img class="auv-shot" src="/screenshots/tv-pair-keypad.png" alt="地道影视 · AUV 电视版遥控器 6 位数字接力键盘，输满 6 位自动同步片源和进度" width="1920" height="1080" decoding="async" />
+    <figcaption class="auv-shot-caption">电视装好后不用敲长网址：遥控器按 6 位数字即自动把手机/电脑片源同步过来</figcaption>
+  </figure>
+</div>
+
+### 3）电脑桌面客户端（Windows / 苹果 Mac / Linux） {#desktop}
+
+| 你的电脑 | 下载这个文件 | 小白选包说明 |
+| :--- | :--- | :--- |
+| **Windows 电脑**（Win 10 / Win 11，最推荐） | `AUV-<版本号>-Windows-64bit-Setup.exe` | **绝大多数 Windows 电脑直接下这个**，双击一路点「下一步」即可 |
+| **Windows 电脑**（备用安装包） | `AUV-<版本号>-Windows-64bit-MSI.msi` | 如果 `.exe` 在公司或个别系统上装不了，换用这个标准安装包 |
+| **苹果 Mac（新款 M1 / M2 / M3 / M4 芯片）** | `AUV-<版本号>-macOS-AppleSilicon-M1-M4.dmg` | 2020 年底及以后买的苹果电脑基本都是 M 系列芯片 |
+| **苹果 Mac（老款 Intel 芯片）** | `AUV-<版本号>-macOS-Intel.dmg` | 2020 年及之前买的苹果老款电脑 |
+| **Linux 电脑（通用免安装）** | `AUV-<版本号>-Linux-64bit.AppImage` | 勾选可执行权限后直接双击运行 |
+| **Linux 电脑（Ubuntu / Debian）** | `AUV-<版本号>-Linux-64bit-Ubuntu-Debian.deb` | Ubuntu、Debian 等系统安装包 |
+
+#### 不知道苹果 Mac 是 M 芯片还是 Intel 芯片？5 秒看明白
+
+1. 点击电脑屏幕最左上角的 **🍎 苹果图标** → **「关于本机」**。
+2. 看 **「芯片」** 或 **「处理器」** 那一行：
+   - 写着 **Apple M1 / M2 / M3 / M4** → 下载 `AUV-<版本号>-macOS-AppleSilicon-M1-M4.dmg`
+   - 写着 **Intel** → 下载 `AUV-<版本号>-macOS-Intel.dmg`
 
 <figure class="auv-shot-figure">
-  <img class="auv-shot" src="/screenshots/desktop-settings-update.png" alt="地道影视 · AUV 桌面客户端设置界面预览，展示数据源配置、自动检查更新开关与立即检查更新按钮" width="1440" height="900" decoding="async" />
-  <figcaption class="auv-shot-caption">桌面客户端界面与「软件更新」预览：安装一次后即可开启「自动检查更新」，有新版本时在应用内一键升级</figcaption>
+  <img class="auv-shot" src="/screenshots/desktop-settings-update.png" alt="地道影视 · AUV 客户端设置界面，展示多端接力同步、数据源配置与播放偏好设置" width="1440" height="900" decoding="async" />
+  <figcaption class="auv-shot-caption">全新毛玻璃客户端设置页：顶部一键开启 6 位数字多端接力同步，支持数据源分开配置与自动检查更新</figcaption>
 </figure>
 
 ---
 
-## 第 2 步：10 秒判断该下哪个版本
+## 第 3 步：各平台安装小贴士（遇到系统提示怎么处理？）
 
-点开最新版本的 **Assets（文件列表）**，按你的电脑系统直接下载对应的文件即可（其中 `版本号` 例如 `v1.2.0`）：
+### 安卓电视 / 电视盒子怎么安装 APK 最简单？
 
-| 你的电脑 | 下载这个文件 | 说明 |
-| :--- | :--- | :--- |
-| **Windows 电脑**（Win 10 / Win 11，最推荐） | `AUV-<版本号>-Windows-64bit-Setup.exe` | **绝大多数 Windows 用户直接下这个**，双击一路点「下一步」即可 |
-| **Windows 电脑**（备用格式） | `AUV-<版本号>-Windows-64bit-MSI.msi` | 如果 `.exe` 安装不了，可以换用这个标准安装包 |
-| **苹果 Mac（新款 M1 / M2 / M3 / M4 芯片）** | `AUV-<版本号>-macOS-AppleSilicon-M1-M4.dmg` | 2020 年底以后买的苹果电脑基本都是 M 芯片 |
-| **苹果 Mac（老款 Intel 芯片）** | `AUV-<版本号>-macOS-Intel.dmg` | 2020 年及之前买的苹果老款电脑 |
-| **Linux 电脑（通用免安装）** | `AUV-<版本号>-Linux-64bit.AppImage` | 下载后勾选可执行权限即可直接打开 |
-| **Linux 电脑（Ubuntu / Debian）** | `AUV-<版本号>-Linux-64bit-Ubuntu-Debian.deb` | Ubuntu、Debian 等系统双击安装 |
+1. **U 盘安装（最通用）**：在电脑或手机上把 `AndroidTV` 版 `.apk` 文件拷进 U 盘 → 插到电视或盒子的 USB 口 → 用电视自带的「文件管理器 / 媒体中心」打开 U 盘，点一下安装包就能装好（部分品牌电视也可通过「欢视助手」「当贝市场」里的局域网手机传文件直接传过去）。
+2. **装好后免打字配片源**：先在你的手机（网页版或安卓手机 App）填好点播源，打开 **「设置 → 多端接力 → 连接设备」** 切到 **「生成接力码」**；再打开电视上的地道影视，进入 **「设置 → 多端接力 → 输入接力码」**，用遥控器按一下这 6 个数字，**输完第 6 位立刻自动把点播源、直播源、观看记录和追更列表全部同步到电视上**！
 
-### 不知道苹果 Mac 是 M 芯片还是 Intel 芯片？5 秒看明白
+### 安卓手机提示「安全风险 / 未经应用商店检测」
 
-1. 点击电脑屏幕最左上角的 **🍎 苹果图标**。
-2. 点击 **「关于本机」**。
-3. 找到 **「芯片」** 或 **「处理器」** 这一行：
-   - 写着 **Apple M1 / M2 / M3 / M4** → 下载 `AUV-<版本号>-macOS-AppleSilicon-M1-M4.dmg`
-   - 写着 **Intel** → 下载 `AUV-<版本号>-macOS-Intel.dmg`
-
----
-
-## 第 3 步：安装时遇到系统拦截怎么办？
-
-首次打开桌面客户端时，如果系统弹出常规安全提示，按下面对应系统的步骤确认一次即可正常使用：
+开源软件直接通过官网或 GitHub 下载 `.apk` 安装时，手机厂商自带安装器常会提示「未经应用商店审核」。按界面上的 **「了解风险」→「继续安装 / 授权本次安装」** 即可正常安装，软件不含任何广告插件或后台扣费代码。
 
 ### Windows 提示「Windows 已保护你的电脑」
 
-1. 在弹出的蓝色提示框里，点击左侧的 **「更多信息」**。
-2. 再点击右下角出现的 **「仍要运行」**，按提示一路「下一步」就装好了。
+1. 在弹出的蓝色提示框里，点击文字下方的 **「更多信息」**。
+2. 再点击右下角出现的 **「仍要运行」**，按提示点「下一步」就装好了。
 
-### 苹果 Mac 首次打开
+### 苹果 Mac 首次打开提示安全拦截
 
-1. 双击下载好的 `.dmg` 文件，先把 **地道影视** 图标拖进旁边的 **「应用程序（Applications）」** 文件夹即可完成安装。
-2. 首次打开如果系统弹出安全提示，前往 **系统设置 → 隐私与安全性**，点击 **「仍要打开」** 即可直接使用（只需确认一次，以后双击「地道影视」图标就能直接打开）。
+1. 双击下载好的 `.dmg` 文件，把 **地道影视** 图标拖进旁边的 **「应用程序（Applications）」** 文件夹。
+2. 首次打开如果系统弹出安全提示，打开 **系统设置 → 隐私与安全性**，往下滑找到提示并点 **「仍要打开」** 即可（只需确认这一次，以后双击图标直接启动）。
 
 ### Linux 双击 `.AppImage` 没反应
 
-右键下载的文件 → **属性** → **权限** → 勾选「允许作为程序执行」即可；或者在终端运行：
+右键下载的文件 → **属性** → **权限** → 勾选「允许作为程序执行」；或者在终端执行：
 
 ```bash
 chmod +x AUV-*-Linux-64bit.AppImage
@@ -75,9 +114,9 @@ chmod +x AUV-*-Linux-64bit.AppImage
 
 ## 装好之后怎么用？
 
-- 第一次使用、不知道怎么粘贴点播源和电视直播源？查看 **[新手 3 步上手](/guide/getting-started)**。
-- 遇到片源失效、网盘绑定或画面异常？查看 **[常见问题解答（FAQ）](/guide/faq)**。
-- 想了解近期新版本更新了什么？查看 **[更新日志](/guide/changelog)**。
+- 第一次用，想学会粘贴片源、6 位数字多端同步、自动选最快源与追更提醒？查看 **[新手 3 步上手](/guide/getting-started)**。
+- 遇到旧源打不开、网盘扫码或电视使用问题？查看 **[常见问题解答（FAQ）](/guide/faq)**。
+- 想了解近期新版本更新了哪些功能？查看 **[更新日志](/guide/changelog)**。
 
 > [!NOTE]
 > **开源协议与免责声明**：地道影视 · AUV 基于 **[MIT License](https://github.com/a1245582339/AUV-TV/blob/main/LICENSE)** 在 **[GitHub](https://github.com/a1245582339/AUV-TV)** 公开开源，仅提供纯空壳播放器工具，不内置、不托管、不分发任何片源或直播链接，详见 **[免责声明（DISCLAIMER）](https://github.com/a1245582339/AUV-TV/blob/main/DISCLAIMER.md)**。

@@ -15,14 +15,14 @@ export default defineConfig({
   lang: 'zh-CN',
   title: '地道影视 · AUV 使用指南',
   description:
-    '地道影视 · AUV 官方使用指南与客户端下载中心：免费 TVBox 网页版、点播与电视直播配置、主流播放器对比、常见问题与 Mac/Windows/Linux 桌面客户端下载。',
+    '地道影视 · AUV 官方使用指南与全平台客户端下载中心：免费 TVBox 网页版、Android 手机/电视版 APK、Mac/Windows/Linux 桌面客户端，支持 6 位数字多端接力同步、自动源测速、追更提醒与网盘 4K 播放。',
   appearance: 'dark',
   lastUpdated: true,
   cleanUrls: true,
   head: [
     ['link', { rel: 'icon', type: 'image/svg+xml', href: '/favicon.svg' }],
     ['link', { rel: 'icon', href: '/favicon.ico', sizes: 'any' }],
-    ['meta', { name: 'theme-color', content: '#070709' }],
+    ['meta', { name: 'theme-color', content: '#060608' }],
   ],
   transformHead: buildTransformHead,
   themeConfig: {
@@ -37,10 +37,10 @@ export default defineConfig({
         text: '使用指南',
         items: [
           { text: '新手 3 步上手', link: '/guide/getting-started' },
-          { text: '网页版和客户端怎么选', link: '/guide/web-vs-desktop' },
+          { text: '网页版与各端客户端怎么选', link: '/guide/web-vs-desktop' },
           { text: '与其他播放器对比', link: '/guide/comparison' },
           { text: '常见问题 FAQ', link: '/guide/faq' },
-          { text: '下载与安装桌面客户端', link: '/download' },
+          { text: '全平台客户端下载', link: '/download' },
           { text: '更新日志', link: '/guide/changelog' },
         ],
       },
