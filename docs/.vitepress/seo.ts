@@ -10,24 +10,24 @@ export const APP_ORIGIN = 'https://auvtv.bbroot.com';
 export const SITE_NAME = '地道影视 · AUV 使用指南';
 export const BRAND_NAME = '地道影视 · AUV';
 export const DEFAULT_DESCRIPTION =
-  '地道影视 · AUV 官方使用指南与客户端下载中心：打开即看的免费 TVBox 网页版与 Mac/Windows/Linux 桌面客户端，支持点播源、电视直播与网盘 4K 播放。';
+  '地道影视 · AUV 官方使用指南与全平台客户端下载中心：打开即看的免费 TVBox 网页版、Android 手机/电视版 APK 与 Mac/Windows/Linux 桌面客户端，支持 6 位数字多端接力同步、自动源测速、一键追更提醒与网盘 4K 播放。';
 export const OG_IMAGE_URL = `${DOCS_ORIGIN}/og-card.png`;
 export const OG_IMAGE_ALT = '地道影视 · AUV 使用指南与全平台 TVBox 客户端下载中心';
 
 export const PAGE_KEYWORDS: Record<string, string> = {
-  '/': 'TVBox,TVBox网页版,TVBox电脑版,地道影视,AUV影视,OK影视替代,电视直播,网盘4K播放,Mac TVBox,Windows TVBox,使用指南',
+  '/': 'TVBox,TVBox网页版,TVBox电脑版,TVBox电视版,TVBox手机版,地道影视,AUV影视,多端接力同步,电视直播,网盘4K播放,Mac TVBox,Windows TVBox,Android TV',
   '/guide/getting-started':
-    'TVBox网页版怎么用,TVBox点播源配置,电视直播源M3U,地道影视新手教程,TVBox手机观看,TVBox电脑观看,AUV上手指南',
+    'TVBox网页版怎么用,TVBox点播源配置,电视直播源M3U,6位接力码同步,自动源测速,追更提醒,地道影视新手教程,TVBox手机电视观看',
   '/guide/web-vs-desktop':
-    'TVBox网页版和客户端区别,TVBox电脑版,TVBox Mac,TVBox Windows,夸克网盘4K播放,百度网盘4K播放,阿里云盘4K播放,地道影视客户端',
+    'TVBox网页版和客户端区别,TVBox电脑版,TVBox安卓手机版,TVBox电视版APK,夸克网盘4K播放,百度网盘4K播放,阿里云盘4K播放,多端接力同步',
   '/download':
-    'TVBox电脑版下载,TVBox Mac下载,TVBox Apple Silicon M1 M2 M3 M4,TVBox Windows下载,TVBox Linux下载,地道影视客户端,Mac安装指南',
+    'TVBox下载,TVBox安卓手机APK,TVBox电视版64位32位APK,老电视盒子APK,TVBox电脑版下载,TVBox Mac Apple Silicon,TVBox Windows下载,TVBox Linux下载',
   '/guide/comparison':
-    'TVBox网页版对比,TVBox vs OK影视,TVBox vs 影视仓,OK影视电脑版替代,影视仓网页版替代,免费影视播放器评测,地道影视AUV评测',
+    'TVBox网页版对比,TVBox vs OK影视,TVBox vs 影视仓,多端同步影视播放器,免费影视播放器评测,地道影视AUV评测',
   '/guide/faq':
-    'TVBox常见问题,地道影视FAQ,Mac首次打开安全提示,Windows已保护你的电脑,TVBox旧源失效,点播直播分开配置,夸克网盘4K,地道影视备用域名',
+    'TVBox常见问题,地道影视FAQ,6位数字多端同步,安卓电视老盒子32位APK,自动过滤失效源,追更通知提醒,Mac首次打开安全提示,Windows已保护你的电脑,地道影视备用域名',
   '/guide/changelog':
-    '地道影视更新日志,AUV版本记录,TVBox网页版更新,桌面客户端自动更新,黑金界面,电视直播优化',
+    '地道影视更新日志,AUV版本记录,安卓手机版与Android TV版,6位数字接力同步,自动测速过滤死源,一键追更提醒,毛玻璃视觉升级',
 };
 
 const PRODUCT_INTENT_PATHS = new Set<string>([
@@ -39,11 +39,11 @@ const PRODUCT_INTENT_PATHS = new Set<string>([
 
 const BREADCRUMB_LABELS: Record<string, string> = {
   '/guide/getting-started': '新手 3 步上手',
-  '/guide/web-vs-desktop': '网页版和客户端怎么选',
+  '/guide/web-vs-desktop': '网页版与各端客户端怎么选',
   '/guide/comparison': '与其他播放器对比',
   '/guide/faq': '常见问题 FAQ',
   '/guide/changelog': '更新日志',
-  '/download': '下载与安装桌面客户端',
+  '/download': '全平台客户端下载',
 };
 
 export interface FaqEntry {
@@ -58,9 +58,9 @@ function readSoftwareVersion(): string {
     const parsed = JSON.parse(raw) as { version?: string };
     return typeof parsed.version === 'string' && parsed.version.trim()
       ? parsed.version.trim()
-      : '1.1.1';
+      : '1.5.0';
   } catch {
-    return '1.1.1';
+    return '1.5.0';
   }
 }
 
@@ -199,7 +199,7 @@ function buildJsonLdGraph(
       '@type': 'WebSite',
       '@id': `${DOCS_ORIGIN}/#website`,
       name: SITE_NAME,
-      alternateName: ['AUV 使用指南', 'TVBox 网页版使用指南'],
+      alternateName: ['AUV 使用指南', 'TVBox 全平台使用指南'],
       url: `${DOCS_ORIGIN}/`,
       inLanguage: 'zh-CN',
       description: DEFAULT_DESCRIPTION,
@@ -222,9 +222,9 @@ function buildJsonLdGraph(
       '@type': 'SoftwareApplication',
       '@id': `${APP_ORIGIN}/#software`,
       name: BRAND_NAME,
-      alternateName: ['AUV 影视播放器', 'TVBox 网页版', 'TVBox 电脑版'],
+      alternateName: ['AUV 影视播放器', 'TVBox 网页版', 'TVBox 电脑版', 'TVBox 电视版'],
       applicationCategory: 'MultimediaApplication',
-      operatingSystem: 'macOS, Windows, Linux, Web',
+      operatingSystem: 'Web, Android, Android TV, macOS, Windows, Linux',
       softwareVersion,
       inLanguage: 'zh-CN',
       url: APP_ORIGIN,
@@ -235,13 +235,13 @@ function buildJsonLdGraph(
       image: OG_IMAGE_URL,
       screenshot: OG_IMAGE_URL,
       description:
-        '地道影视 · AUV 是一款兼容 TVBox 点播源与 M3U/TXT 电视直播源的免费跨平台纯空壳播放器，提供免安装在线网页版与 Mac/Windows/Linux 桌面客户端，不内置、不托管任何片源，支持桌面端绑定夸克/UC/百度/阿里/123 网盘流畅播放 4K 超清影片。',
+        '地道影视 · AUV 是一款兼容 TVBox 点播源与 M3U/TXT 电视直播源的免费全平台纯空壳播放器，提供免安装在线网页版、原生 Android 手机/平板与 Android TV（64位/32位）客户端及 Mac/Windows/Linux 桌面客户端，支持免注册 6 位数字多端接力同步、自动源测速与失效源过滤、一键追更提醒及网盘 4K 流畅播放。',
       featureList: [
-        '打开浏览器即可使用的免费 TVBox 网页版，支持手机、平板与电脑',
-        '提供 Windows 10/11、macOS（Apple Silicon M1–M4 与 Intel）及 Linux 桌面客户端',
-        '点播源与 M3U/TXT 电视直播源分离配置，支持单仓与多仓切换',
-        '桌面客户端免登录网站账号，支持夸克、UC、百度、阿里、123 云盘 4K 流畅播放',
-        '纯空壳实时订阅播放器，不内置片源、无广告弹窗，配置保存在用户本地设备',
+        '打开浏览器即可使用的免费 TVBox 网页版，同时提供 Android 手机/平板、Android TV（64位新款电视与32位老盒子）及 Windows / macOS / Linux 原生客户端',
+        '免注册 6 位纯数字多端接力同步：输满 6 位数字即自动加密同步点播源、直播源、观看进度与追更记录',
+        '自动源测速与失效源过滤：自动识别并隐藏失效源，播放前优选最快线路，卡顿自动切换备用源',
+        '一键追更提醒：自动剔除预告片与花絮，更新出新正片集数即提醒，安卓手机 Wi-Fi 下支持系统通知栏提醒',
+        '原生客户端免登录网站账号，支持夸克、UC、百度、阿里、123 云盘 4K 流畅播放，纯空壳无广告',
       ],
       offers: {
         '@type': 'Offer',

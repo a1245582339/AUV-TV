@@ -1,12 +1,12 @@
 {
   "name": "地道影视 · AUV 使用指南",
   "short_name": "AUV 文档",
-  "description": "地道影视 AUV 官方使用指南、新手教程、TVBox 网页版对比评测、常见问题与全平台客户端下载",
+  "description": "地道影视 AUV 官方使用指南、新手教程、多端接力同步、播放器对比评测、常见问题与全平台客户端下载",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
-  "background_color": "#070709",
-  "theme_color": "#070709",
+  "background_color": "#060608",
+  "theme_color": "#060608",
   "lang": "zh-CN",
   "icons": [
     {

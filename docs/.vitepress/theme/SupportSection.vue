@@ -19,17 +19,17 @@ function handleKoFiClick(): void {
 <template>
   <section v-if="visible" id="sponsor" class="auv-support-card" aria-label="赞赏支持">
     <div class="auv-support-main">
-      <p class="auv-support-eyebrow">☕ 赞赏支持</p>
+      <p class="auv-support-eyebrow">赞赏支持 · 永久免费无广告</p>
       <h3 class="auv-support-title">请作者喝杯咖啡</h3>
       <p class="auv-support-desc">
-        如果 <strong>地道影视 · AUV</strong> 帮到了你，欢迎请作者喝杯咖啡，支持项目持续维护与更新。
+        如果 <strong>地道影视 · AUV</strong> 帮到了你，欢迎请作者喝杯咖啡，支持网页版、桌面端与安卓手机/电视端持续维护更新。
       </p>
 
       <div v-if="koFiUrl" class="auv-support-channels">
         <div class="auv-channel-row">
           <div class="auv-channel-info">
-            <span class="auv-channel-name">Ko-fi</span>
-            <span class="auv-channel-meta">支持 PayPal / 信用卡</span>
+            <span class="auv-channel-name">Ko-fi 在线赞赏</span>
+            <span class="auv-channel-meta">支持 PayPal / 国际信用卡</span>
           </div>
           <a
             class="auv-support-btn"
