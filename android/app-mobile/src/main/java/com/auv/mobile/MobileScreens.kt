@@ -132,14 +132,6 @@ private val DOCK_TABS = listOf(
     MobileTab.SETTINGS,
 )
 
-private data class MobileHubTile(
-    val id: String,
-    val label: String,
-    val c1: Color,
-    val c2: Color,
-    val onClick: () -> Unit,
-)
-
 @Composable
 fun MobileRootScreen(vm: MobileViewModel) {
     val activeTab by vm.activeTab.collectAsState()
@@ -522,31 +514,6 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
     val columns = if (cfg.screenWidthDp >= 720) 5 else if (cfg.screenWidthDp >= 540) 4 else 3
     val context = LocalContext.current
 
-    // Signature Colorful Quick-Access Hub Strip (Fire TV 2026 inspiration!)
-    val hubs = remember(availableSites, activeSiteKey) {
-        buildList {
-            add(MobileHubTile("douban", "豆瓣热播", Color(0xFF15803D), Color(0xFF065F46)) { vm.selectSite("__douban__") })
-            add(MobileHubTile("live", "电视直播", Color(0xFFDC2626), Color(0xFF991B1B)) { vm.selectTab(MobileTab.LIVE) })
-            add(MobileHubTile("agg", "全网聚合盘", Color(0xFF2563EB), Color(0xFF1E3A8A)) { vm.openAggregatePan("pansou", "全网聚合盘", "") })
-            add(MobileHubTile("quark", "夸克网盘", Color(0xFF1D4ED8), Color(0xFF1E40AF)) { vm.selectTab(MobileTab.CLOUD) })
-            add(MobileHubTile("uc", "UC 网盘", Color(0xFFEA580C), Color(0xFF9A3412)) { vm.selectTab(MobileTab.CLOUD) })
-            add(MobileHubTile("ali", "阿里云盘", Color(0xFF7C3AED), Color(0xFF4C1D95)) { vm.selectTab(MobileTab.CLOUD) })
-            availableSites.take(6).forEach { s ->
-                add(
-                    MobileHubTile(
-                        id = "s_${s.key}",
-                        label = s.name.take(6),
-                        c1 = if (activeSiteKey == s.key) Color(0xFF334155) else Color(0xFF1E2230),
-                        c2 = Color(0xFF11141E),
-                    ) {
-                        if (s.isAggregatePan) vm.openAggregatePan(s.key, s.name, "") else vm.selectSite(s.key)
-                    },
-                )
-            }
-            add(MobileHubTile("cfg", "+ 配置源", Color(0xFF2B3040), Color(0xFF181B24)) { vm.selectTab(MobileTab.SETTINGS) })
-        }
-    }
-
     if (loading && allItems.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             CircularProgressIndicator(color = CinemaTheme.PureWhite, strokeWidth = 2.5.dp)
@@ -716,29 +683,6 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
                             ) {
                                 Icon(Icons.Rounded.History, "观看历史", tint = CinemaTheme.TextPrimary, modifier = Modifier.size(18.dp))
                             }
-                        }
-                    }
-                }
-            }
-
-            // COLORFUL HUB & SOURCE STRIP
-            item(key = "mobile_hub_strip") {
-                LazyRow(
-                    contentPadding = PaddingValues(horizontal = 16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    items(hubs, key = { it.id }) { hub ->
-                        Box(
-                            modifier = Modifier
-                                .height(42.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(Brush.linearGradient(listOf(hub.c1, hub.c2)))
-                                .border(0.5.dp, Color(0x28FFFFFF), RoundedCornerShape(12.dp))
-                                .clickable(onClick = hub.onClick)
-                                .padding(horizontal = 14.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(hub.label, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                         }
                     }
                 }

@@ -1,12 +1,10 @@
 import React, { useMemo, useState } from 'react';
 import {
-  Cloud,
   Compass,
   FolderSearch,
   Link2,
   Play,
   RefreshCw,
-  Search,
   Sparkles,
   Tv,
 } from 'lucide-react';
@@ -37,8 +35,6 @@ interface HomeVodViewProps {
   onSearchAggregatePan?: (keyword: string) => void;
   onOpenConfig: () => void;
   onOpenLiveConfig: () => void;
-  onOpenLiveTab?: () => void;
-  onOpenSearchTab?: () => void;
   onOpenSourcePicker?: () => void;
   onOpenCloudConfig: () => void;
   onOpenQrLogin: (provider: CloudProviderKey) => void;
@@ -82,8 +78,6 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
   onSearchAggregatePan,
   onOpenConfig,
   onOpenLiveConfig,
-  onOpenLiveTab,
-  onOpenSearchTab,
   onOpenSourcePicker,
   onOpenCloudConfig,
 }) => {
@@ -185,7 +179,10 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
                 <p className="tv-cinema-hero-meta">{heroItem.vod_remarks}</p>
               )}
 
-              <div className="tv-cinema-hero-actions">
+              <div
+                className="tv-cinema-hero-actions"
+                data-testid={!hasSubscription ? 'cold-start-guide-banner' : undefined}
+              >
                 <button
                   type="button"
                   className="tv-cinema-btn-white"
@@ -270,7 +267,7 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
         </div>
       )}
 
-      {/* Fire TV 2026 Wide Spotlight Row + Signature Colorful Quick-Access Hub Strip */}
+      {/* Wide Spotlight Row */}
       {showHero && spotlightItems.length >= 3 && (
         <div className="tv-cinema-spotlight-row" aria-label="焦点推荐">
           {spotlightItems.map((item, idx) => {
@@ -292,50 +289,6 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
               </button>
             );
           })}
-        </div>
-      )}
-
-      {showHero && (
-        <div
-          className="tv-cinema-hub-strip"
-          data-testid={!hasSubscription ? 'cold-start-guide-banner' : 'cinema-hub-strip'}
-        >
-          <button
-            type="button"
-            className="tv-hub-tile is-emerald"
-            onClick={() => (onOpenSourcePicker ? onOpenSourcePicker() : onOpenConfig())}
-          >
-            <Sparkles size={16} />
-            <span>{hasSubscription ? cleanSiteDisplayName(site.name, { compact: true }) : '豆瓣热播'}</span>
-          </button>
-          <button
-            type="button"
-            className="tv-hub-tile is-crimson"
-            onClick={() => (onOpenLiveTab ? onOpenLiveTab() : onOpenLiveConfig())}
-          >
-            <Tv size={16} />
-            <span>电视直播</span>
-          </button>
-          <button
-            type="button"
-            className="tv-hub-tile is-cobalt"
-            onClick={() => (onOpenSearchTab ? onOpenSearchTab() : onOpenConfig())}
-          >
-            <Search size={16} />
-            <span>全网搜片</span>
-          </button>
-          <button type="button" className="tv-hub-tile is-violet" onClick={onOpenCloudConfig}>
-            <Cloud size={16} />
-            <span>个人网盘</span>
-          </button>
-          <button type="button" className="tv-hub-tile is-amber" onClick={onOpenConfig}>
-            <Link2 size={16} />
-            <span>{hasSubscription ? '管理点播源' : '+ 配置点播源'}</span>
-          </button>
-          <button type="button" className="tv-hub-tile is-slate" onClick={onOpenLiveConfig}>
-            <Tv size={16} />
-            <span>独立直播源</span>
-          </button>
         </div>
       )}
 

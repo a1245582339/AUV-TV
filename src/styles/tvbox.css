@@ -5676,51 +5676,6 @@ body,
   box-shadow: 0 12px 30px rgba(0, 0, 0, 0.5);
 }
 
-/* Signature Colorful Quick-Access Hub Strip (Fire TV style) */
-.tv-cinema-hub-strip {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  overflow-x: auto;
-  padding: 2px 0;
-  scrollbar-width: none;
-}
-
-.tv-cinema-hub-strip::-webkit-scrollbar {
-  display: none;
-}
-
-.tv-hub-tile {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  height: 46px;
-  padding: 0 20px;
-  border-radius: 13px;
-  color: #ffffff;
-  font-size: 13.5px;
-  font-weight: 700;
-  white-space: nowrap;
-  flex-shrink: 0;
-  border: 1.5px solid rgba(255, 255, 255, 0.14);
-  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.28);
-  transition: transform 0.18s ease, border-color 0.18s ease, filter 0.18s ease;
-}
-
-.tv-hub-tile:hover {
-  transform: translateY(-2px) scale(1.03);
-  border-color: #ffffff;
-  filter: brightness(1.08);
-}
-
-.tv-hub-tile.is-emerald { background: linear-gradient(135deg, #16a34a 0%, #065f46 100%); }
-.tv-hub-tile.is-crimson { background: linear-gradient(135deg, #ef4444 0%, #991b1b 100%); }
-.tv-hub-tile.is-cobalt { background: linear-gradient(135deg, #3b82f6 0%, #1e3a8a 100%); }
-.tv-hub-tile.is-violet { background: linear-gradient(135deg, #8b5cf6 0%, #4c1d95 100%); }
-.tv-hub-tile.is-amber { background: linear-gradient(135deg, #f97316 0%, #9a3412 100%); }
-.tv-hub-tile.is-slate { background: linear-gradient(135deg, #334155 0%, #1e293b 100%); }
-
 /* Frameless crisp white-halo poster cards */
 .tv-poster-card .tv-poster-frame {
   border-radius: 14px;

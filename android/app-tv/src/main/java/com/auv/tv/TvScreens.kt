@@ -104,15 +104,6 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private data class HubTile(
-    val id: String,
-    val label: String,
-    val sub: String,
-    val colorStart: Color,
-    val colorEnd: Color,
-    val onClick: () -> Unit,
-)
-
 @Composable
 fun TvRootScreen(vm: TvViewModel) {
     val activeTab by vm.activeTab.collectAsState()
@@ -556,107 +547,14 @@ private fun TvHomeStage(
 
     // Sample real dominant color from focused hero poster when loaded
     val heroPosterUrl = heroItem?.vodPic?.let { vm.repo.buildPosterProxyUrl(it) }.orEmpty()
-
-    // Signature Fire TV Quick-Access Hub Tiles (vibrant jewel-tone pills!)
-    val hubTiles = remember(availableSites, activeSiteKey) {
-        buildList {
-            add(
-                HubTile(
-                    id = "douban",
-                    label = "豆瓣热播",
-                    sub = if (activeSiteKey == "__douban__") "当前" else "榜单",
-                    colorStart = Color(0xFF15803D),
-                    colorEnd = Color(0xFF065F46),
-                    onClick = { vm.selectSite("__douban__") },
-                ),
-            )
-            add(
-                HubTile(
-                    id = "live",
-                    label = "电视直播",
-                    sub = "即开即播",
-                    colorStart = Color(0xFFDC2626),
-                    colorEnd = Color(0xFF991B1B),
-                    onClick = { vm.selectTab(TvTab.LIVE) },
-                ),
-            )
-            add(
-                HubTile(
-                    id = "aggpan",
-                    label = "全网聚合盘",
-                    sub = "多盘直连",
-                    colorStart = Color(0xFF2563EB),
-                    colorEnd = Color(0xFF1E3A8A),
-                    onClick = { vm.openAggregatePan("pansou", "全网聚合盘", "") },
-                ),
-            )
-            add(
-                HubTile(
-                    id = "quark",
-                    label = "夸克网盘",
-                    sub = "原画满速",
-                    colorStart = Color(0xFF1D4ED8),
-                    colorEnd = Color(0xFF1E40AF),
-                    onClick = { vm.selectTab(TvTab.CLOUD) },
-                ),
-            )
-            add(
-                HubTile(
-                    id = "uc",
-                    label = "UC 网盘",
-                    sub = "高清直连",
-                    colorStart = Color(0xFFEA580C),
-                    colorEnd = Color(0xFF9A3412),
-                    onClick = { vm.selectTab(TvTab.CLOUD) },
-                ),
-            )
-            add(
-                HubTile(
-                    id = "ali",
-                    label = "阿里云盘",
-                    sub = "秒播原盘",
-                    colorStart = Color(0xFF7C3AED),
-                    colorEnd = Color(0xFF4C1D95),
-                    onClick = { vm.selectTab(TvTab.CLOUD) },
-                ),
-            )
-            availableSites.take(8).forEach { site ->
-                add(
-                    HubTile(
-                        id = "site_${site.key}",
-                        label = site.name.take(7),
-                        sub = if (activeSiteKey == site.key) "当前片源" else "订阅站点",
-                        colorStart = if (activeSiteKey == site.key) Color(0xFF334155) else Color(0xFF1E2230),
-                        colorEnd = Color(0xFF12151F),
-                        onClick = {
-                            if (site.isAggregatePan) {
-                                vm.openAggregatePan(site.key, site.name, "")
-                            } else {
-                                vm.selectSite(site.key)
-                            }
-                        },
-                    ),
-                )
-            }
-            add(
-                HubTile(
-                    id = "scan_push",
-                    label = "+ 扫码配源",
-                    sub = "手机推送",
-                    colorStart = Color(0xFF272B38),
-                    colorEnd = Color(0xFF181B24),
-                    onClick = { vm.selectTab(TvTab.SETTINGS) },
-                ),
-            )
-        }
-    }
+    var showSiteDialog by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(bottom = 44.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+        verticalArrangement = Arrangement.spacedBy(18.dp),
     ) {
-        // BAND 1: Dynamic Ambient Hero Billboard (tuned so Hero + Spotlight + Hub Row all fit cleanly above the fold!)
+        // BAND 1: Dynamic Ambient Hero Billboard
         item(key = "hero_billboard") {
             Box(
                 modifier = Modifier
@@ -732,10 +630,10 @@ private fun TvHomeStage(
                                         )
                                     }
                                 }
-                                // Secondary Frosted Charcoal Glass Pill (Fire TV `深入了解` look!)
+                                // Secondary Frosted Charcoal Glass Pill
                                 TvFocusCard(
                                     onClick = {
-                                        if (sub == null) vm.selectTab(TvTab.SETTINGS) else vm.openVodItem(heroItem)
+                                        if (availableSites.isEmpty()) vm.selectTab(TvTab.SETTINGS) else showSiteDialog = true
                                     },
                                     cornerRadius = 999.dp,
                                     scaleOnFocus = 1.07f,
@@ -743,7 +641,7 @@ private fun TvHomeStage(
                                     invertOnFocus = true,
                                 ) { focused ->
                                     Text(
-                                        text = if (sub == null) "扫码配源" else "深入了解",
+                                        text = if (availableSites.isEmpty()) "扫码配源" else "切换片源",
                                         color = if (focused) TvCinema.OnFocusWhite else TvCinema.TextPrimary,
                                         fontSize = 14.5.sp,
                                         fontWeight = FontWeight.SemiBold,
@@ -893,53 +791,7 @@ private fun TvHomeStage(
             }
         }
 
-        // BAND 3: Fire TV Quick-Access Colorful Hub & Source Strip
-        item(key = "hub_strip") {
-            LazyRow(
-                contentPadding = PaddingValues(horizontal = 44.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                items(hubTiles, key = { it.id }) { hub ->
-                    TvFocusCard(
-                        onClick = hub.onClick,
-                        cornerRadius = 13.dp,
-                        scaleOnFocus = 1.08f,
-                        idleBg = Color.Transparent,
-                        focusedBg = Color.Transparent,
-                        modifier = Modifier
-                            .width(126.dp)
-                            .height(52.dp),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .background(Brush.linearGradient(listOf(hub.colorStart, hub.colorEnd)))
-                                .padding(horizontal = 12.dp),
-                            contentAlignment = Alignment.CenterStart,
-                        ) {
-                            Column {
-                                Text(
-                                    text = hub.label,
-                                    color = Color.White,
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = hub.sub,
-                                    color = Color(0xCCFFFFFF),
-                                    fontSize = 10.5.sp,
-                                    maxLines = 1,
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // BAND 4: Clean Editorial Category Filter Pills
+        // BAND 3: Clean Editorial Category Filter Pills
         if (payload.categories.isNotEmpty()) {
             item(key = "categories_row") {
                 LazyRow(
@@ -956,7 +808,7 @@ private fun TvHomeStage(
             }
         }
 
-        // BAND 5: Crisp 5-Column Frameless Poster Wall (chunked rows inside LazyColumn for buttery TV scroll!)
+        // BAND 4: Crisp 5-Column Frameless Poster Wall (chunked rows inside LazyColumn for buttery TV scroll!)
         val wallItems = if (displayItems.size > 10 && activeCat == null) displayItems.drop(4) else displayItems
         val rows = wallItems.chunked(5)
         itemsIndexed(rows, key = { idx, _ -> "wall_row_$idx" }) { _, rowItems ->
@@ -980,6 +832,69 @@ private fun TvHomeStage(
                 }
             }
         }
+    }
+
+    if (showSiteDialog) {
+        AlertDialog(
+            onDismissRequest = { showSiteDialog = false },
+            containerColor = TvCinema.SurfaceCard,
+            shape = RoundedCornerShape(20.dp),
+            title = { Text("切换片源站点", color = TvCinema.TextPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                LazyColumn(
+                    modifier = Modifier.height(320.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    item {
+                        TvFocusCard(
+                            onClick = {
+                                showSiteDialog = false
+                                vm.selectSite("__douban__")
+                            },
+                            selected = activeSiteKey == "__douban__",
+                            invertOnFocus = true,
+                            cornerRadius = 12.dp,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { focused ->
+                            Text(
+                                "豆瓣热播（内置推荐）",
+                                color = if (focused || activeSiteKey == "__douban__") TvCinema.OnFocusWhite else TvCinema.TextPrimary,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(14.dp),
+                            )
+                        }
+                    }
+                    items(availableSites) { site ->
+                        val active = activeSiteKey == site.key
+                        TvFocusCard(
+                            onClick = {
+                                showSiteDialog = false
+                                if (site.isAggregatePan) vm.openAggregatePan(site.key, site.name, "")
+                                else vm.selectSite(site.key)
+                            },
+                            selected = active,
+                            invertOnFocus = true,
+                            cornerRadius = 12.dp,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { focused ->
+                            Text(
+                                site.name,
+                                color = if (focused || active) TvCinema.OnFocusWhite else TvCinema.TextPrimary,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(14.dp),
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showSiteDialog = false }) {
+                    Text("关闭", color = TvCinema.TextSecondary)
+                }
+            },
+        )
     }
 }
 

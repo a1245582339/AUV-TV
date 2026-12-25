@@ -1201,14 +1201,6 @@ export const App: React.FC = () => {
             }}
             onOpenConfig={() => openVodConfigModal()}
             onOpenLiveConfig={() => openLiveConfigModal()}
-            onOpenLiveTab={() => {
-              trackEvent('tab_switched', { tab: 'live' });
-              navigate({ view: 'live' }, { fromTab: 'live' });
-            }}
-            onOpenSearchTab={() => {
-              trackEvent('tab_switched', { tab: 'search' });
-              navigate({ view: 'search' }, { fromTab: 'search' });
-            }}
             onOpenSourcePicker={() => setSourcePickerOpen(true)}
             onOpenCloudConfig={() => {
               trackEvent('tab_switched', { tab: 'cloud' });
