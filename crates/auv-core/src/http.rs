@@ -1,7 +1,7 @@
 use crate::error::{AuvError, AuvResult};
 use async_trait::async_trait;
 use std::collections::{BTreeMap, HashMap};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use url::Url;
 
 #[derive(Debug, Clone, Default)]
@@ -33,6 +33,16 @@ impl HttpRequest {
         Self {
             url: url.into(),
             method: "POST".to_string(),
+            content_type: Some("application/json".to_string()),
+            body: Some(body.into_bytes()),
+            ..Default::default()
+        }
+    }
+
+    pub fn put_json(url: impl Into<String>, body: String) -> Self {
+        Self {
+            url: url.into(),
+            method: "PUT".to_string(),
             content_type: Some("application/json".to_string()),
             body: Some(body.into_bytes()),
             ..Default::default()
@@ -76,6 +86,18 @@ impl HttpResponse {
 #[async_trait]
 pub trait HttpTransport: Send + Sync {
     async fn send(&self, req: HttpRequest) -> AuvResult<HttpResponse>;
+
+    /// Sends an HTTP request and reads at most `max_bytes` from the response body before
+    /// closing/aborting the stream immediately. Returns `(response, ttfb_ms)`.
+    async fn send_partial(&self, req: HttpRequest, max_bytes: usize) -> AuvResult<(HttpResponse, u32)> {
+        let started = Instant::now();
+        let mut resp = self.send(req).await?;
+        let ttfb_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+        if resp.body.len() > max_bytes {
+            resp.body.truncate(max_bytes);
+        }
+        Ok((resp, ttfb_ms))
+    }
 }
 
 pub struct ReqwestTransport {
@@ -181,6 +203,9 @@ impl HttpTransport for ReqwestTransport {
         let mut current_url = normalized;
         let mut current_method = match req.method.to_ascii_uppercase().as_str() {
             "POST" => reqwest::Method::POST,
+            "PUT" => reqwest::Method::PUT,
+            "PATCH" => reqwest::Method::PATCH,
+            "DELETE" => reqwest::Method::DELETE,
             "HEAD" => reqwest::Method::HEAD,
             _ => reqwest::Method::GET,
         };
@@ -229,7 +254,10 @@ impl HttpTransport for ReqwestTransport {
                     builder = builder.header(k.as_str(), v.as_str());
                 }
             }
-            if current_method == reqwest::Method::POST {
+            if matches!(
+                current_method,
+                reqwest::Method::POST | reqwest::Method::PUT | reqwest::Method::PATCH
+            ) {
                 if let Some(ref ct) = req.content_type {
                     builder = builder.header("Content-Type", ct);
                 }
@@ -313,5 +341,108 @@ impl HttpTransport for ReqwestTransport {
             set_cookies: serialize_cookie_jar(&captured_cookies),
             body,
         })
+    }
+
+    async fn send_partial(&self, req: HttpRequest, max_bytes: usize) -> AuvResult<(HttpResponse, u32)> {
+        let normalized = tvbox_core::url_norm::normalize_url(&req.url)
+            .unwrap_or_else(|_| req.url.clone());
+        let (connect_url, orig_host) = apply_hosts_override(&normalized, &req.hosts);
+
+        let method = match req.method.to_ascii_uppercase().as_str() {
+            "POST" => reqwest::Method::POST,
+            "PUT" => reqwest::Method::PUT,
+            "HEAD" => reqwest::Method::HEAD,
+            _ => reqwest::Method::GET,
+        };
+
+        let mut builder = self
+            .follow_client
+            .request(method.clone(), &connect_url)
+            .header("User-Agent", req.ua.as_deref().unwrap_or("okhttp/3.15"))
+            .header("Accept", "*/*");
+
+        if let Some(ms) = req.timeout_ms {
+            builder = builder.timeout(Duration::from_millis(ms));
+        }
+        if let Some(ref r) = req.referer {
+            if !r.is_empty() {
+                builder = builder.header("Referer", r);
+            }
+        }
+        if let Some(ref o) = req.origin {
+            if !o.is_empty() {
+                builder = builder.header("Origin", o);
+            }
+        }
+        if let Some(ref ck) = req.cookie {
+            if !ck.trim().is_empty() {
+                let mut jar = BTreeMap::new();
+                merge_cookie_str(&mut jar, ck);
+                if !jar.is_empty() {
+                    builder = builder.header("Cookie", serialize_cookie_jar(&jar));
+                }
+            }
+        }
+        if let Some(oh) = orig_host {
+            builder = builder.header("Host", oh);
+        }
+        for (k, v) in &req.extra_headers {
+            if !k.eq_ignore_ascii_case("host") && !k.eq_ignore_ascii_case("content-length") {
+                builder = builder.header(k.as_str(), v.as_str());
+            }
+        }
+
+        let started = Instant::now();
+        let mut res = builder
+            .send()
+            .await
+            .map_err(|e| AuvError::Network(e.to_string()))?;
+        let ttfb_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+
+        let status = res.status().as_u16();
+        let final_url = res.url().to_string();
+        let mut headers = HashMap::new();
+        for (k, v) in res.headers().iter() {
+            if let Ok(s) = v.to_str() {
+                headers.insert(k.as_str().to_ascii_lowercase(), s.to_string());
+            }
+        }
+
+        let mut body = Vec::with_capacity(max_bytes.min(262_144));
+        if max_bytes > 0 && method != reqwest::Method::HEAD {
+            while body.len() < max_bytes {
+                match res.chunk().await {
+                    Ok(Some(chunk)) => {
+                        let remaining = max_bytes - body.len();
+                        if chunk.len() >= remaining {
+                            body.extend_from_slice(&chunk[..remaining]);
+                            break;
+                        } else {
+                            body.extend_from_slice(&chunk);
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        if body.is_empty() {
+                            return Err(AuvError::Network(e.to_string()));
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        // Dropping `res` right here immediately aborts the remaining HTTP response stream!
+        drop(res);
+
+        Ok((
+            HttpResponse {
+                status,
+                final_url,
+                headers,
+                set_cookies: String::new(),
+                body,
+            },
+            ttfb_ms,
+        ))
     }
 }

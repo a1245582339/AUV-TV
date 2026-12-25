@@ -2,12 +2,19 @@ use crate::cloud_auth;
 use crate::config_loader::load_subscription_from_url;
 use crate::douban::{build_douban_meta_placeholder_detail, douban_category, douban_home};
 use crate::error::{AuvError, AuvResult};
+use crate::follow::{
+    count_real_episodes_from_lines, normalize_media_title, FollowSeriesRecord, FollowUpdateResult,
+};
+use crate::health::{
+    load_health_ledger, now_unix_ms, save_health_ledger, SiteHealthLedger, SiteProbeOutcome,
+    SiteWithHealth,
+};
 use crate::host::{load_credentials, save_credentials, SecretStore, SpiderHost};
 use crate::http::{HttpTransport, ReqwestTransport};
 use crate::live::{load_live_source_groups, order_live_sources_for_default, resolve_custom_live_url};
 use crate::maccms::{
-    extract_stream_hostname, maccms_category, maccms_detail, maccms_home, maccms_search,
-    parse_vod_play_matrix, strip_html_tags,
+    extract_stream_hostname, is_direct_playable_stream_url, maccms_category, maccms_detail,
+    maccms_home, maccms_search, parse_vod_play_matrix, strip_html_tags,
 };
 use crate::model::{
     AggregatePanDriveGroup, CategoryPayload, CloudCredentials, CloudFileItem, CloudProvider,
@@ -19,17 +26,30 @@ use crate::netdisk::{
     self, aggregate_pan_drives, detect_provider_from_share_url, is_aggregate_pan_site,
     probe_share_detail, url_dec, url_enc, NetdiskRuntime,
 };
+use crate::probe::{
+    probe_single_site, probe_stream_url_raw, PlayCandidateInput, StreamProbeResult,
+    DEFAULT_SITE_PROBE_CONCURRENCY, DEFAULT_STREAM_PROBE_CONCURRENCY,
+};
 use crate::search::filter_and_rank_vod_items;
+use crate::sync::{
+    claim_pairing_code_remote, create_pairing_code_remote, generate_sync_credentials,
+    load_sync_config, merge_sync_states, pull_sync_state_remote, push_sync_state_remote,
+    save_sync_config, PairingCodeSession, StoredSyncConfig, SyncConfigStatus, SyncCredentials,
+    SyncMergeOutcome, SyncPullResult, SyncPushResult, SyncStateV1, DEFAULT_SYNC_API_BASE,
+};
 use auv_proxy::{
     build_proxied_url, spawn_lan_config_push, spawn_local_proxy_with_profile, LanConfigPushHandle,
     LanPushCallback, ProxyHandle, ProxyProfile, ProxyStats, ProxyUrlOptions,
 };
+use futures_util::future::join_all;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{
     atomic::{AtomicU16, Ordering},
     Arc, Mutex,
 };
+use std::time::Duration;
+use tokio::sync::Semaphore;
 
 pub struct AuvEngine {
     pub transport: Arc<dyn HttpTransport>,
@@ -40,6 +60,7 @@ pub struct AuvEngine {
     proxy_handle: Mutex<Option<ProxyHandle>>,
     lan_push_handle: Mutex<Option<LanConfigPushHandle>>,
     subscription: Mutex<Option<TvBoxSubscription>>,
+    health_ledger: Mutex<SiteHealthLedger>,
 }
 
 impl AuvEngine {
@@ -58,6 +79,7 @@ impl AuvEngine {
     ) -> Arc<Self> {
         let proxy_port = Arc::new(AtomicU16::new(0));
         let netdisk = NetdiskRuntime::new(transport.clone(), store.clone(), proxy_port.clone());
+        let initial_ledger = load_health_ledger(store.as_ref());
         Arc::new(Self {
             transport,
             spider_host,
@@ -67,6 +89,7 @@ impl AuvEngine {
             proxy_handle: Mutex::new(None),
             lan_push_handle: Mutex::new(None),
             subscription: Mutex::new(None),
+            health_ledger: Mutex::new(initial_ledger),
         })
     }
 
@@ -351,96 +374,105 @@ impl AuvEngine {
             return Ok(Vec::new());
         }
         let target_sites: Vec<TvBoxSite> = if site_keys.is_empty() {
-            self.active_subscription()
-                .map(|s| {
-                    s.sites
-                        .into_iter()
-                        .filter(|site| {
-                            site.searchable
-                                && !matches!(
-                                    site.capability,
-                                    Some(SiteCapability::Config) | Some(SiteCapability::Notice)
-                                )
-                        })
-                        .take(10)
-                        .collect()
-                })
-                .unwrap_or_default()
+            self.get_healthy_sites(false)
+                .into_iter()
+                .filter(|site| site.searchable)
+                .take(10)
+                .collect()
         } else {
             site_keys.iter().map(|k| self.find_site(k)).collect()
         };
 
+        let sem = Arc::new(Semaphore::new(6));
+        let futs = target_sites.into_iter().map(|site| {
+            let sem_c = sem.clone();
+            async move {
+                let _permit = sem_c.acquire().await.ok();
+                tokio::time::timeout(
+                    Duration::from_millis(6_000),
+                    self.search_single_site(&site, kw),
+                )
+                .await
+                .unwrap_or_default()
+            }
+        });
+
+        let grouped = join_all(futs).await;
         let mut all_hits = Vec::new();
-        for site in target_sites {
-            if is_aggregate_pan_site(&site) {
-                if let Ok(groups) = aggregate_pan_drives(&self.netdisk, kw).await {
-                    if !groups.is_empty() {
-                        let summary = groups
-                            .iter()
-                            .map(|g| format!("{}({})", g.alias, g.items.len()))
-                            .collect::<Vec<_>>()
-                            .join(" / ");
-                        all_hits.push(VodItem {
-                            vod_id: format!("ndagg::{}", url_enc(kw)),
-                            vod_name: kw.to_string(),
-                            vod_pic: String::new(),
-                            vod_remarks: Some(summary),
-                            vod_year: None,
-                            vod_score: None,
-                            vod_tag: Some("folder".to_string()),
-                            site_key: site.key.clone(),
-                            site_name: site.name.clone(),
-                            is_meta_search: false,
-                        });
-                    }
+        for hits in grouped {
+            all_hits.extend(hits);
+        }
+        Ok(all_hits)
+    }
+
+    async fn search_single_site(&self, site: &TvBoxSite, kw: &str) -> Vec<VodItem> {
+        if is_aggregate_pan_site(site) {
+            if let Ok(groups) = aggregate_pan_drives(&self.netdisk, kw).await {
+                if !groups.is_empty() {
+                    let summary = groups
+                        .iter()
+                        .map(|g| format!("{}({})", g.alias, g.items.len()))
+                        .collect::<Vec<_>>()
+                        .join(" / ");
+                    return vec![VodItem {
+                        vod_id: format!("ndagg::{}", url_enc(kw)),
+                        vod_name: kw.to_string(),
+                        vod_pic: String::new(),
+                        vod_remarks: Some(summary),
+                        vod_year: None,
+                        vod_score: None,
+                        vod_tag: Some("folder".to_string()),
+                        site_key: site.key.clone(),
+                        site_name: site.name.clone(),
+                        is_meta_search: false,
+                    }];
                 }
-                continue;
             }
-            if matches!(site.site_type, 0 | 1 | 4) && site.api.starts_with("http") {
-                if let Ok(items) = maccms_search(self.transport.as_ref(), &site, kw).await {
-                    all_hits.extend(items);
-                }
-                continue;
-            }
-            if matches!(site.capability, Some(SiteCapability::Netdisk)) {
-                if let Ok(groups) = aggregate_pan_drives(&self.netdisk, kw).await {
-                    for g in groups {
-                        for res_item in g.items.into_iter().take(3) {
-                            if let Some(p) = res_item.provider {
-                                all_hits.push(VodItem {
-                                    vod_id: format!(
-                                        "ndshare::{}:{}",
-                                        p.as_str(),
-                                        url_enc(&res_item.url)
-                                    ),
-                                    vod_name: res_item.title,
-                                    vod_pic: res_item.pic.unwrap_or_default(),
-                                    vod_remarks: Some(p.alias_name().to_string()),
-                                    vod_year: None,
-                                    vod_score: None,
-                                    vod_tag: None,
-                                    site_key: site.key.clone(),
-                                    site_name: site.name.clone(),
-                                    is_meta_search: false,
-                                });
-                            }
+            return Vec::new();
+        }
+        if matches!(site.site_type, 0 | 1 | 4) && site.api.starts_with("http") {
+            return maccms_search(self.transport.as_ref(), site, kw)
+                .await
+                .unwrap_or_default();
+        }
+        if matches!(site.capability, Some(SiteCapability::Netdisk)) {
+            let mut hits = Vec::new();
+            if let Ok(groups) = aggregate_pan_drives(&self.netdisk, kw).await {
+                for g in groups {
+                    for res_item in g.items.into_iter().take(3) {
+                        if let Some(p) = res_item.provider {
+                            hits.push(VodItem {
+                                vod_id: format!(
+                                    "ndshare::{}:{}",
+                                    p.as_str(),
+                                    url_enc(&res_item.url)
+                                ),
+                                vod_name: res_item.title,
+                                vod_pic: res_item.pic.unwrap_or_default(),
+                                vod_remarks: Some(p.alias_name().to_string()),
+                                vod_year: None,
+                                vod_score: None,
+                                vod_tag: None,
+                                site_key: site.key.clone(),
+                                site_name: site.name.clone(),
+                                is_meta_search: false,
+                            });
                         }
                     }
                 }
-                continue;
             }
-            if let Some(val) =
-                self.try_invoke_native_spider(&site, "search", json!({ "key": kw, "quick": false }))
-            {
-                let items = parse_spider_vod_items(&val, &site);
-                let ranked = filter_and_rank_vod_items(
-                    items.into_iter().map(|i| (i, None, None, None)).collect(),
-                    kw,
-                );
-                all_hits.extend(ranked);
-            }
+            return hits;
         }
-        Ok(all_hits)
+        if let Some(val) =
+            self.try_invoke_native_spider(site, "search", json!({ "key": kw, "quick": false }))
+        {
+            let items = parse_spider_vod_items(&val, site);
+            return filter_and_rank_vod_items(
+                items.into_iter().map(|i| (i, None, None, None)).collect(),
+                kw,
+            );
+        }
+        Vec::new()
     }
 
     pub async fn vod_detail(&self, site_key: &str, vod_id: &str) -> AuvResult<VodDetail> {
@@ -689,6 +721,778 @@ impl AuvEngine {
             CloudProvider::Ali => netdisk::ali::list_owned_cloud_dir(&self.netdisk, dir_id).await,
             _ => Ok(Vec::new()),
         }
+    }
+
+    // =========================================================================
+    // 1. Site Health Ledger, Stage-1 Site Patrol & Stage-2 256KB Stream Probing
+    // =========================================================================
+
+    pub fn get_site_health_ledger(&self) -> SiteHealthLedger {
+        self.health_ledger
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn import_site_health_ledger(&self, mut ledger: SiteHealthLedger) {
+        for (k, v) in ledger.records.iter_mut() {
+            if v.site_key.is_empty() {
+                v.site_key = k.clone();
+            }
+        }
+        save_health_ledger(self.store.as_ref(), &ledger);
+        if let Ok(mut g) = self.health_ledger.lock() {
+            *g = ledger;
+        }
+    }
+
+    pub fn reset_site_health(&self, site_key: Option<&str>) {
+        let now = now_unix_ms();
+        if let Ok(mut g) = self.health_ledger.lock() {
+            g.reset(site_key, now);
+            save_health_ledger(self.store.as_ref(), &g);
+        }
+    }
+
+    pub fn get_sites_with_health(&self, include_dead: bool) -> Vec<SiteWithHealth> {
+        let Some(sub) = self.active_subscription() else {
+            return Vec::new();
+        };
+        let now = now_unix_ms();
+        if let Ok(g) = self.health_ledger.lock() {
+            g.rank_sites(&sub.sites, include_dead, now)
+        } else {
+            SiteHealthLedger::default().rank_sites(&sub.sites, include_dead, now)
+        }
+    }
+
+    pub fn get_healthy_sites(&self, include_dead: bool) -> Vec<TvBoxSite> {
+        self.get_sites_with_health(include_dead)
+            .into_iter()
+            .map(|s| s.site)
+            .collect()
+    }
+
+    /// Stage-1 lightweight site health patrol (default concurrency 6, timeout 3500ms per site).
+    /// Consecutive failures >= 2 trigger a 24-hour circuit breaker (`cooldown_until_ms = now + 86_400_000`).
+    pub async fn probe_sites_health(
+        &self,
+        force_refresh: bool,
+        concurrency: u32,
+    ) -> AuvResult<Vec<SiteProbeOutcome>> {
+        let Some(sub) = self.active_subscription() else {
+            return Ok(Vec::new());
+        };
+        let fallback_jar = sub.spider.clone();
+        let hosts = sub.hosts.clone();
+        let eligible_sites: Vec<TvBoxSite> = sub
+            .sites
+            .into_iter()
+            .filter(|s| {
+                !matches!(
+                    s.capability,
+                    Some(SiteCapability::Config) | Some(SiteCapability::Notice)
+                )
+            })
+            .collect();
+
+        if eligible_sites.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let conc = if concurrency == 0 {
+            DEFAULT_SITE_PROBE_CONCURRENCY
+        } else {
+            concurrency.clamp(1, 12) as usize
+        };
+        let sem = Arc::new(Semaphore::new(conc));
+        let now_snapshot = now_unix_ms();
+        let existing_snapshot = self.get_site_health_ledger();
+
+        let tasks = eligible_sites.into_iter().map(|site| {
+            let sem_c = sem.clone();
+            let transport_c = self.transport.clone();
+            let spider_c = self.spider_host.clone();
+            let jar_c = fallback_jar.clone();
+            let hosts_c = hosts.clone();
+            let cached_rec = existing_snapshot.get(&site.key).cloned();
+
+            async move {
+                if !force_refresh {
+                    if let Some(rec) = cached_rec {
+                        if rec.is_in_cooldown(now_snapshot) {
+                            return (site, None, Some(rec));
+                        }
+                    }
+                }
+                let _permit = sem_c.acquire().await.ok();
+                let probe_res =
+                    probe_single_site(transport_c, spider_c, &site, jar_c, hosts_c).await;
+                (site, Some(probe_res), None)
+            }
+        });
+
+        let raw_results = join_all(tasks).await;
+        let finish_now = now_unix_ms();
+        let mut outcomes = Vec::with_capacity(raw_results.len());
+
+        if let Ok(mut ledger) = self.health_ledger.lock() {
+            for (site, probe_opt, cached_cooldown) in raw_results {
+                if let Some(rec) = cached_cooldown {
+                    outcomes.push(SiteProbeOutcome {
+                        site_key: site.key,
+                        site_name: site.name,
+                        alive: false,
+                        latency_ms: rec.avg_latency_ms,
+                        score: rec.score,
+                        consecutive_failures: rec.consecutive_failures,
+                        cooldown_until_ms: rec.cooldown_until_ms,
+                        error: rec
+                            .last_error
+                            .or_else(|| Some("处于 24 小时死源熔断冷却期".to_string())),
+                    });
+                    continue;
+                }
+
+                match probe_opt {
+                    Some(Ok(latency_ms)) => {
+                        let rec = ledger.record_site_success(&site.key, latency_ms, finish_now);
+                        outcomes.push(SiteProbeOutcome {
+                            site_key: site.key,
+                            site_name: site.name,
+                            alive: true,
+                            latency_ms,
+                            score: rec.score,
+                            consecutive_failures: 0,
+                            cooldown_until_ms: 0,
+                            error: None,
+                        });
+                    }
+                    Some(Err(err_msg)) => {
+                        let rec =
+                            ledger.record_site_failure(&site.key, err_msg.clone(), finish_now);
+                        outcomes.push(SiteProbeOutcome {
+                            site_key: site.key,
+                            site_name: site.name,
+                            alive: false,
+                            latency_ms: 0,
+                            score: rec.score,
+                            consecutive_failures: rec.consecutive_failures,
+                            cooldown_until_ms: rec.cooldown_until_ms,
+                            error: Some(err_msg),
+                        });
+                    }
+                    None => {}
+                }
+            }
+            save_health_ledger(self.store.as_ref(), &ledger);
+        }
+
+        outcomes.sort_by(|a, b| {
+            b.alive
+                .cmp(&a.alive)
+                .then_with(|| b.score.cmp(&a.score))
+                .then_with(|| a.latency_ms.cmp(&b.latency_ms))
+        });
+        Ok(outcomes)
+    }
+
+    async fn probe_single_candidate_internal(
+        &self,
+        candidate_id: &str,
+        site_key: &str,
+        episode_url: &str,
+        extra_headers: &HashMap<String, String>,
+        hosts: &[String],
+    ) -> StreamProbeResult {
+        let raw = episode_url.trim();
+        if raw.is_empty() || raw.starts_with("magnet:") || raw.ends_with(".torrent") {
+            return StreamProbeResult::unavailable(
+                candidate_id,
+                site_key,
+                raw,
+                "非 HTTP 直连流或磁力链接",
+            );
+        }
+
+        let site = self.find_site(site_key);
+        let mut target_url = raw.to_string();
+        let mut merged_headers = extra_headers.clone();
+
+        let needs_resolve = (!target_url.starts_with("http://")
+            && !target_url.starts_with("https://"))
+            || (!is_direct_playable_stream_url(&target_url) && site.api.starts_with("csp_"));
+
+        if needs_resolve {
+            match tokio::time::timeout(
+                Duration::from_millis(2_500),
+                self.resolve_playable_stream(raw, site_key, true),
+            )
+            .await
+            {
+                Ok(Ok(resolved)) => {
+                    target_url = resolved.raw_url;
+                    for (k, v) in resolved.headers {
+                        merged_headers.entry(k).or_insert(v);
+                    }
+                }
+                Ok(Err(e)) => {
+                    return StreamProbeResult::unavailable(
+                        candidate_id,
+                        site_key,
+                        raw,
+                        e.to_string(),
+                    );
+                }
+                Err(_) => {
+                    return StreamProbeResult::unavailable(
+                        candidate_id,
+                        site_key,
+                        raw,
+                        "解析播放地址超时",
+                    );
+                }
+            }
+        }
+
+        probe_stream_url_raw(
+            self.transport.as_ref(),
+            candidate_id,
+            site_key,
+            &target_url,
+            &merged_headers,
+            hosts,
+        )
+        .await
+    }
+
+    /// Stage-2 single stream 256KB micro speed probe (2500ms limit), writing back site health score.
+    pub async fn probe_stream_url(
+        &self,
+        raw_url: &str,
+        site_key: &str,
+        headers: Option<HashMap<String, String>>,
+    ) -> AuvResult<StreamProbeResult> {
+        let hosts = self
+            .active_subscription()
+            .map(|s| s.hosts)
+            .unwrap_or_default();
+        let hdrs = headers.unwrap_or_default();
+        let result = self
+            .probe_single_candidate_internal("", site_key, raw_url, &hdrs, &hosts)
+            .await;
+
+        if !site_key.trim().is_empty() {
+            let now = now_unix_ms();
+            if let Ok(mut ledger) = self.health_ledger.lock() {
+                ledger.record_stream_probe(
+                    site_key,
+                    result.alive,
+                    result.ttfb_ms,
+                    result.speed_kbps,
+                    now,
+                );
+                save_health_ledger(self.store.as_ref(), &ledger);
+            }
+        }
+        Ok(result)
+    }
+
+    /// Stage-2 concurrent play candidate probing (256KB first HLS segment / direct stream),
+    /// returning candidates ordered with fastest live stream first.
+    pub async fn probe_play_candidates(
+        &self,
+        candidates: Vec<PlayCandidateInput>,
+        concurrency: u32,
+    ) -> AuvResult<Vec<StreamProbeResult>> {
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let hosts = self
+            .active_subscription()
+            .map(|s| s.hosts)
+            .unwrap_or_default();
+        let conc = if concurrency == 0 {
+            DEFAULT_STREAM_PROBE_CONCURRENCY
+        } else {
+            concurrency.clamp(1, 8) as usize
+        };
+        let sem = Arc::new(Semaphore::new(conc));
+
+        let tasks = candidates.into_iter().enumerate().map(|(idx, cand)| {
+            let sem_c = sem.clone();
+            let hosts_c = hosts.clone();
+            async move {
+                let _permit = sem_c.acquire().await.ok();
+                let res = self
+                    .probe_single_candidate_internal(
+                        &cand.candidate_id,
+                        &cand.site_key,
+                        &cand.episode_url,
+                        &cand.headers,
+                        &hosts_c,
+                    )
+                    .await;
+                (idx, res)
+            }
+        });
+
+        let mut indexed_results = join_all(tasks).await;
+        let now = now_unix_ms();
+        if let Ok(mut ledger) = self.health_ledger.lock() {
+            for (_, res) in &indexed_results {
+                if !res.site_key.trim().is_empty() {
+                    ledger.record_stream_probe(
+                        &res.site_key,
+                        res.alive,
+                        res.ttfb_ms,
+                        res.speed_kbps,
+                        now,
+                    );
+                }
+            }
+            save_health_ledger(self.store.as_ref(), &ledger);
+        }
+
+        indexed_results.sort_by(|(idx_a, a), (idx_b, b)| {
+            b.alive
+                .cmp(&a.alive)
+                .then_with(|| b.speed_kbps.cmp(&a.speed_kbps))
+                .then_with(|| {
+                    let ta = if a.ttfb_ms == 0 { u32::MAX } else { a.ttfb_ms };
+                    let tb = if b.ttfb_ms == 0 { u32::MAX } else { b.ttfb_ms };
+                    ta.cmp(&tb)
+                })
+                .then_with(|| idx_a.cmp(idx_b))
+        });
+
+        Ok(indexed_results.into_iter().map(|(_, r)| r).collect())
+    }
+
+    // =========================================================================
+    // 2. Cross-Site Series Follow & Anti-Fake-Trailer Real Episode Checker
+    // =========================================================================
+
+    pub async fn check_followed_updates(
+        &self,
+        follows: Vec<FollowSeriesRecord>,
+        max_sites_per_item: u32,
+    ) -> AuvResult<Vec<FollowUpdateResult>> {
+        if follows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let max_sites = if max_sites_per_item == 0 {
+            5
+        } else {
+            max_sites_per_item.clamp(1, 8) as usize
+        };
+
+        let ranked_healthy = self.get_sites_with_health(false);
+        let ledger_snapshot = self.get_site_health_ledger();
+        let now = now_unix_ms();
+
+        let item_sem = Arc::new(Semaphore::new(4));
+        let tasks = follows.into_iter().map(|record| {
+            let item_sem_c = item_sem.clone();
+            let ranked_c = ranked_healthy.clone();
+            let ledger_c = ledger_snapshot.clone();
+
+            async move {
+                let _permit = item_sem_c.acquire().await.ok();
+                let norm_target = if record.norm_key.trim().is_empty() {
+                    normalize_media_title(&record.title)
+                } else {
+                    let n = normalize_media_title(&record.norm_key);
+                    if n.is_empty() {
+                        normalize_media_title(&record.title)
+                    } else {
+                        n
+                    }
+                };
+
+                if norm_target.is_empty() || record.title.trim().is_empty() {
+                    return FollowUpdateResult {
+                        norm_key: norm_target,
+                        title: record.title,
+                        known_max_episode: record.known_max_episode,
+                        latest_episode_count: record.known_max_episode,
+                        latest_episode_name: String::new(),
+                        has_update: false,
+                        best_site_key: None,
+                        best_site_name: None,
+                        best_vod_id: None,
+                        checked_sites: 0,
+                        checked_at_ms: now,
+                    };
+                }
+
+                // 1) Preferred sites first (skipping 24h circuit-broken dead sites), then highest-scored healthy VOD sites
+                let mut candidate_sites: Vec<(TvBoxSite, u8)> = Vec::new();
+                let mut seen_keys = HashSet::new();
+
+                for pref_key in &record.preferred_site_keys {
+                    let pk = pref_key.trim();
+                    if pk.is_empty() || ledger_c.is_in_cooldown(pk, now) {
+                        continue;
+                    }
+                    if let Some(found) = ranked_c.iter().find(|s| s.site.key == pk) {
+                        if seen_keys.insert(found.site.key.clone()) {
+                            candidate_sites.push((found.site.clone(), found.score));
+                        }
+                    } else {
+                        let s = self.find_site(pk);
+                        if !s.api.is_empty() && seen_keys.insert(s.key.clone()) {
+                            candidate_sites.push((s, 60));
+                        }
+                    }
+                    if candidate_sites.len() >= max_sites {
+                        break;
+                    }
+                }
+
+                // Prefer direct episodic VOD sites over folder-only aggregate pan sites
+                for pass in 0..2 {
+                    if candidate_sites.len() >= max_sites {
+                        break;
+                    }
+                    for sw in &ranked_c {
+                        if candidate_sites.len() >= max_sites {
+                            break;
+                        }
+                        if !sw.site.searchable || sw.site.key == "__douban__" {
+                            continue;
+                        }
+                        let is_pan = is_aggregate_pan_site(&sw.site)
+                            || matches!(sw.site.capability, Some(SiteCapability::Netdisk));
+                        if (pass == 0 && is_pan) || (pass == 1 && !is_pan) {
+                            continue;
+                        }
+                        if seen_keys.insert(sw.site.key.clone()) {
+                            candidate_sites.push((sw.site.clone(), sw.score));
+                        }
+                    }
+                }
+
+                let checked_sites = candidate_sites.len() as u32;
+                let site_futs =
+                    candidate_sites
+                        .into_iter()
+                        .enumerate()
+                        .map(|(order_idx, (site, score))| {
+                            let title_q = record.title.clone();
+                            let target_k = norm_target.clone();
+                            async move {
+                                let hits = tokio::time::timeout(
+                                    Duration::from_millis(5_000),
+                                    self.search_single_site(&site, &title_q),
+                                )
+                                .await
+                                .unwrap_or_default();
+
+                                let matching_hits: Vec<VodItem> = hits
+                                    .into_iter()
+                                    .filter(|h| normalize_media_title(&h.vod_name) == target_k)
+                                    .take(2)
+                                    .collect();
+
+                                let mut site_best: Option<(u32, String, String)> = None;
+                                for hit in matching_hits {
+                                    if let Ok(Ok(detail)) = tokio::time::timeout(
+                                        Duration::from_millis(5_000),
+                                        self.vod_detail(&site.key, &hit.vod_id),
+                                    )
+                                    .await
+                                    {
+                                        if normalize_media_title(&detail.vod_name) != target_k
+                                            && !detail.vod_name.trim().is_empty()
+                                        {
+                                            continue;
+                                        }
+                                        let (real_cnt, latest_ep_name) =
+                                            count_real_episodes_from_lines(&detail.play_lines);
+                                        if real_cnt > 0
+                                            && site_best
+                                                .as_ref()
+                                                .map(|b| real_cnt > b.0)
+                                                .unwrap_or(true)
+                                        {
+                                            site_best =
+                                                Some((real_cnt, latest_ep_name, detail.vod_id));
+                                        }
+                                    }
+                                }
+
+                                site_best.map(|(cnt, ep_name, vod_id)| {
+                                    (cnt, ep_name, site.key, site.name, vod_id, score, order_idx)
+                                })
+                            }
+                        });
+
+                let site_outcomes: Vec<_> = join_all(site_futs)
+                    .await
+                    .into_iter()
+                    .flatten()
+                    .collect();
+
+                let winner = site_outcomes.into_iter().max_by(|a, b| {
+                    a.0.cmp(&b.0)
+                        .then_with(|| a.5.cmp(&b.5))
+                        .then_with(|| b.6.cmp(&a.6))
+                });
+
+                match winner {
+                    Some((
+                        best_count,
+                        best_ep_name,
+                        best_site_key,
+                        best_site_name,
+                        best_vod_id,
+                        _,
+                        _,
+                    )) => {
+                        let has_update = best_count > record.known_max_episode;
+                        FollowUpdateResult {
+                            norm_key: norm_target,
+                            title: record.title,
+                            known_max_episode: record.known_max_episode,
+                            latest_episode_count: best_count.max(record.known_max_episode),
+                            latest_episode_name: best_ep_name,
+                            has_update,
+                            best_site_key: Some(best_site_key),
+                            best_site_name: Some(best_site_name),
+                            best_vod_id: Some(best_vod_id),
+                            checked_sites,
+                            checked_at_ms: now_unix_ms(),
+                        }
+                    }
+                    None => FollowUpdateResult {
+                        norm_key: norm_target,
+                        title: record.title,
+                        known_max_episode: record.known_max_episode,
+                        latest_episode_count: record.known_max_episode,
+                        latest_episode_name: String::new(),
+                        has_update: false,
+                        best_site_key: None,
+                        best_site_name: None,
+                        best_vod_id: None,
+                        checked_sites,
+                        checked_at_ms: now_unix_ms(),
+                    },
+                }
+            }
+        });
+
+        Ok(join_all(tasks).await)
+    }
+
+    // =========================================================================
+    // 3. Accountless 6-Digit Pairing + AES-256-GCM E2EE Sync Client
+    // =========================================================================
+
+    pub fn sync_get_status(&self) -> SyncConfigStatus {
+        let cfg = load_sync_config(self.store.as_ref());
+        SyncConfigStatus {
+            configured: cfg.credentials.is_some(),
+            api_base: cfg.api_base,
+            box_id: cfg.credentials.map(|c| c.box_id),
+            last_version: cfg.last_version,
+            last_synced_at_ms: cfg.last_synced_at_ms,
+        }
+    }
+
+    pub fn sync_set_api_base(&self, api_base: &str) {
+        let mut cfg = load_sync_config(self.store.as_ref());
+        let trimmed = api_base.trim().trim_end_matches('/');
+        cfg.api_base = if trimmed.is_empty() {
+            DEFAULT_SYNC_API_BASE.to_string()
+        } else {
+            trimmed.to_string()
+        };
+        save_sync_config(self.store.as_ref(), &cfg);
+    }
+
+    pub fn sync_ensure_credentials(&self) -> SyncCredentials {
+        let mut cfg = load_sync_config(self.store.as_ref());
+        if let Some(creds) = cfg.credentials {
+            return creds;
+        }
+        let creds = generate_sync_credentials();
+        cfg.credentials = Some(creds.clone());
+        cfg.last_version = 0;
+        save_sync_config(self.store.as_ref(), &cfg);
+        creds
+    }
+
+    pub fn sync_set_credentials(&self, creds: SyncCredentials) {
+        let mut cfg = load_sync_config(self.store.as_ref());
+        cfg.credentials = Some(creds);
+        cfg.last_version = 0;
+        save_sync_config(self.store.as_ref(), &cfg);
+    }
+
+    pub fn sync_disconnect(&self) {
+        let current = load_sync_config(self.store.as_ref());
+        save_sync_config(
+            self.store.as_ref(),
+            &StoredSyncConfig {
+                api_base: current.api_base,
+                credentials: None,
+                last_version: 0,
+                last_synced_at_ms: 0,
+            },
+        );
+    }
+
+    pub async fn sync_create_pairing_code(
+        &self,
+        api_base: Option<&str>,
+    ) -> AuvResult<PairingCodeSession> {
+        if let Some(b) = api_base {
+            if !b.trim().is_empty() {
+                self.sync_set_api_base(b);
+            }
+        }
+        let cfg = load_sync_config(self.store.as_ref());
+        let creds = self.sync_ensure_credentials();
+        create_pairing_code_remote(self.transport.as_ref(), Some(&cfg.api_base), &creds).await
+    }
+
+    pub async fn sync_claim_pairing_code(
+        &self,
+        code: &str,
+        api_base: Option<&str>,
+    ) -> AuvResult<SyncCredentials> {
+        if let Some(b) = api_base {
+            if !b.trim().is_empty() {
+                self.sync_set_api_base(b);
+            }
+        }
+        let cfg = load_sync_config(self.store.as_ref());
+        let creds =
+            claim_pairing_code_remote(self.transport.as_ref(), Some(&cfg.api_base), code).await?;
+        self.sync_set_credentials(creds.clone());
+        Ok(creds)
+    }
+
+    pub async fn sync_push_state(
+        &self,
+        state: &SyncStateV1,
+        api_base: Option<&str>,
+    ) -> AuvResult<SyncPushResult> {
+        if let Some(b) = api_base {
+            if !b.trim().is_empty() {
+                self.sync_set_api_base(b);
+            }
+        }
+        let creds = self.sync_ensure_credentials();
+        let mut cfg = load_sync_config(self.store.as_ref());
+
+        let mut enriched = state.clone();
+        if enriched.site_health.is_empty() {
+            enriched.site_health = self.get_site_health_ledger().to_synced_map();
+        }
+        let res = push_sync_state_remote(
+            self.transport.as_ref(),
+            Some(&cfg.api_base),
+            &creds,
+            &enriched,
+        )
+        .await?;
+
+        cfg.last_version = res.version;
+        cfg.last_synced_at_ms = now_unix_ms();
+        save_sync_config(self.store.as_ref(), &cfg);
+        Ok(res)
+    }
+
+    pub async fn sync_pull_state(
+        &self,
+        since_version: Option<u64>,
+        api_base: Option<&str>,
+    ) -> AuvResult<SyncPullResult> {
+        if let Some(b) = api_base {
+            if !b.trim().is_empty() {
+                self.sync_set_api_base(b);
+            }
+        }
+        let mut cfg = load_sync_config(self.store.as_ref());
+        let creds = cfg
+            .credentials
+            .clone()
+            .ok_or_else(|| AuvError::Other("尚未开启多端接力同步".to_string()))?;
+
+        let pulled = pull_sync_state_remote(
+            self.transport.as_ref(),
+            Some(&cfg.api_base),
+            &creds,
+            since_version,
+        )
+        .await?;
+
+        if let Some(ref remote_state) = pulled.state {
+            if !remote_state.site_health.is_empty() {
+                let now = now_unix_ms();
+                if let Ok(mut ledger) = self.health_ledger.lock() {
+                    ledger.absorb_synced_map(&remote_state.site_health, now);
+                    save_health_ledger(self.store.as_ref(), &ledger);
+                }
+            }
+        }
+        if pulled.found {
+            cfg.last_version = pulled.version;
+            cfg.last_synced_at_ms = now_unix_ms();
+            save_sync_config(self.store.as_ref(), &cfg);
+        }
+        Ok(pulled)
+    }
+
+    pub async fn sync_pull_and_merge(
+        &self,
+        local_state: &SyncStateV1,
+        sync_sources: bool,
+        push_back: bool,
+        api_base: Option<&str>,
+    ) -> AuvResult<SyncMergeOutcome> {
+        if let Some(b) = api_base {
+            if !b.trim().is_empty() {
+                self.sync_set_api_base(b);
+            }
+        }
+        let _ = self.sync_ensure_credentials();
+        let pulled = self.sync_pull_state(None, None).await?;
+
+        let mut local_with_health = local_state.clone();
+        if local_with_health.site_health.is_empty() {
+            local_with_health.site_health = self.get_site_health_ledger().to_synced_map();
+        }
+
+        let merged = match pulled.state {
+            Some(ref remote) => merge_sync_states(&local_with_health, remote, sync_sources),
+            None => local_with_health,
+        };
+
+        if !merged.site_health.is_empty() {
+            let now = now_unix_ms();
+            if let Ok(mut ledger) = self.health_ledger.lock() {
+                ledger.absorb_synced_map(&merged.site_health, now);
+                save_health_ledger(self.store.as_ref(), &ledger);
+            }
+        }
+
+        let (mut final_ver, mut final_ts) = (pulled.version, merged.updated_at);
+        if push_back {
+            let pushed = self.sync_push_state(&merged, None).await?;
+            final_ver = pushed.version;
+            final_ts = pushed.updated_at;
+        }
+
+        Ok(SyncMergeOutcome {
+            merged_state: merged,
+            remote_found: pulled.found,
+            not_modified: pulled.not_modified,
+            version: final_ver,
+            updated_at: final_ts,
+        })
     }
 }
 

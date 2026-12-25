@@ -3,19 +3,41 @@ pub mod config_loader;
 pub mod douban;
 pub mod engine;
 pub mod error;
+pub mod follow;
+pub mod health;
 pub mod host;
 pub mod http;
 pub mod live;
 pub mod maccms;
 pub mod model;
 pub mod netdisk;
+pub mod probe;
 pub mod search;
+pub mod sync;
 
 pub use auv_proxy::{LanPushPayload, ProxyProfile, ProxyStats};
 pub use engine::AuvEngine;
 pub use error::{AuvError, AuvResult};
+pub use follow::{
+    count_real_episodes, count_real_episodes_from_lines, is_non_feature_episode_name,
+    normalize_media_title, FollowSeriesRecord, FollowUpdateResult,
+};
+pub use health::{
+    SiteHealthLedger, SiteHealthRecord, SiteProbeOutcome, SiteWithHealth,
+    CIRCUIT_BREAKER_COOLDOWN_MS,
+};
 pub use host::{MemorySecretStore, NoopSpiderHost, SecretStore, SpiderHost};
 pub use model::*;
+pub use probe::{format_speed_label, PlayCandidateInput, StreamProbeResult};
+pub use sync::{
+    claim_pairing_code_remote, create_pairing_code_remote, decrypt_pairing_credentials,
+    decrypt_sync_state, derive_box_auth_token, derive_pairing_aes_key, derive_pairing_code_hash,
+    encrypt_pairing_credentials, encrypt_sync_state, generate_pairing_code,
+    generate_sync_credentials, merge_sync_states, pull_sync_state_remote, push_sync_state_remote,
+    PairingCodeSession, SyncConfigStatus, SyncCredentials, SyncMergeOutcome, SyncPullResult,
+    SyncPushResult, SyncStateV1, SyncedFollowItem, SyncedHistoryItem, SyncedSiteHealth,
+    SyncedSubscriptions, DEFAULT_SYNC_API_BASE,
+};
 
 #[cfg(test)]
 mod tests {
@@ -227,5 +249,260 @@ mod tests {
             detail.play_lines[0].episodes[0].url,
             "https://cdn.example.com/movie.m3u8"
         );
+    }
+
+    #[tokio::test]
+    async fn test_engine_health_patrol_circuit_breaker_and_anti_fake_follow_updates() {
+        let hit_counts = Arc::new(Mutex::new(HashMap::<String, u32>::new()));
+        let hit_counts_c = hit_counts.clone();
+
+        let transport = Arc::new(MockTransport {
+            handler: Box::new(move |req| {
+                let host = req.url.clone();
+                if host.contains("dead-baidu.tv") {
+                    *hit_counts_c
+                        .lock()
+                        .unwrap()
+                        .entry("dead".into())
+                        .or_insert(0) += 1;
+                    // Simulated DNS/HTTP hijack redirecting to Baidu
+                    return HttpResponse {
+                        status: 200,
+                        final_url: "https://www.baidu.com/".to_string(),
+                        headers: HashMap::new(),
+                        set_cookies: String::new(),
+                        body: b"<html>baidu</html>".to_vec(),
+                    };
+                }
+                if host.contains("fake-trailer.tv") {
+                    // Site B only has 12 real episodes + fake ep 13/14 trailers!
+                    if host.contains("ac=list") && !host.contains("wd=") {
+                        return json_resp(
+                            200,
+                            json!({
+                                "class": [{"type_id": 1, "type_name": "国产剧"}],
+                                "list": [{"vod_id": "b100", "vod_name": "庆余年第二季"}]
+                            }),
+                        );
+                    }
+                    if host.contains("wd=") {
+                        return json_resp(
+                            200,
+                            json!({
+                                "list": [{"vod_id": "b100", "vod_name": "[4K] 庆余年 第二季 (2024)"}]
+                            }),
+                        );
+                    }
+                    if host.contains("ids=b100") {
+                        let mut eps: Vec<String> = (1..=12)
+                            .map(|i| format!("第{:02}集$https://cdn-b.tv/{}.m3u8", i, i))
+                            .collect();
+                        eps.push("第13集预告$https://cdn-b.tv/13_prev.m3u8".into());
+                        eps.push("第14集花絮$https://cdn-b.tv/14_bts.m3u8".into());
+                        eps.push("角色PV$https://cdn-b.tv/pv.m3u8".into());
+                        return json_resp(
+                            200,
+                            json!({
+                                "list": [{
+                                    "vod_id": "b100",
+                                    "vod_name": "[4K] 庆余年 第二季 (2024)",
+                                    "vod_play_from": "极速m3u8",
+                                    "vod_play_url": eps.join("#")
+                                }]
+                            }),
+                        );
+                    }
+                }
+                if host.contains("fast-real.tv") {
+                    // Site A has genuinely updated to 15 real episodes!
+                    if host.contains("ac=list") && !host.contains("wd=") {
+                        return json_resp(
+                            200,
+                            json!({
+                                "class": [{"type_id": 1, "type_name": "国产剧"}],
+                                "list": [{"vod_id": "a200", "vod_name": "庆余年 第二季"}]
+                            }),
+                        );
+                    }
+                    if host.contains("wd=") {
+                        return json_resp(
+                            200,
+                            json!({
+                                "list": [
+                                    {"vod_id": "a100", "vod_name": "庆余年 第一季"},
+                                    {"vod_id": "a200", "vod_name": "慶餘年 第二季 HD国语中字"}
+                                ]
+                            }),
+                        );
+                    }
+                    if host.contains("ids=a100") {
+                        let eps: Vec<String> = (1..=46)
+                            .map(|i| format!("第{}集$https://cdn-a.tv/s1_{}.m3u8", i, i))
+                            .collect();
+                        return json_resp(
+                            200,
+                            json!({
+                                "list": [{
+                                    "vod_id": "a100",
+                                    "vod_name": "庆余年 第一季",
+                                    "vod_play_from": "蓝光",
+                                    "vod_play_url": eps.join("#")
+                                }]
+                            }),
+                        );
+                    }
+                    if host.contains("ids=a200") {
+                        let mut eps: Vec<String> = (1..=15)
+                            .map(|i| format!("第{}集$https://cdn-a.tv/s2_{}.m3u8", i, i))
+                            .collect();
+                        eps.push("第16集预告$https://cdn-a.tv/s2_16p.m3u8".into());
+                        return json_resp(
+                            200,
+                            json!({
+                                "list": [{
+                                    "vod_id": "a200",
+                                    "vod_name": "慶餘年 第二季 HD国语中字",
+                                    "vod_play_from": "蓝光",
+                                    "vod_play_url": eps.join("#")
+                                }]
+                            }),
+                        );
+                    }
+                }
+                json_resp(404, json!({}))
+            }),
+        });
+
+        let engine = AuvEngine::with_transport(
+            transport,
+            Arc::new(NoopSpiderHost),
+            Arc::new(MemorySecretStore::new()),
+        );
+        engine.set_active_subscription(TvBoxSubscription {
+            sites: vec![
+                TvBoxSite {
+                    key: "dead_baidu".into(),
+                    name: "劫持死站".into(),
+                    site_type: 1,
+                    api: "https://dead-baidu.tv/api.php/provide/vod/".into(),
+                    searchable: true,
+                    ..Default::default()
+                },
+                TvBoxSite {
+                    key: "fake_trailer".into(),
+                    name: "假更预告站".into(),
+                    site_type: 1,
+                    api: "https://fake-trailer.tv/api.php/provide/vod/".into(),
+                    searchable: true,
+                    ..Default::default()
+                },
+                TvBoxSite {
+                    key: "fast_real".into(),
+                    name: "真更极速站".into(),
+                    site_type: 1,
+                    api: "https://fast-real.tv/api.php/provide/vod/".into(),
+                    searchable: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+
+        // Two patrol passes trigger 24-hour circuit breaker on `dead_baidu`
+        let _ = engine.probe_sites_health(false, 4).await.unwrap();
+        let outcomes = engine.probe_sites_health(false, 4).await.unwrap();
+        let dead_out = outcomes
+            .iter()
+            .find(|o| o.site_key == "dead_baidu")
+            .unwrap();
+        assert!(!dead_out.alive);
+        assert_eq!(dead_out.consecutive_failures, 2);
+        assert!(dead_out.cooldown_until_ms > 0);
+        assert_eq!(*hit_counts.lock().unwrap().get("dead").unwrap(), 2);
+
+        // 3rd patrol (force_refresh=false) and vod_search MUST skip `dead_baidu` (hit count stays 2!)
+        let _ = engine.probe_sites_health(false, 4).await.unwrap();
+        let search_hits = engine.vod_search("庆余年", vec![]).await.unwrap();
+        assert!(!search_hits.is_empty());
+        assert_eq!(*hit_counts.lock().unwrap().get("dead").unwrap(), 2);
+
+        let healthy_keys: Vec<String> = engine
+            .get_healthy_sites(false)
+            .into_iter()
+            .map(|s| s.key)
+            .collect();
+        assert!(!healthy_keys.contains(&"dead_baidu".to_string()));
+
+        // Check followed series when user is at ep 12:
+        // - If we ONLY check `fake_trailer` (12 real eps + 3 trailers), `has_update` MUST be false!
+        engine.set_active_subscription(TvBoxSubscription {
+            sites: vec![TvBoxSite {
+                key: "fake_trailer".into(),
+                name: "假更预告站".into(),
+                site_type: 1,
+                api: "https://fake-trailer.tv/api.php/provide/vod/".into(),
+                searchable: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let no_fake_upd = engine
+            .check_followed_updates(
+                vec![FollowSeriesRecord {
+                    norm_key: String::new(),
+                    title: "庆余年 第二季".into(),
+                    poster: String::new(),
+                    known_max_episode: 12,
+                    preferred_site_keys: vec!["fake_trailer".into()],
+                }],
+                4,
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_fake_upd.len(), 1);
+        assert!(!no_fake_upd[0].has_update);
+        assert_eq!(no_fake_upd[0].latest_episode_count, 12);
+
+        // - Now with `fast_real` included (which also has Season 1 46 eps that must NOT confuse Season 2!),
+        //   it accurately finds Season 2 updated to 15 real episodes (ignoring ep 16 trailer)!
+        engine.set_active_subscription(TvBoxSubscription {
+            sites: vec![
+                TvBoxSite {
+                    key: "fake_trailer".into(),
+                    name: "假更预告站".into(),
+                    site_type: 1,
+                    api: "https://fake-trailer.tv/api.php/provide/vod/".into(),
+                    searchable: true,
+                    ..Default::default()
+                },
+                TvBoxSite {
+                    key: "fast_real".into(),
+                    name: "真更极速站".into(),
+                    site_type: 1,
+                    api: "https://fast-real.tv/api.php/provide/vod/".into(),
+                    searchable: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        let real_upd = engine
+            .check_followed_updates(
+                vec![FollowSeriesRecord {
+                    norm_key: "庆余年第二季".into(),
+                    title: "庆余年 第二季".into(),
+                    poster: String::new(),
+                    known_max_episode: 12,
+                    preferred_site_keys: vec!["fake_trailer".into()],
+                }],
+                5,
+            )
+            .await
+            .unwrap();
+        assert!(real_upd[0].has_update);
+        assert_eq!(real_upd[0].latest_episode_count, 15);
+        assert_eq!(real_upd[0].latest_episode_name, "第15集");
+        assert_eq!(real_upd[0].best_site_key.as_deref(), Some("fast_real"));
+        assert_eq!(real_upd[0].best_vod_id.as_deref(), Some("a200"));
     }
 }

@@ -1,7 +1,10 @@
 use auv_core::{
-    AuvEngine, AuvError, CloudCredentials, CloudProvider, CloudQrSession, ProxyProfile,
-    SecretStore, SpiderHost, TvBoxLiveSource, TvBoxSubscription,
+    count_real_episodes as core_count_real_episodes, merge_sync_states,
+    normalize_media_title as core_normalize_media_title, AuvEngine, AuvError, CloudCredentials,
+    CloudProvider, CloudQrSession, FollowSeriesRecord, PlayCandidateInput, ProxyProfile,
+    SecretStore, SiteHealthLedger, SpiderHost, SyncStateV1, TvBoxLiveSource, TvBoxSubscription,
 };
+use std::collections::HashMap;
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::runtime::Runtime;
@@ -61,6 +64,12 @@ pub struct NativeLanPushInfo {
     pub url: String,
     pub ip: String,
     pub port: u16,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct NativeRealEpisodeCount {
+    pub count: u32,
+    pub latest_name: String,
 }
 
 #[uniffi::export(callback_interface)]
@@ -375,5 +384,278 @@ impl AuvNativeCore {
             .runtime
             .block_on(self.engine.cloud_list_dir(p, &dir_id))?;
         to_json(&files)
+    }
+
+    // =========================================================================
+    // 1. Site Health Patrol, 24h Circuit Breaker & 256KB Stream Probing
+    // =========================================================================
+
+    pub fn probe_sites_health_json(
+        &self,
+        force_refresh: bool,
+        concurrency: u32,
+    ) -> Result<String, NativeCoreError> {
+        let outcomes = self
+            .runtime
+            .block_on(self.engine.probe_sites_health(force_refresh, concurrency))?;
+        to_json(&outcomes)
+    }
+
+    pub fn get_healthy_sites_json(&self, include_dead: bool) -> Result<String, NativeCoreError> {
+        let ranked = self.engine.get_sites_with_health(include_dead);
+        to_json(&ranked)
+    }
+
+    pub fn get_site_health_ledger_json(&self) -> Result<String, NativeCoreError> {
+        to_json(&self.engine.get_site_health_ledger())
+    }
+
+    pub fn import_site_health_ledger_json(
+        &self,
+        ledger_json: String,
+    ) -> Result<(), NativeCoreError> {
+        let ledger: SiteHealthLedger =
+            serde_json::from_str(&ledger_json).map_err(|e| NativeCoreError::Failure {
+                reason: e.to_string(),
+            })?;
+        self.engine.import_site_health_ledger(ledger);
+        Ok(())
+    }
+
+    pub fn reset_site_health(&self, site_key: Option<String>) {
+        self.engine.reset_site_health(site_key.as_deref());
+    }
+
+    pub fn probe_stream_url_json(
+        &self,
+        url: String,
+        site_key: String,
+        headers_json: Option<String>,
+    ) -> Result<String, NativeCoreError> {
+        let headers: Option<HashMap<String, String>> = match headers_json {
+            Some(ref raw) if !raw.trim().is_empty() => {
+                Some(serde_json::from_str(raw).map_err(|e| NativeCoreError::Failure {
+                    reason: e.to_string(),
+                })?)
+            }
+            _ => None,
+        };
+        let res = self
+            .runtime
+            .block_on(self.engine.probe_stream_url(&url, &site_key, headers))?;
+        to_json(&res)
+    }
+
+    pub fn probe_play_candidates_json(
+        &self,
+        candidates_json: String,
+        concurrency: u32,
+    ) -> Result<String, NativeCoreError> {
+        let candidates: Vec<PlayCandidateInput> =
+            serde_json::from_str(&candidates_json).map_err(|e| NativeCoreError::Failure {
+                reason: e.to_string(),
+            })?;
+        let res = self
+            .runtime
+            .block_on(self.engine.probe_play_candidates(candidates, concurrency))?;
+        to_json(&res)
+    }
+
+    // =========================================================================
+    // 2. Title Normalization & Anti-Fake-Trailer Series Follow Updates
+    // =========================================================================
+
+    pub fn normalize_media_title(&self, raw_title: String) -> String {
+        core_normalize_media_title(&raw_title)
+    }
+
+    pub fn count_real_episodes(&self, vod_play_url: String) -> NativeRealEpisodeCount {
+        let (count, latest_name) = core_count_real_episodes(&vod_play_url);
+        NativeRealEpisodeCount { count, latest_name }
+    }
+
+    pub fn check_followed_updates_json(
+        &self,
+        follows_json: String,
+        max_sites_per_item: u32,
+    ) -> Result<String, NativeCoreError> {
+        let follows: Vec<FollowSeriesRecord> =
+            serde_json::from_str(&follows_json).map_err(|e| NativeCoreError::Failure {
+                reason: e.to_string(),
+            })?;
+        let updates = self
+            .runtime
+            .block_on(self.engine.check_followed_updates(follows, max_sites_per_item))?;
+        to_json(&updates)
+    }
+
+    // =========================================================================
+    // 3. Accountless 6-Digit Pairing & AES-256-GCM E2EE Sync
+    // =========================================================================
+
+    pub fn sync_get_status_json(&self) -> Result<String, NativeCoreError> {
+        to_json(&self.engine.sync_get_status())
+    }
+
+    pub fn sync_set_api_base(&self, api_base: String) {
+        self.engine.sync_set_api_base(&api_base);
+    }
+
+    pub fn sync_disconnect(&self) {
+        self.engine.sync_disconnect();
+    }
+
+    pub fn sync_create_pairing_code_json(
+        &self,
+        api_base: Option<String>,
+    ) -> Result<String, NativeCoreError> {
+        let session = self
+            .runtime
+            .block_on(self.engine.sync_create_pairing_code(api_base.as_deref()))?;
+        to_json(&session)
+    }
+
+    pub fn sync_claim_pairing_code_json(
+        &self,
+        code: String,
+        api_base: Option<String>,
+    ) -> Result<String, NativeCoreError> {
+        let creds = self.runtime.block_on(
+            self.engine
+                .sync_claim_pairing_code(&code, api_base.as_deref()),
+        )?;
+        to_json(&creds)
+    }
+
+    pub fn sync_push_state_json(
+        &self,
+        state_json: String,
+        api_base: Option<String>,
+    ) -> Result<String, NativeCoreError> {
+        let state: SyncStateV1 =
+            serde_json::from_str(&state_json).map_err(|e| NativeCoreError::Failure {
+                reason: e.to_string(),
+            })?;
+        let res = self
+            .runtime
+            .block_on(self.engine.sync_push_state(&state, api_base.as_deref()))?;
+        to_json(&res)
+    }
+
+    pub fn sync_pull_state_json(
+        &self,
+        since_version: Option<u64>,
+        api_base: Option<String>,
+    ) -> Result<String, NativeCoreError> {
+        let res = self.runtime.block_on(
+            self.engine
+                .sync_pull_state(since_version, api_base.as_deref()),
+        )?;
+        to_json(&res)
+    }
+
+    pub fn sync_merge_states_json(
+        &self,
+        local_json: String,
+        remote_json: String,
+        sync_sources: bool,
+    ) -> Result<String, NativeCoreError> {
+        let local: SyncStateV1 =
+            serde_json::from_str(&local_json).map_err(|e| NativeCoreError::Failure {
+                reason: e.to_string(),
+            })?;
+        let remote: SyncStateV1 =
+            serde_json::from_str(&remote_json).map_err(|e| NativeCoreError::Failure {
+                reason: e.to_string(),
+            })?;
+        let merged = merge_sync_states(&local, &remote, sync_sources);
+        to_json(&merged)
+    }
+
+    pub fn sync_pull_and_merge_json(
+        &self,
+        local_json: String,
+        sync_sources: bool,
+        push_back: bool,
+        api_base: Option<String>,
+    ) -> Result<String, NativeCoreError> {
+        let local: SyncStateV1 =
+            serde_json::from_str(&local_json).map_err(|e| NativeCoreError::Failure {
+                reason: e.to_string(),
+            })?;
+        let outcome = self.runtime.block_on(self.engine.sync_pull_and_merge(
+            &local,
+            sync_sources,
+            push_back,
+            api_base.as_deref(),
+        ))?;
+        to_json(&outcome)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    struct DummySpider;
+    impl NativeSpiderCallback for DummySpider {
+        fn is_available(&self) -> bool {
+            false
+        }
+        fn invoke_spider(
+            &self,
+            _jar_url: String,
+            _api_class: String,
+            _site_key: String,
+            _ext: String,
+            _action: String,
+            _args_json: String,
+        ) -> Result<String, NativeCoreError> {
+            Err(NativeCoreError::Failure {
+                reason: "noop".into(),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct DummyStore {
+        data: Mutex<HashMap<String, String>>,
+    }
+    impl NativeSecretStoreCallback for DummyStore {
+        fn get_string(&self, key: String) -> Option<String> {
+            self.data.lock().unwrap().get(&key).cloned()
+        }
+        fn set_string(&self, key: String, value: String) {
+            self.data.lock().unwrap().insert(key, value);
+        }
+        fn remove(&self, key: String) {
+            self.data.lock().unwrap().remove(&key);
+        }
+    }
+
+    #[test]
+    fn test_ffi_surface_smoke() {
+        let core = AuvNativeCore::new(Box::new(DummySpider), Box::new(DummyStore::default()))
+            .expect("init AuvNativeCore");
+        assert_eq!(
+            core.normalize_media_title("[4K] 庆余年 第二季 (2024) HD中字".into()),
+            "庆余年第二季"
+        );
+        let ep = core.count_real_episodes(
+            "第1集$http://a/1.m3u8#第2集$http://a/2.m3u8#第3集预告$http://a/3p.m3u8".into(),
+        );
+        assert_eq!(ep.count, 2);
+        assert_eq!(ep.latest_name, "第2集");
+
+        let merged_json = core
+            .sync_merge_states_json(
+                r#"{"schemaVersion":1,"updatedAt":100,"history":[{"title":"繁花","positionSec":50,"updatedAt":100}],"follows":[],"siteHealth":{}}"#.into(),
+                r#"{"schemaVersion":1,"updatedAt":200,"history":[{"title":"[4K] 繁花 (2023)","positionSec":300,"updatedAt":200}],"follows":[],"siteHealth":{}}"#.into(),
+                true,
+            )
+            .unwrap();
+        assert!(merged_json.contains("\"positionSec\":300"));
     }
 }
