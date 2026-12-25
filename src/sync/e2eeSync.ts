@@ -34,6 +34,7 @@ export const SYNC_REQUEST_TIMEOUT_MS = 8000;
 export const SYNC_TIMEOUT_ERROR_MESSAGE = '连接同步服务超时，请稍后重试';
 export const PAIR_INITIAL_PUSH_GRACE_MS = 200;
 export const PAIR_CODE_TTL_SEC = 600; // 10 minutes
+export const PAIR_CLOCK_SKEW_TOLERANCE_MS = 30_000;
 export const PAIR_WAIT_POLL_INTERVAL_MS = 2500; // 2.5s lightweight poll while displaying 6-digit code
 export const PBKDF2_ITERATIONS = 100_000;
 export const MAX_SYNC_HISTORY = 80;
@@ -1314,6 +1315,23 @@ export async function syncNow(options: {
   return { ok: true, diff };
 }
 
+export function resolvePairingExpiresAtMs(
+  serverExpiresAt: unknown,
+  localNow = Date.now(),
+  ttlSec = PAIR_CODE_TTL_SEC
+): number {
+  const nowMs = Math.round(localNow);
+  const ttlMs = Math.max(1000, Math.round(ttlSec * 1000));
+  const localExpected = nowMs + ttlMs;
+  const parsed = Number(serverExpiresAt);
+  const hasValidServerTs = Number.isFinite(parsed) && parsed > 0;
+  const candidate =
+    hasValidServerTs && Math.abs(Math.round(parsed) - localExpected) <= PAIR_CLOCK_SKEW_TOLERANCE_MS
+      ? Math.round(parsed)
+      : localExpected;
+  return Math.min(localExpected, Math.max(nowMs + 1000, candidate));
+}
+
 /**
  * Creates a 6-digit numeric pairing code:
  * - Auto-initializes sync credentials if none exist yet, and uploads initial encrypted box snapshot
@@ -1486,7 +1504,7 @@ export async function createPairingCode(options: {
       if (options.signal?.aborted) {
         throw createAbortError();
       }
-      const expiresAtMs = toInt(body.expiresAt, Date.now() + PAIR_CODE_TTL_SEC * 1000);
+      const expiresAtMs = resolvePairingExpiresAtMs(body.expiresAt, Date.now());
 
       releaseSnapshotGrace?.();
 
