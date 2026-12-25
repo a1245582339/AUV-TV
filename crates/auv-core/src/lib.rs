@@ -28,15 +28,21 @@ pub use health::{
 };
 pub use host::{MemorySecretStore, NoopSpiderHost, SecretStore, SpiderHost};
 pub use model::*;
+pub use netdisk::sync_storage::{
+    is_supported_sync_provider, read_sync_file, write_sync_file, SYNC_DIR_NAME,
+    SYNC_NETDISK_TIMEOUT_MS, SYNC_PAIR_FILE_NAME, SYNC_STATE_FILE_NAME,
+};
 pub use probe::{format_speed_label, PlayCandidateInput, StreamProbeResult};
 pub use sync::{
-    claim_pairing_code_remote, create_pairing_code_remote, decrypt_pairing_credentials,
-    decrypt_sync_state, derive_box_auth_token, derive_pairing_aes_key, derive_pairing_code_hash,
-    encrypt_pairing_credentials, encrypt_sync_state, generate_pairing_code,
-    generate_sync_credentials, merge_sync_states, pull_sync_state_remote, push_sync_state_remote,
-    PairingCodeSession, SyncConfigStatus, SyncCredentials, SyncMergeOutcome, SyncPullResult,
-    SyncPushResult, SyncStateV1, SyncedFollowItem, SyncedHistoryItem, SyncedSiteHealth,
-    SyncedSubscriptions, DEFAULT_SYNC_API_BASE,
+    claim_netdisk_pairing_code, classify_pairing_source_conflict, create_netdisk_pairing_code,
+    generate_group_id, generate_pairing_code, is_acceptable_pairing_code,
+    is_pairing_record_expired, merge_sync_states, normalize_sync_source_url,
+    poll_netdisk_pairing_status, remove_netdisk_device, resolve_pairing_expires_at_ms,
+    sanitize_pairing_code, sync_netdisk_now, upsert_device, NetdiskPairingClaimResult,
+    NetdiskPairingCreateResult, NetdiskPairingPollResult, NetdiskRemoveDeviceResult,
+    NetdiskSyncResult, PairingCodeRecord, PairingSourceResolution, SiteHealthEntry, SyncStateV1,
+    SyncStateV2, SyncedDeviceInfo, SyncedFollowItem, SyncedHistoryItem, SyncedSiteHealth,
+    SyncedSubscriptions, PAIR_CLOCK_SKEW_TOLERANCE_MS, PAIR_TTL_SEC,
 };
 
 #[cfg(test)]

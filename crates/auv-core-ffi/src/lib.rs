@@ -2,7 +2,8 @@ use auv_core::{
     count_real_episodes as core_count_real_episodes, merge_sync_states,
     normalize_media_title as core_normalize_media_title, AuvEngine, AuvError, CloudCredentials,
     CloudProvider, CloudQrSession, FollowSeriesRecord, PlayCandidateInput, ProxyProfile,
-    SecretStore, SiteHealthLedger, SpiderHost, SyncStateV1, TvBoxLiveSource, TvBoxSubscription,
+    SecretStore, SiteHealthLedger, SpiderHost, SyncStateV2, SyncedDeviceInfo, TvBoxLiveSource,
+    TvBoxSubscription,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -490,106 +491,130 @@ impl AuvNativeCore {
     }
 
     // =========================================================================
-    // 3. Accountless 6-Digit Pairing & AES-256-GCM E2EE Sync
+    // 3. Personal Netdisk Multi-Device Sync Protocol v2
     // =========================================================================
 
-    pub fn sync_get_status_json(&self) -> Result<String, NativeCoreError> {
-        to_json(&self.engine.sync_get_status())
-    }
-
-    pub fn sync_set_api_base(&self, api_base: String) {
-        self.engine.sync_set_api_base(&api_base);
-    }
-
-    pub fn sync_disconnect(&self) {
-        self.engine.sync_disconnect();
-    }
-
-    pub fn sync_create_pairing_code_json(
+    pub fn sync_create_netdisk_pairing_json(
         &self,
-        api_base: Option<String>,
+        provider: String,
+        device_json: String,
+        local_state_json: String,
     ) -> Result<String, NativeCoreError> {
-        let session = self
-            .runtime
-            .block_on(self.engine.sync_create_pairing_code(api_base.as_deref()))?;
-        to_json(&session)
-    }
-
-    pub fn sync_claim_pairing_code_json(
-        &self,
-        code: String,
-        api_base: Option<String>,
-    ) -> Result<String, NativeCoreError> {
-        let creds = self.runtime.block_on(
-            self.engine
-                .sync_claim_pairing_code(&code, api_base.as_deref()),
-        )?;
-        to_json(&creds)
-    }
-
-    pub fn sync_push_state_json(
-        &self,
-        state_json: String,
-        api_base: Option<String>,
-    ) -> Result<String, NativeCoreError> {
-        let state: SyncStateV1 =
-            serde_json::from_str(&state_json).map_err(|e| NativeCoreError::Failure {
+        let p = parse_provider(&provider)?;
+        let device: SyncedDeviceInfo =
+            serde_json::from_str(&device_json).map_err(|e| NativeCoreError::Failure {
+                reason: e.to_string(),
+            })?;
+        let local_state: SyncStateV2 =
+            serde_json::from_str(&local_state_json).map_err(|e| NativeCoreError::Failure {
                 reason: e.to_string(),
             })?;
         let res = self
             .runtime
-            .block_on(self.engine.sync_push_state(&state, api_base.as_deref()))?;
+            .block_on(
+                self.engine
+                    .sync_create_netdisk_pairing_code(p, &device, &local_state),
+            )?;
         to_json(&res)
     }
 
-    pub fn sync_pull_state_json(
+    pub fn sync_poll_netdisk_pairing_json(
         &self,
-        since_version: Option<u64>,
-        api_base: Option<String>,
+        provider: String,
+        code: String,
+        group_id: String,
     ) -> Result<String, NativeCoreError> {
+        let p = parse_provider(&provider)?;
         let res = self.runtime.block_on(
             self.engine
-                .sync_pull_state(since_version, api_base.as_deref()),
+                .sync_poll_netdisk_pairing_status(p, &code, &group_id),
         )?;
+        to_json(&res)
+    }
+
+    pub fn sync_claim_netdisk_pairing_json(
+        &self,
+        provider: String,
+        code: String,
+        device_json: String,
+        local_state_json: String,
+        overwrite_source_conflict: bool,
+    ) -> Result<String, NativeCoreError> {
+        let p = parse_provider(&provider)?;
+        let device: SyncedDeviceInfo =
+            serde_json::from_str(&device_json).map_err(|e| NativeCoreError::Failure {
+                reason: e.to_string(),
+            })?;
+        let local_state: SyncStateV2 =
+            serde_json::from_str(&local_state_json).map_err(|e| NativeCoreError::Failure {
+                reason: e.to_string(),
+            })?;
+        let res = self.runtime.block_on(self.engine.sync_claim_netdisk_pairing_code(
+            p,
+            &code,
+            &device,
+            &local_state,
+            overwrite_source_conflict,
+        ))?;
+        to_json(&res)
+    }
+
+    pub fn sync_netdisk_now_json(
+        &self,
+        provider: String,
+        device_json: String,
+        local_state_json: String,
+        force_push: bool,
+    ) -> Result<String, NativeCoreError> {
+        let p = parse_provider(&provider)?;
+        let device: SyncedDeviceInfo =
+            serde_json::from_str(&device_json).map_err(|e| NativeCoreError::Failure {
+                reason: e.to_string(),
+            })?;
+        let local_state: SyncStateV2 =
+            serde_json::from_str(&local_state_json).map_err(|e| NativeCoreError::Failure {
+                reason: e.to_string(),
+            })?;
+        let res = self.runtime.block_on(self.engine.sync_netdisk_now(
+            p,
+            &device,
+            &local_state,
+            force_push,
+        ))?;
+        to_json(&res)
+    }
+
+    pub fn sync_remove_netdisk_device_json(
+        &self,
+        provider: String,
+        group_id: String,
+        target_device_id: String,
+    ) -> Result<String, NativeCoreError> {
+        let p = parse_provider(&provider)?;
+        let res = self.runtime.block_on(self.engine.sync_remove_netdisk_device(
+            p,
+            &group_id,
+            &target_device_id,
+        ))?;
         to_json(&res)
     }
 
     pub fn sync_merge_states_json(
         &self,
-        local_json: String,
-        remote_json: String,
+        local_state_json: String,
+        remote_state_json: String,
         sync_sources: bool,
     ) -> Result<String, NativeCoreError> {
-        let local: SyncStateV1 =
-            serde_json::from_str(&local_json).map_err(|e| NativeCoreError::Failure {
+        let local: SyncStateV2 =
+            serde_json::from_str(&local_state_json).map_err(|e| NativeCoreError::Failure {
                 reason: e.to_string(),
             })?;
-        let remote: SyncStateV1 =
-            serde_json::from_str(&remote_json).map_err(|e| NativeCoreError::Failure {
+        let remote: SyncStateV2 =
+            serde_json::from_str(&remote_state_json).map_err(|e| NativeCoreError::Failure {
                 reason: e.to_string(),
             })?;
         let merged = merge_sync_states(&local, &remote, sync_sources);
         to_json(&merged)
-    }
-
-    pub fn sync_pull_and_merge_json(
-        &self,
-        local_json: String,
-        sync_sources: bool,
-        push_back: bool,
-        api_base: Option<String>,
-    ) -> Result<String, NativeCoreError> {
-        let local: SyncStateV1 =
-            serde_json::from_str(&local_json).map_err(|e| NativeCoreError::Failure {
-                reason: e.to_string(),
-            })?;
-        let outcome = self.runtime.block_on(self.engine.sync_pull_and_merge(
-            &local,
-            sync_sources,
-            push_back,
-            api_base.as_deref(),
-        ))?;
-        to_json(&outcome)
     }
 }
 
@@ -652,10 +677,60 @@ mod tests {
         let merged_json = core
             .sync_merge_states_json(
                 r#"{"schemaVersion":1,"updatedAt":100,"history":[{"title":"繁花","positionSec":50,"updatedAt":100}],"follows":[],"siteHealth":{}}"#.into(),
-                r#"{"schemaVersion":1,"updatedAt":200,"history":[{"title":"[4K] 繁花 (2023)","positionSec":300,"updatedAt":200}],"follows":[],"siteHealth":{}}"#.into(),
+                r#"{"schemaVersion":2,"groupId":"g_smoke","version":3,"updatedAt":200,"devices":[{"deviceId":"d1","name":"TV","platform":"tv","pairedAt":100,"lastSeenAt":200}],"history":[{"title":"[4K] 繁花 (2023)","positionSec":300,"updatedAt":200}],"follows":[],"siteHealth":{}}"#.into(),
                 true,
             )
             .unwrap();
+        assert!(merged_json.contains("\"schemaVersion\":2"));
+        assert!(merged_json.contains("\"groupId\":\"g_smoke\""));
         assert!(merged_json.contains("\"positionSec\":300"));
+
+        // Verify unauthenticated netdisk sync FFI calls return structured AuthRequired error
+        let dev_json = r#"{"deviceId":"d_mobile","name":"Pixel 7","platform":"mobile"}"#;
+        let auth_err = core
+            .sync_create_netdisk_pairing_json("quark".into(), dev_json.into(), "{}".into())
+            .unwrap_err();
+        assert!(matches!(
+            auth_err,
+            NativeCoreError::AuthRequired { ref provider, .. } if provider == "quark"
+        ));
+
+        let poll_err = core
+            .sync_poll_netdisk_pairing_json("ali".into(), "087309".into(), "g1".into())
+            .unwrap_err();
+        assert!(matches!(
+            poll_err,
+            NativeCoreError::AuthRequired { ref provider, .. } if provider == "ali"
+        ));
+
+        let claim_err = core
+            .sync_claim_netdisk_pairing_json(
+                "baidu".into(),
+                "087309".into(),
+                dev_json.into(),
+                "{}".into(),
+                false,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            claim_err,
+            NativeCoreError::AuthRequired { ref provider, .. } if provider == "baidu"
+        ));
+
+        let sync_err = core
+            .sync_netdisk_now_json("pan123".into(), dev_json.into(), "{}".into(), false)
+            .unwrap_err();
+        assert!(matches!(
+            sync_err,
+            NativeCoreError::AuthRequired { ref provider, .. } if provider == "pan123"
+        ));
+
+        let rem_err = core
+            .sync_remove_netdisk_device_json("uc".into(), "g1".into(), "d_other".into())
+            .unwrap_err();
+        assert!(matches!(
+            rem_err,
+            NativeCoreError::AuthRequired { ref provider, .. } if provider == "uc"
+        ));
     }
 }

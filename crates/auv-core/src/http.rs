@@ -7,7 +7,7 @@ use url::Url;
 #[derive(Debug, Clone, Default)]
 pub struct HttpRequest {
     pub url: String,
-    pub method: String, // "GET" | "POST" | "HEAD"
+    pub method: String, // "GET" | "POST" | "PUT" | "HEAD"
     pub ua: Option<String>,
     pub referer: Option<String>,
     pub origin: Option<String>,
@@ -39,12 +39,40 @@ impl HttpRequest {
         }
     }
 
+    pub fn post_bytes(
+        url: impl Into<String>,
+        body: Vec<u8>,
+        content_type: Option<String>,
+    ) -> Self {
+        Self {
+            url: url.into(),
+            method: "POST".to_string(),
+            content_type,
+            body: Some(body),
+            ..Default::default()
+        }
+    }
+
     pub fn put_json(url: impl Into<String>, body: String) -> Self {
         Self {
             url: url.into(),
             method: "PUT".to_string(),
             content_type: Some("application/json".to_string()),
             body: Some(body.into_bytes()),
+            ..Default::default()
+        }
+    }
+
+    pub fn put_bytes(
+        url: impl Into<String>,
+        body: Vec<u8>,
+        content_type: Option<String>,
+    ) -> Self {
+        Self {
+            url: url.into(),
+            method: "PUT".to_string(),
+            content_type,
+            body: Some(body),
             ..Default::default()
         }
     }
@@ -80,6 +108,19 @@ impl HttpResponse {
 
     pub fn json<T: serde::de::DeserializeOwned>(&self) -> AuvResult<T> {
         serde_json::from_slice(&self.body).map_err(|e| AuvError::Parse(e.to_string()))
+    }
+
+    pub fn header(&self, name: &str) -> Option<&str> {
+        let lower = name.to_ascii_lowercase();
+        self.headers
+            .get(&lower)
+            .or_else(|| {
+                self.headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v)
+            })
+            .map(|s| s.as_str())
     }
 }
 
@@ -259,7 +300,13 @@ impl HttpTransport for ReqwestTransport {
                 reqwest::Method::POST | reqwest::Method::PUT | reqwest::Method::PATCH
             ) {
                 if let Some(ref ct) = req.content_type {
-                    builder = builder.header("Content-Type", ct);
+                    if !req
+                        .extra_headers
+                        .keys()
+                        .any(|k| k.eq_ignore_ascii_case("content-type"))
+                    {
+                        builder = builder.header("Content-Type", ct);
+                    }
                 }
                 if let Some(ref body) = req.body {
                     builder = builder.body(body.clone());

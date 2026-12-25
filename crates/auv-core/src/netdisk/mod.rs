@@ -2,6 +2,7 @@ pub mod ali;
 pub mod baidu;
 pub mod pan123;
 pub mod quark;
+pub mod sync_storage;
 pub mod uc;
 
 use crate::error::{AuvError, AuvResult};

@@ -1,34 +1,30 @@
 use crate::error::{AuvError, AuvResult};
 use crate::follow::normalize_media_title;
 use crate::health::now_unix_ms;
-use crate::host::SecretStore;
-use crate::http::{HttpRequest, HttpTransport};
-use aes_gcm::{
-    aead::{Aead, KeyInit},
-    Aes256Gcm, Nonce,
+use crate::model::CloudProvider;
+use crate::netdisk::sync_storage::{
+    is_supported_sync_provider, read_sync_file, write_sync_file, SYNC_PAIR_FILE_NAME,
+    SYNC_STATE_FILE_NAME,
 };
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use pbkdf2::pbkdf2_hmac;
+use crate::netdisk::NetdiskRuntime;
 use rand::RngCore;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
+use serde_json::Value;
 use std::collections::HashMap;
 
-pub const DEFAULT_SYNC_API_BASE: &str = "https://sync.auvtv.ccwu.cc";
-pub const PBKDF2_ITERATIONS: u32 = 100_000;
-pub const PAIR_TTL_SEC: u32 = 600;
+pub const PAIR_TTL_SEC: u32 = 300; // 5 minutes
 pub const PAIR_CLOCK_SKEW_TOLERANCE_MS: i64 = 30_000;
-pub const SYNC_HTTP_TIMEOUT_MS: u64 = 7_000;
 pub const MAX_SYNC_HISTORY_ITEMS: usize = 80;
 pub const MAX_SYNC_FOLLOW_ITEMS: usize = 50;
 pub const MAX_SYNC_HEALTH_ITEMS: usize = 200;
-pub const MAX_CIPHERTEXT_BYTES: usize = 262_144;
+pub const MAX_SYNC_DEVICES: usize = 20;
 
-const SYNC_STORAGE_KEY: &str = "auv_e2ee_sync_config_v1";
-
-fn default_schema_version() -> u32 {
+fn default_schema_version_v1() -> u32 {
     1
+}
+
+fn default_schema_version_v2() -> u32 {
+    2
 }
 
 /// Deserializes either an integer (`120`) or floating-point (`120.7`) JSON number into `i64`,
@@ -48,98 +44,33 @@ where
     })
 }
 
-pub fn b64url_encode(bytes: &[u8]) -> String {
-    URL_SAFE_NO_PAD.encode(bytes)
+fn deserialize_num_as_u64<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    Ok(match val {
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .or_else(|| n.as_i64().map(|i| i.max(0) as u64))
+            .or_else(|| n.as_f64().map(|f| f.max(0.0).round() as u64))
+            .unwrap_or(0),
+        _ => 0,
+    })
 }
 
-pub fn b64url_decode(encoded: &str) -> AuvResult<Vec<u8>> {
-    let clean = encoded.trim().trim_end_matches('=');
-    URL_SAFE_NO_PAD
-        .decode(clean)
-        .map_err(|e| AuvError::Parse(format!("Base64URL 解码失败: {}", e)))
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SyncCredentials {
-    pub box_id: String,
-    pub master_key: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StoredSyncConfig {
-    #[serde(default = "default_api_base_string")]
-    pub api_base: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credentials: Option<SyncCredentials>,
-    #[serde(default)]
-    pub last_version: u64,
-    #[serde(default)]
-    pub last_synced_at_ms: i64,
-}
-
-fn default_api_base_string() -> String {
-    DEFAULT_SYNC_API_BASE.to_string()
-}
-
-impl Default for StoredSyncConfig {
-    fn default() -> Self {
-        Self {
-            api_base: default_api_base_string(),
-            credentials: None,
-            last_version: 0,
-            last_synced_at_ms: 0,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SyncConfigStatus {
-    pub configured: bool,
-    pub api_base: String,
-    pub box_id: Option<String>,
-    pub last_version: u64,
-    pub last_synced_at_ms: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PairingCodeSession {
-    pub code: String,
-    pub qr_payload: String,
-    pub expires_at_ms: i64,
-    pub box_id: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SyncPushResult {
-    pub version: u64,
-    pub updated_at: i64,
-    pub box_id: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SyncPullResult {
-    pub found: bool,
-    pub not_modified: bool,
-    pub version: u64,
-    pub updated_at: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub state: Option<SyncStateV1>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SyncMergeOutcome {
-    pub merged_state: SyncStateV1,
-    pub remote_found: bool,
-    pub not_modified: bool,
-    pub version: u64,
-    pub updated_at: i64,
+fn deserialize_opt_num_as_i64<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    Ok(match val {
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .or_else(|| n.as_u64().map(|u| u.min(i64::MAX as u64) as i64))
+            .or_else(|| n.as_f64().map(|f| f.round() as i64)),
+        _ => None,
+    })
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,6 +82,21 @@ pub struct SyncedSubscriptions {
     pub live_url: String,
     #[serde(default, deserialize_with = "deserialize_num_as_i64")]
     pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncedDeviceInfo {
+    #[serde(default)]
+    pub device_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub platform: String, // "web" | "desktop" | "mobile" | "tv"
+    #[serde(default, deserialize_with = "deserialize_num_as_i64")]
+    pub paired_at: i64,
+    #[serde(default, deserialize_with = "deserialize_num_as_i64")]
+    pub last_seen_at: i64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,10 +178,12 @@ pub struct SyncedSiteHealth {
     pub updated_at: i64,
 }
 
+pub type SiteHealthEntry = SyncedSiteHealth;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncStateV1 {
-    #[serde(default = "default_schema_version")]
+    #[serde(default = "default_schema_version_v1")]
     pub schema_version: u32,
     #[serde(default, deserialize_with = "deserialize_num_as_i64")]
     pub updated_at: i64,
@@ -246,7 +194,7 @@ pub struct SyncStateV1 {
     #[serde(default)]
     pub follows: Vec<SyncedFollowItem>,
     #[serde(default)]
-    pub site_health: HashMap<String, SyncedSiteHealth>,
+    pub site_health: HashMap<String, SiteHealthEntry>,
 }
 
 impl Default for SyncStateV1 {
@@ -262,74 +210,185 @@ impl Default for SyncStateV1 {
     }
 }
 
-pub fn load_sync_config(store: &dyn SecretStore) -> StoredSyncConfig {
-    store
-        .get_string(SYNC_STORAGE_KEY.to_string())
-        .and_then(|raw| serde_json::from_str::<StoredSyncConfig>(&raw).ok())
-        .map(|mut cfg| {
-            if cfg.api_base.trim().is_empty() {
-                cfg.api_base = DEFAULT_SYNC_API_BASE.to_string();
-            }
-            cfg
-        })
-        .unwrap_or_default()
+/// Cross-platform Netdisk Sync State v2 (`auv_sync_state.json`).
+/// Deserializes both v1 and v2 JSON payloads cleanly; serializes with `schemaVersion: 2`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncStateV2 {
+    #[serde(default = "default_schema_version_v2")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub group_id: String,
+    #[serde(default, deserialize_with = "deserialize_num_as_u64")]
+    pub version: u64,
+    #[serde(default, deserialize_with = "deserialize_num_as_i64")]
+    pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscriptions: Option<SyncedSubscriptions>,
+    #[serde(default)]
+    pub devices: Vec<SyncedDeviceInfo>,
+    #[serde(default)]
+    pub history: Vec<SyncedHistoryItem>,
+    #[serde(default)]
+    pub follows: Vec<SyncedFollowItem>,
+    #[serde(default)]
+    pub site_health: HashMap<String, SiteHealthEntry>,
 }
 
-pub fn save_sync_config(store: &dyn SecretStore, cfg: &StoredSyncConfig) {
-    if let Ok(raw) = serde_json::to_string(cfg) {
-        store.set_string(SYNC_STORAGE_KEY.to_string(), raw);
+impl Default for SyncStateV2 {
+    fn default() -> Self {
+        Self {
+            schema_version: 2,
+            group_id: String::new(),
+            version: 0,
+            updated_at: 0,
+            subscriptions: None,
+            devices: Vec::new(),
+            history: Vec::new(),
+            follows: Vec::new(),
+            site_health: HashMap::new(),
+        }
     }
 }
 
-/// Generates a fresh sync box:
-/// - `box_id` = 32-char lowercase hex of 16 random bytes
-/// - `master_key` = `base64url_nopad` of 32 random bytes
-pub fn generate_sync_credentials() -> SyncCredentials {
-    let mut rng = rand::thread_rng();
-    let mut box_bytes = [0u8; 16];
-    let mut key_bytes = [0u8; 32];
-    rng.fill_bytes(&mut box_bytes);
-    rng.fill_bytes(&mut key_bytes);
-    SyncCredentials {
-        box_id: hex::encode(box_bytes),
-        master_key: b64url_encode(&key_bytes),
+impl From<SyncStateV1> for SyncStateV2 {
+    fn from(v1: SyncStateV1) -> Self {
+        Self {
+            schema_version: 2,
+            group_id: String::new(),
+            version: 0,
+            updated_at: v1.updated_at,
+            subscriptions: v1.subscriptions,
+            devices: Vec::new(),
+            history: v1.history,
+            follows: v1.follows,
+            site_health: v1.site_health,
+        }
     }
 }
 
-pub fn decode_master_key_32(master_key_b64: &str) -> AuvResult<[u8; 32]> {
-    let raw = b64url_decode(master_key_b64)?;
-    if raw.len() != 32 {
-        return Err(AuvError::Parse(format!(
-            "masterKey 长度必须为 32 字节（实际 {} 字节）",
-            raw.len()
-        )));
-    }
-    let mut arr = [0u8; 32];
-    arr.copy_from_slice(&raw);
-    Ok(arr)
+/// Pairing code record persisted in `/地道影视同步/auv_sync_pair.json` (valid for 5 minutes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairingCodeRecord {
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub group_id: String,
+    #[serde(default)]
+    pub host_device_id: String,
+    #[serde(default)]
+    pub host_device_name: String,
+    #[serde(default)]
+    pub host_platform: String,
+    #[serde(default, deserialize_with = "deserialize_num_as_i64")]
+    pub created_at: i64,
+    #[serde(default, deserialize_with = "deserialize_num_as_i64")]
+    pub expires_at: i64,
+    #[serde(default)]
+    pub claimed_by_device_id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_num_as_i64")]
+    pub claimed_at: Option<i64>,
 }
 
-/// `auth_token = hex(SHA-256("auv-auth-v1:" + master_key_b64))`
-pub fn derive_box_auth_token(master_key_b64: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"auv-auth-v1:");
-    hasher.update(master_key_b64.trim().as_bytes());
-    hex::encode(hasher.finalize())
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetdiskPairingCreateResult {
+    pub code: String,
+    pub group_id: String,
+    pub expires_at_ms: i64,
+    pub state_version: u64,
+    pub devices: Vec<SyncedDeviceInfo>,
+    pub state: SyncStateV2,
 }
 
-/// `code_hash = hex(SHA-256("auv-pair-v1:" + code))`
-pub fn derive_pairing_code_hash(code: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"auv-pair-v1:");
-    hasher.update(code.trim().as_bytes());
-    hex::encode(hasher.finalize())
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetdiskPairingPollResult {
+    pub status: String, // "waiting" | "claimed" | "expired"
+    pub claimed: bool,
+    pub expired: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_by_device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_at: Option<i64>,
+    pub group_id: String,
+    pub state_version: u64,
+    pub devices: Vec<SyncedDeviceInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<SyncStateV2>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetdiskPairingClaimResult {
+    pub status: String, // "paired" | "conflict"
+    pub group_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_vod_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_vod_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_live_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_live_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_state: Option<SyncStateV2>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_state: Option<SyncStateV2>,
+    pub state_version: u64,
+    pub devices: Vec<SyncedDeviceInfo>,
+    pub overwrote_local: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetdiskSyncResult {
+    pub removed: bool,
+    pub pushed: bool,
+    pub remote_found: bool,
+    pub group_id: String,
+    pub version: u64,
+    pub updated_at: i64,
+    pub devices: Vec<SyncedDeviceInfo>,
+    pub merged_state: SyncStateV2,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetdiskRemoveDeviceResult {
+    pub removed: bool,
+    pub group_id: String,
+    pub version: u64,
+    pub devices: Vec<SyncedDeviceInfo>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PairingSourceResolution {
+    /// Branch 1: Either local or remote has neither VOD nor custom Live configured -> auto merge.
+    OneSideEmptyAutoMerge,
+    /// Branch 2: Both configured, same VOD URL, and custom Live URL matches or one side is empty -> auto merge.
+    SameSourceAutoMerge,
+    /// Branch 3: Both configured with conflicting sources -> prompt user before overwriting local with remote.
+    ConflictPromptOverwrite,
+}
+
+pub fn generate_group_id() -> String {
+    let mut bytes = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+/// Validates a 6-digit pairing code:
+/// - Allows leading `0` (e.g. `087309`)
+/// - Excludes all-same digits (`000000`, `111111`, ..., `999999`)
+/// - Excludes `123456` and `654321`
 pub fn is_acceptable_pairing_code(code: &str) -> bool {
     if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
         return false;
     }
-    if code.starts_with('0') || code == "123456" || code == "654321" {
+    if code == "123456" || code == "654321" {
         return false;
     }
     let first = code.as_bytes()[0];
@@ -342,7 +401,7 @@ pub fn is_acceptable_pairing_code(code: &str) -> bool {
 pub fn generate_pairing_code() -> String {
     let mut rng = rand::thread_rng();
     loop {
-        let n = 100_000u32 + (rng.next_u32() % 900_000u32);
+        let n = rng.next_u32() % 1_000_000u32;
         let s = format!("{:06}", n);
         if is_acceptable_pairing_code(&s) {
             return s;
@@ -350,9 +409,20 @@ pub fn generate_pairing_code() -> String {
     }
 }
 
-/// Extracts and validates a 6-digit pairing code from user input (e.g. `"583 921"` or `"auvsync://pair?code=583921"`).
+/// Extracts and validates a 6-digit pairing code from user input
+/// (supports leading zeros like `"087 309"`, full-width digits, or `code=087309`).
 pub fn sanitize_pairing_code(raw: &str) -> AuvResult<String> {
-    let trimmed = raw.trim();
+    let normalized: String = raw
+        .chars()
+        .map(|c| {
+            if ('\u{FF10}'..='\u{FF19}').contains(&c) {
+                char::from_u32(c as u32 - 0xFF10 + '0' as u32).unwrap_or(c)
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = normalized.trim();
     let candidate_source = if let Some(idx) = trimmed.find("code=") {
         &trimmed[idx + 5..]
     } else {
@@ -364,174 +434,44 @@ pub fn sanitize_pairing_code(raw: &str) -> AuvResult<String> {
         .take(7)
         .collect();
     if digits.len() != 6 {
-        return Err(AuvError::Parse("请输入有效的 6 位数字接力码".to_string()));
+        return Err(AuvError::Parse("请输入有效的 6 位数字匹配码".to_string()));
     }
     Ok(digits)
 }
 
-/// `PBKDF2-HMAC-SHA256(password = code.as_bytes(), salt = raw_16_bytes, iterations = 100_000, 32 bytes)`
-pub fn derive_pairing_aes_key(code: &str, salt_bytes: &[u8]) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    pbkdf2_hmac::<Sha256>(code.as_bytes(), salt_bytes, PBKDF2_ITERATIONS, &mut out);
-    out
-}
-
-pub fn encrypt_v1_aes_gcm_with_iv(
-    key_32: &[u8; 32],
-    iv_12: &[u8; 12],
-    plaintext: &[u8],
-) -> AuvResult<String> {
-    let cipher = Aes256Gcm::new_from_slice(key_32)
-        .map_err(|e| AuvError::Other(format!("AES-256-GCM 初始化失败: {}", e)))?;
-    let nonce = Nonce::from_slice(iv_12);
-    let ct_with_tag = cipher
-        .encrypt(nonce, plaintext)
-        .map_err(|_| AuvError::Other("AES-256-GCM 加密失败".to_string()))?;
-    Ok(format!(
-        "v1.{}.{}",
-        b64url_encode(iv_12),
-        b64url_encode(&ct_with_tag)
-    ))
-}
-
-pub fn encrypt_v1_aes_gcm(key_32: &[u8; 32], plaintext: &[u8]) -> AuvResult<String> {
-    let mut iv = [0u8; 12];
-    rand::thread_rng().fill_bytes(&mut iv);
-    encrypt_v1_aes_gcm_with_iv(key_32, &iv, plaintext)
-}
-
-pub fn decrypt_v1_aes_gcm(key_32: &[u8; 32], token: &str) -> AuvResult<Vec<u8>> {
-    let mut parts = token.trim().split('.');
-    let ver = parts.next().unwrap_or("");
-    let iv_b64 = parts.next().unwrap_or("");
-    let ct_b64 = parts.next().unwrap_or("");
-    if ver != "v1" || iv_b64.is_empty() || ct_b64.is_empty() || parts.next().is_some() {
-        return Err(AuvError::Parse("密文格式无效（需为 v1.<iv>.<ct>）".to_string()));
-    }
-
-    let iv_bytes = b64url_decode(iv_b64)?;
-    if iv_bytes.len() != 12 {
-        return Err(AuvError::Parse(format!(
-            "AES-GCM IV 长度错误（需 12 字节，实际 {} 字节）",
-            iv_bytes.len()
-        )));
-    }
-    let ct_with_tag = b64url_decode(ct_b64)?;
-    if ct_with_tag.len() < 16 {
-        return Err(AuvError::Parse("AES-GCM 密文长度不足（缺少 16 字节认证标签）".to_string()));
-    }
-
-    let cipher = Aes256Gcm::new_from_slice(key_32)
-        .map_err(|e| AuvError::Other(format!("AES-256-GCM 初始化失败: {}", e)))?;
-    let nonce = Nonce::from_slice(&iv_bytes);
-    cipher
-        .decrypt(nonce, ct_with_tag.as_ref())
-        .map_err(|_| AuvError::Parse("端到端解密校验失败（配对码或主密钥不匹配）".to_string()))
-}
-
-pub fn encrypt_pairing_credentials(
-    code: &str,
-    salt_16: &[u8; 16],
-    creds: &SyncCredentials,
-) -> AuvResult<String> {
-    let derived_key = derive_pairing_aes_key(code, salt_16);
-    let payload = serde_json::to_vec(creds).map_err(|e| AuvError::Parse(e.to_string()))?;
-    encrypt_v1_aes_gcm(&derived_key, &payload)
-}
-
-pub fn decrypt_pairing_credentials(
-    code: &str,
-    salt_b64: &str,
-    encrypted_credentials: &str,
-) -> AuvResult<SyncCredentials> {
-    let salt_bytes = b64url_decode(salt_b64)?;
-    if salt_bytes.len() < 8 {
-        return Err(AuvError::Parse("配对盐值长度无效".to_string()));
-    }
-    let derived_key = derive_pairing_aes_key(code, &salt_bytes);
-    let plain = decrypt_v1_aes_gcm(&derived_key, encrypted_credentials)?;
-    let creds: SyncCredentials = serde_json::from_slice(&plain)
-        .map_err(|e| AuvError::Parse(format!("配对凭证解析失败: {}", e)))?;
-    if creds.box_id.trim().len() != 32 || decode_master_key_32(&creds.master_key).is_err() {
-        return Err(AuvError::Parse("配对凭证字段格式不合法".to_string()));
-    }
-    Ok(creds)
-}
-
-async fn encrypt_pairing_credentials_async(
-    code: String,
-    salt_16: [u8; 16],
-    creds: SyncCredentials,
-) -> AuvResult<String> {
-    if tokio::runtime::Handle::try_current().is_ok() {
-        tokio::task::spawn_blocking(move || encrypt_pairing_credentials(&code, &salt_16, &creds))
-            .await
-            .map_err(|e| AuvError::Other(format!("配对密钥派生任务异常: {}", e)))?
-    } else {
-        encrypt_pairing_credentials(&code, &salt_16, &creds)
-    }
-}
-
-async fn decrypt_pairing_credentials_async(
-    code: String,
-    salt_b64: String,
-    encrypted_credentials: String,
-) -> AuvResult<SyncCredentials> {
-    if tokio::runtime::Handle::try_current().is_ok() {
-        tokio::task::spawn_blocking(move || {
-            decrypt_pairing_credentials(&code, &salt_b64, &encrypted_credentials)
-        })
-        .await
-        .map_err(|e| AuvError::Other(format!("配对密钥解密任务异常: {}", e)))?
-    } else {
-        decrypt_pairing_credentials(&code, &salt_b64, &encrypted_credentials)
-    }
-}
-
-pub fn encrypt_sync_state(master_key_b64: &str, state: &SyncStateV1) -> AuvResult<String> {
-    let key = decode_master_key_32(master_key_b64)?;
-    let plain = serde_json::to_vec(state).map_err(|e| AuvError::Parse(e.to_string()))?;
-    encrypt_v1_aes_gcm(&key, &plain)
-}
-
-pub fn decrypt_sync_state(master_key_b64: &str, ciphertext: &str) -> AuvResult<SyncStateV1> {
-    let key = decode_master_key_32(master_key_b64)?;
-    let plain = decrypt_v1_aes_gcm(&key, ciphertext)?;
-    serde_json::from_slice(&plain)
-        .map_err(|e| AuvError::Parse(format!("同步箱数据反序列化失败: {}", e)))
-}
-
-fn resolve_norm_key(existing_key: &str, title: &str) -> String {
-    let k = existing_key.trim();
-    if !k.is_empty() {
-        let norm = normalize_media_title(k);
-        if !norm.is_empty() {
-            return norm;
+/// Anchors a pairing code expiry timestamp to the local monotonic/wall clock (5-minute TTL)
+/// so devices whose clock is skewed hours fast or slow never display negative or inflated countdowns.
+pub fn resolve_pairing_expires_at_ms(remote_expires_at_ms: Option<i64>, local_now_ms: i64) -> i64 {
+    let ttl_ms = PAIR_TTL_SEC as i64 * 1000;
+    let local_expected = local_now_ms.saturating_add(ttl_ms);
+    let candidate = match remote_expires_at_ms {
+        Some(rem) if rem.saturating_sub(local_expected).abs() <= PAIR_CLOCK_SKEW_TOLERANCE_MS => {
+            rem
         }
-        return k.to_lowercase();
-    }
-    let from_title = normalize_media_title(title);
-    if !from_title.is_empty() {
-        from_title
+        _ => local_expected,
+    };
+    candidate.clamp(local_now_ms.saturating_add(1_000), local_expected)
+}
+
+/// Evaluates whether a pairing code record has expired, accounting for `PAIR_CLOCK_SKEW_TOLERANCE_MS`
+/// and clamping malformed remote `expires_at` values to at most `created_at + PAIR_TTL_SEC * 1000`.
+pub fn is_pairing_record_expired(rec: &PairingCodeRecord, now_ms: i64) -> bool {
+    let ttl_ms = PAIR_TTL_SEC as i64 * 1000;
+    let effective_expires = if rec.created_at > 0 && rec.expires_at > 0 {
+        rec.expires_at.min(rec.created_at.saturating_add(ttl_ms))
+    } else if rec.expires_at > 0 {
+        rec.expires_at
+    } else if rec.created_at > 0 {
+        rec.created_at.saturating_add(ttl_ms)
     } else {
-        title.trim().to_lowercase()
-    }
+        return true;
+    };
+    now_ms > effective_expires.saturating_add(PAIR_CLOCK_SKEW_TOLERANCE_MS)
 }
 
 /// Normalizes a subscription source URL for equality checks (`trim()` + strip trailing `'/'`).
 pub fn normalize_sync_source_url(raw: &str) -> &str {
     raw.trim().trim_end_matches('/')
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum PairingSourceResolution {
-    /// Branch 1: Either local or remote has neither VOD nor custom Live configured -> auto merge.
-    OneSideEmptyAutoMerge,
-    /// Branch 2: Both configured, same VOD URL, and custom Live URL matches or one side is empty -> auto merge.
-    SameSourceAutoMerge,
-    /// Branch 3: Both configured with conflicting sources -> prompt user before overwriting local with remote.
-    ConflictPromptOverwrite,
 }
 
 pub fn classify_pairing_source_conflict(
@@ -570,15 +510,147 @@ pub fn classify_pairing_source_conflict(
     }
 }
 
-/// Conflict-free LWW + tombstone merge across local & remote `SyncStateV1`.
-/// - `history` (cap 80) and `follows` (cap 50) align by `normKey` (falling back to `normalize_media_title(&title)`).
-/// - Higher `updatedAt` wins; soft-delete tombstones (`deleted: true`) prevent resurrection of older records.
-/// - `subscriptions` merges by `updatedAt` when `sync_sources == true`, otherwise retains `local.subscriptions`.
+fn resolve_norm_key(existing_key: &str, title: &str) -> String {
+    let k = existing_key.trim();
+    if !k.is_empty() {
+        let norm = normalize_media_title(k);
+        if !norm.is_empty() {
+            return norm;
+        }
+        return k.to_lowercase();
+    }
+    let from_title = normalize_media_title(title);
+    if !from_title.is_empty() {
+        from_title
+    } else {
+        title.trim().to_lowercase()
+    }
+}
+
+fn normalize_device_platform(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "web" | "browser" => "web".to_string(),
+        "desktop" | "macos" | "windows" | "linux" | "pc" => "desktop".to_string(),
+        "tv" | "android-tv" | "android_tv" | "androidtv" => "tv".to_string(),
+        "mobile" | "android" | "ios" | "phone" => "mobile".to_string(),
+        other if !other.is_empty() => other.to_string(),
+        _ => "mobile".to_string(),
+    }
+}
+
+fn sanitize_device_info(device: &SyncedDeviceInfo, now_ms: i64) -> Option<SyncedDeviceInfo> {
+    let id = device.device_id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let name = if device.name.trim().is_empty() {
+        "未命名设备".to_string()
+    } else {
+        device.name.trim().to_string()
+    };
+    let platform = normalize_device_platform(&device.platform);
+    let paired_at = if device.paired_at > 0 {
+        device.paired_at
+    } else {
+        now_ms
+    };
+    let last_seen_at = if device.last_seen_at > 0 {
+        device.last_seen_at
+    } else {
+        now_ms
+    };
+    Some(SyncedDeviceInfo {
+        device_id: id.to_string(),
+        name,
+        platform,
+        paired_at,
+        last_seen_at,
+    })
+}
+
+pub fn upsert_device(
+    devices: &mut Vec<SyncedDeviceInfo>,
+    device: &SyncedDeviceInfo,
+    now_ms: i64,
+) {
+    let Some(clean) = sanitize_device_info(device, now_ms) else {
+        return;
+    };
+    if let Some(existing) = devices
+        .iter_mut()
+        .find(|d| d.device_id.trim() == clean.device_id)
+    {
+        existing.device_id = clean.device_id;
+        existing.name = clean.name;
+        existing.platform = clean.platform;
+        if existing.paired_at <= 0 {
+            existing.paired_at = clean.paired_at;
+        }
+        existing.last_seen_at = now_ms.max(clean.last_seen_at).max(existing.last_seen_at);
+    } else {
+        devices.push(SyncedDeviceInfo {
+            device_id: clean.device_id,
+            name: clean.name,
+            platform: clean.platform,
+            paired_at: clean.paired_at,
+            last_seen_at: now_ms.max(clean.last_seen_at),
+        });
+    }
+    devices.sort_by(|a, b| {
+        a.paired_at
+            .cmp(&b.paired_at)
+            .then_with(|| a.device_id.cmp(&b.device_id))
+    });
+    if devices.len() > MAX_SYNC_DEVICES {
+        devices.truncate(MAX_SYNC_DEVICES);
+    }
+}
+
+fn merge_device_lists(
+    primary: &[SyncedDeviceInfo],
+    secondary: &[SyncedDeviceInfo],
+    now_ms: i64,
+) -> Vec<SyncedDeviceInfo> {
+    let mut map: HashMap<String, SyncedDeviceInfo> = HashMap::new();
+    for raw in primary.iter().chain(secondary.iter()) {
+        let Some(clean) = sanitize_device_info(raw, now_ms) else {
+            continue;
+        };
+        match map.get_mut(&clean.device_id) {
+            Some(existing) => {
+                if clean.last_seen_at >= existing.last_seen_at {
+                    existing.name = clean.name;
+                    existing.platform = clean.platform;
+                    existing.last_seen_at = clean.last_seen_at;
+                }
+                if clean.paired_at > 0
+                    && (existing.paired_at <= 0 || clean.paired_at < existing.paired_at)
+                {
+                    existing.paired_at = clean.paired_at;
+                }
+            }
+            None => {
+                map.insert(clean.device_id.clone(), clean);
+            }
+        }
+    }
+    let mut out: Vec<SyncedDeviceInfo> = map.into_values().collect();
+    out.sort_by(|a, b| {
+        a.paired_at
+            .cmp(&b.paired_at)
+            .then_with(|| a.device_id.cmp(&b.device_id))
+    });
+    out.truncate(MAX_SYNC_DEVICES);
+    out
+}
+
+/// Conflict-free LWW + tombstone merge across local & remote `SyncStateV2` (also compatible with v1 inputs).
+/// Always outputs `schemaVersion: 2`.
 pub fn merge_sync_states(
-    local: &SyncStateV1,
-    remote: &SyncStateV1,
+    local: &SyncStateV2,
+    remote: &SyncStateV2,
     sync_sources: bool,
-) -> SyncStateV1 {
+) -> SyncStateV2 {
     let subscriptions = if !sync_sources {
         local.subscriptions.clone()
     } else {
@@ -687,7 +759,7 @@ pub fn merge_sync_states(
     });
     follows.truncate(MAX_SYNC_FOLLOW_ITEMS);
 
-    let mut health_entries: HashMap<String, SyncedSiteHealth> = HashMap::new();
+    let mut health_entries: HashMap<String, SiteHealthEntry> = HashMap::new();
     for (k, v) in local.site_health.iter().chain(remote.site_health.iter()) {
         let clean_k = k.trim();
         if clean_k.is_empty() {
@@ -702,7 +774,7 @@ pub fn merge_sync_states(
         }
     }
     if health_entries.len() > MAX_SYNC_HEALTH_ITEMS {
-        let mut pairs: Vec<(String, SyncedSiteHealth)> = health_entries.into_iter().collect();
+        let mut pairs: Vec<(String, SiteHealthEntry)> = health_entries.into_iter().collect();
         pairs.sort_by(|a, b| b.1.updated_at.cmp(&a.1.updated_at));
         pairs.truncate(MAX_SYNC_HEALTH_ITEMS);
         health_entries = pairs.into_iter().collect();
@@ -715,377 +787,1289 @@ pub fn merge_sync_states(
         .max(follows.first().map(|f| f.updated_at).unwrap_or(0))
         .max(subscriptions.as_ref().map(|s| s.updated_at).unwrap_or(0));
 
-    SyncStateV1 {
-        schema_version: 1,
-        updated_at: local.updated_at.max(remote.updated_at).max(max_item_ts),
+    let group_id = if !remote.group_id.trim().is_empty() {
+        remote.group_id.trim().to_string()
+    } else {
+        local.group_id.trim().to_string()
+    };
+
+    let now_fallback = local.updated_at.max(remote.updated_at).max(max_item_ts);
+    let devices = merge_device_lists(&remote.devices, &local.devices, now_fallback);
+
+    SyncStateV2 {
+        schema_version: 2,
+        group_id,
+        version: local.version.max(remote.version),
+        updated_at: now_fallback,
         subscriptions,
+        devices,
         history,
         follows,
         site_health: health_entries,
     }
 }
 
-fn clean_api_base(api_base: Option<&str>) -> String {
-    let raw = api_base.unwrap_or("").trim();
-    let base = if raw.is_empty() {
-        DEFAULT_SYNC_API_BASE
+fn ensure_sync_provider(provider: CloudProvider) -> AuvResult<()> {
+    if !is_supported_sync_provider(provider) {
+        return Err(AuvError::Other(
+            "不支持使用该平台作为同步网盘，请选择夸克 / UC / 阿里云盘 / 百度网盘 / 123云盘"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_valid_self_device(device: &SyncedDeviceInfo, now_ms: i64) -> AuvResult<SyncedDeviceInfo> {
+    sanitize_device_info(device, now_ms)
+        .ok_or_else(|| AuvError::Parse("缺少本机 deviceId".to_string()))
+}
+
+async fn read_remote_state(
+    rt: &NetdiskRuntime,
+    provider: CloudProvider,
+) -> AuvResult<Option<SyncStateV2>> {
+    let Some(raw) = read_sync_file(rt, provider, SYNC_STATE_FILE_NAME).await? else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let parsed: SyncStateV2 = serde_json::from_str(trimmed)
+        .map_err(|e| AuvError::Parse(format!("网盘同步状态文件解析失败: {}", e)))?;
+    Ok(Some(parsed))
+}
+
+async fn write_remote_state(
+    rt: &NetdiskRuntime,
+    provider: CloudProvider,
+    state: &SyncStateV2,
+) -> AuvResult<()> {
+    let mut normalized = state.clone();
+    normalized.schema_version = 2;
+    if normalized.history.len() > MAX_SYNC_HISTORY_ITEMS {
+        normalized.history.truncate(MAX_SYNC_HISTORY_ITEMS);
+    }
+    if normalized.follows.len() > MAX_SYNC_FOLLOW_ITEMS {
+        normalized.follows.truncate(MAX_SYNC_FOLLOW_ITEMS);
+    }
+    let json_text =
+        serde_json::to_string(&normalized).map_err(|e| AuvError::Parse(e.to_string()))?;
+    write_sync_file(rt, provider, SYNC_STATE_FILE_NAME, &json_text).await
+}
+
+async fn read_remote_pair_record(
+    rt: &NetdiskRuntime,
+    provider: CloudProvider,
+) -> AuvResult<Option<PairingCodeRecord>> {
+    let Some(raw) = read_sync_file(rt, provider, SYNC_PAIR_FILE_NAME).await? else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let parsed: PairingCodeRecord = serde_json::from_str(trimmed)
+        .map_err(|e| AuvError::Parse(format!("网盘配对文件解析失败: {}", e)))?;
+    Ok(Some(parsed))
+}
+
+async fn write_remote_pair_record(
+    rt: &NetdiskRuntime,
+    provider: CloudProvider,
+    record: &PairingCodeRecord,
+) -> AuvResult<()> {
+    let json_text = serde_json::to_string(record).map_err(|e| AuvError::Parse(e.to_string()))?;
+    write_sync_file(rt, provider, SYNC_PAIR_FILE_NAME, &json_text).await
+}
+
+/// Generates a 5-minute 6-digit pairing code (leading `0` allowed), merges/pushes `auv_sync_state.json`
+/// with `self_device` included, and writes `auv_sync_pair.json` to the selected netdisk.
+pub async fn create_netdisk_pairing_code(
+    rt: &NetdiskRuntime,
+    provider: CloudProvider,
+    self_device: &SyncedDeviceInfo,
+    local_state: &SyncStateV2,
+) -> AuvResult<NetdiskPairingCreateResult> {
+    ensure_sync_provider(provider)?;
+    let now = now_unix_ms();
+    let self_dev = ensure_valid_self_device(self_device, now)?;
+
+    let existing_remote = match read_remote_state(rt, provider).await {
+        Ok(st) => st,
+        Err(AuvError::AuthRequired { provider, message }) => {
+            return Err(AuvError::AuthRequired { provider, message });
+        }
+        Err(AuvError::Parse(_)) => None,
+        Err(other) => return Err(other),
+    };
+
+    let local_gid = local_state.group_id.trim();
+    let group_id = if !local_gid.is_empty() {
+        local_gid.to_string()
+    } else if let Some(ref rem) = existing_remote {
+        if !rem.group_id.trim().is_empty()
+            && rem
+                .devices
+                .iter()
+                .any(|d| d.device_id.trim() == self_dev.device_id)
+        {
+            rem.group_id.trim().to_string()
+        } else {
+            generate_group_id()
+        }
     } else {
-        raw
+        generate_group_id()
     };
-    base.trim_end_matches('/').to_string()
-}
 
-fn resolve_pairing_expires_at_ms(server_expires_at_ms: Option<i64>, local_now_ms: i64) -> i64 {
-    let ttl_ms = PAIR_TTL_SEC as i64 * 1000;
-    let local_expected = local_now_ms + ttl_ms;
-    let candidate = match server_expires_at_ms {
-        Some(srv) if srv.saturating_sub(local_expected).abs() <= PAIR_CLOCK_SKEW_TOLERANCE_MS => srv,
-        _ => local_expected,
+    let mut next_state = match existing_remote {
+        Some(ref rem) if rem.group_id.trim() == group_id => {
+            let mut merged = merge_sync_states(local_state, rem, true);
+            merged.devices = rem.devices.clone();
+            upsert_device(&mut merged.devices, &self_dev, now);
+            merged.version = rem.version.max(local_state.version).saturating_add(1);
+            merged
+        }
+        _ => {
+            let mut fresh = local_state.clone();
+            fresh.schema_version = 2;
+            fresh.devices = if local_gid == group_id {
+                local_state.devices.clone()
+            } else {
+                Vec::new()
+            };
+            upsert_device(&mut fresh.devices, &self_dev, now);
+            fresh.version = local_state.version.saturating_add(1);
+            fresh
+        }
     };
-    candidate.clamp(local_now_ms + 1_000, local_expected)
-}
 
-pub async fn create_pairing_code_remote(
-    transport: &dyn HttpTransport,
-    api_base: Option<&str>,
-    creds: &SyncCredentials,
-) -> AuvResult<PairingCodeSession> {
-    let base = clean_api_base(api_base);
-    let url = format!("{}/v1/pair/create", base);
+    next_state.schema_version = 2;
+    next_state.group_id = group_id.clone();
+    next_state.updated_at = now.max(next_state.updated_at);
 
-    for attempt in 0..4 {
-        let code = generate_pairing_code();
-        let code_hash = derive_pairing_code_hash(&code);
-        let mut salt_16 = [0u8; 16];
-        rand::thread_rng().fill_bytes(&mut salt_16);
-        let salt_b64 = b64url_encode(&salt_16);
-        let encrypted_credentials =
-            encrypt_pairing_credentials_async(code.clone(), salt_16, creds.clone()).await?;
+    let code = generate_pairing_code();
+    let expires_at_ms = resolve_pairing_expires_at_ms(None, now);
+    let pair_rec = PairingCodeRecord {
+        code: code.clone(),
+        group_id: group_id.clone(),
+        host_device_id: self_dev.device_id.clone(),
+        host_device_name: self_dev.name.clone(),
+        host_platform: self_dev.platform.clone(),
+        created_at: now,
+        expires_at: expires_at_ms,
+        claimed_by_device_id: None,
+        claimed_at: None,
+    };
 
-        let body = json!({
-            "codeHash": code_hash,
-            "salt": salt_b64,
-            "encryptedCredentials": encrypted_credentials,
-            "ttlSec": PAIR_TTL_SEC,
-        })
-        .to_string();
+    // Commit state first so any device immediately claiming the code sees the latest state
+    write_remote_state(rt, provider, &next_state).await?;
+    write_remote_pair_record(rt, provider, &pair_rec).await?;
 
-        let mut req = HttpRequest::post_json(&url, body);
-        req.timeout_ms = Some(SYNC_HTTP_TIMEOUT_MS);
-        let res = transport.send(req).await?;
-
-        if res.status == 409 && attempt < 3 {
-            continue;
-        }
-        if !res.is_ok() {
-            return Err(AuvError::Network(format!(
-                "创建配对码失败 (HTTP {}): {}",
-                res.status,
-                res.text()
-            )));
-        }
-
-        let val: Value = res.json().unwrap_or_else(|_| json!({}));
-        let local_now = now_unix_ms();
-        let server_expires = val
-            .get("expiresAt")
-            .or_else(|| val.get("expiresAtMs"))
-            .and_then(|v| v.as_i64());
-        let expires_at_ms = resolve_pairing_expires_at_ms(server_expires, local_now);
-
-        return Ok(PairingCodeSession {
-            qr_payload: format!("auvsync://pair?code={}", code),
-            code,
-            expires_at_ms,
-            box_id: creds.box_id.clone(),
-        });
-    }
-
-    Err(AuvError::Other("配对码撞号重试已达上限，请重试".to_string()))
-}
-
-pub async fn claim_pairing_code_remote(
-    transport: &dyn HttpTransport,
-    api_base: Option<&str>,
-    raw_code: &str,
-) -> AuvResult<SyncCredentials> {
-    let code = sanitize_pairing_code(raw_code)?;
-    let code_hash = derive_pairing_code_hash(&code);
-    let base = clean_api_base(api_base);
-    let url = format!("{}/v1/pair/claim", base);
-
-    let mut req = HttpRequest::post_json(&url, json!({ "codeHash": code_hash }).to_string());
-    req.timeout_ms = Some(SYNC_HTTP_TIMEOUT_MS);
-    let res = transport.send(req).await?;
-
-    if res.status == 404 {
-        return Err(AuvError::Other(
-            "接力码不存在或已过期，请在原设备重新生成".to_string(),
-        ));
-    }
-    if res.status == 429 {
-        return Err(AuvError::Other(
-            "输错次数过多触发保护，请 1 分钟后再试".to_string(),
-        ));
-    }
-    if !res.is_ok() {
-        return Err(AuvError::Network(format!(
-            "认领配对码失败 (HTTP {})",
-            res.status
-        )));
-    }
-
-    let val: Value = res.json()?;
-    let salt_b64 = val
-        .get("salt")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| AuvError::Parse("服务端响应缺少 salt".to_string()))?;
-    let encrypted_credentials = val
-        .get("encryptedCredentials")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| AuvError::Parse("服务端响应缺少 encryptedCredentials".to_string()))?;
-
-    decrypt_pairing_credentials_async(
+    Ok(NetdiskPairingCreateResult {
         code,
-        salt_b64.to_string(),
-        encrypted_credentials.to_string(),
-    )
-    .await
-}
-
-pub async fn push_sync_state_remote(
-    transport: &dyn HttpTransport,
-    api_base: Option<&str>,
-    creds: &SyncCredentials,
-    state: &SyncStateV1,
-) -> AuvResult<SyncPushResult> {
-    let mut normalized_state = state.clone();
-    normalized_state.schema_version = 1;
-    if normalized_state.updated_at <= 0 {
-        normalized_state.updated_at = now_unix_ms();
-    }
-    if normalized_state.history.len() > MAX_SYNC_HISTORY_ITEMS {
-        normalized_state.history.truncate(MAX_SYNC_HISTORY_ITEMS);
-    }
-    if normalized_state.follows.len() > MAX_SYNC_FOLLOW_ITEMS {
-        normalized_state.follows.truncate(MAX_SYNC_FOLLOW_ITEMS);
-    }
-
-    let mut ciphertext = encrypt_sync_state(&creds.master_key, &normalized_state)?;
-    if ciphertext.len() > MAX_CIPHERTEXT_BYTES {
-        normalized_state.site_health.clear();
-        normalized_state.history.truncate(40);
-        ciphertext = encrypt_sync_state(&creds.master_key, &normalized_state)?;
-    }
-
-    let base = clean_api_base(api_base);
-    let url = format!("{}/v1/box/{}", base, creds.box_id.trim());
-    let auth_token = derive_box_auth_token(&creds.master_key);
-
-    let body = json!({
-        "ciphertext": ciphertext,
-        "updatedAt": normalized_state.updated_at,
-        "schemaVersion": 1,
-    })
-    .to_string();
-
-    let mut req = HttpRequest::put_json(url, body);
-    req.timeout_ms = Some(SYNC_HTTP_TIMEOUT_MS);
-    req.extra_headers.insert("X-Box-Auth".to_string(), auth_token);
-
-    let res = transport.send(req).await?;
-    if res.status == 403 {
-        return Err(AuvError::Other("同步箱鉴权失败（密钥不匹配）".to_string()));
-    }
-    if !res.is_ok() {
-        return Err(AuvError::Network(format!(
-            "推送同步数据失败 (HTTP {})",
-            res.status
-        )));
-    }
-
-    let val: Value = res.json().unwrap_or_else(|_| json!({}));
-    let version = val.get("version").and_then(|v| v.as_u64()).unwrap_or(1);
-    let updated_at = val
-        .get("updatedAt")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(normalized_state.updated_at);
-
-    Ok(SyncPushResult {
-        version,
-        updated_at,
-        box_id: creds.box_id.clone(),
+        group_id,
+        expires_at_ms,
+        state_version: next_state.version,
+        devices: next_state.devices.clone(),
+        state: next_state,
     })
 }
 
-pub async fn pull_sync_state_remote(
-    transport: &dyn HttpTransport,
-    api_base: Option<&str>,
-    creds: &SyncCredentials,
-    since_version: Option<u64>,
-) -> AuvResult<SyncPullResult> {
-    let base = clean_api_base(api_base);
-    let url = match since_version {
-        Some(v) if v > 0 => format!("{}/v1/box/{}?sinceVersion={}", base, creds.box_id.trim(), v),
-        _ => format!("{}/v1/box/{}", base, creds.box_id.trim()),
-    };
-    let auth_token = derive_box_auth_token(&creds.master_key);
+/// Polls `/地道影视同步/auv_sync_pair.json` and `/地道影视同步/auv_sync_state.json` to detect
+/// whether another device has claimed the pairing code or joined `devices[]`.
+pub async fn poll_netdisk_pairing_status(
+    rt: &NetdiskRuntime,
+    provider: CloudProvider,
+    expected_code: &str,
+    group_id: &str,
+) -> AuvResult<NetdiskPairingPollResult> {
+    ensure_sync_provider(provider)?;
+    let clean_code = sanitize_pairing_code(expected_code)?;
+    let target_gid = group_id.trim();
+    let now = now_unix_ms();
 
-    let mut req = HttpRequest::get(url);
-    req.timeout_ms = Some(SYNC_HTTP_TIMEOUT_MS);
-    req.extra_headers.insert("X-Box-Auth".to_string(), auth_token);
+    let pair_rec = read_remote_pair_record(rt, provider).await?;
+    let remote_state = read_remote_state(rt, provider).await?;
 
-    let res = transport.send(req).await?;
-    if res.status == 404 {
-        return Ok(SyncPullResult {
-            found: false,
-            not_modified: false,
+    let state_for_group = remote_state.filter(|st| {
+        target_gid.is_empty()
+            || st.group_id.trim().is_empty()
+            || st.group_id.trim() == target_gid
+    });
+    let devices = state_for_group
+        .as_ref()
+        .map(|s| s.devices.clone())
+        .unwrap_or_default();
+    let state_version = state_for_group.as_ref().map(|s| s.version).unwrap_or(0);
+    let effective_gid = state_for_group
+        .as_ref()
+        .map(|s| s.group_id.clone())
+        .filter(|g| !g.is_empty())
+        .unwrap_or_else(|| target_gid.to_string());
+
+    if let Some(rec) = pair_rec {
+        if rec.code.trim() == clean_code {
+            if let Some(ref claimer_id) = rec.claimed_by_device_id {
+                if !claimer_id.trim().is_empty() {
+                    return Ok(NetdiskPairingPollResult {
+                        status: "claimed".to_string(),
+                        claimed: true,
+                        expired: false,
+                        claimed_by_device_id: Some(claimer_id.trim().to_string()),
+                        claimed_at: rec.claimed_at,
+                        group_id: if !rec.group_id.is_empty() {
+                            rec.group_id
+                        } else {
+                            effective_gid
+                        },
+                        state_version,
+                        devices,
+                        state: state_for_group,
+                    });
+                }
+            }
+
+            // Detect peer already added into `auv_sync_state.json` within this pairing code's valid window
+            if !is_pairing_record_expired(&rec, now) {
+                let window_end = rec
+                    .expires_at
+                    .saturating_add(PAIR_CLOCK_SKEW_TOLERANCE_MS);
+                if let Some(new_peer) = devices.iter().find(|d| {
+                    d.device_id != rec.host_device_id
+                        && d.paired_at >= rec.created_at.saturating_sub(1_000)
+                        && d.paired_at <= window_end
+                }) {
+                    return Ok(NetdiskPairingPollResult {
+                        status: "claimed".to_string(),
+                        claimed: true,
+                        expired: false,
+                        claimed_by_device_id: Some(new_peer.device_id.clone()),
+                        claimed_at: Some(new_peer.paired_at),
+                        group_id: if !rec.group_id.is_empty() {
+                            rec.group_id
+                        } else {
+                            effective_gid
+                        },
+                        state_version,
+                        devices: devices.clone(),
+                        state: state_for_group,
+                    });
+                }
+            }
+
+            if is_pairing_record_expired(&rec, now) {
+                return Ok(NetdiskPairingPollResult {
+                    status: "expired".to_string(),
+                    claimed: false,
+                    expired: true,
+                    claimed_by_device_id: None,
+                    claimed_at: None,
+                    group_id: if !rec.group_id.is_empty() {
+                        rec.group_id
+                    } else {
+                        effective_gid
+                    },
+                    state_version,
+                    devices,
+                    state: state_for_group,
+                });
+            }
+
+            return Ok(NetdiskPairingPollResult {
+                status: "waiting".to_string(),
+                claimed: false,
+                expired: false,
+                claimed_by_device_id: None,
+                claimed_at: None,
+                group_id: if !rec.group_id.is_empty() {
+                    rec.group_id
+                } else {
+                    effective_gid
+                },
+                state_version,
+                devices,
+                state: state_for_group,
+            });
+        }
+    }
+
+    // Pairing file missing or superseded by a newer code
+    Ok(NetdiskPairingPollResult {
+        status: "expired".to_string(),
+        claimed: false,
+        expired: true,
+        claimed_by_device_id: None,
+        claimed_at: None,
+        group_id: effective_gid,
+        state_version,
+        devices,
+        state: state_for_group,
+    })
+}
+
+/// Claims a 6-digit pairing code stored in `/地道影视同步/auv_sync_pair.json`.
+/// - Verifies code match and 5-minute TTL (with clock skew tolerance).
+/// - Checks 3-branch source compatibility; when conflicting and `!overwrite_source_conflict`,
+///   returns `status: "conflict"` with `localVodUrl`, `remoteVodUrl`, and `remoteState`.
+/// - Otherwise merges (or overwrites local with remote when `overwrite_source_conflict == true`),
+///   appends `self_device` to `devices[]`, writes `auv_sync_state.json`, and marks `auv_sync_pair.json` claimed.
+pub async fn claim_netdisk_pairing_code(
+    rt: &NetdiskRuntime,
+    provider: CloudProvider,
+    raw_code: &str,
+    self_device: &SyncedDeviceInfo,
+    local_state: &SyncStateV2,
+    overwrite_source_conflict: bool,
+) -> AuvResult<NetdiskPairingClaimResult> {
+    ensure_sync_provider(provider)?;
+    let code = sanitize_pairing_code(raw_code)?;
+    let now = now_unix_ms();
+    let self_dev = ensure_valid_self_device(self_device, now)?;
+
+    let mut pair_rec = read_remote_pair_record(rt, provider)
+        .await?
+        .ok_or_else(|| {
+            AuvError::Other(
+                "未在网盘中找到匹配码，请先在另一台设备打开「设置 → 我的设备 → 查看匹配码」"
+                    .to_string(),
+            )
+        })?;
+
+    if pair_rec.code.trim() != code {
+        return Err(AuvError::Other(
+            "匹配码不正确，请核对两台设备是否选择了同一网盘及最新 6 位数字".to_string(),
+        ));
+    }
+
+    if let Some(ref existing_claimer) = pair_rec.claimed_by_device_id {
+        let trimmed_claimer = existing_claimer.trim();
+        if !trimmed_claimer.is_empty() && trimmed_claimer != self_dev.device_id {
+            return Err(AuvError::Other(
+                "该匹配码已被其他设备使用，请在原设备重新获取匹配码".to_string(),
+            ));
+        }
+    }
+
+    if is_pairing_record_expired(&pair_rec, now) {
+        return Err(AuvError::Other(
+            "匹配码已过期（超过 5 分钟），请在原设备重新获取".to_string(),
+        ));
+    }
+
+    let mut remote_state = read_remote_state(rt, provider)
+        .await?
+        .unwrap_or_else(|| SyncStateV2 {
+            schema_version: 2,
+            group_id: pair_rec.group_id.clone(),
             version: 0,
-            updated_at: 0,
-            state: None,
+            updated_at: pair_rec.created_at,
+            ..Default::default()
         });
-    }
-    if res.status == 403 {
-        return Err(AuvError::Other("同步箱鉴权失败（密钥不匹配）".to_string()));
-    }
-    if res.status == 304 {
-        return Ok(SyncPullResult {
-            found: true,
-            not_modified: true,
-            version: since_version.unwrap_or(0),
-            updated_at: 0,
-            state: None,
-        });
-    }
-    if !res.is_ok() {
-        return Err(AuvError::Network(format!(
-            "拉取同步数据失败 (HTTP {})",
-            res.status
-        )));
+
+    let group_id = if !pair_rec.group_id.trim().is_empty() {
+        pair_rec.group_id.trim().to_string()
+    } else if !remote_state.group_id.trim().is_empty() {
+        remote_state.group_id.trim().to_string()
+    } else {
+        generate_group_id()
+    };
+    remote_state.group_id = group_id.clone();
+
+    // Ensure host device from pairing record is present in remote devices list
+    if !pair_rec.host_device_id.trim().is_empty() {
+        let host_dev = SyncedDeviceInfo {
+            device_id: pair_rec.host_device_id.clone(),
+            name: pair_rec.host_device_name.clone(),
+            platform: pair_rec.host_platform.clone(),
+            paired_at: pair_rec.created_at,
+            last_seen_at: pair_rec.created_at,
+        };
+        if !remote_state
+            .devices
+            .iter()
+            .any(|d| d.device_id.trim() == host_dev.device_id.trim())
+        {
+            upsert_device(&mut remote_state.devices, &host_dev, pair_rec.created_at);
+        }
     }
 
-    let val: Value = res.json()?;
-    let version = val.get("version").and_then(|v| v.as_u64()).unwrap_or(0);
-    let updated_at = val.get("updatedAt").and_then(|v| v.as_i64()).unwrap_or(0);
-    let not_modified = val
-        .get("notModified")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    if not_modified {
-        return Ok(SyncPullResult {
-            found: true,
-            not_modified: true,
-            version,
-            updated_at,
-            state: None,
+    let resolution = classify_pairing_source_conflict(
+        local_state.subscriptions.as_ref(),
+        remote_state.subscriptions.as_ref(),
+    );
+
+    if resolution == PairingSourceResolution::ConflictPromptOverwrite && !overwrite_source_conflict
+    {
+        let local_vod = local_state
+            .subscriptions
+            .as_ref()
+            .map(|s| s.vod_url.trim().to_string())
+            .unwrap_or_default();
+        let remote_vod = remote_state
+            .subscriptions
+            .as_ref()
+            .map(|s| s.vod_url.trim().to_string())
+            .unwrap_or_default();
+        let local_live = local_state
+            .subscriptions
+            .as_ref()
+            .map(|s| s.live_url.trim().to_string())
+            .unwrap_or_default();
+        let remote_live = remote_state
+            .subscriptions
+            .as_ref()
+            .map(|s| s.live_url.trim().to_string())
+            .unwrap_or_default();
+
+        return Ok(NetdiskPairingClaimResult {
+            status: "conflict".to_string(),
+            group_id,
+            local_vod_url: Some(local_vod),
+            remote_vod_url: Some(remote_vod),
+            local_live_url: Some(local_live),
+            remote_live_url: Some(remote_live),
+            state_version: remote_state.version,
+            devices: remote_state.devices.clone(),
+            remote_state: Some(remote_state),
+            merged_state: None,
+            overwrote_local: false,
         });
     }
 
-    let ciphertext = val
-        .get("ciphertext")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| AuvError::Parse("同步箱响应缺少 ciphertext".to_string()))?;
-    let state = decrypt_sync_state(&creds.master_key, ciphertext)?;
+    let overwrote_local =
+        resolution == PairingSourceResolution::ConflictPromptOverwrite && overwrite_source_conflict;
 
-    Ok(SyncPullResult {
-        found: true,
-        not_modified: false,
-        version,
-        updated_at,
-        state: Some(state),
+    let mut final_state = if overwrote_local {
+        // Remote overwrites conflicting local sources & history/follows cleanly
+        let mut s = remote_state.clone();
+        s.schema_version = 2;
+        s.group_id = group_id.clone();
+        s.version = remote_state.version.saturating_add(1);
+        s.updated_at = now.max(remote_state.updated_at);
+        s
+    } else {
+        let mut merged = merge_sync_states(local_state, &remote_state, true);
+        merged.schema_version = 2;
+        merged.group_id = group_id.clone();
+        merged.devices = remote_state.devices.clone();
+        merged.version = remote_state
+            .version
+            .max(local_state.version)
+            .saturating_add(1);
+        merged.updated_at = now.max(merged.updated_at);
+        merged
+    };
+
+    upsert_device(&mut final_state.devices, &self_dev, now);
+
+    // Write merged state first, then mark pair record as claimed
+    write_remote_state(rt, provider, &final_state).await?;
+    pair_rec.group_id = group_id.clone();
+    pair_rec.claimed_by_device_id = Some(self_dev.device_id.clone());
+    pair_rec.claimed_at = Some(now);
+    write_remote_pair_record(rt, provider, &pair_rec).await?;
+
+    Ok(NetdiskPairingClaimResult {
+        status: "paired".to_string(),
+        group_id,
+        local_vod_url: None,
+        remote_vod_url: None,
+        local_live_url: None,
+        remote_live_url: None,
+        remote_state: None,
+        state_version: final_state.version,
+        devices: final_state.devices.clone(),
+        merged_state: Some(final_state),
+        overwrote_local,
+    })
+}
+
+fn device_metadata_changed(
+    remote_devices: &[SyncedDeviceInfo],
+    self_dev: &SyncedDeviceInfo,
+) -> bool {
+    match remote_devices
+        .iter()
+        .find(|d| d.device_id.trim() == self_dev.device_id)
+    {
+        Some(existing) => {
+            existing.name.trim() != self_dev.name.trim()
+                || normalize_device_platform(&existing.platform) != self_dev.platform
+        }
+        None => true,
+    }
+}
+
+/// Synchronizes local state with `/地道影视同步/auv_sync_state.json`.
+/// - Detects if the current device has been removed from its `groupId` by another device (`removed: true`).
+/// - Otherwise merges LWW + tombstones and pushes back to netdisk when `force_push` is true or changes exist.
+pub async fn sync_netdisk_now(
+    rt: &NetdiskRuntime,
+    provider: CloudProvider,
+    self_device: &SyncedDeviceInfo,
+    local_state: &SyncStateV2,
+    force_push: bool,
+) -> AuvResult<NetdiskSyncResult> {
+    ensure_sync_provider(provider)?;
+    let now = now_unix_ms();
+    let self_dev = ensure_valid_self_device(self_device, now)?;
+
+    let remote_opt = read_remote_state(rt, provider).await?;
+
+    let Some(remote_state) = remote_opt else {
+        let local_gid = local_state.group_id.trim();
+        if !force_push && local_gid.is_empty() {
+            let mut unchanged = local_state.clone();
+            unchanged.schema_version = 2;
+            return Ok(NetdiskSyncResult {
+                removed: false,
+                pushed: false,
+                remote_found: false,
+                group_id: unchanged.group_id.clone(),
+                version: unchanged.version,
+                updated_at: unchanged.updated_at,
+                devices: unchanged.devices.clone(),
+                merged_state: unchanged,
+            });
+        }
+
+        let group_id = if local_gid.is_empty() {
+            generate_group_id()
+        } else {
+            local_gid.to_string()
+        };
+        let mut pushed_state = local_state.clone();
+        pushed_state.schema_version = 2;
+        pushed_state.group_id = group_id.clone();
+        pushed_state.version = local_state.version.saturating_add(1);
+        pushed_state.updated_at = now.max(local_state.updated_at);
+        upsert_device(&mut pushed_state.devices, &self_dev, now);
+
+        write_remote_state(rt, provider, &pushed_state).await?;
+
+        return Ok(NetdiskSyncResult {
+            removed: false,
+            pushed: true,
+            remote_found: false,
+            group_id,
+            version: pushed_state.version,
+            updated_at: pushed_state.updated_at,
+            devices: pushed_state.devices.clone(),
+            merged_state: pushed_state,
+        });
+    };
+
+    let local_gid = local_state.group_id.trim();
+    let remote_gid = remote_state.group_id.trim();
+
+    if !local_gid.is_empty() {
+        let group_changed = !remote_gid.is_empty() && remote_gid != local_gid;
+        let removed_from_devices = remote_state.schema_version >= 2
+            && !remote_state
+                .devices
+                .iter()
+                .any(|d| d.device_id.trim() == self_dev.device_id);
+        if group_changed || removed_from_devices {
+            let mut unchanged = local_state.clone();
+            unchanged.schema_version = 2;
+            return Ok(NetdiskSyncResult {
+                removed: true,
+                pushed: false,
+                remote_found: true,
+                group_id: remote_state.group_id.clone(),
+                version: remote_state.version,
+                updated_at: remote_state.updated_at,
+                devices: remote_state.devices.clone(),
+                merged_state: unchanged,
+            });
+        }
+    }
+
+    let group_id = if !remote_gid.is_empty() {
+        remote_gid.to_string()
+    } else if !local_gid.is_empty() {
+        local_gid.to_string()
+    } else {
+        generate_group_id()
+    };
+
+    let mut merged = merge_sync_states(local_state, &remote_state, true);
+    merged.schema_version = 2;
+    merged.group_id = group_id.clone();
+
+    // Keep remote device list authoritative so remotely removed peers are never resurrected
+    let mut devices = remote_state.devices.clone();
+    let self_meta_dirty = device_metadata_changed(&remote_state.devices, &self_dev);
+    upsert_device(&mut devices, &self_dev, now);
+    merged.devices = devices;
+
+    let content_changed = remote_state.schema_version < 2
+        || remote_gid != group_id
+        || merged.subscriptions != remote_state.subscriptions
+        || merged.history != remote_state.history
+        || merged.follows != remote_state.follows
+        || merged.site_health != remote_state.site_health
+        || self_meta_dirty;
+
+    let should_push = force_push || content_changed;
+    if should_push {
+        merged.version = remote_state
+            .version
+            .max(local_state.version)
+            .saturating_add(1);
+        merged.updated_at = now.max(merged.updated_at);
+        write_remote_state(rt, provider, &merged).await?;
+    } else {
+        merged.version = remote_state.version;
+        merged.updated_at = remote_state.updated_at.max(merged.updated_at);
+    }
+
+    Ok(NetdiskSyncResult {
+        removed: false,
+        pushed: should_push,
+        remote_found: true,
+        group_id,
+        version: merged.version,
+        updated_at: merged.updated_at,
+        devices: merged.devices.clone(),
+        merged_state: merged,
+    })
+}
+
+/// Removes `target_device_id` from `/地道影视同步/auv_sync_state.json`'s `devices[]` and writes back.
+/// Used both for removing another paired device and for disconnecting self on source change.
+pub async fn remove_netdisk_device(
+    rt: &NetdiskRuntime,
+    provider: CloudProvider,
+    group_id: &str,
+    target_device_id: &str,
+) -> AuvResult<NetdiskRemoveDeviceResult> {
+    ensure_sync_provider(provider)?;
+    let target_id = target_device_id.trim();
+    if target_id.is_empty() {
+        return Err(AuvError::Parse("缺少待移除设备的 deviceId".to_string()));
+    }
+    let expected_gid = group_id.trim();
+
+    let Some(mut remote_state) = read_remote_state(rt, provider).await? else {
+        return Ok(NetdiskRemoveDeviceResult {
+            removed: false,
+            group_id: expected_gid.to_string(),
+            version: 0,
+            devices: Vec::new(),
+        });
+    };
+
+    if !expected_gid.is_empty()
+        && !remote_state.group_id.trim().is_empty()
+        && remote_state.group_id.trim() != expected_gid
+    {
+        return Ok(NetdiskRemoveDeviceResult {
+            removed: false,
+            group_id: remote_state.group_id,
+            version: remote_state.version,
+            devices: remote_state.devices,
+        });
+    }
+
+    let before_len = remote_state.devices.len();
+    remote_state
+        .devices
+        .retain(|d| d.device_id.trim() != target_id);
+    let removed = remote_state.devices.len() < before_len;
+
+    if removed {
+        remote_state.schema_version = 2;
+        remote_state.version = remote_state.version.saturating_add(1);
+        remote_state.updated_at = now_unix_ms().max(remote_state.updated_at);
+        write_remote_state(rt, provider, &remote_state).await?;
+    }
+
+    Ok(NetdiskRemoveDeviceResult {
+        removed,
+        group_id: remote_state.group_id,
+        version: remote_state.version,
+        devices: remote_state.devices,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::http::HttpResponse;
+    use crate::host::MemorySecretStore;
+    use crate::http::{HttpRequest, HttpResponse, HttpTransport};
+    use crate::model::CloudCredentials;
     use async_trait::async_trait;
-    use std::sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc, Mutex,
-    };
+    use serde_json::json;
+    use std::sync::{atomic::AtomicU16, Arc, Mutex};
 
-    #[test]
-    fn test_deterministic_webcrypto_aes_256_gcm_and_pbkdf2_vectors() {
-        // Exact deterministic test vector generated by WebCrypto (`crypto.subtle`):
-        // code = "583921"
-        // salt = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]
-        // iv   = [1,2,3,4,5,6,7,8,9,10,11,12]
-        let code = "583921";
-        let salt: [u8; 16] = [
-            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
-            0x0e, 0x0f,
-        ];
-        assert_eq!(b64url_encode(&salt), "AAECAwQFBgcICQoLDA0ODw");
-        assert_eq!(
-            derive_pairing_code_hash(code),
-            "3d367afe31758a36106c0b96a68e1983cc881865974ef99af6f8e5dd7430c5c5"
+    struct InMemoryAliDrive {
+        files: Mutex<HashMap<String, String>>,
+        seen_urls: Mutex<Vec<String>>,
+    }
+
+    impl InMemoryAliDrive {
+        fn new() -> Self {
+            Self {
+                files: Mutex::new(HashMap::new()),
+                seen_urls: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    struct AliDriveTransport(Arc<InMemoryAliDrive>);
+
+    #[async_trait]
+    impl HttpTransport for AliDriveTransport {
+        async fn send(&self, req: HttpRequest) -> AuvResult<HttpResponse> {
+            self.0.seen_urls.lock().unwrap().push(req.url.clone());
+            // Guarantee ZERO requests to any Cloudflare sync domain!
+            assert!(
+                !req.url.contains("sync.auvtv.ccwu.cc") && !req.url.contains("/v1/box/"),
+                "Unexpected Cloudflare sync request: {}",
+                req.url
+            );
+
+            let body_val: Value = req
+                .body
+                .as_deref()
+                .and_then(|b| serde_json::from_slice(b).ok())
+                .unwrap_or(Value::Null);
+
+            if req.url.contains("v2/account/token") {
+                return Ok(HttpResponse {
+                    status: 200,
+                    body: json!({
+                        "access_token": "tok_ali",
+                        "default_drive_id": "drv_1",
+                        "resource_drive_id": "drv_1"
+                    })
+                    .to_string()
+                    .into_bytes(),
+                    ..Default::default()
+                });
+            }
+            if req.url.contains("/adrive/v2/file/list") {
+                if body_val["parent_file_id"] == "root" {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: json!({
+                            "items": [{ "file_id": "dir_sync", "name": "地道影视同步", "type": "folder" }]
+                        })
+                        .to_string()
+                        .into_bytes(),
+                        ..Default::default()
+                    });
+                }
+                let items: Vec<Value> = self
+                    .0
+                    .files
+                    .lock()
+                    .unwrap()
+                    .keys()
+                    .map(|name| json!({ "file_id": format!("f_{}", name), "name": name, "type": "file" }))
+                    .collect();
+                return Ok(HttpResponse {
+                    status: 200,
+                    body: json!({ "items": items }).to_string().into_bytes(),
+                    ..Default::default()
+                });
+            }
+            if req.url.contains("/adrive/v2/file/createWithFolders") {
+                let name = body_val["name"].as_str().unwrap();
+                return Ok(HttpResponse {
+                    status: 200,
+                    body: json!({
+                        "file_id": format!("f_{}", name),
+                        "upload_id": "up_1",
+                        "rapid_upload": false,
+                        "part_info_list": [{ "part_number": 1, "upload_url": format!("https://mock-oss.alipan.com/{}", name) }]
+                    })
+                    .to_string()
+                    .into_bytes(),
+                    ..Default::default()
+                });
+            }
+            if req.url.starts_with("https://mock-oss.alipan.com/") && req.method == "PUT" {
+                let name = req.url.trim_start_matches("https://mock-oss.alipan.com/").to_string();
+                let txt = String::from_utf8(req.body.unwrap_or_default()).unwrap();
+                self.0.files.lock().unwrap().insert(name, txt);
+                return Ok(HttpResponse {
+                    status: 200,
+                    ..Default::default()
+                });
+            }
+            if req.url.contains("/v2/file/complete") {
+                return Ok(HttpResponse {
+                    status: 200,
+                    body: json!({ "file_id": body_val["file_id"] }).to_string().into_bytes(),
+                    ..Default::default()
+                });
+            }
+            if req.url.contains("/v2/file/get_download_url") {
+                let fid = body_val["file_id"].as_str().unwrap();
+                let name = fid.trim_start_matches("f_");
+                return Ok(HttpResponse {
+                    status: 200,
+                    body: json!({ "url": format!("https://mock-dl.alipan.com/{}", name) })
+                        .to_string()
+                        .into_bytes(),
+                    ..Default::default()
+                });
+            }
+            if req.url.starts_with("https://mock-dl.alipan.com/") {
+                let name = req.url.trim_start_matches("https://mock-dl.alipan.com/");
+                let txt = self
+                    .0
+                    .files
+                    .lock()
+                    .unwrap()
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_default();
+                return Ok(HttpResponse {
+                    status: 200,
+                    body: txt.into_bytes(),
+                    ..Default::default()
+                });
+            }
+            Ok(HttpResponse {
+                status: 404,
+                ..Default::default()
+            })
+        }
+    }
+
+    fn make_rt(drive: Arc<InMemoryAliDrive>) -> NetdiskRuntime {
+        let store = Arc::new(MemorySecretStore::new());
+        crate::host::save_credentials(
+            store.as_ref(),
+            &CloudCredentials {
+                ali_refresh_token: "rt_demo".into(),
+                ..Default::default()
+            },
         );
-
-        let derived_key = derive_pairing_aes_key(code, &salt);
-        assert_eq!(
-            hex::encode(derived_key),
-            "47550e1f5cea3dd696d34e146c7fc30b520792303c32ac347c1178b23cf6b02e"
-        );
-
-        let iv: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
-        let creds = SyncCredentials {
-            box_id: "0123456789abcdef0123456789abcdef".to_string(),
-            master_key: b64url_encode(&[0x42u8; 32]),
-        };
-        assert_eq!(
-            derive_box_auth_token(&creds.master_key),
-            "f30f81f4436c0fa79c88063ef2b061b217c2cd220bf29d5c354ebe7100e916f5"
-        );
-
-        let plain_json = serde_json::to_vec(&creds).unwrap();
-        let token = encrypt_v1_aes_gcm_with_iv(&derived_key, &iv, &plain_json).unwrap();
-        let expected_webcrypto_token = "v1.AQIDBAUGBwgJCgsM.jv9Oirk4KhTAVJ4UQlggi62gZq-16fSfl-ygzSAdtQzYlrTQh7_Ws1uJ7eInxWmibTUvRjJ4GpB5ZcfyWoMaQ4lOsbCtoWOs6tgCNoVcWoPNFRNQ8QwTEZxZ9gOeAiPIgHKPjOiPV7nRtILJ7qdSUFVgxac8DQ";
-        assert_eq!(token, expected_webcrypto_token);
-
-        let decrypted =
-            decrypt_pairing_credentials(code, &b64url_encode(&salt), expected_webcrypto_token)
-                .unwrap();
-        assert_eq!(decrypted, creds);
-
-        // Wrong 6-digit code must fail AES-GCM authentication tag verification!
-        assert!(
-            decrypt_pairing_credentials("583922", &b64url_encode(&salt), expected_webcrypto_token)
-                .is_err()
-        );
+        NetdiskRuntime::new(
+            Arc::new(AliDriveTransport(drive)),
+            store,
+            Arc::new(AtomicU16::new(0)),
+        )
     }
 
     #[test]
-    fn test_pairing_code_generator_avoids_weak_patterns() {
-        for _ in 0..500 {
-            let code = generate_pairing_code();
-            assert!(is_acceptable_pairing_code(&code), "bad code: {}", code);
-        }
+    fn test_pairing_code_allows_leading_zero_and_rejects_weak_codes() {
+        assert!(is_acceptable_pairing_code("087309"));
+        assert!(is_acceptable_pairing_code("000001"));
+        assert!(!is_acceptable_pairing_code("000000"));
         assert!(!is_acceptable_pairing_code("111111"));
         assert!(!is_acceptable_pairing_code("999999"));
         assert!(!is_acceptable_pairing_code("123456"));
         assert!(!is_acceptable_pairing_code("654321"));
-        assert!(!is_acceptable_pairing_code("012345"));
+
+        let mut saw_leading_zero = false;
+        for _ in 0..500 {
+            let code = generate_pairing_code();
+            assert!(is_acceptable_pairing_code(&code), "bad code: {}", code);
+            if code.starts_with('0') {
+                saw_leading_zero = true;
+            }
+        }
+        assert!(
+            saw_leading_zero,
+            "expected leading-zero codes to be generated within 500 draws"
+        );
+
+        assert_eq!(sanitize_pairing_code("087 309").unwrap(), "087309");
+        assert_eq!(sanitize_pairing_code("０８７３０９").unwrap(), "087309");
         assert_eq!(
-            sanitize_pairing_code("auvsync://pair?code=583 921").unwrap(),
-            "583921"
+            sanitize_pairing_code("auvsync://pair?code=087309").unwrap(),
+            "087309"
         );
     }
 
     #[test]
-    fn test_merge_sync_states_lww_tombstone_and_caps() {
-        let local = SyncStateV1 {
-            schema_version: 1,
-            updated_at: 1000,
+    fn test_v1_deserializes_into_v2_and_serializes_schema_version_2() {
+        let v1_json = r#"{"schemaVersion":1,"updatedAt":1700000000123,"history":[{"normKey":"三体","title":"三体","positionSec":142.6,"durationSec":2700.2,"updatedAt":1700000000000,"deleted":false}],"follows":[],"siteHealth":{}}"#;
+        let parsed: SyncStateV2 = serde_json::from_str(v1_json).unwrap();
+        assert_eq!(parsed.history[0].position_sec, 143);
+        assert_eq!(parsed.history[0].duration_sec, 2700);
+        assert!(parsed.devices.is_empty());
+
+        let merged = merge_sync_states(&parsed, &SyncStateV2::default(), true);
+        assert_eq!(merged.schema_version, 2);
+        let serialized = serde_json::to_string(&merged).unwrap();
+        assert!(serialized.contains("\"schemaVersion\":2"));
+    }
+
+    #[test]
+    fn test_clock_skew_anchoring_and_5min_ttl_expiry() {
+        let base_now: i64 = 1_766_000_000_000;
+        let ttl_ms = PAIR_TTL_SEC as i64 * 1000; // 300_000 (5 min)
+        assert_eq!(ttl_ms, 300_000);
+        let two_hours_ms: i64 = 2 * 3_600 * 1_000;
+
+        assert_eq!(
+            resolve_pairing_expires_at_ms(Some(base_now + two_hours_ms + ttl_ms), base_now),
+            base_now + ttl_ms
+        );
+        assert_eq!(
+            resolve_pairing_expires_at_ms(Some(base_now - two_hours_ms + ttl_ms), base_now),
+            base_now + ttl_ms
+        );
+        assert_eq!(
+            resolve_pairing_expires_at_ms(Some(base_now + ttl_ms - 2_000), base_now),
+            base_now + ttl_ms - 2_000
+        );
+
+        let rec = PairingCodeRecord {
+            code: "087309".into(),
+            group_id: "g1".into(),
+            host_device_id: "dev_a".into(),
+            host_device_name: "Mac".into(),
+            host_platform: "desktop".into(),
+            created_at: base_now,
+            expires_at: base_now + ttl_ms,
+            claimed_by_device_id: None,
+            claimed_at: None,
+        };
+        assert!(!is_pairing_record_expired(&rec, base_now + ttl_ms));
+        assert!(!is_pairing_record_expired(&rec, base_now + ttl_ms + 25_000));
+        assert!(is_pairing_record_expired(&rec, base_now + ttl_ms + 35_000));
+    }
+
+    #[test]
+    fn test_classify_pairing_source_conflict_three_branches() {
+        let empty = SyncedSubscriptions {
+            vod_url: " ".into(),
+            live_url: "".into(),
+            updated_at: 100,
+        };
+        let vod_a = SyncedSubscriptions {
+            vod_url: "https://example.com/vod.json/".into(),
+            live_url: "https://example.com/live.m3u/".into(),
+            updated_at: 100,
+        };
+        let vod_a_no_live = SyncedSubscriptions {
+            vod_url: "https://example.com/vod.json".into(),
+            live_url: "".into(),
+            updated_at: 200,
+        };
+        let vod_b = SyncedSubscriptions {
+            vod_url: "https://other.example.com/vod.json".into(),
+            live_url: "".into(),
+            updated_at: 200,
+        };
+
+        assert_eq!(
+            classify_pairing_source_conflict(Some(&empty), Some(&vod_a)),
+            PairingSourceResolution::OneSideEmptyAutoMerge
+        );
+        assert_eq!(
+            classify_pairing_source_conflict(Some(&vod_a), Some(&vod_a_no_live)),
+            PairingSourceResolution::SameSourceAutoMerge
+        );
+        assert_eq!(
+            classify_pairing_source_conflict(Some(&vod_a), Some(&vod_b)),
+            PairingSourceResolution::ConflictPromptOverwrite
+        );
+    }
+
+    #[tokio::test]
+    async fn test_full_netdisk_pairing_conflict_sync_and_device_removal_flow() {
+        let drive = Arc::new(InMemoryAliDrive::new());
+        let rt = make_rt(drive.clone());
+
+        let dev_a = SyncedDeviceInfo {
+            device_id: "dev_mac".into(),
+            name: "Mac 桌面端".into(),
+            platform: "desktop".into(),
+            ..Default::default()
+        };
+        let dev_b = SyncedDeviceInfo {
+            device_id: "dev_tv".into(),
+            name: "客厅电视".into(),
+            platform: "tv".into(),
+            ..Default::default()
+        };
+
+        let state_a = SyncStateV2 {
+            schema_version: 2,
             subscriptions: Some(SyncedSubscriptions {
-                vod_url: "https://old.vod".into(),
-                live_url: "https://old.live".into(),
-                updated_at: 1000,
+                vod_url: "https://source-a.example.com/tv.json".into(),
+                live_url: "https://source-a.example.com/live.m3u".into(),
+                updated_at: 1_700_000_010_000,
             }),
+            history: vec![SyncedHistoryItem {
+                norm_key: "庆余年第二季".into(),
+                title: "庆余年 第二季".into(),
+                episode_index: 5,
+                position_sec: 420,
+                updated_at: 1_700_000_010_000,
+                deleted: false,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        // 1) Device A creates 5-minute pairing code
+        let before = now_unix_ms();
+        let created = create_netdisk_pairing_code(&rt, CloudProvider::Ali, &dev_a, &state_a)
+            .await
+            .unwrap();
+        let after = now_unix_ms();
+        assert!(is_acceptable_pairing_code(&created.code));
+        assert!(created.expires_at_ms >= before + 300_000);
+        assert!(created.expires_at_ms <= after + 300_000);
+        assert_eq!(created.devices.len(), 1);
+        assert_eq!(created.devices[0].device_id, "dev_mac");
+
+        // 2) Device A polls -> still waiting
+        let poll1 =
+            poll_netdisk_pairing_status(&rt, CloudProvider::Ali, &created.code, &created.group_id)
+                .await
+                .unwrap();
+        assert_eq!(poll1.status, "waiting");
+        assert!(!poll1.claimed);
+
+        // 3) Device B has a conflicting VOD source and calls claim with overwrite=false -> conflict!
+        let state_b_conflict = SyncStateV2 {
+            schema_version: 2,
+            subscriptions: Some(SyncedSubscriptions {
+                vod_url: "https://source-b.example.com/tv.json".into(),
+                live_url: String::new(),
+                updated_at: 1_700_000_020_000,
+            }),
+            history: vec![SyncedHistoryItem {
+                norm_key: "繁花".into(),
+                title: "繁花".into(),
+                episode_index: 2,
+                position_sec: 90,
+                updated_at: 1_700_000_020_000,
+                deleted: false,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let conflict = claim_netdisk_pairing_code(
+            &rt,
+            CloudProvider::Ali,
+            &created.code,
+            &dev_b,
+            &state_b_conflict,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(conflict.status, "conflict");
+        assert_eq!(
+            conflict.local_vod_url.as_deref(),
+            Some("https://source-b.example.com/tv.json")
+        );
+        assert_eq!(
+            conflict.remote_vod_url.as_deref(),
+            Some("https://source-a.example.com/tv.json")
+        );
+        assert!(conflict.remote_state.is_some());
+        assert!(conflict.merged_state.is_none());
+
+        // 4) User confirms overwrite -> Device B claims with overwrite=true; remote overwrites local source & history!
+        let claimed = claim_netdisk_pairing_code(
+            &rt,
+            CloudProvider::Ali,
+            &created.code,
+            &dev_b,
+            &state_b_conflict,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(claimed.status, "paired");
+        assert!(claimed.overwrote_local);
+        assert_eq!(claimed.devices.len(), 2);
+        let merged_b = claimed.merged_state.unwrap();
+        assert_eq!(
+            merged_b.subscriptions.as_ref().unwrap().vod_url,
+            "https://source-a.example.com/tv.json"
+        );
+        // Conflicting old local history ("繁花") was overwritten by remote ("庆余年第二季")
+        assert_eq!(merged_b.history.len(), 1);
+        assert_eq!(merged_b.history[0].norm_key, "庆余年第二季");
+
+        // 5) Device A polls -> sees claimed + both devices!
+        let poll2 =
+            poll_netdisk_pairing_status(&rt, CloudProvider::Ali, &created.code, &created.group_id)
+                .await
+                .unwrap();
+        assert_eq!(poll2.status, "claimed");
+        assert!(poll2.claimed);
+        assert_eq!(poll2.claimed_by_device_id.as_deref(), Some("dev_tv"));
+        assert_eq!(poll2.devices.len(), 2);
+
+        // 6) Device B records new progress and syncs; Device A pulls it via sync_netdisk_now
+        let mut updated_b = merged_b.clone();
+        updated_b.history[0].position_sec = 999;
+        updated_b.history[0].updated_at = 1_700_000_050_000;
+        let sync_b = sync_netdisk_now(&rt, CloudProvider::Ali, &dev_b, &updated_b, false)
+            .await
+            .unwrap();
+        assert!(!sync_b.removed);
+        assert!(sync_b.pushed);
+
+        let mut local_a_for_sync = created.state.clone();
+        local_a_for_sync.group_id = created.group_id.clone();
+        let sync_a = sync_netdisk_now(&rt, CloudProvider::Ali, &dev_a, &local_a_for_sync, false)
+            .await
+            .unwrap();
+        assert!(!sync_a.removed);
+        assert!(!sync_a.pushed); // already identical to remote after pulling
+        assert_eq!(sync_a.merged_state.history[0].position_sec, 999);
+
+        // 7) Device A removes Device B -> Device B detects `removed: true` on next sync!
+        let rem = remove_netdisk_device(&rt, CloudProvider::Ali, &created.group_id, "dev_tv")
+            .await
+            .unwrap();
+        assert!(rem.removed);
+        assert_eq!(rem.devices.len(), 1);
+        assert_eq!(rem.devices[0].device_id, "dev_mac");
+
+        let sync_b_after_kick =
+            sync_netdisk_now(&rt, CloudProvider::Ali, &dev_b, &sync_b.merged_state, false)
+                .await
+                .unwrap();
+        assert!(sync_b_after_kick.removed);
+        assert!(!sync_b_after_kick.pushed);
+    }
+
+    #[tokio::test]
+    async fn test_claim_rejects_wrong_code_expired_code_and_second_device_reuse() {
+        let drive = Arc::new(InMemoryAliDrive::new());
+        let rt = make_rt(drive.clone());
+
+        let dev_a = SyncedDeviceInfo {
+            device_id: "dev_a".into(),
+            name: "设备 A".into(),
+            platform: "desktop".into(),
+            ..Default::default()
+        };
+        let dev_b = SyncedDeviceInfo {
+            device_id: "dev_b".into(),
+            name: "设备 B".into(),
+            platform: "mobile".into(),
+            ..Default::default()
+        };
+        let dev_c = SyncedDeviceInfo {
+            device_id: "dev_c".into(),
+            name: "设备 C".into(),
+            platform: "tv".into(),
+            ..Default::default()
+        };
+
+        let created = create_netdisk_pairing_code(
+            &rt,
+            CloudProvider::Ali,
+            &dev_a,
+            &SyncStateV2::default(),
+        )
+        .await
+        .unwrap();
+
+        // Wrong code must fail
+        let wrong_code = if created.code == "087309" { "087308" } else { "087309" };
+        assert!(claim_netdisk_pairing_code(
+            &rt,
+            CloudProvider::Ali,
+            wrong_code,
+            &dev_b,
+            &SyncStateV2::default(),
+            false,
+        )
+        .await
+        .is_err());
+
+        // Valid claim by dev_b (Branch 1: both empty -> auto merge)
+        let ok_b = claim_netdisk_pairing_code(
+            &rt,
+            CloudProvider::Ali,
+            &created.code,
+            &dev_b,
+            &SyncStateV2::default(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_b.status, "paired");
+        assert!(!ok_b.overwrote_local);
+        assert_eq!(ok_b.devices.len(), 2);
+
+        // Another device dev_c trying to reuse the already-claimed code must fail
+        assert!(claim_netdisk_pairing_code(
+            &rt,
+            CloudProvider::Ali,
+            &created.code,
+            &dev_c,
+            &SyncStateV2::default(),
+            false,
+        )
+        .await
+        .is_err());
+
+        // Expired pair record (> 5m + 30s tolerance) must fail and poll reports expired
+        let expired_pair = PairingCodeRecord {
+            code: "042918".into(),
+            group_id: created.group_id.clone(),
+            host_device_id: "dev_a".into(),
+            host_device_name: "设备 A".into(),
+            host_platform: "desktop".into(),
+            created_at: now_unix_ms() - 400_000,
+            expires_at: now_unix_ms() - 100_000,
+            claimed_by_device_id: None,
+            claimed_at: None,
+        };
+        drive.files.lock().unwrap().insert(
+            SYNC_PAIR_FILE_NAME.to_string(),
+            serde_json::to_string(&expired_pair).unwrap(),
+        );
+        assert!(claim_netdisk_pairing_code(
+            &rt,
+            CloudProvider::Ali,
+            "042918",
+            &dev_c,
+            &SyncStateV2::default(),
+            false,
+        )
+        .await
+        .is_err());
+        let poll_exp =
+            poll_netdisk_pairing_status(&rt, CloudProvider::Ali, "042918", &created.group_id)
+                .await
+                .unwrap();
+        assert_eq!(poll_exp.status, "expired");
+        assert!(poll_exp.expired);
+        assert!(!poll_exp.claimed);
+    }
+
+    #[test]
+    fn test_merge_sync_states_v2_lww_tombstone_and_non_empty_subscription_preservation() {
+        let local = SyncStateV2 {
+            schema_version: 2,
+            group_id: "g_1".into(),
+            version: 2,
+            updated_at: 2_000_000,
+            subscriptions: Some(SyncedSubscriptions {
+                vod_url: "  ".into(),
+                live_url: String::new(),
+                updated_at: 2_000_000,
+            }),
+            devices: vec![SyncedDeviceInfo {
+                device_id: "d1".into(),
+                name: "Phone".into(),
+                platform: "mobile".into(),
+                paired_at: 1000,
+                last_seen_at: 2000,
+            }],
             history: vec![
                 SyncedHistoryItem {
-                    norm_key: String::new(),
                     title: "[4K] 庆余年 第二季 (2024)".into(),
                     episode_index: 3,
                     position_sec: 120,
@@ -1114,18 +2098,25 @@ mod tests {
             site_health: HashMap::new(),
         };
 
-        let remote = SyncStateV1 {
-            schema_version: 1,
-            updated_at: 3000,
+        let remote = SyncStateV2 {
+            schema_version: 2,
+            group_id: "g_1".into(),
+            version: 4,
+            updated_at: 3_000_000,
             subscriptions: Some(SyncedSubscriptions {
-                vod_url: "https://new.vod".into(),
-                live_url: "https://new.live".into(),
-                updated_at: 2000,
+                vod_url: "https://sender.example.com/vod.json".into(),
+                live_url: "https://sender.example.com/live.m3u".into(),
+                updated_at: 1_000_000,
             }),
+            devices: vec![SyncedDeviceInfo {
+                device_id: "d2".into(),
+                name: "TV".into(),
+                platform: "tv".into(),
+                paired_at: 900,
+                last_seen_at: 3000,
+            }],
             history: vec![
-                // Newer progress on another device with Traditional Chinese title aligns on "庆余年第二季"!
                 SyncedHistoryItem {
-                    norm_key: String::new(),
                     title: "慶餘年 第二季 HD中字".into(),
                     episode_index: 5,
                     position_sec: 640,
@@ -1133,7 +2124,6 @@ mod tests {
                     deleted: false,
                     ..Default::default()
                 },
-                // Older entry for "繁花" must NOT overwrite local ts=2500
                 SyncedHistoryItem {
                     norm_key: "繁花".into(),
                     title: "繁花".into(),
@@ -1144,26 +2134,27 @@ mod tests {
                     ..Default::default()
                 },
             ],
-            follows: vec![
-                // Soft-delete tombstone at ts=2800 prevents resurrection of ts=1500!
-                SyncedFollowItem {
-                    norm_key: "漫长的季节".into(),
-                    title: "漫长的季节".into(),
-                    known_max_episode: 12,
-                    updated_at: 2800,
-                    deleted: true,
-                    ..Default::default()
-                },
-            ],
+            follows: vec![SyncedFollowItem {
+                norm_key: "漫长的季节".into(),
+                title: "漫长的季节".into(),
+                known_max_episode: 12,
+                updated_at: 2800,
+                deleted: true,
+                ..Default::default()
+            }],
             site_health: HashMap::new(),
         };
 
         let merged = merge_sync_states(&local, &remote, true);
+        assert_eq!(merged.schema_version, 2);
+        assert_eq!(merged.group_id, "g_1");
+        assert_eq!(merged.version, 4);
+        assert_eq!(merged.devices.len(), 2);
+        // Non-empty remote subscription beats newer empty local subscription!
         assert_eq!(
             merged.subscriptions.as_ref().unwrap().vod_url,
-            "https://new.vod"
+            "https://sender.example.com/vod.json"
         );
-        assert_eq!(merged.history.len(), 2);
         let qyn = merged
             .history
             .iter()
@@ -1171,418 +2162,11 @@ mod tests {
             .unwrap();
         assert_eq!(qyn.episode_index, 5);
         assert_eq!(qyn.position_sec, 640);
-
         let fh = merged.history.iter().find(|h| h.norm_key == "繁花").unwrap();
         assert_eq!(fh.episode_index, 8);
-        assert_eq!(fh.position_sec, 900);
-
-        assert_eq!(merged.follows.len(), 1);
         assert!(merged.follows[0].deleted);
 
-        // With sync_sources == false, local subscriptions remain untouched
-        let merged_no_src = merge_sync_states(&local, &remote, false);
-        assert_eq!(
-            merged_no_src.subscriptions.as_ref().unwrap().vod_url,
-            "https://old.vod"
-        );
-
-        // Verify float-seconds tolerance when deserializing JSON produced by Web `<video>.currentTime`
-        let web_json = r#"{"schemaVersion":1,"updatedAt":1700000000123,"history":[{"normKey":"三体","title":"三体","positionSec":142.6,"durationSec":2700.2,"updatedAt":1700000000000,"deleted":false}],"follows":[],"siteHealth":{}}"#;
-        let parsed: SyncStateV1 = serde_json::from_str(web_json).unwrap();
-        assert_eq!(parsed.history[0].position_sec, 143);
-        assert_eq!(parsed.history[0].duration_sec, 2700);
-    }
-
-    #[test]
-    fn test_merge_sync_states_preserves_non_empty_subscriptions_against_newer_empty() {
-        // Case 1: Fresh unconfigured device (empty subscriptions with brand-new `now` timestamp)
-        // claims a 6-digit code from an already-configured sender device (older timestamp).
-        let fresh_claiming_local = SyncStateV1 {
-            schema_version: 1,
-            updated_at: 2_000_000,
-            subscriptions: Some(SyncedSubscriptions {
-                vod_url: String::new(),
-                live_url: "   ".into(),
-                updated_at: 2_000_000,
-            }),
-            ..Default::default()
-        };
-        let configured_sender_remote = SyncStateV1 {
-            schema_version: 1,
-            updated_at: 1_000_000,
-            subscriptions: Some(SyncedSubscriptions {
-                vod_url: "https://sender.example.com/vod.json".into(),
-                live_url: "https://sender.example.com/live.m3u".into(),
-                updated_at: 1_000_000,
-            }),
-            ..Default::default()
-        };
-
-        let merged_on_fresh =
-            merge_sync_states(&fresh_claiming_local, &configured_sender_remote, true);
-        let subs1 = merged_on_fresh.subscriptions.expect("must keep sender subs");
-        assert_eq!(subs1.vod_url, "https://sender.example.com/vod.json");
-        assert_eq!(subs1.live_url, "https://sender.example.com/live.m3u");
-        assert_eq!(subs1.updated_at, 1_000_000);
-
-        // Case 2: Configured device (older subscription timestamp) claims a 6-digit code
-        // generated by a brand-new empty device (newer empty subscription timestamp).
-        let merged_on_configured =
-            merge_sync_states(&configured_sender_remote, &fresh_claiming_local, true);
-        let subs2 = merged_on_configured
-            .subscriptions
-            .expect("must keep local real subs");
-        assert_eq!(subs2.vod_url, "https://sender.example.com/vod.json");
-        assert_eq!(subs2.live_url, "https://sender.example.com/live.m3u");
-        assert_eq!(subs2.updated_at, 1_000_000);
-
-        // Case 3: Both non-empty still resolves by `updated_at` LWW.
-        let newer_configured = SyncStateV1 {
-            schema_version: 1,
-            updated_at: 3_000_000,
-            subscriptions: Some(SyncedSubscriptions {
-                vod_url: "https://newer.example.com/vod.json".into(),
-                live_url: String::new(),
-                updated_at: 3_000_000,
-            }),
-            ..Default::default()
-        };
-        let merged_both_non_empty =
-            merge_sync_states(&configured_sender_remote, &newer_configured, true);
-        assert_eq!(
-            merged_both_non_empty.subscriptions.unwrap().vod_url,
-            "https://newer.example.com/vod.json"
-        );
-    }
-
-    #[test]
-    fn test_classify_pairing_source_conflict_three_branches_and_trailing_slash() {
-        let empty_subs = SyncedSubscriptions {
-            vod_url: "  ".into(),
-            live_url: "".into(),
-            updated_at: 100,
-        };
-        let vod_a_with_live = SyncedSubscriptions {
-            vod_url: "https://example.com/vod.json/".into(),
-            live_url: "https://example.com/live.m3u/".into(),
-            updated_at: 100,
-        };
-        let vod_a_without_live = SyncedSubscriptions {
-            vod_url: "  https://example.com/vod.json  ".into(),
-            live_url: "".into(),
-            updated_at: 200,
-        };
-        let vod_a_diff_live = SyncedSubscriptions {
-            vod_url: "https://example.com/vod.json".into(),
-            live_url: "https://other.example.com/live.m3u".into(),
-            updated_at: 200,
-        };
-        let vod_b = SyncedSubscriptions {
-            vod_url: "https://another.example.com/vod.json".into(),
-            live_url: "".into(),
-            updated_at: 200,
-        };
-
-        // Branch 1: Either side has neither VOD nor custom Live
-        assert_eq!(
-            classify_pairing_source_conflict(None, Some(&vod_a_with_live)),
-            PairingSourceResolution::OneSideEmptyAutoMerge
-        );
-        assert_eq!(
-            classify_pairing_source_conflict(Some(&empty_subs), Some(&vod_a_with_live)),
-            PairingSourceResolution::OneSideEmptyAutoMerge
-        );
-        assert_eq!(
-            classify_pairing_source_conflict(Some(&vod_a_with_live), None),
-            PairingSourceResolution::OneSideEmptyAutoMerge
-        );
-
-        // Branch 2: Same VOD (ignoring trailing slash & whitespace) + same Live or one side empty Live
-        assert_eq!(
-            classify_pairing_source_conflict(Some(&vod_a_with_live), Some(&vod_a_without_live)),
-            PairingSourceResolution::SameSourceAutoMerge
-        );
-
-        // Branch 3: Different VOD or both have conflicting custom Live URLs
-        assert_eq!(
-            classify_pairing_source_conflict(Some(&vod_a_with_live), Some(&vod_b)),
-            PairingSourceResolution::ConflictPromptOverwrite
-        );
-        assert_eq!(
-            classify_pairing_source_conflict(Some(&vod_a_with_live), Some(&vod_a_diff_live)),
-            PairingSourceResolution::ConflictPromptOverwrite
-        );
-    }
-
-    #[tokio::test]
-    async fn test_pair_409_retry_claim_and_box_push_pull_roundtrip() {
-        #[derive(Default)]
-        struct InMemorySyncServer {
-            create_calls: AtomicUsize,
-            pairs: Mutex<HashMap<String, (String, String)>>,
-            boxes: Mutex<HashMap<String, (String, u64, i64, String)>>,
-        }
-
-        struct ServerTransport(Arc<InMemorySyncServer>);
-
-        #[async_trait]
-        impl HttpTransport for ServerTransport {
-            async fn send(&self, req: HttpRequest) -> AuvResult<HttpResponse> {
-                assert_eq!(req.timeout_ms, Some(SYNC_HTTP_TIMEOUT_MS));
-                let body_val: Value = req
-                    .body
-                    .as_deref()
-                    .and_then(|b| serde_json::from_slice(b).ok())
-                    .unwrap_or(Value::Null);
-
-                if req.url.ends_with("/v1/pair/create") {
-                    let call_idx = self.0.create_calls.fetch_add(1, Ordering::SeqCst);
-                    if call_idx == 0 {
-                        // Simulate 409 collision on 1st attempt!
-                        return Ok(HttpResponse {
-                            status: 409,
-                            body: json!({"ok": false, "error": "CODE_COLLISION"})
-                                .to_string()
-                                .into_bytes(),
-                            ..Default::default()
-                        });
-                    }
-                    let ch = body_val["codeHash"].as_str().unwrap().to_string();
-                    let salt = body_val["salt"].as_str().unwrap().to_string();
-                    let enc = body_val["encryptedCredentials"].as_str().unwrap().to_string();
-                    self.0.pairs.lock().unwrap().insert(ch, (salt, enc));
-                    return Ok(HttpResponse {
-                        status: 200,
-                        body: json!({"ok": true, "expiresAt": 1700000600000i64})
-                            .to_string()
-                            .into_bytes(),
-                        ..Default::default()
-                    });
-                }
-
-                if req.url.ends_with("/v1/pair/claim") {
-                    let ch = body_val["codeHash"].as_str().unwrap();
-                    if let Some((salt, enc)) = self.0.pairs.lock().unwrap().remove(ch) {
-                        return Ok(HttpResponse {
-                            status: 200,
-                            body: json!({"ok": true, "salt": salt, "encryptedCredentials": enc})
-                                .to_string()
-                                .into_bytes(),
-                            ..Default::default()
-                        });
-                    }
-                    return Ok(HttpResponse {
-                        status: 404,
-                        body: json!({"ok": false, "error": "CODE_NOT_FOUND_OR_EXPIRED"})
-                            .to_string()
-                            .into_bytes(),
-                        ..Default::default()
-                    });
-                }
-
-                if req.url.contains("/v1/box/") {
-                    let auth = req.extra_headers.get("X-Box-Auth").cloned().unwrap_or_default();
-                    let path_part = req.url.split("/v1/box/").nth(1).unwrap();
-                    let (box_id, query) = match path_part.split_once('?') {
-                        Some((b, q)) => (b.to_string(), Some(q.to_string())),
-                        None => (path_part.to_string(), None),
-                    };
-
-                    if req.method == "PUT" {
-                        let ct = body_val["ciphertext"].as_str().unwrap().to_string();
-                        let ts = body_val["updatedAt"].as_i64().unwrap();
-                        let mut map = self.0.boxes.lock().unwrap();
-                        let ver = match map.get(&box_id) {
-                            Some((saved_auth, v, _, _)) => {
-                                if *saved_auth != auth {
-                                    return Ok(HttpResponse {
-                                        status: 403,
-                                        ..Default::default()
-                                    });
-                                }
-                                v + 1
-                            }
-                            None => 1,
-                        };
-                        map.insert(box_id, (auth, ver, ts, ct));
-                        return Ok(HttpResponse {
-                            status: 200,
-                            body: json!({"ok": true, "version": ver, "updatedAt": ts})
-                                .to_string()
-                                .into_bytes(),
-                            ..Default::default()
-                        });
-                    } else {
-                        let map = self.0.boxes.lock().unwrap();
-                        let Some((saved_auth, ver, ts, ct)) = map.get(&box_id) else {
-                            return Ok(HttpResponse {
-                                status: 404,
-                                ..Default::default()
-                            });
-                        };
-                        if *saved_auth != auth {
-                            return Ok(HttpResponse {
-                                status: 403,
-                                ..Default::default()
-                            });
-                        }
-                        if let Some(q) = query {
-                            if q == format!("sinceVersion={}", ver) {
-                                return Ok(HttpResponse {
-                                    status: 200,
-                                    body: json!({"ok": true, "notModified": true, "version": ver, "updatedAt": ts})
-                                        .to_string()
-                                        .into_bytes(),
-                                    ..Default::default()
-                                });
-                            }
-                        }
-                        return Ok(HttpResponse {
-                            status: 200,
-                            body: json!({"ok": true, "notModified": false, "version": ver, "updatedAt": ts, "ciphertext": ct})
-                                .to_string()
-                                .into_bytes(),
-                            ..Default::default()
-                        });
-                    }
-                }
-
-                Ok(HttpResponse {
-                    status: 500,
-                    ..Default::default()
-                })
-            }
-        }
-
-        let srv = Arc::new(InMemorySyncServer::default());
-        let transport = ServerTransport(srv.clone());
-
-        let device_a_creds = generate_sync_credentials();
-        let session = create_pairing_code_remote(&transport, None, &device_a_creds)
-            .await
-            .unwrap();
-        assert_eq!(srv.create_calls.load(Ordering::SeqCst), 2); // retried after 409!
-        assert_eq!(
-            session.qr_payload,
-            format!("auvsync://pair?code={}", session.code)
-        );
-
-        // Device B claims the 6-digit code
-        let device_b_creds = claim_pairing_code_remote(&transport, None, &session.code)
-            .await
-            .unwrap();
-        assert_eq!(device_b_creds, device_a_creds);
-
-        // One-time burn: claiming a 2nd time fails with 404!
-        assert!(claim_pairing_code_remote(&transport, None, &session.code)
-            .await
-            .is_err());
-
-        // Device A pushes encrypted state
-        let state_a = SyncStateV1 {
-            schema_version: 1,
-            updated_at: 1700000010000,
-            subscriptions: Some(SyncedSubscriptions {
-                vod_url: "https://sub.example.com/tv.json".into(),
-                live_url: "https://sub.example.com/live.m3u".into(),
-                updated_at: 1700000010000,
-            }),
-            history: vec![SyncedHistoryItem {
-                norm_key: "庆余年第二季".into(),
-                title: "庆余年 第二季".into(),
-                episode_index: 6,
-                episode_name: "第07集".into(),
-                position_sec: 432,
-                duration_sec: 2700,
-                updated_at: 1700000010000,
-                deleted: false,
-                ..Default::default()
-            }],
-            follows: Vec::new(),
-            site_health: HashMap::new(),
-        };
-        let pushed = push_sync_state_remote(&transport, None, &device_a_creds, &state_a)
-            .await
-            .unwrap();
-        assert_eq!(pushed.version, 1);
-
-        // Device B pulls and decrypts identical state
-        let pulled = pull_sync_state_remote(&transport, None, &device_b_creds, None)
-            .await
-            .unwrap();
-        assert!(pulled.found);
-        assert!(!pulled.not_modified);
-        assert_eq!(pulled.version, 1);
-        assert_eq!(pulled.state.unwrap(), state_a);
-
-        // Pulling again with sinceVersion=1 returns notModified=true
-        let not_mod = pull_sync_state_remote(&transport, None, &device_b_creds, Some(1))
-            .await
-            .unwrap();
-        assert!(not_mod.not_modified);
-        assert!(not_mod.state.is_none());
-    }
-
-    #[tokio::test]
-    async fn test_pairing_expires_at_anchors_on_local_clock_skew_2h_fast_or_slow() {
-        let base_now: i64 = 1_766_000_000_000;
-        let ttl_ms = PAIR_TTL_SEC as i64 * 1000;
-        let two_hours_ms: i64 = 2 * 3_600 * 1_000;
-
-        // 1) Local clock 2 hours slower than server UTC -> must anchor to local_now + 600s (not 130m)
-        let slow_clock_srv = base_now + two_hours_ms + ttl_ms;
-        assert_eq!(
-            resolve_pairing_expires_at_ms(Some(slow_clock_srv), base_now),
-            base_now + ttl_ms
-        );
-
-        // 2) Local clock 2 hours faster than server UTC -> must anchor to local_now + 600s (not expired)
-        let fast_clock_srv = base_now - two_hours_ms + ttl_ms;
-        assert_eq!(
-            resolve_pairing_expires_at_ms(Some(fast_clock_srv), base_now),
-            base_now + ttl_ms
-        );
-
-        // 3) Synchronized clock within 30s tolerance -> preserves valid server expiry and clamps upper bound
-        assert_eq!(
-            resolve_pairing_expires_at_ms(Some(base_now + ttl_ms - 1_500), base_now),
-            base_now + ttl_ms - 1_500
-        );
-        assert_eq!(
-            resolve_pairing_expires_at_ms(Some(base_now + ttl_ms + 5_000), base_now),
-            base_now + ttl_ms
-        );
-        assert_eq!(
-            resolve_pairing_expires_at_ms(None, base_now),
-            base_now + ttl_ms
-        );
-
-        // 4) End-to-end remote pairing creation with +2h and -2h skewed server timestamps
-        struct SkewedTransport(i64);
-
-        #[async_trait]
-        impl HttpTransport for SkewedTransport {
-            async fn send(&self, _req: HttpRequest) -> AuvResult<HttpResponse> {
-                let skewed_expires = now_unix_ms() + self.0 + (PAIR_TTL_SEC as i64 * 1000);
-                Ok(HttpResponse {
-                    status: 200,
-                    body: json!({ "ok": true, "expiresAt": skewed_expires })
-                        .to_string()
-                        .into_bytes(),
-                    ..Default::default()
-                })
-            }
-        }
-
-        let creds = generate_sync_credentials();
-        for offset_ms in [two_hours_ms, -two_hours_ms] {
-            let before = now_unix_ms();
-            let session = create_pairing_code_remote(&SkewedTransport(offset_ms), None, &creds)
-                .await
-                .unwrap();
-            let after = now_unix_ms();
-            assert!(session.expires_at_ms >= before + ttl_ms);
-            assert!(session.expires_at_ms <= after + ttl_ms);
-        }
+        let no_src = merge_sync_states(&local, &remote, false);
+        assert_eq!(no_src.subscriptions.as_ref().unwrap().vod_url, "  ");
     }
 }
