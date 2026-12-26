@@ -151,18 +151,21 @@ jobs:
           trap 'rm -f "$TEMPLATE_FILE" "$NOTES_FILE"' EXIT
 
           cat <<'EOF' > "$TEMPLATE_FILE"
-          ## 地道影视 桌面客户端 __TAG__
+          ## 地道影视 全平台客户端 __TAG__
 
-          - **桌面端与网页端正式异构升级（免 Wasm + 原生 Java 爬虫引擎）**：桌面端彻底移除 Wasm 依赖，核心订阅解密与 M3U8/直播解析直连原生编译 Rust `tvbox-core`；新增内置 Java 17 精简运行时与 `dex2jar` 引擎，可直接执行 TVBox `spider.jar` 中的 Java 爬虫（如瓜子、爱看、App99、荐片、新6V 等），对 Android `.so` 加壳源自动秒切兼容适配层
-          - **内置 `libmpv + libplacebo` 真 HDR / 杜比视界内核**（macOS Apple Silicon & Windows）：支持 10-bit 硬件解码、MacBook XDR / Windows HDR 屏真高亮度直出、杜比视界自动色彩映射，以及 4K MKV 原盘多音轨（TrueHD/Atmos/DTS）与内封 ASS/PGS 特效字幕切换
-          - **聚合盘三级钻取与网盘满速直连**：对齐 OK 影视「聚合盘 → 网盘分类 → 资源列表 → 单条详情」三级体验，绑定夸克 / UC / 百度 / 阿里 / 123 云盘后本机 32 线程并发直连原画不降级
+          - **极速检查更新与全端版本同步**：新增国内服务端边缘缓存与多域名 IPv4 优先并发竞速，App 检查更新从 5 秒以上提速至秒级，全端版本号统一递增同步
+          - **国内直连代理更新与下载**：版本检查及安卓 / 桌面端安装包均经服务端代理中转，中国大陆网络无需直连 GitHub 即可检测并下载更新
+          - **界面与体验精简优化**：移除启动时第三方爬虫多余提示，精简全端设置与交互文案，修复安卓设置页底部遮挡与观看历史封面丢失，支持 6 位匹配码秒级弹出
 
           ---
 
           ### 10 秒看懂该下载哪个文件
 
-          | 你的电脑 | 请下载这个文件 | 安装后应用名 / 说明 |
+          | 你的设备 | 请下载这个文件 | 安装后应用名 / 说明 |
           | :--- | :--- | :--- |
+          | **安卓手机 / 安卓平板**（主流 64 位） | `AUV-__TAG__-Android-Phone-Tablet-arm64.apk` | 原生触屏版（推荐所有安卓手机/平板） |
+          | **安卓电视 / 盒子（64 位）** | `AUV-__TAG__-AndroidTV-64bit-arm64.apk` | 遥控器大屏专用版（新款电视/盒子） |
+          | **老安卓电视 / 盒子（32 位）** | `AUV-__TAG__-AndroidTV-32bit-armv7.apk` | 遥控器大屏专用版（32 位系统/老盒子） |
           | **苹果 Mac（新款 M1 / M2 / M3 / M4 芯片）** | `AUV-__TAG__-macOS-AppleSilicon-M1-M4.dmg` | 安装后为 **`地道影视.app`**（2020 年底及之后新款 Mac） |
           | **苹果 Mac（老款 Intel 芯片）** | `AUV-__TAG__-macOS-Intel.dmg` | 安装后为 **`地道影视.app`**（2020 年及之前老款 Mac） |
           | **Windows 电脑**（Win 10 / 11，推荐） | `AUV-__TAG__-Windows-64bit-Setup.exe` | 安装后为 **`地道影视`**，大多数 Windows 用户直接选这个 |
@@ -821,9 +824,9 @@ jobs:
           else:
               notes = (
                   f"地道影视 v{version} 更新内容：\n"
-                  "- 桌面端全面升级原生异构架构：移除 Wasm，直连原生 Rust 核心，并内置 Java 17 精简运行时执行 TVBox spider.jar 爬虫\n"
-                  "- 聚合盘对齐 OK 影视三级钻取（网盘分类 → 资源列表 → 单条详情），支持 4K/HDR/全集筛选\n"
-                  "- 内置 libmpv + libplacebo 硬件播放内核（macOS / Windows），支持真 HDR10 / 杜比视界与多音轨字幕切换"
+                  "- 极速检查更新：服务端新增边缘缓存，客户端升级 IPv4 优先与多域名并发竞速，秒级响应\n"
+                  "- 全端统一版本号与国内代理更新：版本检测与安装包下载均支持国内服务端直连代理\n"
+                  "- 体验与修复：移除启动多余弹窗与内部术语，优化设置页布局、观看历史封面与匹配码弹出速度"
               )
 
           base_url = f"https://github.com/{repo}/releases/download/{tag}"

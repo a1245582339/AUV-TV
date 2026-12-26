@@ -1420,6 +1420,7 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
     val healthySites by vm.healthySites.collectAsState()
     val allSitesHealth by vm.allSitesHealth.collectAsState()
     val siteProbing by vm.siteProbing.collectAsState()
+    val checkingUpdate by vm.checkingUpdate.collectAsState()
 
     var showSiteSheet by remember { mutableStateOf(false) }
 
@@ -3099,6 +3100,7 @@ private fun MobileSettingsScreen(
     val healthySites by vm.healthySites.collectAsState()
     val allSitesHealth by vm.allSitesHealth.collectAsState()
     val siteProbing by vm.siteProbing.collectAsState()
+    val checkingUpdate by vm.checkingUpdate.collectAsState()
 
     var vodInput by remember(sub?.sourceUrl, vm.repo.store.vodSubUrl, sourceResetEpoch) {
         mutableStateOf(vm.repo.store.vodSubUrl)
@@ -3235,7 +3237,13 @@ private fun MobileSettingsScreen(
                 vm.showToast("正在检查更新")
             }
             HorizontalDivider(thickness = 0.5.dp, color = CinemaTheme.Hairline, modifier = Modifier.padding(horizontal = 16.dp))
-            SettingsClickableRow(Icons.Rounded.Tune, "检查应用更新", "v${BuildConfig.VERSION_NAME}") { vm.checkAppUpdate(silent = false) }
+            SettingsClickableRow(
+                Icons.Rounded.Tune,
+                "检查应用更新",
+                if (checkingUpdate) "检查中…" else "v${BuildConfig.VERSION_NAME}",
+            ) {
+                if (!checkingUpdate) vm.checkAppUpdate(silent = false)
+            }
             HorizontalDivider(thickness = 0.5.dp, color = CinemaTheme.Hairline, modifier = Modifier.padding(horizontal = 16.dp))
             SettingsClickableRow(Icons.Rounded.History, "观看历史", "${history.size} 条") { vm.selectTab(MobileTab.HISTORY) }
             HorizontalDivider(thickness = 0.5.dp, color = CinemaTheme.Hairline, modifier = Modifier.padding(horizontal = 16.dp))

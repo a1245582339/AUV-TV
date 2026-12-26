@@ -3347,6 +3347,7 @@ private fun TvSettingsStage(
     val removingDeviceId by vm.removingDeviceId.collectAsState()
     val healthySites by vm.healthySites.collectAsState()
     val siteProbing by vm.siteProbing.collectAsState()
+    val checkingUpdate by vm.checkingUpdate.collectAsState()
     val follows by vm.follows.collectAsState()
 
     var confirmClearCache by remember { mutableStateOf(false) }
@@ -3474,7 +3475,7 @@ private fun TvSettingsStage(
                             Icon(Icons.Rounded.Speed, null, tint = TvCinema.AccentCyan)
                             Spacer(Modifier.width(12.dp))
                             Text(
-                                if (siteProbing) "正在并发测速巡检全部站点..." else "重新测速刷新站点（隐藏离线站点）",
+                                if (siteProbing) "正在刷新站点状态..." else "刷新站点列表",
                                 color = if (focused) TvCinema.AccentCyan else TvCinema.TextPrimary,
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.Medium,
@@ -3518,7 +3519,7 @@ private fun TvSettingsStage(
             }
             item {
                 TvFocusCard(
-                    onClick = { vm.checkAppUpdate(silent = false) },
+                    onClick = { if (!checkingUpdate) vm.checkAppUpdate(silent = false) },
                     cornerRadius = 14.dp,
                     scaleOnFocus = 1.03f,
                     modifier = Modifier.fillMaxWidth(),
@@ -3530,7 +3531,7 @@ private fun TvSettingsStage(
                         Icon(Icons.Rounded.SystemUpdate, null, tint = TvCinema.AccentCyan)
                         Spacer(Modifier.width(12.dp))
                         Text(
-                            "检查新版本更新（当前 v${BuildConfig.VERSION_NAME}）",
+                            if (checkingUpdate) "正在检查更新…" else "检查应用更新（v${BuildConfig.VERSION_NAME}）",
                             color = if (focused) TvCinema.AccentCyan else TvCinema.TextPrimary,
                             fontSize = 15.sp,
                             fontWeight = FontWeight.Medium,

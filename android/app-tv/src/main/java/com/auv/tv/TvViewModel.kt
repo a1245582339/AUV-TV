@@ -262,6 +262,9 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     private val _availableUpdate = MutableStateFlow<AvailableApkUpdate?>(null)
     val availableUpdate: StateFlow<AvailableApkUpdate?> = _availableUpdate.asStateFlow()
 
+    private val _checkingUpdate = MutableStateFlow(false)
+    val checkingUpdate: StateFlow<Boolean> = _checkingUpdate.asStateFlow()
+
     private var qrJob: Job? = null
     private var pendingAutoSelectSyncDrive: String? = null
     private var detailProbeJob: Job? = null
@@ -1428,22 +1431,28 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun checkAppUpdate(silent: Boolean = false) {
+        if (_checkingUpdate.value) return
         viewModelScope.launch {
-            val variant = if (Build.SUPPORTED_64_BIT_ABIS.isNotEmpty()) "tv-arm64" else "tv-armv7"
-            when (val res = ApkUpdater.checkForUpdateDetailed(BuildConfig.VERSION_NAME, variant)) {
-                is UpdateCheckResult.Available -> {
-                    _availableUpdate.value = res.update
-                }
-                is UpdateCheckResult.UpToDate -> {
-                    if (!silent) {
-                        showBanner("当前已是最新版本 v${BuildConfig.VERSION_NAME}")
+            _checkingUpdate.value = true
+            try {
+                val variant = if (Build.SUPPORTED_64_BIT_ABIS.isNotEmpty()) "tv-arm64" else "tv-armv7"
+                when (val res = ApkUpdater.checkForUpdateDetailed(BuildConfig.VERSION_NAME, variant)) {
+                    is UpdateCheckResult.Available -> {
+                        _availableUpdate.value = res.update
+                    }
+                    is UpdateCheckResult.UpToDate -> {
+                        if (!silent) {
+                            showBanner("当前已是最新版本 v${BuildConfig.VERSION_NAME}")
+                        }
+                    }
+                    UpdateCheckResult.Failed -> {
+                        if (!silent) {
+                            showBanner("检查更新失败，请稍后重试")
+                        }
                     }
                 }
-                UpdateCheckResult.Failed -> {
-                    if (!silent) {
-                        showBanner("检查更新失败，请稍后重试")
-                    }
-                }
+            } finally {
+                _checkingUpdate.value = false
             }
         }
     }

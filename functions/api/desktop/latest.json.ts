@@ -18,6 +18,7 @@ export interface DesktopReleaseEnv {
 interface PagesContext {
   request: Request;
   env?: DesktopReleaseEnv;
+  waitUntil?: (promise: Promise<unknown>) => void;
 }
 
 interface GitHubReleaseAsset {
@@ -92,6 +93,34 @@ const UPDATER_USER_AGENT = 'AUV-Desktop-Updater';
 const GITHUB_API_VERSION = '2022-11-28';
 const REPO_SLUG_REGEX = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 const MAX_REDIRECT_HOPS = 5;
+const UPSTREAM_FETCH_TIMEOUT_MS = 4_500;
+const MANIFEST_FRESH_TTL_MS = 60_000;
+const MANIFEST_STALE_TTL_MS = 24 * 60 * 60 * 1000;
+
+interface CachedManifestRecord {
+  payloadJson: string;
+  cachedAt: number;
+}
+
+const memoryManifestCache = new Map<string, CachedManifestRecord>();
+const inFlightManifestFetches = new Map<string, Promise<UpstreamFetchOutcome>>();
+
+export function resetManifestCacheForTests(): void {
+  memoryManifestCache.clear();
+  inFlightManifestFetches.clear();
+}
+
+function getEdgeCache(): Cache | null {
+  const g = globalThis as unknown as { caches?: { default?: Cache } };
+  return g.caches?.default ?? null;
+}
+
+function createTimeoutSignal(ms: number): AbortSignal | undefined {
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    return AbortSignal.timeout(ms);
+  }
+  return undefined;
+}
 
 const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',
@@ -336,6 +365,7 @@ async function fetchAssetFollowingRedirects(
       method: 'GET',
       headers,
       redirect: 'manual',
+      signal: createTimeoutSignal(UPSTREAM_FETCH_TIMEOUT_MS),
     });
 
     if (
@@ -397,6 +427,240 @@ function upstreamErrorResponse(message: string, upstreamStatus?: number): Respon
   );
 }
 
+type UpstreamFetchOutcome =
+  | { kind: 'ok'; payloadJson: string }
+  | { kind: 'no-manifest' }
+  | { kind: 'error'; message: string; upstreamStatus?: number };
+
+async function fetchUpstreamManifest(
+  repo: string,
+  token: string | undefined,
+  requestHost: string
+): Promise<UpstreamFetchOutcome> {
+  let releaseTag: string | undefined;
+  let assets: GitHubReleaseAsset[] | undefined;
+  let manifestUrl: string | undefined;
+  let useApiAssetEndpoint = false;
+
+  if (token) {
+    // Private repo or authenticated mode: use GitHub Releases API so private release assets are accessible.
+    const releaseHeaders = new Headers({
+      Accept: 'application/vnd.github+json',
+      'User-Agent': UPDATER_USER_AGENT,
+      'X-GitHub-Api-Version': GITHUB_API_VERSION,
+      Authorization: `Bearer ${token}`,
+    });
+
+    let releaseRes: Response;
+    try {
+      releaseRes = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
+        method: 'GET',
+        headers: releaseHeaders,
+        signal: createTimeoutSignal(UPSTREAM_FETCH_TIMEOUT_MS),
+      });
+    } catch {
+      return { kind: 'error', message: 'Failed to reach GitHub Releases API' };
+    }
+
+    if (releaseRes.status === 404 || releaseRes.status === 401) {
+      await releaseRes.body?.cancel?.();
+      return { kind: 'no-manifest' };
+    }
+
+    if (releaseRes.status === 403 || releaseRes.status === 429) {
+      // Rate-limited or restricted token: fall back to direct public release download URL.
+      await releaseRes.body?.cancel?.();
+      manifestUrl = `https://github.com/${repo}/releases/latest/download/latest.json`;
+    } else if (!releaseRes.ok) {
+      await releaseRes.body?.cancel?.();
+      return {
+        kind: 'error',
+        message: 'GitHub Releases API returned an error',
+        upstreamStatus: releaseRes.status,
+      };
+    } else {
+      let releaseData: GitHubReleaseResponse;
+      try {
+        releaseData = (await releaseRes.json()) as GitHubReleaseResponse;
+      } catch {
+        return { kind: 'no-manifest' };
+      }
+
+      releaseTag = releaseData.tag_name;
+      assets = Array.isArray(releaseData.assets) ? releaseData.assets : [];
+      const manifestAsset = assets.find((item) => item && item.name === 'latest.json');
+      if (!manifestAsset) {
+        return { kind: 'no-manifest' };
+      }
+
+      useApiAssetEndpoint = Boolean(manifestAsset.url);
+      manifestUrl = useApiAssetEndpoint
+        ? manifestAsset.url!
+        : manifestAsset.browser_download_url || manifestAsset.url;
+      if (!manifestUrl) {
+        return { kind: 'no-manifest' };
+      }
+    }
+  } else {
+    // Public repo mode: fetch directly from github.com release download URL to avoid
+    // GitHub's 60 req/hr unauthenticated api.github.com rate limit on shared Cloudflare egress IPs.
+    manifestUrl = `https://github.com/${repo}/releases/latest/download/latest.json`;
+  }
+
+  let manifestRes: Response;
+  let redirectResolvedTag: string | undefined;
+  try {
+    const result = await fetchAssetFollowingRedirects(
+      manifestUrl,
+      useApiAssetEndpoint ? token : undefined,
+      useApiAssetEndpoint
+    );
+    manifestRes = result.response;
+    redirectResolvedTag = result.resolvedTag;
+  } catch {
+    return { kind: 'error', message: 'Failed to fetch latest.json asset' };
+  }
+
+  if (manifestRes.status === 404 || manifestRes.status === 401 || manifestRes.status === 403) {
+    await manifestRes.body?.cancel?.();
+    return { kind: 'no-manifest' };
+  }
+
+  if (!manifestRes.ok) {
+    await manifestRes.body?.cancel?.();
+    return {
+      kind: 'error',
+      message: 'Failed to download latest.json asset',
+      upstreamStatus: manifestRes.status,
+    };
+  }
+
+  let parsedManifest: unknown;
+  try {
+    const rawText = await manifestRes.text();
+    parsedManifest = JSON.parse(rawText);
+  } catch {
+    return { kind: 'no-manifest' };
+  }
+
+  const rewritten = validateAndRewriteManifest(
+    parsedManifest,
+    requestHost,
+    releaseTag || redirectResolvedTag,
+    assets
+  );
+  if (!rewritten) {
+    return { kind: 'no-manifest' };
+  }
+
+  return { kind: 'ok', payloadJson: JSON.stringify(rewritten) };
+}
+
+function buildManifestResponse(
+  method: string,
+  payloadJson: string,
+  cacheStatus: 'HIT' | 'STALE' | 'STALE-FALLBACK' | 'MISS'
+): Response {
+  const body = method === 'HEAD' ? null : payloadJson;
+  return new Response(body, {
+    status: 200,
+    headers: {
+      ...CORS_HEADERS,
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'public, max-age=60, s-maxage=60, stale-while-revalidate=3600',
+      'X-Updater-Status': 'ok',
+      'X-Updater-Cache': cacheStatus,
+    },
+  });
+}
+
+async function readCachedManifest(
+  cacheKey: string,
+  edgeCacheRequest: Request
+): Promise<CachedManifestRecord | null> {
+  const mem = memoryManifestCache.get(cacheKey);
+  if (mem) {
+    return mem;
+  }
+
+  const edgeCache = getEdgeCache();
+  if (!edgeCache) {
+    return null;
+  }
+
+  try {
+    const cachedRes = await edgeCache.match(edgeCacheRequest);
+    if (!cachedRes || !cachedRes.ok) {
+      return null;
+    }
+    const payloadJson = await cachedRes.text();
+    if (!payloadJson) {
+      return null;
+    }
+    const cachedAtHeader = Number(cachedRes.headers.get('X-Cached-At') || '0');
+    const cachedAt = Number.isFinite(cachedAtHeader) && cachedAtHeader > 0 ? cachedAtHeader : Date.now();
+    const record: CachedManifestRecord = { payloadJson, cachedAt };
+    memoryManifestCache.set(cacheKey, record);
+    return record;
+  } catch {
+    return null;
+  }
+}
+
+async function writeCachedManifest(
+  cacheKey: string,
+  edgeCacheRequest: Request,
+  payloadJson: string
+): Promise<void> {
+  const now = Date.now();
+  memoryManifestCache.set(cacheKey, { payloadJson, cachedAt: now });
+
+  const edgeCache = getEdgeCache();
+  if (!edgeCache) {
+    return;
+  }
+
+  try {
+    const cacheResp = new Response(payloadJson, {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'public, max-age=86400',
+        'X-Cached-At': String(now),
+      },
+    });
+    await edgeCache.put(edgeCacheRequest, cacheResp);
+  } catch {
+    // Best-effort edge cache write
+  }
+}
+
+function fetchAndUpdateCacheDeduplicated(
+  cacheKey: string,
+  edgeCacheRequest: Request,
+  repo: string,
+  token: string | undefined,
+  requestHost: string
+): Promise<UpstreamFetchOutcome> {
+  const existing = inFlightManifestFetches.get(cacheKey);
+  if (existing) {
+    return existing;
+  }
+
+  const promise = (async (): Promise<UpstreamFetchOutcome> => {
+    const outcome = await fetchUpstreamManifest(repo, token, requestHost);
+    if (outcome.kind === 'ok') {
+      await writeCachedManifest(cacheKey, edgeCacheRequest, outcome.payloadJson);
+    }
+    return outcome;
+  })().finally(() => {
+    inFlightManifestFetches.delete(cacheKey);
+  });
+
+  inFlightManifestFetches.set(cacheKey, promise);
+  return promise;
+}
+
 export const onRequest = async (context: PagesContext): Promise<Response> => {
   const { request, env } = context;
   const method = request.method.toUpperCase();
@@ -426,122 +690,58 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
   const requestUrl = new URL(request.url);
   const repo = resolveDesktopReleaseRepo(env?.DESKTOP_RELEASE_REPO);
   const token = resolveGitHubToken(env?.GITHUB_RELEASE_TOKEN);
-
-  let releaseTag: string | undefined;
-  let assets: GitHubReleaseAsset[] | undefined;
-  let manifestUrl: string | undefined;
-  let useApiAssetEndpoint = false;
-
-  if (token) {
-    // Private repo or authenticated mode: use GitHub Releases API so private release assets are accessible.
-    const releaseHeaders = new Headers({
-      Accept: 'application/vnd.github+json',
-      'User-Agent': UPDATER_USER_AGENT,
-      'X-GitHub-Api-Version': GITHUB_API_VERSION,
-      Authorization: `Bearer ${token}`,
-    });
-
-    let releaseRes: Response;
-    try {
-      releaseRes = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
-        method: 'GET',
-        headers: releaseHeaders,
-      });
-    } catch {
-      return upstreamErrorResponse('Failed to reach GitHub Releases API');
-    }
-
-    if (releaseRes.status === 404 || releaseRes.status === 401) {
-      await releaseRes.body?.cancel?.();
-      return noManifestResponse();
-    }
-
-    if (releaseRes.status === 403 || releaseRes.status === 429) {
-      // Rate-limited or restricted token: fall back to direct public release download URL.
-      await releaseRes.body?.cancel?.();
-      manifestUrl = `https://github.com/${repo}/releases/latest/download/latest.json`;
-    } else if (!releaseRes.ok) {
-      await releaseRes.body?.cancel?.();
-      return upstreamErrorResponse('GitHub Releases API returned an error', releaseRes.status);
-    } else {
-      let releaseData: GitHubReleaseResponse;
-      try {
-        releaseData = (await releaseRes.json()) as GitHubReleaseResponse;
-      } catch {
-        return noManifestResponse();
-      }
-
-      releaseTag = releaseData.tag_name;
-      assets = Array.isArray(releaseData.assets) ? releaseData.assets : [];
-      const manifestAsset = assets.find((item) => item && item.name === 'latest.json');
-      if (!manifestAsset) {
-        return noManifestResponse();
-      }
-
-      useApiAssetEndpoint = Boolean(manifestAsset.url);
-      manifestUrl = useApiAssetEndpoint
-        ? manifestAsset.url!
-        : manifestAsset.browser_download_url || manifestAsset.url;
-      if (!manifestUrl) {
-        return noManifestResponse();
-      }
-    }
-  } else {
-    // Public repo mode: fetch directly from github.com release download URL to avoid
-    // GitHub's 60 req/hr unauthenticated api.github.com rate limit on shared Cloudflare egress IPs.
-    manifestUrl = `https://github.com/${repo}/releases/latest/download/latest.json`;
-  }
-
-  let manifestRes: Response;
-  let redirectResolvedTag: string | undefined;
-  try {
-    const result = await fetchAssetFollowingRedirects(
-      manifestUrl,
-      useApiAssetEndpoint ? token : undefined,
-      useApiAssetEndpoint
-    );
-    manifestRes = result.response;
-    redirectResolvedTag = result.resolvedTag;
-  } catch {
-    return upstreamErrorResponse('Failed to fetch latest.json asset');
-  }
-
-  if (manifestRes.status === 404 || manifestRes.status === 401 || manifestRes.status === 403) {
-    await manifestRes.body?.cancel?.();
-    return noManifestResponse();
-  }
-
-  if (!manifestRes.ok) {
-    await manifestRes.body?.cancel?.();
-    return upstreamErrorResponse('Failed to download latest.json asset', manifestRes.status);
-  }
-
-  let parsedManifest: unknown;
-  try {
-    const rawText = await manifestRes.text();
-    parsedManifest = JSON.parse(rawText);
-  } catch {
-    return noManifestResponse();
-  }
-
-  const rewritten = validateAndRewriteManifest(
-    parsedManifest,
-    requestUrl.host,
-    releaseTag || redirectResolvedTag,
-    assets
+  const forceRefresh = requestUrl.searchParams.get('refresh') === '1';
+  const cacheKey = `${requestUrl.host}::${repo}`;
+  const edgeCacheRequest = new Request(
+    `https://${requestUrl.host}/__auv_updater_cache/v1/${repo}`,
+    { method: 'GET' }
   );
-  if (!rewritten) {
+
+  let cached: CachedManifestRecord | null = null;
+  if (!forceRefresh) {
+    cached = await readCachedManifest(cacheKey, edgeCacheRequest);
+    if (cached) {
+      const ageMs = Date.now() - cached.cachedAt;
+      if (ageMs < MANIFEST_FRESH_TTL_MS) {
+        return buildManifestResponse(method, cached.payloadJson, 'HIT');
+      }
+      if (ageMs < MANIFEST_STALE_TTL_MS) {
+        const refreshTask = fetchAndUpdateCacheDeduplicated(
+          cacheKey,
+          edgeCacheRequest,
+          repo,
+          token,
+          requestUrl.host
+        ).catch(() => {});
+        if (typeof context.waitUntil === 'function') {
+          context.waitUntil(refreshTask);
+        }
+        return buildManifestResponse(method, cached.payloadJson, 'STALE');
+      }
+    }
+  }
+
+  const outcome = await fetchAndUpdateCacheDeduplicated(
+    cacheKey,
+    edgeCacheRequest,
+    repo,
+    token,
+    requestUrl.host
+  );
+
+  if (outcome.kind === 'ok') {
+    return buildManifestResponse(method, outcome.payloadJson, 'MISS');
+  }
+
+  if (outcome.kind === 'no-manifest') {
     return noManifestResponse();
   }
 
-  const body = method === 'HEAD' ? null : JSON.stringify(rewritten);
-  return new Response(body, {
-    status: 200,
-    headers: {
-      ...CORS_HEADERS,
-      'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': 'public, max-age=120',
-      'X-Updater-Status': 'ok',
-    },
-  });
+  // Upstream hiccup (timeout / 5xx / GitHub rate limit): fall back to last good cached manifest if available
+  const fallback = cached || (await readCachedManifest(cacheKey, edgeCacheRequest));
+  if (fallback) {
+    return buildManifestResponse(method, fallback.payloadJson, 'STALE-FALLBACK');
+  }
+
+  return upstreamErrorResponse(outcome.message, outcome.upstreamStatus);
 };

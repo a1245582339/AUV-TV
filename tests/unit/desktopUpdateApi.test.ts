@@ -7,6 +7,7 @@ import {
 } from '../../functions/api/desktop/download/[tag]/[asset]';
 import {
   onRequest as latestOnRequest,
+  resetManifestCacheForTests,
   rewritePlatformAssetUrl,
 } from '../../functions/api/desktop/latest.json';
 
@@ -24,6 +25,7 @@ function getHeader(init: RequestInit | undefined, name: string): string | null {
 }
 
 afterEach(() => {
+  resetManifestCacheForTests();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -79,7 +81,8 @@ describe('Cloudflare Pages Desktop Updater Feed (/api/desktop/latest.json)', () 
     });
 
     expect(res.status).toBe(200);
-    expect(res.headers.get('Cache-Control')).toBe('public, max-age=120');
+    expect(res.headers.get('Cache-Control')).toContain('max-age=60');
+    expect(res.headers.get('X-Updater-Cache')).toBe('MISS');
     expect(res.headers.get('Content-Type')).toContain('application/json');
     expect(fetchMock).toHaveBeenCalledTimes(2);
 
@@ -245,6 +248,56 @@ describe('Cloudflare Pages Desktop Updater Feed (/api/desktop/latest.json)', () 
       request: new Request('https://auvtv.bbroot.com/api/desktop/latest.json', { method: 'POST' }),
     });
     expect(postRes.status).toBe(405);
+  });
+
+  it('serves subsequent requests from cache (HIT) without calling GitHub again and falls back to stale cache on upstream error', async () => {
+    let callCount = 0;
+    installFetchMock(async () => {
+      callCount++;
+      if (callCount === 1) {
+        return new Response(
+          JSON.stringify({
+            version: '1.5.1',
+            notes: 'v1.5.1',
+            platforms: {
+              'darwin-aarch64': {
+                signature: 'SIG',
+                url: 'https://github.com/a1245582339/AUV-TV/releases/download/v1.5.1/AUV-v1.5.1-macOS-AppleSilicon-M1-M4.app.tar.gz',
+              },
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      throw new Error('Upstream GitHub down');
+    });
+
+    const first = await latestOnRequest({
+      request: new Request('https://auvtv.bbroot.com/api/desktop/latest.json'),
+      env: {},
+    });
+    expect(first.status).toBe(200);
+    expect(first.headers.get('X-Updater-Cache')).toBe('MISS');
+    expect(callCount).toBe(1);
+
+    const second = await latestOnRequest({
+      request: new Request('https://auvtv.bbroot.com/api/desktop/latest.json'),
+      env: {},
+    });
+    expect(second.status).toBe(200);
+    expect(second.headers.get('X-Updater-Cache')).toBe('HIT');
+    expect(callCount).toBe(1);
+
+    // Forced refresh with upstream failure falls back to stale cached manifest instead of 502
+    const third = await latestOnRequest({
+      request: new Request('https://auvtv.bbroot.com/api/desktop/latest.json?refresh=1'),
+      env: {},
+    });
+    expect(third.status).toBe(200);
+    expect(third.headers.get('X-Updater-Cache')).toBe('STALE-FALLBACK');
+    const body = await third.json();
+    expect(body.version).toBe('1.5.1');
+    expect(callCount).toBe(2);
   });
 });
 

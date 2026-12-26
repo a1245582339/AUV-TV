@@ -1,11 +1,18 @@
 package com.auv.core
 
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
+import java.util.concurrent.atomic.AtomicBoolean
 
 class CoreModelsAndUpdaterTest {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true; encodeDefaults = true }
@@ -16,6 +23,51 @@ class CoreModelsAndUpdaterTest {
         assertTrue(ApkUpdater.isNewerSemVer("v2.0.0", "1.9.9"))
         assertFalse(ApkUpdater.isNewerSemVer("1.5.0", "1.5.0"))
         assertFalse(ApkUpdater.isNewerSemVer("1.4.9", "1.5.0"))
+    }
+
+    @Test
+    fun ipv4FirstDnsPrioritizesIpv4BeforeIpv6WhileKeepingFallback() {
+        val v6 = InetAddress.getByName("2606:4700:310c::ac42:2f79")
+        val v4 = InetAddress.getByName("104.21.30.62")
+        val ordered = Ipv4FirstDns.prioritize(listOf(v6, v4))
+        assertTrue(ordered[0] is Inet4Address)
+        assertTrue(ordered[1] is Inet6Address)
+        // IPv6-only list preserved intact
+        assertEquals(listOf(v6), Ipv4FirstDns.prioritize(listOf(v6)))
+    }
+
+    @Test
+    fun raceEndpointsReturnsFastestHealthyMirrorAndCancelsStalledOnes() = runBlocking {
+        val cancelledPending = AtomicBoolean(false)
+        val startedAt = System.currentTimeMillis()
+        val winner = ApkUpdater.raceEndpoints(
+            endpoints = listOf("https://slow.invalid", "https://fast.invalid", "https://broken.invalid"),
+            fetchOne = { ep ->
+                when (ep) {
+                    "https://slow.invalid" -> {
+                        delay(3000)
+                        LatestUpdateManifest(version = "1.5.0")
+                    }
+                    "https://fast.invalid" -> {
+                        delay(20)
+                        LatestUpdateManifest(version = "1.5.1")
+                    }
+                    else -> null
+                }
+            },
+            onCancelPending = { cancelledPending.set(true) },
+        )
+        val elapsedMs = System.currentTimeMillis() - startedAt
+        assertEquals("https://fast.invalid", winner?.first)
+        assertEquals("1.5.1", winner?.second?.version)
+        assertTrue("Expected fast winner cancellation", cancelledPending.get())
+        assertTrue("Expected race to finish quickly, took ${elapsedMs}ms", elapsedMs < 1000)
+
+        val failed = ApkUpdater.raceEndpoints(
+            endpoints = listOf("https://a.invalid", "https://b.invalid"),
+            fetchOne = { null },
+        )
+        assertNull(failed)
     }
 
     @Test

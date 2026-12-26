@@ -1,6 +1,6 @@
 {
   "name": "auv-tv",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "private": true,
   "type": "module",
   "description": "AUV-TV (地道影视 · AUV) — Web (Cloudflare Pages + Wasm) & Tauri v2 Isomorphic Empty-Shell Media Player",
@@ -23,6 +23,7 @@
     "build:android:core": "node scripts/build-android-core.mjs --release --abis=arm64-v8a,armeabi-v7a",
     "build:android:apk": "npm run build:android:core && cd android && ./gradlew :app-mobile:assembleRelease :app-tv:assembleRelease",
     "test:android": "cd android && ./gradlew :core-engine:testDebugUnitTest",
+    "version:bump": "node scripts/bump-version.mjs",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build"

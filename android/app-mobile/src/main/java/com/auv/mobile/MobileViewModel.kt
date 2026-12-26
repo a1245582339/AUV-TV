@@ -251,6 +251,9 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     private val _availableUpdate = MutableStateFlow<AvailableApkUpdate?>(null)
     val availableUpdate: StateFlow<AvailableApkUpdate?> = _availableUpdate.asStateFlow()
 
+    private val _checkingUpdate = MutableStateFlow(false)
+    val checkingUpdate: StateFlow<Boolean> = _checkingUpdate.asStateFlow()
+
     private val _cacheCount = MutableStateFlow(repo.store.getPageCacheEntryCount())
     val cacheCount: StateFlow<Int> = _cacheCount.asStateFlow()
 
@@ -1386,23 +1389,29 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun checkAppUpdate(silent: Boolean = false) {
+        if (_checkingUpdate.value) return
         viewModelScope.launch {
-            when (val res = ApkUpdater.checkForUpdateDetailed(BuildConfig.VERSION_NAME, "mobile-arm64")) {
-                is UpdateCheckResult.Available -> {
-                    if (!silent || repo.store.skippedUpdateVersion != res.update.version) {
-                        _availableUpdate.value = res.update
+            _checkingUpdate.value = true
+            try {
+                when (val res = ApkUpdater.checkForUpdateDetailed(BuildConfig.VERSION_NAME, "mobile-arm64")) {
+                    is UpdateCheckResult.Available -> {
+                        if (!silent || repo.store.skippedUpdateVersion != res.update.version) {
+                            _availableUpdate.value = res.update
+                        }
+                    }
+                    is UpdateCheckResult.UpToDate -> {
+                        if (!silent) {
+                            showToast("当前已是最新版本 v${BuildConfig.VERSION_NAME}")
+                        }
+                    }
+                    UpdateCheckResult.Failed -> {
+                        if (!silent) {
+                            showToast("检查更新失败，请稍后重试")
+                        }
                     }
                 }
-                is UpdateCheckResult.UpToDate -> {
-                    if (!silent) {
-                        showToast("当前已是最新版本 v${BuildConfig.VERSION_NAME}")
-                    }
-                }
-                UpdateCheckResult.Failed -> {
-                    if (!silent) {
-                        showToast("检查更新失败，请稍后重试")
-                    }
-                }
+            } finally {
+                _checkingUpdate.value = false
             }
         }
     }

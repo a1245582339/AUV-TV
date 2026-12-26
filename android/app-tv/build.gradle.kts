@@ -5,6 +5,16 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
 }
 
+val rootPkgText = rootProject.file("../package.json").readText()
+val appVersionName = (findProperty("versionName") as String?)?.trim()?.takeIf { it.isNotEmpty() }
+    ?: Regex(""""version"\s*:\s*"([^"]+)"""").find(rootPkgText)?.groupValues?.get(1)
+    ?: "1.5.1"
+val appSemVerParts = appVersionName.substringBefore('-').split('.').map { it.toIntOrNull() ?: 0 }
+val appVersionCode = (findProperty("versionCode") as String?)?.toIntOrNull()
+    ?: (appSemVerParts.getOrElse(0) { 1 } * 10000 +
+        appSemVerParts.getOrElse(1) { 0 } * 100 +
+        appSemVerParts.getOrElse(2) { 0 })
+
 android {
     namespace = "com.auv.tv"
     compileSdk = 35
@@ -13,8 +23,8 @@ android {
         applicationId = "com.auv.tv"
         minSdk = 24
         targetSdk = 35
-        versionCode = 150
-        versionName = "1.5.0"
+        versionCode = appVersionCode
+        versionName = appVersionName
     }
 
     splits {
