@@ -895,29 +895,22 @@ pub async fn create_netdisk_pairing_code(
     let now = now_unix_ms();
     let self_dev = ensure_valid_self_device(self_device, now)?;
 
-    let existing_remote = match read_remote_state(rt, provider).await {
-        Ok(st) => st,
-        Err(AuvError::AuthRequired { provider, message }) => {
-            return Err(AuvError::AuthRequired { provider, message });
+    let local_gid = local_state.group_id.trim();
+    let existing_remote = if local_gid.is_empty() {
+        None
+    } else {
+        match read_remote_state(rt, provider).await {
+            Ok(st) => st,
+            Err(AuvError::AuthRequired { provider, message }) => {
+                return Err(AuvError::AuthRequired { provider, message });
+            }
+            Err(AuvError::Parse(_)) => None,
+            Err(other) => return Err(other),
         }
-        Err(AuvError::Parse(_)) => None,
-        Err(other) => return Err(other),
     };
 
-    let local_gid = local_state.group_id.trim();
     let group_id = if !local_gid.is_empty() {
         local_gid.to_string()
-    } else if let Some(ref rem) = existing_remote {
-        if !rem.group_id.trim().is_empty()
-            && rem
-                .devices
-                .iter()
-                .any(|d| d.device_id.trim() == self_dev.device_id)
-        {
-            rem.group_id.trim().to_string()
-        } else {
-            generate_group_id()
-        }
     } else {
         generate_group_id()
     };
@@ -962,9 +955,11 @@ pub async fn create_netdisk_pairing_code(
         claimed_at: None,
     };
 
-    // Commit state first so any device immediately claiming the code sees the latest state
-    write_remote_state(rt, provider, &next_state).await?;
-    write_remote_pair_record(rt, provider, &pair_rec).await?;
+    // Commit state and pair record concurrently to halve netdisk round-trip latency
+    tokio::try_join!(
+        write_remote_state(rt, provider, &next_state),
+        write_remote_pair_record(rt, provider, &pair_rec),
+    )?;
 
     Ok(NetdiskPairingCreateResult {
         code,

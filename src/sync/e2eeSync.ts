@@ -198,6 +198,8 @@ export interface AppliedSyncDiff {
 export interface NetdiskSyncCallOptions extends NetdiskSyncIoOptions {
   adapter?: NetdiskSyncFileAdapter;
   provider?: SyncDriveProvider;
+  /** Optional pre-generated 6-digit code so UI can render the code at 0ms while uploading. */
+  presetCode?: string;
 }
 
 function getRandomBytes(length: number): Uint8Array {
@@ -1215,7 +1217,11 @@ export async function createPairingCode(
     devices: mergeDeviceLists([mergedState.devices, [selfDevice]], now),
   };
 
-  const code = generateSixDigitPairingCode();
+  const cleanPreset = options.presetCode ? options.presetCode.trim() : '';
+  const code =
+    cleanPreset && isValidSixDigitPairingCode(cleanPreset)
+      ? cleanPreset
+      : generateSixDigitPairingCode();
   const createdAt = now;
   const rawExpiresAt = createdAt + PAIR_CODE_TTL_SEC * 1000;
   const pairRecord: PairingCodeRecord = {
@@ -1230,11 +1236,11 @@ export async function createPairingCode(
     claimedAt: null,
   };
 
-  await writeRemoteStateJson(provider, authoritativeState, options);
-  if (options.signal?.aborted) {
-    throw createSyncAbortError();
-  }
-  await writeRemotePairJson(provider, pairRecord, options);
+  // Upload state & pair record concurrently to cut Quark/UC/Baidu round-trip time in half
+  await Promise.all([
+    writeRemoteStateJson(provider, authoritativeState, options),
+    writeRemotePairJson(provider, pairRecord, options),
+  ]);
   if (options.signal?.aborted) {
     throw createSyncAbortError();
   }

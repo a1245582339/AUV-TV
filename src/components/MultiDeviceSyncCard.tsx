@@ -20,6 +20,7 @@ import {
   claimPairingCode,
   confirmOverwriteWithRemoteSync,
   createPairingCode,
+  generateSixDigitPairingCode,
   getLoggedInSyncDrives,
   getNetdiskSyncConfig,
   getSyncDriveLabel,
@@ -538,6 +539,7 @@ export const ShowPairingCodeModal: React.FC<ShowPairingCodeModalProps> = ({
   onClose,
 }) => {
   const [session, setSession] = useState<PairingCodeSession | null>(null);
+  const [optimisticCode, setOptimisticCode] = useState(() => generateSixDigitPairingCode());
   const [creating, setCreating] = useState(true);
   const [createError, setCreateError] = useState('');
   const [copied, setCopied] = useState(false);
@@ -572,6 +574,9 @@ export const ShowPairingCodeModal: React.FC<ShowPairingCodeModalProps> = ({
     const controller = new AbortController();
     createAbortRef.current = controller;
 
+    const presetCode = generateSixDigitPairingCode();
+    setOptimisticCode(presetCode);
+    setSession(null);
     setCreating(true);
     setCreateError('');
     setCopied(false);
@@ -580,6 +585,7 @@ export const ShowPairingCodeModal: React.FC<ShowPairingCodeModalProps> = ({
     try {
       const next = await createPairingCode({
         provider,
+        presetCode,
         signal: controller.signal,
       });
       if (controller.signal.aborted || createAbortRef.current !== controller) {
@@ -676,14 +682,16 @@ export const ShowPairingCodeModal: React.FC<ShowPairingCodeModalProps> = ({
   }, [handleClose]);
 
   const handleCopy = () => {
-    if (!session) return;
-    void navigator.clipboard?.writeText(session.code).catch(() => {});
+    const codeToCopy = session?.code || optimisticCode;
+    if (!codeToCopy) return;
+    void navigator.clipboard?.writeText(codeToCopy).catch(() => {});
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1800);
   };
 
   const isExpired = Boolean(session && !creating && remainingMs <= 0);
-  const digits = session ? session.code.padEnd(6, ' ').slice(0, 6).split('') : Array(6).fill('');
+  const activeCode = session?.code || optimisticCode;
+  const digits = activeCode.padEnd(6, ' ').slice(0, 6).split('');
 
   const modalNode = (
     <div
@@ -722,19 +730,7 @@ export const ShowPairingCodeModal: React.FC<ShowPairingCodeModalProps> = ({
             )}
           </div>
 
-          {creating ? (
-            <div className="tv-pair-loading-stage" data-testid="create-pair-loading">
-              <div className="tv-pair-code-grid is-loading" aria-hidden="true">
-                {Array.from({ length: 6 }).map((_, idx) => (
-                  <div key={idx} className="tv-pair-digit-tile is-skeleton" />
-                ))}
-              </div>
-              <div className="tv-sync-claiming-status">
-                <div className="tv-mini-spinner" aria-hidden="true" />
-                <span>正在生成匹配码…</span>
-              </div>
-            </div>
-          ) : createError ? (
+          {createError ? (
             <div className="tv-sync-error-box" data-testid="create-pair-error-box">
               <div className="tv-inline-alert" data-testid="create-pair-error">
                 {createError}
@@ -753,7 +749,7 @@ export const ShowPairingCodeModal: React.FC<ShowPairingCodeModalProps> = ({
               <div
                 className={`tv-pair-code-grid ${isExpired ? 'is-expired' : ''}`}
                 data-testid="pair-code-digits"
-                aria-label={session?.code || ''}
+                aria-label={activeCode}
               >
                 {digits.map((ch, idx) => (
                   <div
@@ -766,7 +762,13 @@ export const ShowPairingCodeModal: React.FC<ShowPairingCodeModalProps> = ({
                 ))}
               </div>
 
-              <div className="tv-pair-utility-row">
+              {creating ? (
+                <div className="tv-sync-claiming-status" data-testid="create-pair-loading">
+                  <div className="tv-mini-spinner" aria-hidden="true" />
+                  <span>正在同步到{provider ? getSyncDriveLabel(provider) : '个人网盘'}…</span>
+                </div>
+              ) : (
+                <div className="tv-pair-utility-row">
                 {isExpired ? (
                   <button
                     type="button"
@@ -800,6 +802,7 @@ export const ShowPairingCodeModal: React.FC<ShowPairingCodeModalProps> = ({
                   </>
                 )}
               </div>
+              )}
             </>
           )}
 

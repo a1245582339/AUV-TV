@@ -1075,10 +1075,13 @@ export function createDefaultNetdiskSyncStorageAdapter(
       finalRemoteName = finishJson.data?.file_name || finalRemoteName;
     }
 
-    // Step 4: Clean up previous same-name fids AFTER upload succeeded to avoid data loss
+    // Step 4: Clean up previous same-name fids AFTER upload succeeded to avoid data loss.
+    // If Quark didn't auto-rename our new file, delete superseded fids asynchronously so
+    // pairing-code / state writes don't block on extra cleanup RTTs.
     const fidsToDelete = oldFids.filter((fid) => fid && fid !== newFid);
+    const needsRename = Boolean(newFid && finalRemoteName && finalRemoteName !== fileName);
     if (fidsToDelete.length > 0) {
-      await quarkApiJson(
+      const deleteTask = quarkApiJson(
         profile,
         cookieRef,
         'file/delete',
@@ -1092,9 +1095,14 @@ export function createDefaultNetdiskSyncStorageAdapter(
         },
         ioOptions
       ).catch(() => {});
+      if (needsRename) {
+        await deleteTask;
+      } else {
+        void deleteTask;
+      }
     }
 
-    if (newFid && finalRemoteName && finalRemoteName !== fileName) {
+    if (needsRename) {
       await quarkApiJson(
         profile,
         cookieRef,

@@ -19,10 +19,10 @@
 
 ---
 
-## 界面预览（全新暗色毛玻璃视觉）
+## 界面预览（流光青橙影院暗夜视觉）
 
 <p align="center">
-  <img src="docs/screenshots/home-desktop.png" alt="网页版与桌面端暗色毛玻璃首页" width="100%" />
+  <img src="docs/screenshots/home-desktop.png" alt="网页版与桌面端流光青橙影院暗夜首页" width="100%" />
 </p>
 
 <table>
@@ -38,12 +38,12 @@
   </tr>
   <tr>
     <td align="center" valign="middle" width="50%">
-      <img src="docs/screenshots/detail-speed-follow.png" alt="自动源测速、失效源过滤与一键追更" width="100%" /><br />
-      <sub><b>自动源测速优选最快线路 · 失效源过滤 · 一键追更</b></sub>
+      <img src="docs/screenshots/detail-speed-follow.png" alt="设置页个人网盘多端同步与数据源配置" width="100%" /><br />
+      <sub><b>个人网盘「我的设备」6 位匹配码多端同步与数据源配置</b></sub>
     </td>
     <td align="center" valign="middle" width="50%">
       <img src="docs/screenshots/docs-center.png" alt="官方使用文档与下载中心" width="100%" /><br />
-      <sub><b>官方文档中心（同步升级暗色毛玻璃主题）</b></sub>
+      <sub><b>官方文档中心（同步升级流光青橙主题与新版 AUV 图标）</b></sub>
     </td>
   </tr>
 </table>
