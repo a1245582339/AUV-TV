@@ -80,7 +80,9 @@ jobs:
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
           if [[ ! -d "${SDK_ROOT}/ndk/27.1.12297006" ]]; then
+            set +o pipefail
             yes | "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" "ndk;27.1.12297006" >/dev/null
+            set -o pipefail
           fi
           echo "ANDROID_NDK_HOME=${SDK_ROOT}/ndk/27.1.12297006" >> "$GITHUB_ENV"
 
