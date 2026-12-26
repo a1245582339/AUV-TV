@@ -108,7 +108,6 @@ jobs:
 
       - name: Upload installers to Quark Netdisk
         if: steps.check_secret.outputs.enabled == 'true'
-        continue-on-error: true
         env:
           QUARK_COOKIE: ${{ secrets.QUARK_COOKIE }}
           QUARK_RELEASE_DIR: ${{ secrets.QUARK_RELEASE_DIR }}

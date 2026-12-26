@@ -42,6 +42,7 @@ export const DEFAULT_RELEASE_DIR = '/地道影视下载';
 const DEFAULT_PART_SIZE = 4 * 1024 * 1024; // 4 MiB fallback if metadata.part_size is omitted
 const MIN_PART_SIZE = 1024 * 1024; // 1 MiB
 const MAX_PART_SIZE = 32 * 1024 * 1024; // 32 MiB
+const MAX_CONCURRENT_OSS_PARTS = 5;
 
 const USER_FACING_EXTS = ['.apk', '.dmg', '.exe', '.msi', '.appimage', '.deb'];
 const RELEASE_TAG_REGEX =
@@ -584,24 +585,31 @@ export function createQuarkClient(rawCookie, { fetchImpl = fetch } = {}) {
         ? `https://${rawHost}/${pre.obj_key}`
         : `https://${pre.bucket}.${rawHost}/${pre.obj_key}`;
 
-      const uploadedParts = [];
+      const uploadedParts = new Array(totalParts);
       const fh = await fsp.open(filePath, 'r');
-      try {
-        for (let partNumber = 1; partNumber <= totalParts; partNumber += 1) {
-          const offset = (partNumber - 1) * partSize;
-          const length = Math.min(partSize, size - offset);
-          const buf = Buffer.allocUnsafe(length);
-          let bytesReadTotal = 0;
-          while (bytesReadTotal < length) {
-            const { bytesRead } = await fh.read(buf, bytesReadTotal, length - bytesReadTotal, offset + bytesReadTotal);
-            if (bytesRead <= 0) break;
-            bytesReadTotal += bytesRead;
-          }
-          const partBytes = bytesReadTotal === length ? buf : buf.subarray(0, bytesReadTotal);
-          const partMd5Hex = crypto.createHash('md5').update(partBytes).digest('hex');
+      let nextPartNumber = 1;
+      const uploadOnePart = async (partNumber) => {
+        const offset = (partNumber - 1) * partSize;
+        const length = Math.min(partSize, size - offset);
+        const buf = Buffer.allocUnsafe(length);
+        let bytesReadTotal = 0;
+        while (bytesReadTotal < length) {
+          const { bytesRead } = await fh.read(
+            buf,
+            bytesReadTotal,
+            length - bytesReadTotal,
+            offset + bytesReadTotal
+          );
+          if (bytesRead <= 0) break;
+          bytesReadTotal += bytesRead;
+        }
+        const partBytes = bytesReadTotal === length ? buf : buf.subarray(0, bytesReadTotal);
+        const partMd5Hex = crypto.createHash('md5').update(partBytes).digest('hex');
 
-          let etagQuoted = '';
-          for (let attempt = 1; attempt <= 3; attempt += 1) {
+        let etagQuoted = '';
+        let lastErr;
+        for (let attempt = 1; attempt <= 4; attempt += 1) {
+          try {
             const putDate = new Date().toUTCString();
             const putAuthMeta =
               `PUT\n\n${mimeType}\n${putDate}\n` +
@@ -636,18 +644,37 @@ export function createQuarkClient(rawCookie, { fetchImpl = fetch } = {}) {
             });
             if (putRes.ok) {
               etagQuoted = formatOssQuotedEtag(putRes.headers.get('etag'), partMd5Hex);
+              lastErr = undefined;
               break;
             }
-            if (attempt === 3) {
-              throw new Error(
-                `OSS PUT failed for ${fileName} part ${partNumber}/${totalParts} (HTTP ${putRes.status})`
-              );
-            }
+            lastErr = new Error(
+              `OSS PUT failed for ${fileName} part ${partNumber}/${totalParts} (HTTP ${putRes.status})`
+            );
+          } catch (err) {
+            lastErr = err;
+          }
+          if (attempt < 4) {
             await new Promise((r) => setTimeout(r, 1500 * attempt));
           }
-
-          uploadedParts.push({ partNumber, etag: etagQuoted });
         }
+        if (lastErr) {
+          throw lastErr;
+        }
+        uploadedParts[partNumber - 1] = { partNumber, etag: etagQuoted };
+      };
+
+      try {
+        const workerCount = Math.min(MAX_CONCURRENT_OSS_PARTS, totalParts);
+        await Promise.all(
+          Array.from({ length: workerCount }, async () => {
+            while (true) {
+              const partNumber = nextPartNumber;
+              if (partNumber > totalParts) break;
+              nextPartNumber += 1;
+              await uploadOnePart(partNumber);
+            }
+          })
+        );
       } finally {
         await fh.close();
       }
@@ -659,51 +686,66 @@ export function createQuarkClient(rawCookie, { fetchImpl = fetch } = {}) {
         ? Buffer.from(JSON.stringify(pre.callback), 'utf8').toString('base64')
         : '';
 
-      const commitDate = new Date().toUTCString();
-      const canonicalOssHeaders =
-        (callbackBase64 ? `x-oss-callback:${callbackBase64}\n` : '') +
-        `x-oss-date:${commitDate}\n` +
-        `x-oss-user-agent:${OSS_SDK_UA}\n`;
-      const commitAuthMeta =
-        `POST\n${xmlMd5Base64}\napplication/xml\n${commitDate}\n` +
-        `${canonicalOssHeaders}/${pre.bucket}/${pre.obj_key}?uploadId=${pre.upload_id}`;
+      let completeErr;
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        try {
+          const commitDate = new Date().toUTCString();
+          const canonicalOssHeaders =
+            (callbackBase64 ? `x-oss-callback:${callbackBase64}\n` : '') +
+            `x-oss-date:${commitDate}\n` +
+            `x-oss-user-agent:${OSS_SDK_UA}\n`;
+          const commitAuthMeta =
+            `POST\n${xmlMd5Base64}\napplication/xml\n${commitDate}\n` +
+            `${canonicalOssHeaders}/${pre.bucket}/${pre.obj_key}?uploadId=${pre.upload_id}`;
 
-      const commitAuthJson = await apiJson('file/upload/auth', {
-        method: 'POST',
-        body: {
-          auth_info: pre.auth_info,
-          auth_meta: commitAuthMeta,
-          task_id: pre.task_id,
-        },
-      });
-      const commitAuthKey = commitAuthJson?.data?.auth_key;
-      if (!commitAuthKey) {
-        throw new Error(`Quark CompleteMultipartUpload auth_key missing for ${fileName}`);
+          const commitAuthJson = await apiJson('file/upload/auth', {
+            method: 'POST',
+            body: {
+              auth_info: pre.auth_info,
+              auth_meta: commitAuthMeta,
+              task_id: pre.task_id,
+            },
+          });
+          const commitAuthKey = commitAuthJson?.data?.auth_key;
+          if (!commitAuthKey) {
+            throw new Error(`Quark CompleteMultipartUpload auth_key missing for ${fileName}`);
+          }
+
+          const completeHeaders = {
+            'User-Agent': QUARK_PC_UA,
+            'Content-Type': 'application/xml',
+            Authorization: commitAuthKey,
+            'Content-MD5': xmlMd5Base64,
+            'x-oss-date': commitDate,
+            'x-oss-user-agent': OSS_SDK_UA,
+          };
+          if (callbackBase64) {
+            completeHeaders['x-oss-callback'] = callbackBase64;
+          }
+
+          const completeUrl = `${ossBaseUrl}?uploadId=${encodeURIComponent(pre.upload_id)}`;
+          const completeRes = await fetchImpl(completeUrl, {
+            method: 'POST',
+            headers: completeHeaders,
+            body: xmlBytes,
+          });
+          if (completeRes.ok) {
+            completeErr = undefined;
+            break;
+          }
+          const errText = await completeRes.text().catch(() => '');
+          completeErr = new Error(
+            `OSS CompleteMultipartUpload failed for ${fileName} (HTTP ${completeRes.status}): ${errText.slice(0, 300)}`
+          );
+        } catch (err) {
+          completeErr = err;
+        }
+        if (attempt < 3) {
+          await new Promise((r) => setTimeout(r, 1500 * attempt));
+        }
       }
-
-      const completeHeaders = {
-        'User-Agent': QUARK_PC_UA,
-        'Content-Type': 'application/xml',
-        Authorization: commitAuthKey,
-        'Content-MD5': xmlMd5Base64,
-        'x-oss-date': commitDate,
-        'x-oss-user-agent': OSS_SDK_UA,
-      };
-      if (callbackBase64) {
-        completeHeaders['x-oss-callback'] = callbackBase64;
-      }
-
-      const completeUrl = `${ossBaseUrl}?uploadId=${encodeURIComponent(pre.upload_id)}`;
-      const completeRes = await fetchImpl(completeUrl, {
-        method: 'POST',
-        headers: completeHeaders,
-        body: xmlBytes,
-      });
-      if (!completeRes.ok) {
-        const errText = await completeRes.text().catch(() => '');
-        throw new Error(
-          `OSS CompleteMultipartUpload failed for ${fileName} (HTTP ${completeRes.status}): ${errText.slice(0, 300)}`
-        );
+      if (completeErr) {
+        throw completeErr;
       }
 
       const finishJson = await apiJson('file/upload/finish', {
