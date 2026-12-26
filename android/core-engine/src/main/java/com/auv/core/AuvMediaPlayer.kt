@@ -137,6 +137,10 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
     private var lastUsedMimeType: String? = null
     private var retriedMimeFlip: Boolean = false
     private var retriedDirectFallback: Boolean = false
+    private var retriedSameStream: Boolean = false
+    private var hasReachedReady: Boolean = false
+    private var lastKnownPositionMs: Long = 0L
+    private var wasPlayingBeforeBackground: Boolean = false
     private var currentOpenToken: Long = 0L
 
     init {
@@ -161,14 +165,27 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
 
         exoPlayer.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_READY) {
+                    hasReachedReady = true
+                    retriedSameStream = false
+                    if (_state.value.errorMessage != null) {
+                        _state.value = _state.value.copy(errorMessage = null, errorOpenToken = -1L)
+                    }
+                }
                 refreshState()
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (isPlaying) {
+                    hasReachedReady = true
+                }
                 refreshState()
             }
 
             override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (videoSize.width > 0 && videoSize.height > 0) {
+                    hasReachedReady = true
+                }
                 _state.value = _state.value.copy(
                     videoWidth = videoSize.width,
                     videoHeight = videoSize.height,
@@ -181,30 +198,50 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
 
             override fun onPlayerError(error: PlaybackException) {
                 val currentUrl = lastOpenUrl
-                if (currentUrl != null && !retriedMimeFlip && isFormatOrSourceError(error)) {
+                val resumePos = if (lastIsLive) {
+                    0L
+                } else {
+                    maxOf(exoPlayer.currentPosition.coerceAtLeast(0L), lastKnownPositionMs)
+                }
+
+                // 1) If stream already played cleanly (or hit a hardware decoder / Surface loss error
+                //    after background-to-foreground switch), retry the EXACT SAME URL and MIME type
+                //    at the preserved playback position — NEVER flip a working HLS MIME type to null.
+                if (currentUrl != null && shouldRetrySameStreamOnError(hasReachedReady, retriedSameStream, error.errorCode)) {
+                    retriedSameStream = true
+                    prepareMediaItem(currentUrl, resumePos, lastUsedMimeType)
+                    return
+                }
+
+                // 2) Only attempt MIME flip during initial startup before the stream has ever played.
+                if (currentUrl != null && !hasReachedReady && !retriedMimeFlip && isFormatOrSourceError(error)) {
                     retriedMimeFlip = true
                     val flippedMime = if (lastUsedMimeType == MimeTypes.APPLICATION_M3U8) {
                         null
                     } else {
                         MimeTypes.APPLICATION_M3U8
                     }
-                    prepareMediaItem(currentUrl, 0L, flippedMime)
+                    prepareMediaItem(currentUrl, resumePos, flippedMime)
                     return
                 }
+
+                // 3) Fallback to direct upstream URL if proxy failed.
                 val direct = lastFallbackDirectUrl
                 if (!direct.isNullOrBlank() && !retriedDirectFallback && direct != currentUrl) {
                     retriedDirectFallback = true
                     retriedMimeFlip = false
+                    retriedSameStream = false
                     lastOpenUrl = direct
                     applyDirectHeaders(lastDirectUa, lastDirectReferer)
                     val directMime = inferMimeType(direct, lastIsLive)
-                    prepareMediaItem(direct, 0L, directMime)
+                    prepareMediaItem(direct, resumePos, directMime)
                     return
                 }
+
                 _state.value = _state.value.copy(
                     isPlaying = false,
                     isBuffering = false,
-                    errorMessage = formatFriendlyPlaybackError(error),
+                    errorMessage = formatFriendlyError(error.errorCode, error.localizedMessage, lastIsLive),
                     errorOpenToken = currentOpenToken,
                 )
             }
@@ -255,30 +292,12 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
             error.localizedMessage?.contains("Source error", ignoreCase = true) == true
     }
 
-    private fun formatFriendlyPlaybackError(error: PlaybackException): String {
-        return when (error.errorCode) {
-            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
-            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ->
-                "网络连接超时，请重试或切换线路"
-            PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ->
-                "源站拒绝访问或已失效，请切换其他线路"
-            PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
-            PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
-            PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED,
-            PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED ->
-                "当前直播流格式暂不支持，请切换线路"
-            else -> {
-                val raw = error.localizedMessage.orEmpty()
-                if (raw.isBlank() || raw.contains("Source error", ignoreCase = true)) {
-                    "当前线路无法播放，请切换其他线路重试"
-                } else {
-                    "播放失败：$raw"
-                }
-            }
-        }
-    }
-
-    private fun prepareMediaItem(url: String, startPositionMs: Long, mimeType: String?) {
+    private fun prepareMediaItem(
+        url: String,
+        startPositionMs: Long,
+        mimeType: String?,
+        autoPlay: Boolean = true,
+    ) {
         lastUsedMimeType = mimeType
         val builder = MediaItem.Builder().setUri(Uri.parse(url))
         if (!mimeType.isNullOrBlank()) {
@@ -289,7 +308,7 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
         if (startPositionMs > 2_000L) {
             exoPlayer.seekTo(startPositionMs)
         }
-        exoPlayer.playWhenReady = true
+        exoPlayer.playWhenReady = autoPlay
     }
 
     /**
@@ -330,10 +349,59 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
         lastIsLive = isLive
         retriedMimeFlip = false
         retriedDirectFallback = false
+        retriedSameStream = false
+        hasReachedReady = false
+        lastKnownPositionMs = startPositionMs.coerceAtLeast(0L)
+        wasPlayingBeforeBackground = false
+        _state.value = _state.value.copy(videoWidth = 0, videoHeight = 0)
         applyDirectHeaders(null, null)
         val mimeType = inferMimeType(url, isLive)
         prepareMediaItem(url, startPositionMs, mimeType)
         return token
+    }
+
+    /**
+     * Cleanly pauses playback when the host Activity moves to background (unless in PiP),
+     * preventing audio leak and avoiding MediaCodec Surface-loss errors on resume.
+     */
+    fun onAppBackgrounded(inPictureInPicture: Boolean = false) {
+        if (inPictureInPicture) return
+        val curPos = exoPlayer.currentPosition.coerceAtLeast(0L)
+        if (!lastIsLive && curPos > 0L) {
+            lastKnownPositionMs = curPos
+        }
+        wasPlayingBeforeBackground = exoPlayer.playWhenReady || exoPlayer.isPlaying
+        if (exoPlayer.isPlaying || exoPlayer.playWhenReady) {
+            exoPlayer.pause()
+        }
+        refreshState()
+    }
+
+    /**
+     * Seamlessly restores playback when returning to foreground. If the OS tore down sockets
+     * or the video decoder while backgrounded, re-prepares the same URL & MIME type right at
+     * the saved position instead of failing with a format error.
+     */
+    fun onAppForegrounded() {
+        val url = lastOpenUrl ?: return
+        val shouldResume = wasPlayingBeforeBackground
+        wasPlayingBeforeBackground = false
+        val needsRecover = exoPlayer.playbackState == Player.STATE_IDLE ||
+            exoPlayer.playerError != null ||
+            _state.value.errorMessage != null
+        if (needsRecover) {
+            val resumePos = if (lastIsLive) 0L else lastKnownPositionMs
+            retriedSameStream = false
+            _state.value = _state.value.copy(
+                errorMessage = null,
+                errorOpenToken = -1L,
+                isBuffering = shouldResume,
+            )
+            prepareMediaItem(url, resumePos, lastUsedMimeType, autoPlay = shouldResume)
+        } else if (shouldResume) {
+            exoPlayer.play()
+        }
+        refreshState()
     }
 
     fun togglePlayPause() {
@@ -385,10 +453,14 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
 
     private fun refreshState() {
         val dur = exoPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: 0L
+        val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+        if (!lastIsLive && pos > 0L) {
+            lastKnownPositionMs = pos
+        }
         _state.value = _state.value.copy(
             isPlaying = exoPlayer.isPlaying,
             isBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING,
-            positionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
+            positionMs = pos,
             durationMs = dur,
             bufferedMs = exoPlayer.bufferedPosition.coerceAtLeast(0L),
         )
@@ -414,5 +486,142 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
             }
         }
         _state.value = _state.value.copy(audioTracks = audio, subtitleTracks = subs)
+    }
+
+    companion object {
+        fun formatFriendlyError(errorCode: Int, localizedMessage: String?, isLive: Boolean): String {
+            return when (errorCode) {
+                PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+                PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ->
+                    "网络连接超时，请重试或切换线路"
+                PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ->
+                    "源站拒绝访问或已失效，请切换其他线路"
+                PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+                PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+                PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED,
+                PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED ->
+                    if (isLive) "当前直播流格式暂不支持，请切换线路" else "当前视频格式暂不支持或地址已失效，请切换线路"
+                PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+                PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
+                PlaybackException.ERROR_CODE_DECODING_FAILED,
+                PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
+                PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSOR_INIT_FAILED,
+                PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSING_FAILED ->
+                    "视频解码器恢复失败，请重试或切换线路"
+                else -> {
+                    val raw = localizedMessage.orEmpty()
+                    if (raw.isBlank() || raw.contains("Source error", ignoreCase = true)) {
+                        "当前线路无法播放，请切换其他线路重试"
+                    } else {
+                        "播放失败：$raw"
+                    }
+                }
+            }
+        }
+
+        fun isDecoderOrSurfaceError(errorCode: Int): Boolean {
+            return errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
+                errorCode == PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED ||
+                errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
+                errorCode == PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSOR_INIT_FAILED ||
+                errorCode == PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSING_FAILED
+        }
+
+        fun shouldRetrySameStreamOnError(
+            hasReachedReady: Boolean,
+            retriedSameStream: Boolean,
+            errorCode: Int,
+        ): Boolean {
+            if (retriedSameStream) return false
+            return hasReachedReady || isDecoderOrSurfaceError(errorCode)
+        }
+
+        fun formatVideoResolutionBadge(
+            width: Int,
+            height: Int,
+            fallbackLabel: String? = null,
+        ): String? {
+            if (width > 0 && height > 0) {
+                val longEdge = maxOf(width, height)
+                val shortEdge = minOf(width, height)
+                val tier = when {
+                    longEdge >= 3800 || shortEdge >= 2100 -> "4K"
+                    longEdge >= 2500 || shortEdge >= 1400 -> "2K"
+                    longEdge >= 1800 || shortEdge >= 1000 -> "1080P"
+                    longEdge >= 1200 || shortEdge >= 700 -> "720P"
+                    else -> "${shortEdge}P"
+                }
+                return "$tier · ${width}×${height}"
+            }
+            return fallbackLabel?.trim()?.takeIf { it.isNotEmpty() }
+        }
+
+        /**
+         * Returns true ONLY when a line is confirmed dead (actual playback failed, or static
+         * direct link explicitly returned HTTP 404/410), and NEVER when the line is actively playing.
+         * Transient 2.5s probe timeouts or dynamic spider resolution errors are treated as unknown
+         * rather than falsely labeling a playable source "不可用".
+         */
+        fun shouldShowLineUnavailable(
+            probe: StreamProbeResult?,
+            playbackFailed: Boolean = false,
+            isPlayingNow: Boolean = false,
+        ): Boolean {
+            if (isPlayingNow) return false
+            if (playbackFailed) return true
+            if (probe == null || probe.alive) return false
+            val err = probe.error.orEmpty()
+            return err.contains("HTTP 404", ignoreCase = true) ||
+                err.contains("HTTP 410", ignoreCase = true) ||
+                err.contains("磁力", ignoreCase = true)
+        }
+
+        fun formatLinePillLabel(
+            lineName: String,
+            probe: StreamProbeResult?,
+            isProbing: Boolean = false,
+            playbackFailed: Boolean = false,
+            isPlayingNow: Boolean = false,
+        ): String {
+            if (isPlayingNow) {
+                return if (probe != null && probe.alive && probe.speedKbps > 0L && probe.speedLabel.isNotBlank()) {
+                    "$lineName · ⚡ ${probe.speedLabel}"
+                } else {
+                    lineName
+                }
+            }
+            if (probe != null && probe.alive && probe.speedKbps > 0L && probe.speedLabel.isNotBlank()) {
+                return "$lineName · ⚡ ${probe.speedLabel}"
+            }
+            if (shouldShowLineUnavailable(probe, playbackFailed = playbackFailed, isPlayingNow = false)) {
+                return "$lineName · 不可用"
+            }
+            if (probe == null && isProbing) {
+                return "$lineName · 测速中"
+            }
+            return lineName
+        }
+
+        fun formatLineSecondaryTag(
+            episodeCount: Int,
+            probe: StreamProbeResult?,
+            playbackFailed: Boolean = false,
+            isPlayingNow: Boolean = false,
+        ): String {
+            if (isPlayingNow) {
+                return if (probe != null && probe.alive && probe.speedKbps > 0L && probe.speedLabel.isNotBlank()) {
+                    "⚡ ${probe.speedLabel} · ${episodeCount} 集"
+                } else {
+                    "播放中 · ${episodeCount} 集"
+                }
+            }
+            if (probe != null && probe.alive && probe.speedKbps > 0L && probe.speedLabel.isNotBlank()) {
+                return "⚡ ${probe.speedLabel} · ${episodeCount} 集"
+            }
+            if (shouldShowLineUnavailable(probe, playbackFailed = playbackFailed, isPlayingNow = false)) {
+                return "不可用"
+            }
+            return "${episodeCount} 集"
+        }
     }
 }

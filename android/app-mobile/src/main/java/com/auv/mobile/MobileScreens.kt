@@ -8,6 +8,9 @@ import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
@@ -2558,6 +2561,29 @@ private fun MobileLiveScreen(vm: MobileViewModel) {
     val activity = context as? Activity
     val livePlayer = remember { AuvMediaPlayer(context, isTvLowMem = false) }
     val liveState by livePlayer.state.collectAsState()
+    var livePlayerViewRef by remember { mutableStateOf<PlayerView?>(null) }
+    val liveLifecycleOwner = LocalLifecycleOwner.current
+    val liveResolutionBadge = remember(liveState.videoWidth, liveState.videoHeight) {
+        AuvMediaPlayer.formatVideoResolutionBadge(liveState.videoWidth, liveState.videoHeight)
+    }
+
+    DisposableEffect(liveLifecycleOwner, livePlayer) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> {
+                    livePlayer.onAppBackgrounded(inPictureInPicture = false)
+                    livePlayerViewRef?.onPause()
+                }
+                Lifecycle.Event.ON_START -> {
+                    livePlayerViewRef?.onResume()
+                    livePlayer.onAppForegrounded()
+                }
+                else -> {}
+            }
+        }
+        liveLifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { liveLifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     DisposableEffect(Unit) { onDispose { livePlayer.release() } }
 
@@ -2629,7 +2655,17 @@ private fun MobileLiveScreen(vm: MobileViewModel) {
                 .background(Color.Black),
         ) {
             AndroidView(
-                factory = { ctx -> PlayerView(ctx).apply { useController = false; keepScreenOn = true; player = livePlayer.exoPlayer } },
+                factory = { ctx ->
+                    PlayerView(ctx).apply {
+                        useController = false
+                        keepScreenOn = true
+                        player = livePlayer.exoPlayer
+                    }.also { livePlayerViewRef = it }
+                },
+                update = { pv ->
+                    if (pv.player !== livePlayer.exoPlayer) pv.player = livePlayer.exoPlayer
+                    livePlayerViewRef = pv
+                },
                 modifier = Modifier.fillMaxSize(),
             )
             if (liveState.isBuffering || loading) {
@@ -2644,12 +2680,34 @@ private fun MobileLiveScreen(vm: MobileViewModel) {
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
                     Box(modifier = Modifier.clip(RoundedCornerShape(5.dp)).background(CinemaTheme.LiveRed).padding(horizontal = 6.dp, vertical = 2.dp)) {
                         Text("直播中", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                     }
-                    Spacer(Modifier.width(8.dp))
-                    Text(activeChannel?.name ?: "电视直播", color = CinemaTheme.TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                    Text(
+                        activeChannel?.name ?: "电视直播",
+                        color = CinemaTheme.TextPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    liveResolutionBadge?.let { lbl ->
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(5.dp))
+                                .background(CinemaTheme.WarmBadgeBg)
+                                .border(0.65.dp, CinemaTheme.WarmBadgeBorder, RoundedCornerShape(5.dp))
+                                .padding(horizontal = 6.dp, vertical = 1.dp),
+                        ) {
+                            Text(lbl, color = CinemaTheme.WarmBadgeText, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     val ch = activeChannel
@@ -3325,21 +3383,16 @@ private fun MobileDetailScreen(vm: MobileViewModel, titleHint: String, onBack: (
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             itemsIndexed(det.playLines) { idx, line ->
                                 val probe = lineProbes[idx]
-                                val isDead = probe != null && !probe.alive
-                                val pillText = when {
-                                    probe == null && lineProbing -> "${line.name} · 测速中"
-                                    probe == null -> line.name
-                                    probe.alive && probe.speedKbps > 0L -> "${line.name} · ⚡ ${probe.speedLabel}"
-                                    else -> "${line.name} · 不可用"
-                                }
-                                Box(modifier = Modifier.alpha(if (isDead) 0.45f else 1f)) {
+                                val isDead = AuvMediaPlayer.shouldShowLineUnavailable(probe)
+                                val pillText = AuvMediaPlayer.formatLinePillLabel(
+                                    lineName = line.name,
+                                    probe = probe,
+                                    isProbing = lineProbing,
+                                )
+                                Box(modifier = Modifier.alpha(if (isDead) 0.55f else 1f)) {
                                     CinemaFilterPill(pillText, idx == safeLineIdx) {
-                                        if (!isDead) {
-                                            userManuallyPickedLine = true
-                                            selectedLineIdx = idx
-                                        } else {
-                                            vm.showToast("该线路暂不可用，请选择其他线路")
-                                        }
+                                        userManuallyPickedLine = true
+                                        selectedLineIdx = idx
                                     }
                                 }
                             }

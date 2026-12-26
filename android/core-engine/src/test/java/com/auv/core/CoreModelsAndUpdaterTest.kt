@@ -646,4 +646,69 @@ class CoreModelsAndUpdaterTest {
         fakeNow += 3_500L
         assertEquals(0L, meter.bytesPerSecond())
     }
+
+    @Test
+    fun mediaPlayerErrorCopyResolutionBadgeRecoveryAndLineHealthRules() {
+        // 1. VOD vs Live format error wording
+        val vodMsg = AuvMediaPlayer.formatFriendlyError(
+            androidx.media3.common.PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+            null,
+            isLive = false,
+        )
+        assertTrue(vodMsg.contains("视频") && !vodMsg.contains("直播流"))
+        val liveMsg = AuvMediaPlayer.formatFriendlyError(
+            androidx.media3.common.PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+            null,
+            isLive = true,
+        )
+        assertTrue(liveMsg.contains("直播流"))
+
+        // 2. Background-to-foreground recovery: already-ready or decoder error retries same stream once without MIME flip
+        assertTrue(
+            AuvMediaPlayer.shouldRetrySameStreamOnError(
+                hasReachedReady = true,
+                retriedSameStream = false,
+                errorCode = androidx.media3.common.PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+            ),
+        )
+        assertTrue(
+            AuvMediaPlayer.shouldRetrySameStreamOnError(
+                hasReachedReady = false,
+                retriedSameStream = false,
+                errorCode = androidx.media3.common.PlaybackException.ERROR_CODE_DECODING_FAILED,
+            ),
+        )
+        assertFalse(
+            AuvMediaPlayer.shouldRetrySameStreamOnError(
+                hasReachedReady = true,
+                retriedSameStream = true,
+                errorCode = androidx.media3.common.PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+            ),
+        )
+
+        // 3. Real decoded video resolution badge formatting
+        assertEquals("4K · 3840×2160", AuvMediaPlayer.formatVideoResolutionBadge(3840, 2160))
+        assertEquals("2K · 2560×1440", AuvMediaPlayer.formatVideoResolutionBadge(2560, 1440))
+        assertEquals("1080P · 1920×1080", AuvMediaPlayer.formatVideoResolutionBadge(1920, 1080))
+        assertEquals("720P · 1280×720", AuvMediaPlayer.formatVideoResolutionBadge(1280, 720))
+        assertEquals("480P · 854×480", AuvMediaPlayer.formatVideoResolutionBadge(854, 480))
+        assertEquals("4K 原画", AuvMediaPlayer.formatVideoResolutionBadge(0, 0, fallbackLabel = "4K 原画"))
+        assertNull(AuvMediaPlayer.formatVideoResolutionBadge(0, 0, fallbackLabel = null))
+
+        // 4. Playing line NEVER shows 不可用, and transient probe timeouts never falsely stamp 不可用
+        val timedOutProbe = StreamProbeResult(alive = false, speedKbps = 0L, speedLabel = "不可用", error = "解析播放地址超时")
+        val dead404Probe = StreamProbeResult(alive = false, speedKbps = 0L, speedLabel = "不可用", error = "HTTP 404")
+        val fastProbe = StreamProbeResult(alive = true, speedKbps = 2048L, speedLabel = "2.0 MB/s")
+
+        assertFalse(AuvMediaPlayer.shouldShowLineUnavailable(timedOutProbe, playbackFailed = false, isPlayingNow = false))
+        assertEquals("热播 | 多线 · bf", AuvMediaPlayer.formatLinePillLabel("热播 | 多线 · bf", timedOutProbe))
+
+        assertTrue(AuvMediaPlayer.shouldShowLineUnavailable(dead404Probe, playbackFailed = false, isPlayingNow = false))
+        assertEquals("死链 · 不可用", AuvMediaPlayer.formatLinePillLabel("死链", dead404Probe))
+
+        // Even if probe said 404 or prior failure, actively playing line MUST NOT show 不可用
+        assertFalse(AuvMediaPlayer.shouldShowLineUnavailable(dead404Probe, playbackFailed = true, isPlayingNow = true))
+        assertEquals("热播 | 多线 · bf", AuvMediaPlayer.formatLinePillLabel("热播 | 多线 · bf", dead404Probe, playbackFailed = true, isPlayingNow = true))
+        assertEquals("量子 · ⚡ 2.0 MB/s", AuvMediaPlayer.formatLinePillLabel("量子", fastProbe, isPlayingNow = true))
+    }
 }

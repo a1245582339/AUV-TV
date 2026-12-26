@@ -12,7 +12,7 @@ use url::Url;
 pub const SITE_PROBE_TIMEOUT_MS: u64 = 3500;
 pub const DEFAULT_SITE_PROBE_CONCURRENCY: usize = 6;
 
-pub const STREAM_PROBE_TIMEOUT_MS: u64 = 2500;
+pub const STREAM_PROBE_TIMEOUT_MS: u64 = 3500;
 pub const STREAM_PROBE_MAX_BYTES: usize = 262_144; // 256 KiB (bytes=0-262143)
 pub const DEFAULT_STREAM_PROBE_CONCURRENCY: usize = 4;
 
@@ -570,10 +570,19 @@ pub async fn probe_stream_url_raw(
             let sreq = build_probe_request(&seg_url, headers, true, rem, hosts);
 
             let dl_start = Instant::now();
-            let (sres, seg_ttfb_ms) = transport
+            let (mut sres, mut seg_ttfb_ms) = transport
                 .send_partial(sreq, STREAM_PROBE_MAX_BYTES)
                 .await
                 .map_err(|e| e.to_string())?;
+            if matches!(sres.status, 403 | 405 | 416) {
+                let spent2 = overall_start.elapsed().as_millis() as u64;
+                let rem2 = STREAM_PROBE_TIMEOUT_MS.saturating_sub(spent2).max(500);
+                let retry_req = build_probe_request(&seg_url, headers, false, rem2, hosts);
+                if let Ok((r2, t2)) = transport.send_partial(retry_req, STREAM_PROBE_MAX_BYTES).await {
+                    sres = r2;
+                    seg_ttfb_ms = t2;
+                }
+            }
             let dl_elapsed = dl_start.elapsed();
 
             if sres.status < 200 || sres.status >= 300 {

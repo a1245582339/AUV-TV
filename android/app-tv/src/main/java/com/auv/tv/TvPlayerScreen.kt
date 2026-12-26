@@ -3,6 +3,9 @@ package com.auv.tv
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -97,9 +100,53 @@ fun TvPlayerScreen(
 
     val player = remember { AuvMediaPlayer(context, isTvLowMem = true) }
     val pState by player.state.collectAsState()
+    var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     val currentLine = activeDetail.playLines.getOrNull(lineIndex)
     val currentEp = currentLine?.episodes?.getOrNull(episodeIndex)
+    val isCurrentLinePlaying = pState.isPlaying || pState.videoWidth > 0
+    val resolutionBadge = remember(
+        pState.videoWidth,
+        pState.videoHeight,
+        resolve.stream?.resolutionLabel,
+    ) {
+        AuvMediaPlayer.formatVideoResolutionBadge(
+            pState.videoWidth,
+            pState.videoHeight,
+            resolve.stream?.resolutionLabel,
+        )
+    }
+
+    LaunchedEffect(isCurrentLinePlaying, lineIndex) {
+        if (isCurrentLinePlaying) {
+            failedLines.remove(lineIndex)
+            val bps = vm.repo.getProxyStats().bps.toLong()
+            vm.markLinePlaybackHealthy(lineIndex, bps)
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, player) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> {
+                    val st = player.state.value
+                    if (st.positionMs > 2_000L) {
+                        vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, st.positionMs, st.durationMs, triggerSync = true)
+                    }
+                    player.onAppBackgrounded(inPictureInPicture = false)
+                    playerViewRef?.onPause()
+                }
+                Lifecycle.Event.ON_START -> {
+                    playerViewRef?.onResume()
+                    player.onAppForegrounded()
+                }
+                else -> {}
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     fun togglePauseWithSync() {
         val wasPlaying = player.state.value.isPlaying
@@ -118,8 +165,14 @@ fun TvPlayerScreen(
         if (activeDetail.playLines.size <= 1) return false
         if (lineIndex !in failedLines) failedLines.add(lineIndex)
         val candidates = activeDetail.playLines.indices
-            .filter { it !in failedLines && lineProbes[it]?.alive != false }
-            .sortedByDescending { lineProbes[it]?.speedKbps ?: 1L }
+            .filter {
+                it !in failedLines &&
+                    !AuvMediaPlayer.shouldShowLineUnavailable(lineProbes[it])
+            }
+            .sortedByDescending {
+                val p = lineProbes[it]
+                if (p != null && p.alive) p.speedKbps else 1L
+            }
         val nextIdx = candidates.firstOrNull() ?: return false
         val nextLine = activeDetail.playLines[nextIdx]
         val savedPos = player.state.value.positionMs.takeIf { it > 2_000L } ?: pendingResumeMs
@@ -179,6 +232,9 @@ fun TvPlayerScreen(
             val st = player.state.value
             if (st.isPlaying && st.positionMs > 5_000L) {
                 vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, st.positionMs, st.durationMs, triggerSync = false)
+            }
+            if ((st.isPlaying || st.videoWidth > 0) && stats.bps > 0uL) {
+                vm.markLinePlaybackHealthy(lineIndex, stats.bps.toLong())
             }
 
             val hasNonAuthError = !resolve.loading &&
@@ -271,13 +327,20 @@ fun TvPlayerScreen(
                     )
                     this.player = player.exoPlayer
                     this.resizeMode = resizeMode
-                }
+                }.also { playerViewRef = it }
             },
-            update = { it.resizeMode = resizeMode },
+            update = {
+                if (it.player !== player.exoPlayer) it.player = player.exoPlayer
+                it.resizeMode = resizeMode
+                playerViewRef = it
+            },
             modifier = Modifier.fillMaxSize(),
         )
 
-        if (resolve.loading || pState.isBuffering) {
+        val errMsg = resolve.error ?: pState.errorMessage
+        val isLoadingOrBuffering = resolve.loading || (pState.isBuffering && errMsg == null)
+
+        if (isLoadingOrBuffering) {
             Column(
                 modifier = Modifier
                     .align(Alignment.Center)
@@ -312,7 +375,6 @@ fun TvPlayerScreen(
             }
         }
 
-        val errMsg = resolve.error ?: pState.errorMessage
         if (errMsg != null && !resolve.loading) {
             Box(
                 modifier = Modifier
@@ -435,7 +497,7 @@ fun TvPlayerScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Text(currentLine?.name.orEmpty(), color = TvCinema.TextSecondary, fontSize = 13.5.sp)
-                                resolve.stream?.resolutionLabel?.takeIf { it.isNotBlank() }?.let { resLabel ->
+                                resolutionBadge?.let { resLabel ->
                                     Box(
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(6.dp))
@@ -463,20 +525,25 @@ fun TvPlayerScreen(
                             }
                         }
 
+                        val statusIsActive = isLoadingOrBuffering || pState.isPlaying
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(999.dp))
-                                .background(if (pState.isPlaying) TvCinema.AccentCyanSoft else TvCinema.WarmBadgeBg)
+                                .background(if (statusIsActive) TvCinema.AccentCyanSoft else TvCinema.WarmBadgeBg)
                                 .border(
                                     width = 0.9.dp,
-                                    color = if (pState.isPlaying) TvCinema.AccentCyanBorder else TvCinema.WarmBadgeBorder,
+                                    color = if (statusIsActive) TvCinema.AccentCyanBorder else TvCinema.WarmBadgeBorder,
                                     shape = RoundedCornerShape(999.dp),
                                 )
                                 .padding(horizontal = 14.dp, vertical = 6.dp),
                         ) {
                             Text(
-                                text = if (pState.isPlaying) "正在播放" else "已暂停",
-                                color = if (pState.isPlaying) TvCinema.AccentCyan else TvCinema.WarmBadgeText,
+                                text = when {
+                                    isLoadingOrBuffering -> "加载中"
+                                    pState.isPlaying -> "正在播放"
+                                    else -> "已暂停"
+                                },
+                                color = if (statusIsActive) TvCinema.AccentCyan else TvCinema.WarmBadgeText,
                                 fontSize = 12.5.sp,
                                 fontWeight = FontWeight.Bold,
                             )
@@ -611,8 +678,14 @@ fun TvPlayerScreen(
                             LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 itemsIndexed(activeDetail.playLines) { idx, line ->
                                     val probe = lineProbes[idx]
-                                    val isDead = probe != null && !probe.alive
                                     val isSelected = idx == lineIndex
+                                    val playingThisLine = isSelected && isCurrentLinePlaying
+                                    val failedThisLine = idx in failedLines && !playingThisLine
+                                    val isDead = AuvMediaPlayer.shouldShowLineUnavailable(
+                                        probe = probe,
+                                        playbackFailed = failedThisLine,
+                                        isPlayingNow = playingThisLine,
+                                    )
                                     TvFocusCard(
                                         onClick = {
                                             val savedPos = player.state.value.positionMs.takeIf { it > 2_000L } ?: 0L
@@ -621,6 +694,7 @@ fun TvPlayerScreen(
                                                 episodeIndex,
                                                 currentEp?.name.orEmpty(),
                                             )
+                                            failedLines.remove(idx)
                                             pendingResumeMs = savedPos
                                             lineIndex = idx
                                             episodeIndex = matchedEp
@@ -630,13 +704,14 @@ fun TvPlayerScreen(
                                         selected = isSelected,
                                         cornerRadius = 12.dp,
                                         scaleOnFocus = 1.03f,
-                                        modifier = Modifier.fillMaxWidth().alpha(if (isDead) 0.5f else 1f),
+                                        modifier = Modifier.fillMaxWidth().alpha(if (isDead) 0.55f else 1f),
                                     ) { focused ->
-                                        val tag = when {
-                                            probe == null -> "${line.episodes.size} 集"
-                                            probe.alive && probe.speedKbps > 0L -> "⚡ ${probe.speedLabel}"
-                                            else -> "不可用"
-                                        }
+                                        val tag = AuvMediaPlayer.formatLineSecondaryTag(
+                                            episodeCount = line.episodes.size,
+                                            probe = probe,
+                                            playbackFailed = failedThisLine,
+                                            isPlayingNow = playingThisLine,
+                                        )
                                         Row(
                                             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
                                             horizontalArrangement = Arrangement.SpaceBetween,

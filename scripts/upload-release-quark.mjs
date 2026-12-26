@@ -298,17 +298,28 @@ export function createQuarkClient(rawCookie, { fetchImpl = fetch } = {}) {
       if (body !== undefined) {
         headers['Content-Type'] = 'application/json';
       }
-      const res = await fetchImpl(url, {
-        method,
-        headers,
-        body: body !== undefined ? JSON.stringify(body) : undefined,
-      });
-      const setCookies = getSetCookiesFromResponse(res);
-      if (setCookies.length > 0) {
-        cookieRef.value = mergeSetCookies(cookieRef.value, setCookies);
+      let lastErr;
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        try {
+          const res = await fetchImpl(url, {
+            method,
+            headers,
+            body: body !== undefined ? JSON.stringify(body) : undefined,
+          });
+          const setCookies = getSetCookiesFromResponse(res);
+          if (setCookies.length > 0) {
+            cookieRef.value = mergeSetCookies(cookieRef.value, setCookies);
+          }
+          const json = await res.json().catch(() => ({}));
+          return { res, json };
+        } catch (err) {
+          lastErr = err;
+          if (attempt < 3) {
+            await new Promise((r) => setTimeout(r, 1200 * attempt));
+          }
+        }
       }
-      const json = await res.json().catch(() => ({}));
-      return { res, json };
+      throw lastErr;
     };
 
     let { res, json } = await callOnce();

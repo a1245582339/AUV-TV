@@ -921,6 +921,38 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun mergeProbesPreservingLiveConfirmed(
+        existing: Map<Int, StreamProbeResult>,
+        incoming: Map<Int, StreamProbeResult>,
+    ): Map<Int, StreamProbeResult> {
+        val merged = incoming.toMutableMap()
+        for ((idx, prev) in existing) {
+            if (prev.alive && merged[idx]?.alive != true) {
+                merged[idx] = prev
+            }
+        }
+        return merged
+    }
+
+    fun markLinePlaybackHealthy(lineIndex: Int, liveBps: Long = 0L) {
+        val prev = _lineProbes.value[lineIndex]
+        val kbps = (liveBps / 1024L).coerceAtLeast(prev?.speedKbps ?: 0L)
+        val label = when {
+            kbps >= 1024L -> "%.1f MB/s".format(kbps / 1024.0)
+            kbps > 0L -> "$kbps KB/s"
+            else -> prev?.speedLabel?.takeIf { it.isNotBlank() && it != "不可用" } ?: ""
+        }
+        val next = (prev ?: StreamProbeResult(candidateId = lineIndex.toString())).copy(
+            alive = true,
+            speedKbps = kbps,
+            speedLabel = label,
+            error = null,
+        )
+        if (prev != next) {
+            _lineProbes.value = _lineProbes.value + (lineIndex to next)
+        }
+    }
+
     private fun startDetailCandidateProbing(initialDetail: VodDetail) {
         if (initialDetail.playLines.isEmpty() || initialDetail.vodId.startsWith("ndshare::")) return
         detailProbeJob?.cancel()
@@ -929,7 +961,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
             runCatching { repo.probeDetailPlayLines(initialDetail, 0) }
                 .onSuccess { map ->
                     if (_currentDetail.value?.vodId == initialDetail.vodId) {
-                        _lineProbes.value = map
+                        _lineProbes.value = mergeProbesPreservingLiveConfirmed(_lineProbes.value, map)
                         refreshHealthySiteFlows()
                     }
                 }
@@ -941,7 +973,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
                 runCatching { repo.probeDetailPlayLines(enriched, 0) }
                     .onSuccess { fullMap ->
                         if (_currentDetail.value?.vodId == initialDetail.vodId) {
-                            _lineProbes.value = fullMap
+                            _lineProbes.value = mergeProbesPreservingLiveConfirmed(_lineProbes.value, fullMap)
                             refreshHealthySiteFlows()
                         }
                     }

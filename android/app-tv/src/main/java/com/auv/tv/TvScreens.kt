@@ -4,6 +4,9 @@ import android.app.Activity
 import android.os.Build
 import android.os.SystemClock
 import androidx.activity.compose.BackHandler
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
@@ -2668,6 +2671,29 @@ private fun TvLiveStage(vm: TvViewModel, onExitLive: () -> Unit) {
     val context = LocalContext.current
     val player = remember { AuvMediaPlayer(context, isTvLowMem = true) }
     val pState by player.state.collectAsState()
+    var livePlayerViewRef by remember { mutableStateOf<PlayerView?>(null) }
+    val liveLifecycleOwner = LocalLifecycleOwner.current
+    val liveResolutionBadge = remember(pState.videoWidth, pState.videoHeight) {
+        AuvMediaPlayer.formatVideoResolutionBadge(pState.videoWidth, pState.videoHeight)
+    }
+
+    DisposableEffect(liveLifecycleOwner, player) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> {
+                    player.onAppBackgrounded(inPictureInPicture = false)
+                    livePlayerViewRef?.onPause()
+                }
+                Lifecycle.Event.ON_START -> {
+                    livePlayerViewRef?.onResume()
+                    player.onAppForegrounded()
+                }
+                else -> {}
+            }
+        }
+        liveLifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { liveLifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     val currentGroup = groups.getOrNull(groupIdx)
     val currentChannel = currentGroup?.channels?.getOrNull(channelIdx)
@@ -2787,7 +2813,11 @@ private fun TvLiveStage(vm: TvViewModel, onExitLive: () -> Unit) {
                     useController = false
                     keepScreenOn = true
                     this.player = player.exoPlayer
-                }
+                }.also { livePlayerViewRef = it }
+            },
+            update = { pv ->
+                if (pv.player !== player.exoPlayer) pv.player = player.exoPlayer
+                livePlayerViewRef = pv
             },
             modifier = Modifier.fillMaxSize(),
         )
@@ -2819,12 +2849,28 @@ private fun TvLiveStage(vm: TvViewModel, onExitLive: () -> Unit) {
                 }
                 Spacer(Modifier.width(12.dp))
                 Column {
-                    Text(
-                        "${"%03d".format(channelIdx + 1)}  ${currentChannel.name}",
-                        color = TvCinema.TextPrimary,
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            "${"%03d".format(channelIdx + 1)}  ${currentChannel.name}",
+                            color = TvCinema.TextPrimary,
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        liveResolutionBadge?.let { resLabel ->
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(TvCinema.WarmBadgeBg)
+                                    .border(0.8.dp, TvCinema.WarmBadgeBorder, RoundedCornerShape(6.dp))
+                                    .padding(horizontal = 8.dp, vertical = 2.dp),
+                            ) {
+                                Text(resLabel, color = TvCinema.WarmBadgeText, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
                     Text(
                         "线路 ${lineIdx + 1}/${currentChannel.lines.size.coerceAtLeast(1)}  ·  上下换台  ·  左键/确认 频道表  ·  右键 切线路",
                         color = TvCinema.TextSecondary,
@@ -3159,21 +3205,16 @@ private fun TvDetailStage(vm: TvViewModel, titleHint: String, onBack: () -> Unit
                 ) {
                     itemsIndexed(det.playLines) { idx, line ->
                         val probe = lineProbes[idx]
-                        val isDead = probe != null && !probe.alive
-                        val label = when {
-                            probe == null && lineProbing -> "${line.name} · 测速中"
-                            probe == null -> line.name
-                            probe.alive && probe.speedKbps > 0L -> "${line.name} · ⚡ ${probe.speedLabel}"
-                            else -> "${line.name} · 不可用"
-                        }
-                        Box(modifier = Modifier.alpha(if (isDead) 0.45f else 1f)) {
+                        val isDead = AuvMediaPlayer.shouldShowLineUnavailable(probe)
+                        val label = AuvMediaPlayer.formatLinePillLabel(
+                            lineName = line.name,
+                            probe = probe,
+                            isProbing = lineProbing,
+                        )
+                        Box(modifier = Modifier.alpha(if (isDead) 0.55f else 1f)) {
                             TvCategoryPill(label, idx == safeLineIdx) {
-                                if (!isDead) {
-                                    userManuallyPickedLine = true
-                                    lineIdx = idx
-                                } else {
-                                    vm.showBanner("该线路暂不可用，请选择其他线路")
-                                }
+                                userManuallyPickedLine = true
+                                lineIdx = idx
                             }
                         }
                     }

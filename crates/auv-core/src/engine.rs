@@ -1119,7 +1119,7 @@ impl AuvEngine {
 
         if needs_resolve {
             match tokio::time::timeout(
-                Duration::from_millis(2_500),
+                Duration::from_millis(3_500),
                 self.resolve_playable_stream(raw, site_key, true),
             )
             .await

@@ -2,9 +2,13 @@ package com.auv.mobile
 
 import android.app.Activity
 import android.content.pm.ActivityInfo
+import android.os.Build
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -137,9 +141,57 @@ fun MobilePlayerScreen(
 
     val player = remember { AuvMediaPlayer(context, isTvLowMem = false) }
     val playbackState by player.state.collectAsState()
+    var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     val currentLine = activeDetail.playLines.getOrNull(lineIndex)
     val currentEp = currentLine?.episodes?.getOrNull(episodeIndex)
+    val isCurrentLinePlaying = playbackState.isPlaying || playbackState.videoWidth > 0
+    val resolutionBadge = remember(
+        playbackState.videoWidth,
+        playbackState.videoHeight,
+        resolveState.stream?.resolutionLabel,
+    ) {
+        AuvMediaPlayer.formatVideoResolutionBadge(
+            playbackState.videoWidth,
+            playbackState.videoHeight,
+            resolveState.stream?.resolutionLabel,
+        )
+    }
+
+    LaunchedEffect(isCurrentLinePlaying, lineIndex) {
+        if (isCurrentLinePlaying) {
+            failedLines.remove(lineIndex)
+            val bps = vm.repo.getProxyStats().bps.toLong()
+            vm.markLinePlaybackHealthy(lineIndex, bps)
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, player) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> {
+                    val inPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+                        activity?.isInPictureInPictureMode == true
+                    val st = player.state.value
+                    if (st.positionMs > 2_000L) {
+                        vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, st.positionMs, st.durationMs, triggerSync = true)
+                    }
+                    player.onAppBackgrounded(inPictureInPicture = inPip)
+                    if (!inPip) {
+                        playerViewRef?.onPause()
+                    }
+                }
+                Lifecycle.Event.ON_START -> {
+                    playerViewRef?.onResume()
+                    player.onAppForegrounded()
+                }
+                else -> {}
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     fun togglePauseWithSync() {
         val wasPlaying = player.state.value.isPlaying
@@ -158,8 +210,14 @@ fun MobilePlayerScreen(
         if (activeDetail.playLines.size <= 1) return false
         if (lineIndex !in failedLines) failedLines.add(lineIndex)
         val candidates = activeDetail.playLines.indices
-            .filter { it !in failedLines && lineProbes[it]?.alive != false }
-            .sortedByDescending { lineProbes[it]?.speedKbps ?: 1L }
+            .filter {
+                it !in failedLines &&
+                    !AuvMediaPlayer.shouldShowLineUnavailable(lineProbes[it])
+            }
+            .sortedByDescending {
+                val p = lineProbes[it]
+                if (p != null && p.alive) p.speedKbps else 1L
+            }
         val nextIdx = candidates.firstOrNull() ?: return false
         val nextLine = activeDetail.playLines[nextIdx]
         val savedPos = player.state.value.positionMs.takeIf { it > 2_000L } ?: pendingResumeMs
@@ -239,6 +297,9 @@ fun MobilePlayerScreen(
             val st = player.state.value
             if (st.positionMs > 5_000L && st.isPlaying) {
                 vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, st.positionMs, st.durationMs, triggerSync = false)
+            }
+            if ((st.isPlaying || st.videoWidth > 0) && stats.bps > 0uL) {
+                vm.markLinePlaybackHealthy(lineIndex, stats.bps.toLong())
             }
 
             val hasNonAuthError = !resolveState.loading &&
@@ -353,13 +414,20 @@ fun MobilePlayerScreen(
                             )
                             this.player = player.exoPlayer
                             this.resizeMode = resizeMode
-                        }
+                        }.also { playerViewRef = it }
                     },
-                    update = { pv -> pv.resizeMode = resizeMode },
+                    update = { pv ->
+                        if (pv.player !== player.exoPlayer) pv.player = player.exoPlayer
+                        pv.resizeMode = resizeMode
+                        playerViewRef = pv
+                    },
                     modifier = Modifier.fillMaxSize(),
                 )
 
-                if (resolveState.loading || playbackState.isBuffering) {
+                val errMsg = resolveState.error ?: playbackState.errorMessage
+                val isLoadingOrBuffering = resolveState.loading || (playbackState.isBuffering && errMsg == null)
+
+                if (isLoadingOrBuffering) {
                     Column(
                         modifier = Modifier
                             .align(Alignment.Center)
@@ -393,7 +461,6 @@ fun MobilePlayerScreen(
                     }
                 }
 
-                val errMsg = resolveState.error ?: playbackState.errorMessage
                 if (errMsg != null && !resolveState.loading) {
                     Box(
                         modifier = Modifier
@@ -469,8 +536,16 @@ fun MobilePlayerScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
-                                    resolveState.stream?.resolutionLabel?.let { lbl ->
-                                        Text(lbl, color = CinemaTheme.WarmBadgeText, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    resolutionBadge?.let { lbl ->
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(5.dp))
+                                                .background(CinemaTheme.WarmBadgeBg)
+                                                .border(0.65.dp, CinemaTheme.WarmBadgeBorder, RoundedCornerShape(5.dp))
+                                                .padding(horizontal = 6.dp, vertical = 1.dp),
+                                        ) {
+                                            Text(lbl, color = CinemaTheme.WarmBadgeText, fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
+                                        }
                                     }
                                     if (throughputText.isNotEmpty()) {
                                         Text(throughputText, color = CinemaTheme.AccentCyan, fontSize = 11.sp)
@@ -484,49 +559,51 @@ fun MobilePlayerScreen(
                             }
                         }
 
-                        Row(
-                            modifier = Modifier.align(Alignment.Center),
-                            horizontalArrangement = Arrangement.spacedBy(26.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(40.dp)
-                                    .frostedGlass(CircleShape, elevated = true)
-                                    .clickable { player.seekBy(-10_000L) },
-                                contentAlignment = Alignment.Center,
+                        if (!isLoadingOrBuffering) {
+                            Row(
+                                modifier = Modifier.align(Alignment.Center),
+                                horizontalArrangement = Arrangement.spacedBy(26.dp),
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Icon(Icons.Rounded.Replay10, "快退10秒", tint = CinemaTheme.TextPrimary, modifier = Modifier.size(22.dp))
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .size(56.dp)
-                                    .shadow(
-                                        elevation = 14.dp,
-                                        shape = CircleShape,
-                                        ambientColor = CinemaTheme.PrimaryCtaGlow,
-                                        spotColor = CinemaTheme.PrimaryCtaGlow,
+                                Box(
+                                    modifier = Modifier
+                                        .size(40.dp)
+                                        .frostedGlass(CircleShape, elevated = true)
+                                        .clickable { player.seekBy(-10_000L) },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(Icons.Rounded.Replay10, "快退10秒", tint = CinemaTheme.TextPrimary, modifier = Modifier.size(22.dp))
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .size(56.dp)
+                                        .shadow(
+                                            elevation = 14.dp,
+                                            shape = CircleShape,
+                                            ambientColor = CinemaTheme.PrimaryCtaGlow,
+                                            spotColor = CinemaTheme.PrimaryCtaGlow,
+                                        )
+                                        .clip(CircleShape)
+                                        .background(CinemaTheme.PrimaryCtaBrush)
+                                        .clickable { togglePauseWithSync() },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = if (playbackState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                        contentDescription = "播放暂停",
+                                        tint = CinemaTheme.PureWhite,
+                                        modifier = Modifier.size(30.dp),
                                     )
-                                    .clip(CircleShape)
-                                    .background(CinemaTheme.PrimaryCtaBrush)
-                                    .clickable { togglePauseWithSync() },
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    imageVector = if (playbackState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                    contentDescription = "播放暂停",
-                                    tint = CinemaTheme.PureWhite,
-                                    modifier = Modifier.size(30.dp),
-                                )
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .size(40.dp)
-                                    .frostedGlass(CircleShape, elevated = true)
-                                    .clickable { player.seekBy(10_000L) },
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(Icons.Rounded.Forward10, "快进10秒", tint = CinemaTheme.TextPrimary, modifier = Modifier.size(22.dp))
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .size(40.dp)
+                                        .frostedGlass(CircleShape, elevated = true)
+                                        .clickable { player.seekBy(10_000L) },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(Icons.Rounded.Forward10, "快进10秒", tint = CinemaTheme.TextPrimary, modifier = Modifier.size(22.dp))
+                                }
                             }
                         }
 
@@ -710,7 +787,7 @@ fun MobilePlayerScreen(
                                 Text(meta, color = CinemaTheme.TextMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
-                        resolveState.stream?.resolutionLabel?.let { lbl ->
+                        resolutionBadge?.let { lbl ->
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(999.dp))
@@ -728,9 +805,20 @@ fun MobilePlayerScreen(
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         rowItemsIndexed(activeDetail.playLines) { idx, line ->
                             val probe = lineProbes[idx]
-                            val isDead = probe != null && !probe.alive
-                            val label = formatLineSpeedLabel(line.name, probe)
-                            Box(modifier = Modifier.alpha(if (isDead) 0.45f else 1f)) {
+                            val playingThisLine = idx == lineIndex && isCurrentLinePlaying
+                            val failedThisLine = idx in failedLines && !playingThisLine
+                            val isDead = AuvMediaPlayer.shouldShowLineUnavailable(
+                                probe = probe,
+                                playbackFailed = failedThisLine,
+                                isPlayingNow = playingThisLine,
+                            )
+                            val label = AuvMediaPlayer.formatLinePillLabel(
+                                lineName = line.name,
+                                probe = probe,
+                                playbackFailed = failedThisLine,
+                                isPlayingNow = playingThisLine,
+                            )
+                            Box(modifier = Modifier.alpha(if (isDead) 0.55f else 1f)) {
                                 CinemaFilterPill(
                                     label = label,
                                     selected = idx == lineIndex,
@@ -741,6 +829,7 @@ fun MobilePlayerScreen(
                                             episodeIndex,
                                             currentEp?.name.orEmpty(),
                                         )
+                                        failedLines.remove(idx)
                                         pendingResumeMs = savedPos
                                         lineIndex = idx
                                         episodeIndex = matchedEp
@@ -851,7 +940,13 @@ fun MobilePlayerScreen(
                                 val line = activeDetail.playLines[idx]
                                 val active = idx == lineIndex
                                 val probe = lineProbes[idx]
-                                val isDead = probe != null && !probe.alive
+                                val playingThisLine = active && isCurrentLinePlaying
+                                val failedThisLine = idx in failedLines && !playingThisLine
+                                val isDead = AuvMediaPlayer.shouldShowLineUnavailable(
+                                    probe = probe,
+                                    playbackFailed = failedThisLine,
+                                    isPlayingNow = playingThisLine,
+                                )
                                 val rowMod = if (active) {
                                     Modifier.cyanSelectedGlass(RoundedCornerShape(12.dp))
                                 } else {
@@ -860,7 +955,7 @@ fun MobilePlayerScreen(
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .alpha(if (isDead) 0.5f else 1f)
+                                        .alpha(if (isDead) 0.55f else 1f)
                                         .then(rowMod)
                                         .clickable {
                                             val savedPos = player.state.value.positionMs.takeIf { it > 2_000L } ?: 0L
@@ -869,6 +964,7 @@ fun MobilePlayerScreen(
                                                 episodeIndex,
                                                 currentEp?.name.orEmpty(),
                                             )
+                                            failedLines.remove(idx)
                                             pendingResumeMs = savedPos
                                             lineIndex = idx
                                             episodeIndex = matchedEp
@@ -885,11 +981,12 @@ fun MobilePlayerScreen(
                                         fontSize = 14.sp,
                                         fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
                                     )
-                                    val rightTag = when {
-                                        probe == null -> "${line.episodes.size} 集"
-                                        probe.alive && probe.speedKbps > 0 -> "⚡ ${probe.speedLabel} · ${line.episodes.size} 集"
-                                        else -> "不可用"
-                                    }
+                                    val rightTag = AuvMediaPlayer.formatLineSecondaryTag(
+                                        episodeCount = line.episodes.size,
+                                        probe = probe,
+                                        playbackFailed = failedThisLine,
+                                        isPlayingNow = playingThisLine,
+                                    )
                                     Text(
                                         rightTag,
                                         color = if (isDead) CinemaTheme.Danger else CinemaTheme.IceCrystal,
@@ -983,11 +1080,8 @@ fun MobilePlayerScreen(
     }
 }
 
-internal fun formatLineSpeedLabel(lineName: String, probe: StreamProbeResult?): String = when {
-    probe == null -> lineName
-    probe.alive && probe.speedKbps > 0L -> "$lineName · ⚡ ${probe.speedLabel}"
-    else -> "$lineName · 不可用"
-}
+internal fun formatLineSpeedLabel(lineName: String, probe: StreamProbeResult?): String =
+    AuvMediaPlayer.formatLinePillLabel(lineName = lineName, probe = probe)
 
 @Composable
 private fun CompactPlayerAction(
