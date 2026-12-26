@@ -1,0 +1,128 @@
+name: Sync Release Assets to Quark Netdisk
+
+on:
+  workflow_run:
+    workflows:
+      - 'Release Desktop Client (Tauri v2)'
+      - 'Release Android Clients (Mobile + Android TV)'
+    types:
+      - completed
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Release tag to sync (e.g. v1.5.0; defaults to latest GitHub Release)'
+        required: false
+        default: ''
+      force_reupload:
+        description: 'Re-upload files even if a same-size file already exists in Quark'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-quark-release
+  cancel-in-progress: false
+
+jobs:
+  sync-quark:
+    name: Upload User Installers to Quark Netdisk
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event.workflow_run.conclusion == 'success'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Check QUARK_COOKIE secret
+        id: check_secret
+        env:
+          QUARK_COOKIE: ${{ secrets.QUARK_COOKIE }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${QUARK_COOKIE:-}" ]]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::QUARK_COOKIE secret is not configured yet; skipping Quark Netdisk upload."
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Resolve target release tag
+        if: steps.check_secret.outputs.enabled == 'true'
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag_name }}
+          WORKFLOW_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG=""
+          if [[ -n "${INPUT_TAG:-}" ]]; then
+            TAG="${INPUT_TAG}"
+          elif [[ "${WORKFLOW_BRANCH:-}" == v* ]]; then
+            TAG="${WORKFLOW_BRANCH}"
+          else
+            TAG="$(gh release list --limit 1 --json tagName --jq '.[0].tagName')"
+          fi
+          if [[ -z "${TAG}" ]]; then
+            echo "::error::Could not resolve target GitHub Release tag."
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag: ${TAG}"
+
+      - name: Download user-facing installers from GitHub Release
+        if: steps.check_secret.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT_DIR="${RUNNER_TEMP}/quark-release-assets"
+          rm -rf "$OUT_DIR"
+          mkdir -p "$OUT_DIR"
+
+          gh release download "$TAG" \
+            --dir "$OUT_DIR" \
+            --pattern '*.apk' \
+            --pattern '*.dmg' \
+            --pattern '*.exe' \
+            --pattern '*.msi' \
+            --pattern '*.AppImage' \
+            --pattern '*.deb' \
+            --clobber || true
+
+          ls -lh "$OUT_DIR"
+          echo "assets_dir=${OUT_DIR}" >> "$GITHUB_ENV"
+
+      - name: Upload installers to Quark Netdisk
+        if: steps.check_secret.outputs.enabled == 'true'
+        continue-on-error: true
+        env:
+          QUARK_COOKIE: ${{ secrets.QUARK_COOKIE }}
+          QUARK_RELEASE_DIR: ${{ secrets.QUARK_RELEASE_DIR }}
+          QUARK_RELEASE_FOLDER_FID: ${{ secrets.QUARK_RELEASE_FOLDER_FID }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+          FORCE_REUPLOAD: ${{ inputs.force_reupload }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [[ "${FORCE_REUPLOAD:-false}" == "true" ]]; then
+            EXTRA_ARGS+=("--force")
+          fi
+          node scripts/upload-release-quark.mjs \
+            --tag "$TAG" \
+            --dir "$ASSETS_DIR" \
+            "${EXTRA_ARGS[@]}"

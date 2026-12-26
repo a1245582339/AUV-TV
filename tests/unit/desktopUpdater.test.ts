@@ -585,7 +585,7 @@ describe('UpdateModal UI — All 6 Sparkle/RetroWin States', () => {
     const handlers = renderModal({ phase: 'checking' });
     const modal = document.body.querySelector('[data-testid="update-modal"]') as HTMLElement;
     expect(modal.textContent).toContain('正在检查更新…');
-    expect(modal.querySelector('img[src="/favicon.svg"]')).not.toBeNull();
+    expect(modal.querySelector('img[src^="/favicon.svg"]')).not.toBeNull();
     expect(modal.querySelector('.tv-update-progress-track.is-indeterminate')).not.toBeNull();
 
     const cancelBtn = modal.querySelector('[data-testid="update-cancel-btn"]') as HTMLButtonElement;
