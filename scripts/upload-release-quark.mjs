@@ -5,14 +5,23 @@
  * Uses Quark Cloud Drive's native pre-upload -> MD5/SHA1 rapid-upload check ->
  * Aliyun OSS multipart PUT -> CompleteMultipartUpload -> finish protocol.
  *
+ * Layout policy (supports independent per-platform releases):
+ *   - All latest user-facing installers live directly in the target share folder
+ *     (default: `/地道影视下载`), one file per platform/architecture slot.
+ *   - Releasing a single platform (e.g. `android-v1.5.6` or `macos-v1.5.6`) replaces
+ *     ONLY that platform's slot(s) while preserving other platforms' latest installers.
+ *   - Older versions of any updated slot and legacy version subfolders (`v1.5.x/`,
+ *     `android-v1.5.x/`, etc.) are pruned automatically after preserving any missing
+ *     platform slots, so Quark Netdisk never accumulates outdated versions.
+ *
  * Environment variables:
  *   QUARK_COOKIE             Required. Quark Drive login cookie (prefer full cookie with __pus).
  *   QUARK_RELEASE_DIR        Optional. Target folder path in Quark Drive (default: "/地道影视下载").
  *   QUARK_RELEASE_FOLDER_FID Optional. Target parent folder fid (overrides QUARK_RELEASE_DIR lookup).
  *
  * CLI usage:
- *   node scripts/upload-release-quark.mjs --tag v1.5.0 --dir ./release-assets
- *   node scripts/upload-release-quark.mjs --tag v1.5.0 --dir ./release-assets --dry-run
+ *   node scripts/upload-release-quark.mjs --tag android-v1.5.6 --dir ./release-assets
+ *   node scripts/upload-release-quark.mjs --tag v1.5.5 --dir ./release-assets --dry-run
  */
 
 import crypto from 'node:crypto';
@@ -35,11 +44,19 @@ const MIN_PART_SIZE = 1024 * 1024; // 1 MiB
 const MAX_PART_SIZE = 32 * 1024 * 1024; // 32 MiB
 
 const USER_FACING_EXTS = ['.apk', '.dmg', '.exe', '.msi', '.appimage', '.deb'];
-const RELEASE_TAG_REGEX = /^v(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?$/i;
-const ROOT_ASSET_TAG_REGEX = /^AUV-(v\d+\.\d+\.\d+)-/i;
+const RELEASE_TAG_REGEX =
+  /^(?:(?:android|macos|windows|linux|desktop)-)?v(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?$/i;
+const ASSET_SLOT_REGEX =
+  /^AUV-(?:(?:android|macos|windows|linux|desktop)-)?(v\d+\.\d+\.\d+)-(.+)$/i;
 
 export function isReleaseVersionTag(name) {
   return RELEASE_TAG_REGEX.test(String(name || '').trim());
+}
+
+export function extractSemVerTag(raw) {
+  const m = String(raw || '').trim().match(RELEASE_TAG_REGEX);
+  if (!m) return '';
+  return `v${m[1]}.${m[2]}.${m[3]}`;
 }
 
 export function compareSemVerTags(tagA, tagB) {
@@ -50,12 +67,100 @@ export function compareSemVerTags(tagA, tagB) {
     const diff = Number(mA[i]) - Number(mB[i]);
     if (diff !== 0) return diff;
   }
-  const hasPreA = String(tagA).includes('-');
-  const hasPreB = String(tagB).includes('-');
+  const hasPreA = String(tagA).replace(/^(?:android|macos|windows|linux|desktop)-/i, '').includes('-');
+  const hasPreB = String(tagB).replace(/^(?:android|macos|windows|linux|desktop)-/i, '').includes('-');
   if (hasPreA !== hasPreB) return hasPreA ? -1 : 1;
   return String(tagA).localeCompare(String(tagB));
 }
 
+/**
+ * Parses an installer filename into its version tag and stable per-platform slot key.
+ * Example: `AUV-v1.5.6-Android-Phone-Tablet-arm64.apk` ->
+ *   `{ versionTag: 'v1.5.6', slotKey: 'android-phone-tablet-arm64.apk' }`
+ */
+export function parseInstallerSlot(fileName) {
+  const name = String(fileName || '').trim();
+  if (!isUserFacingReleaseAsset(name)) return null;
+  const match = name.match(ASSET_SLOT_REGEX);
+  if (!match) return null;
+  return {
+    versionTag: match[1].toLowerCase(),
+    slotKey: match[2].toLowerCase(),
+  };
+}
+
+export function getInstallerSlotKey(fileName) {
+  return parseInstallerSlot(fileName)?.slotKey || '';
+}
+
+/**
+ * Selects outdated installer files in the flat release folder that share a slot with newly
+ * uploaded installers (plus duplicate older versions within any single slot), while strictly
+ * preserving untouched platforms' latest installers and non-release files.
+ */
+export function selectStaleSlotFilesToPrune(entries, uploadedRecords = []) {
+  const uploadedBySlot = new Map();
+  for (const rec of uploadedRecords || []) {
+    const parsed = parseInstallerSlot(rec?.fileName);
+    if (!parsed) continue;
+    uploadedBySlot.set(parsed.slotKey, {
+      fileName: rec.fileName,
+      fid: rec.fid || '',
+      versionTag: parsed.versionTag,
+    });
+  }
+
+  // Track best (highest semver) existing file per slot so even duplicate old files in untouched
+  // slots are deduplicated while keeping the single newest file for every platform.
+  const bestBySlot = new Map();
+  for (const [slotKey, up] of uploadedBySlot.entries()) {
+    bestBySlot.set(slotKey, { versionTag: up.versionTag, fid: up.fid, fileName: up.fileName });
+  }
+
+  for (const item of entries || []) {
+    if (!item?.fid) continue;
+    const isDir = item.dir === true || (item.file === false && item.dir !== false);
+    if (isDir) continue;
+    const parsed = parseInstallerSlot(item.file_name);
+    if (!parsed) continue;
+    const prev = bestBySlot.get(parsed.slotKey);
+    if (!prev || compareSemVerTags(parsed.versionTag, prev.versionTag) > 0) {
+      bestBySlot.set(parsed.slotKey, {
+        versionTag: parsed.versionTag,
+        fid: item.fid,
+        fileName: String(item.file_name || '').trim(),
+      });
+    }
+  }
+
+  const toPrune = [];
+  for (const item of entries || []) {
+    if (!item?.fid) continue;
+    const isDir = item.dir === true || (item.file === false && item.dir !== false);
+    if (isDir) continue;
+    const name = String(item.file_name || '').trim();
+    const parsed = parseInstallerSlot(name);
+    if (!parsed) continue;
+
+    const best = bestBySlot.get(parsed.slotKey);
+    if (!best) continue;
+    if (best.fid && item.fid === best.fid) continue;
+
+    const cmp = compareSemVerTags(parsed.versionTag, best.versionTag);
+    if (cmp < 0) {
+      toPrune.push({ fid: item.fid, name, reason: `superseded-by-${best.versionTag}` });
+    } else if (cmp === 0 && best.fid && item.fid !== best.fid) {
+      toPrune.push({ fid: item.fid, name, reason: 'duplicate-slot-version' });
+    }
+  }
+
+  return toPrune;
+}
+
+/**
+ * Legacy helper retained for compatibility: selects strictly older version subfolders and
+ * stray older root installer files.
+ */
 export function selectOldReleaseEntriesToPrune(entries, currentTag, currentVersionFid = '') {
   const cleanCurrent = String(currentTag || '').trim();
   if (!isReleaseVersionTag(cleanCurrent)) return [];
@@ -70,17 +175,15 @@ export function selectOldReleaseEntriesToPrune(entries, currentTag, currentVersi
     const isDir = item.dir === true || (item.file === false && item.dir !== false);
     if (isDir && isReleaseVersionTag(name)) {
       const cmp = compareSemVerTags(name, cleanCurrent);
-      // Delete strictly older version folders, and any duplicate folder with the same tag name & different fid.
       if (cmp < 0 || (cmp === 0 && name.toLowerCase() === cleanCurrent.toLowerCase())) {
         toPrune.push({ fid: item.fid, name });
       }
       continue;
     }
 
-    // Also prune any stray older release installer files dropped directly in the parent release folder.
     if (!isDir && isUserFacingReleaseAsset(name)) {
-      const match = name.match(ROOT_ASSET_TAG_REGEX);
-      if (match && compareSemVerTags(match[1], cleanCurrent) < 0) {
+      const parsed = parseInstallerSlot(name);
+      if (parsed && compareSemVerTags(parsed.versionTag, cleanCurrent) < 0) {
         toPrune.push({ fid: item.fid, name });
       }
     }
@@ -91,7 +194,12 @@ export function selectOldReleaseEntriesToPrune(entries, currentTag, currentVersi
 export function isUserFacingReleaseAsset(fileName) {
   const lower = String(fileName || '').trim().toLowerCase();
   if (!lower) return false;
-  if (lower.endsWith('.sig') || lower.endsWith('.tar.gz') || lower === 'latest.json') {
+  if (
+    lower.endsWith('.sig') ||
+    lower.endsWith('.tar.gz') ||
+    lower === 'latest.json' ||
+    lower === 'android-latest.json'
+  ) {
     return false;
   }
   return USER_FACING_EXTS.some((ext) => lower.endsWith(ext));
@@ -639,12 +747,118 @@ export function createQuarkClient(rawCookie, { fetchImpl = fetch } = {}) {
     return unique.length;
   };
 
+  const moveFids = async (fids, toPdirFid) => {
+    const unique = [...new Set((fids || []).filter(Boolean))];
+    if (unique.length === 0) return 0;
+    await apiJson('file/move', {
+      method: 'POST',
+      body: {
+        action_type: 1,
+        to_pdir_fid: toPdirFid,
+        filelist: unique,
+        exclude_fids: [],
+      },
+    });
+    return unique.length;
+  };
+
   const pruneOldReleases = async (parentFid, currentTag, currentVersionFid = '') => {
     const entries = await listDir(parentFid);
     const stale = selectOldReleaseEntriesToPrune(entries, currentTag, currentVersionFid);
     if (stale.length === 0) return [];
     await deleteFids(stale.map((item) => item.fid));
     return stale;
+  };
+
+  /**
+   * Flat-folder per-platform reconciliation:
+   *  1. If any legacy version subfolders (e.g. `v1.5.5/`) still exist in `parentFid`,
+   *     promote any missing platform slots from the newest legacy folder into `parentFid`
+   *     so releasing a single platform (e.g. Android only) never loses other platforms.
+   *  2. Delete legacy version subfolders once safe.
+   *  3. Delete strictly older (or duplicate) installer files in `parentFid` per slot,
+   *     keeping exactly one latest installer for every platform.
+   */
+  const reconcileFlatLatestFolder = async (parentFid, uploadedRecords = []) => {
+    const initialEntries = await listDir(parentFid);
+    const rootSlots = new Map();
+
+    for (const rec of uploadedRecords) {
+      const parsed = parseInstallerSlot(rec?.fileName);
+      if (parsed) rootSlots.set(parsed.slotKey, parsed.versionTag);
+    }
+    for (const item of initialEntries) {
+      const isDir = item.dir === true || (item.file === false && item.dir !== false);
+      if (isDir) continue;
+      const parsed = parseInstallerSlot(item.file_name);
+      if (!parsed) continue;
+      const prev = rootSlots.get(parsed.slotKey);
+      if (!prev || compareSemVerTags(parsed.versionTag, prev) > 0) {
+        rootSlots.set(parsed.slotKey, parsed.versionTag);
+      }
+    }
+
+    const legacyDirs = initialEntries
+      .filter((item) => {
+        const isDir = item.dir === true || (item.file === false && item.dir !== false);
+        return isDir && item.fid && isReleaseVersionTag(item.file_name);
+      })
+      .sort((a, b) => compareSemVerTags(b.file_name, a.file_name));
+
+    const migratedFiles = [];
+    const safeDirsToDelete = [];
+
+    for (const dirItem of legacyDirs) {
+      const children = await listDir(dirItem.fid);
+      const fidsToPromote = [];
+      const namesToPromote = [];
+      for (const child of children) {
+        const childIsDir = child.dir === true || (child.file === false && child.dir !== false);
+        if (childIsDir || !child.fid) continue;
+        const parsed = parseInstallerSlot(child.file_name);
+        if (!parsed) continue;
+        const existingVer = rootSlots.get(parsed.slotKey);
+        if (!existingVer || compareSemVerTags(parsed.versionTag, existingVer) > 0) {
+          fidsToPromote.push(child.fid);
+          namesToPromote.push(String(child.file_name || '').trim());
+          rootSlots.set(parsed.slotKey, parsed.versionTag);
+        }
+      }
+
+      if (fidsToPromote.length > 0) {
+        try {
+          await moveFids(fidsToPromote, parentFid);
+          migratedFiles.push(...namesToPromote);
+          safeDirsToDelete.push({ fid: dirItem.fid, name: String(dirItem.file_name || '').trim() });
+        } catch (err) {
+          console.warn(
+            `[quark-upload] preserving legacy folder ${dirItem.file_name} because promoting ${fidsToPromote.length} slot(s) failed:`,
+            err?.message || err
+          );
+        }
+      } else {
+        safeDirsToDelete.push({ fid: dirItem.fid, name: String(dirItem.file_name || '').trim() });
+      }
+    }
+
+    if (safeDirsToDelete.length > 0) {
+      await deleteFids(safeDirsToDelete.map((d) => d.fid));
+    }
+
+    const refreshedEntries =
+      migratedFiles.length > 0 || safeDirsToDelete.length > 0
+        ? await listDir(parentFid)
+        : initialEntries;
+    const staleFiles = selectStaleSlotFilesToPrune(refreshedEntries, uploadedRecords);
+    if (staleFiles.length > 0) {
+      await deleteFids(staleFiles.map((s) => s.fid));
+    }
+
+    return {
+      migratedFiles,
+      prunedDirs: safeDirsToDelete,
+      prunedFiles: staleFiles,
+    };
   };
 
   return {
@@ -654,7 +868,9 @@ export function createQuarkClient(rawCookie, { fetchImpl = fetch } = {}) {
     ensureDirPath,
     uploadFile,
     deleteFids,
+    moveFids,
     pruneOldReleases,
+    reconcileFlatLatestFolder,
   };
 }
 
@@ -678,7 +894,9 @@ function parseArgs(argv) {
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (!args.tag || !args.dir) {
-    console.error('Usage: node scripts/upload-release-quark.mjs --tag <vX.Y.Z> --dir <assets_dir> [--dry-run] [--force]');
+    console.error(
+      'Usage: node scripts/upload-release-quark.mjs --tag <tag> --dir <assets_dir> [--dry-run] [--force]'
+    );
     process.exit(2);
   }
 
@@ -715,18 +933,19 @@ async function main() {
   const parentFid = fixedFolderFid
     ? fixedFolderFid
     : await client.ensureDirPath(releaseDir, '0');
-  const versionFid = await client.ensureChildDir(parentFid, args.tag);
 
   console.log(
-    `[quark-upload] Target Quark folder ready: ${fixedFolderFid ? `fid:${fixedFolderFid}` : releaseDir}/${args.tag} (fid=${versionFid})`
+    `[quark-upload] Target flat latest Quark folder ready: ${fixedFolderFid ? `fid:${fixedFolderFid}` : releaseDir} (fid=${parentFid})`
   );
 
+  const uploadedRecords = [];
   for (const name of selected) {
     const fullPath = path.join(absDir, name);
     const t0 = Date.now();
-    const res = await client.uploadFile(versionFid, fullPath, {
+    const res = await client.uploadFile(parentFid, fullPath, {
       skipIfSameSize: !args.force,
     });
+    uploadedRecords.push(res);
     const elapsedSec = ((Date.now() - t0) / 1000).toFixed(1);
     console.log(
       `[quark-upload] [${res.status}] ${res.fileName} (${(res.size / (1024 * 1024)).toFixed(1)} MB) in ${elapsedSec}s`
@@ -735,13 +954,24 @@ async function main() {
 
   console.log(`[quark-upload] Completed syncing ${selected.length} file(s) for ${args.tag}.`);
 
-  const pruned = await client.pruneOldReleases(parentFid, args.tag, versionFid);
-  if (pruned.length > 0) {
+  const summary = await client.reconcileFlatLatestFolder(parentFid, uploadedRecords);
+  if (summary.migratedFiles.length > 0) {
     console.log(
-      `[quark-upload] Pruned ${pruned.length} old release item(s): ${pruned.map((p) => p.name).join(', ')}`
+      `[quark-upload] Preserved ${summary.migratedFiles.length} other-platform file(s) from legacy subfolder: ${summary.migratedFiles.join(', ')}`
     );
-  } else {
-    console.log(`[quark-upload] No older release folders to prune; only ${args.tag} remains.`);
+  }
+  if (summary.prunedDirs.length > 0) {
+    console.log(
+      `[quark-upload] Pruned ${summary.prunedDirs.length} legacy version subfolder(s): ${summary.prunedDirs.map((d) => d.name).join(', ')}`
+    );
+  }
+  if (summary.prunedFiles.length > 0) {
+    console.log(
+      `[quark-upload] Pruned ${summary.prunedFiles.length} outdated installer(s): ${summary.prunedFiles.map((f) => f.name).join(', ')}`
+    );
+  }
+  if (summary.prunedDirs.length === 0 && summary.prunedFiles.length === 0) {
+    console.log('[quark-upload] Only latest installers per platform remain; nothing to prune.');
   }
 }
 

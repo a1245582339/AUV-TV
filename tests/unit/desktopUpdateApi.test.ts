@@ -56,6 +56,9 @@ describe('Cloudflare Pages Desktop Updater Feed (/api/desktop/latest.json)', () 
 
     const fetchMock = installFetchMock(async (input, init) => {
       const url = String(input);
+      if (url === 'https://raw.githubusercontent.com/a1245582339/auv-releases/main/versions.json') {
+        return new Response('Not Found', { status: 404 });
+      }
       if (url === 'https://github.com/a1245582339/auv-releases/releases/latest/download/latest.json') {
         expect(getHeader(init, 'User-Agent')).toBe('AUV-Desktop-Updater');
         expect(getHeader(init, 'Authorization')).toBeNull();
@@ -86,7 +89,7 @@ describe('Cloudflare Pages Desktop Updater Feed (/api/desktop/latest.json)', () 
     expect(res.headers.get('Cache-Control')).toContain('max-age=60');
     expect(res.headers.get('X-Updater-Cache')).toBe('MISS');
     expect(res.headers.get('Content-Type')).toContain('application/json');
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
 
     const body = await res.json();
     expect(body.version).toBe('1.2.0');
@@ -253,10 +256,14 @@ describe('Cloudflare Pages Desktop Updater Feed (/api/desktop/latest.json)', () 
   });
 
   it('serves subsequent requests from cache (HIT) without calling GitHub again and falls back to stale cache on upstream error', async () => {
-    let callCount = 0;
-    installFetchMock(async () => {
-      callCount++;
-      if (callCount === 1) {
+    let manifestCallCount = 0;
+    installFetchMock(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/versions.json')) {
+        return new Response('Not Found', { status: 404 });
+      }
+      manifestCallCount++;
+      if (manifestCallCount === 1) {
         return new Response(
           JSON.stringify({
             version: '1.5.1',
@@ -280,7 +287,7 @@ describe('Cloudflare Pages Desktop Updater Feed (/api/desktop/latest.json)', () 
     });
     expect(first.status).toBe(200);
     expect(first.headers.get('X-Updater-Cache')).toBe('MISS');
-    expect(callCount).toBe(1);
+    expect(manifestCallCount).toBe(1);
 
     const second = await latestOnRequest({
       request: new Request('https://auvtv.bbroot.com/api/desktop/latest.json'),
@@ -288,7 +295,7 @@ describe('Cloudflare Pages Desktop Updater Feed (/api/desktop/latest.json)', () 
     });
     expect(second.status).toBe(200);
     expect(second.headers.get('X-Updater-Cache')).toBe('HIT');
-    expect(callCount).toBe(1);
+    expect(manifestCallCount).toBe(1);
 
     // Forced refresh with upstream failure falls back to stale cached manifest instead of 502
     const third = await latestOnRequest({
@@ -299,7 +306,144 @@ describe('Cloudflare Pages Desktop Updater Feed (/api/desktop/latest.json)', () 
     expect(third.headers.get('X-Updater-Cache')).toBe('STALE-FALLBACK');
     const body = await third.json();
     expect(body.version).toBe('1.5.1');
-    expect(callCount).toBe(2);
+    expect(manifestCallCount).toBe(2);
+  });
+
+  it('routes independent per-platform tags via versions.json (?target=android|darwin|windows|linux & legacy okhttp UA)', async () => {
+    const versionsJson = {
+      android: { version: '1.5.6', tag: 'android-v1.5.6' },
+      macos: { version: '1.5.7', tag: 'macos-v1.5.7' },
+      windows: { version: '1.5.5', tag: 'v1.5.5' },
+      linux: { version: '1.5.5', tag: 'v1.5.5' },
+      web: '1.5.5',
+    };
+
+    installFetchMock(async (input) => {
+      const url = String(input);
+      if (url === 'https://raw.githubusercontent.com/a1245582339/AUV-TV/main/versions.json') {
+        return new Response(JSON.stringify(versionsJson), { status: 200 });
+      }
+      if (
+        url ===
+        'https://github.com/a1245582339/AUV-TV/releases/download/android-v1.5.6/android-latest.json'
+      ) {
+        return new Response(
+          JSON.stringify({
+            version: '1.5.6',
+            tag: 'android-v1.5.6',
+            notes: '安卓独立更新 v1.5.6',
+            android: {
+              'mobile-arm64': {
+                url: 'https://github.com/a1245582339/AUV-TV/releases/download/android-v1.5.6/AUV-v1.5.6-Android-Phone-Tablet-arm64.apk',
+              },
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (
+        url ===
+        'https://github.com/a1245582339/AUV-TV/releases/download/macos-v1.5.7/latest.json'
+      ) {
+        return new Response(
+          JSON.stringify({
+            version: '1.5.7',
+            tag: 'macos-v1.5.7',
+            notes: 'macOS 独立更新 v1.5.7',
+            platforms: {
+              'darwin-aarch64': {
+                signature: 'SIG_MAC_157',
+                url: 'https://github.com/a1245582339/AUV-TV/releases/download/macos-v1.5.7/AUV-v1.5.7-macOS-AppleSilicon-M1-M4.app.tar.gz',
+              },
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (
+        url ===
+        'https://github.com/a1245582339/AUV-TV/releases/download/v1.5.5/latest.json'
+      ) {
+        return new Response(
+          JSON.stringify({
+            version: '1.5.5',
+            notes: '统一版 v1.5.5',
+            platforms: {
+              'darwin-aarch64': {
+                signature: 'SIG_MAC_155',
+                url: 'https://github.com/a1245582339/AUV-TV/releases/download/v1.5.5/AUV-v1.5.5-macOS-AppleSilicon-M1-M4.app.tar.gz',
+              },
+              'windows-x86_64': {
+                signature: 'SIG_WIN_155',
+                url: 'https://github.com/a1245582339/AUV-TV/releases/download/v1.5.5/AUV-v1.5.5-Windows-64bit-Setup.exe',
+              },
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    // 1. Explicit Android target
+    const androidRes = await latestOnRequest({
+      request: new Request('https://auvtv.bbroot.com/api/desktop/latest.json?target=android'),
+    });
+    expect(androidRes.status).toBe(200);
+    expect(androidRes.headers.get('X-Updater-Target')).toBe('android');
+    const androidBody = await androidRes.json();
+    expect(androidBody.version).toBe('1.5.6');
+    expect(androidBody.tag).toBe('android-v1.5.6');
+    expect(androidBody.android['mobile-arm64'].url).toBe(
+      'https://auvtv.bbroot.com/api/desktop/download/android-v1.5.6/AUV-v1.5.6-Android-Phone-Tablet-arm64.apk'
+    );
+    expect(androidBody.android['mobile-arm64'].mirrors[0]).toBe(
+      'https://ghproxy.io/https://github.com/a1245582339/AUV-TV/releases/download/android-v1.5.6/AUV-v1.5.6-Android-Phone-Tablet-arm64.apk'
+    );
+
+    // 2. Legacy Android client (no ?target=, OkHttp UA) auto-routes to android channel
+    const legacyAndroidRes = await latestOnRequest({
+      request: new Request('https://auvtv.bbroot.com/api/desktop/latest.json', {
+        headers: { 'User-Agent': 'okhttp/4.12.0' },
+      }),
+    });
+    expect(legacyAndroidRes.status).toBe(200);
+    expect(legacyAndroidRes.headers.get('X-Updater-Target')).toBe('android');
+    expect((await legacyAndroidRes.json()).version).toBe('1.5.6');
+
+    // 3. macOS target gets macOS v1.5.7 only
+    const macRes = await latestOnRequest({
+      request: new Request('https://auvtv.bbroot.com/api/desktop/latest.json?target=darwin&arch=aarch64'),
+    });
+    expect(macRes.status).toBe(200);
+    const macBody = await macRes.json();
+    expect(macBody.version).toBe('1.5.7');
+    expect(macBody.tag).toBe('macos-v1.5.7');
+    expect(Object.keys(macBody.platforms)).toEqual(['darwin-aarch64']);
+    expect(macBody.platforms['darwin-aarch64'].url).toBe(
+      'https://auvtv.bbroot.com/api/desktop/download/macos-v1.5.7/AUV-v1.5.7-macOS-AppleSilicon-M1-M4.app.tar.gz'
+    );
+
+    // 4. Windows target stays on Windows v1.5.5 and only sees windows-* platform entries
+    const winRes = await latestOnRequest({
+      request: new Request('https://auvtv.bbroot.com/api/desktop/latest.json?target=windows&arch=x86_64'),
+    });
+    expect(winRes.status).toBe(200);
+    const winBody = await winRes.json();
+    expect(winBody.version).toBe('1.5.5');
+    expect(Object.keys(winBody.platforms)).toEqual(['windows-x86_64']);
+    expect(winBody.downloads['android-mobile-arm64']).toBe(
+      'https://auvtv.bbroot.com/api/desktop/download/android-v1.5.6/AUV-v1.5.6-Android-Phone-Tablet-arm64.apk'
+    );
+    expect(winBody.downloads['macos-arm64']).toBe(
+      'https://auvtv.bbroot.com/api/desktop/download/macos-v1.5.7/AUV-v1.5.7-macOS-AppleSilicon-M1-M4.dmg'
+    );
+
+    // 5. Linux target returns graceful 204 No Content
+    const linuxRes = await latestOnRequest({
+      request: new Request('https://auvtv.bbroot.com/api/desktop/latest.json?target=linux'),
+    });
+    expect(linuxRes.status).toBe(204);
   });
 });
 
@@ -307,6 +451,12 @@ describe('Cloudflare Pages Desktop Release Proxy (/api/desktop/download/[tag]/[a
   it('validates tag and asset patterns strictly', () => {
     expect(validateReleaseTag('v1.1.2')).toBe('v1.1.2');
     expect(validateReleaseTag('v2.0.0-beta.1')).toBe('v2.0.0-beta.1');
+    expect(validateReleaseTag('android-v1.5.6')).toBe('android-v1.5.6');
+    expect(validateReleaseTag('macos-v1.5.6')).toBe('macos-v1.5.6');
+    expect(validateReleaseTag('windows-v1.5.6')).toBe('windows-v1.5.6');
+    expect(validateReleaseTag('linux-v1.5.6')).toBe('linux-v1.5.6');
+    expect(validateReleaseTag('desktop-v1.5.6')).toBe('desktop-v1.5.6');
+    expect(validateReleaseTag('ios-v1.5.6')).toBeNull();
     expect(validateReleaseTag('1.1.2')).toBeNull();
     expect(validateReleaseTag('v1.1')).toBeNull();
     expect(validateReleaseTag('v1.1.2-..')).toBeNull();
@@ -582,6 +732,9 @@ describe('Cloudflare Pages Desktop Release Proxy (/api/desktop/download/[tag]/[a
     const apkBytes = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x11, 0x22]);
     installFetchMock(async (input) => {
       const url = String(input);
+      if (url === 'https://raw.githubusercontent.com/a1245582339/AUV-TV/main/versions.json') {
+        return new Response('Not Found', { status: 404 });
+      }
       if (url === 'https://github.com/a1245582339/AUV-TV/releases/latest/download/latest.json') {
         return new Response(
           JSON.stringify({
@@ -650,6 +803,9 @@ describe('Cloudflare Pages Desktop Release Proxy (/api/desktop/download/[tag]/[a
 
     installFetchMock(async (input, init) => {
       const url = String(input);
+      if (url === 'https://raw.githubusercontent.com/a1245582339/AUV-TV/main/versions.json') {
+        return new Response('Not Found', { status: 404 });
+      }
       if (url === 'https://github.com/a1245582339/AUV-TV/releases/latest/download/latest.json') {
         return new Response(
           JSON.stringify({

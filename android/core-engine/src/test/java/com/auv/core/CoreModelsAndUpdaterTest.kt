@@ -711,4 +711,40 @@ class CoreModelsAndUpdaterTest {
         assertEquals("热播 | 多线 · bf", AuvMediaPlayer.formatLinePillLabel("热播 | 多线 · bf", dead404Probe, playbackFailed = true, isPlayingNow = true))
         assertEquals("量子 · ⚡ 2.0 MB/s", AuvMediaPlayer.formatLinePillLabel("量子", fastProbe, isPlayingNow = true))
     }
+
+    @Test
+    fun apkUpdaterSupportsIndependentAndroidTagsAndRejectsDesktopOnlyTags() {
+        val androidManifest = LatestUpdateManifest(
+            version = "1.5.6",
+            tag = "android-v1.5.6",
+            notes = "安卓独立更新",
+        )
+        val url = ApkUpdater.resolveAndroidArtifactUrl(
+            manifest = androidManifest,
+            endpointUrl = "https://auvtv.bbroot.com/api/desktop/latest.json?target=android",
+            variantKey = "mobile-arm64",
+        )
+        assertEquals(
+            "https://auvtv.bbroot.com/api/desktop/download/android-v1.5.6/AUV-v1.5.6-Android-Phone-Tablet-arm64.apk",
+            url,
+        )
+
+        val mirrors = ApkUpdater.expandMirrorDownloadUrls(url)
+        assertTrue(
+            mirrors.contains(
+                "https://ghproxy.io/https://github.com/a1245582339/AUV-TV/releases/download/android-v1.5.6/AUV-v1.5.6-Android-Phone-Tablet-arm64.apk",
+            ),
+        )
+
+        // Desktop-only release tags must NEVER synthesize fake Android APK URLs
+        val macOnlyManifest = LatestUpdateManifest(version = "1.5.7", tag = "macos-v1.5.7")
+        assertEquals(
+            "",
+            ApkUpdater.resolveAndroidArtifactUrl(
+                manifest = macOnlyManifest,
+                endpointUrl = "https://auvtv.bbroot.com/api/desktop/latest.json",
+                variantKey = "mobile-arm64",
+            ),
+        )
+    }
 }

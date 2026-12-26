@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release tag to sync (e.g. v1.5.0; defaults to latest GitHub Release)'
+        description: 'Release tag to sync (e.g. android-v1.5.6, macos-v1.5.6, v1.5.5; defaults to latest GitHub Release)'
         required: false
         default: ''
       force_reupload:
@@ -69,7 +69,7 @@ jobs:
           TAG=""
           if [[ -n "${INPUT_TAG:-}" ]]; then
             TAG="${INPUT_TAG}"
-          elif [[ "${WORKFLOW_BRANCH:-}" == v* ]]; then
+          elif [[ "${WORKFLOW_BRANCH:-}" =~ ^(android-|macos-|windows-|linux-|desktop-)?v[0-9]+\.[0-9]+\.[0-9]+ ]]; then
             TAG="${WORKFLOW_BRANCH}"
           else
             TAG="$(gh release list --limit 1 --json tagName --jq '.[0].tagName')"

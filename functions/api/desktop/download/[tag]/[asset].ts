@@ -36,7 +36,8 @@ interface GitHubReleaseResponse {
 }
 
 export const DEFAULT_DESKTOP_RELEASE_REPO = 'a1245582339/AUV-TV';
-export const RELEASE_TAG_REGEX = /^(?:latest|v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/;
+export const RELEASE_TAG_REGEX =
+  /^(?:latest|(?:(?:android|macos|windows|linux|desktop)-)?v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/;
 export const RELEASE_ASSET_REGEX =
   /^AUV-[0-9A-Za-z._-]+\.(?:app\.tar\.gz|dmg|exe|msi|AppImage|deb|apk)$/;
 

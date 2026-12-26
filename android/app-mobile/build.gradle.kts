@@ -5,10 +5,15 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
 }
 
+val versionsFile = rootProject.file("../versions.json")
+val versionsAndroidVer = if (versionsFile.exists()) {
+    Regex(""""android"\s*:\s*\{[^}]*"version"\s*:\s*"([^"]+)"""").find(versionsFile.readText())?.groupValues?.get(1)
+} else null
 val rootPkgText = rootProject.file("../package.json").readText()
 val appVersionName = (findProperty("versionName") as String?)?.trim()?.takeIf { it.isNotEmpty() }
+    ?: versionsAndroidVer?.trim()?.takeIf { it.isNotEmpty() }
     ?: Regex(""""version"\s*:\s*"([^"]+)"""").find(rootPkgText)?.groupValues?.get(1)
-    ?: "1.5.1"
+    ?: "1.5.5"
 val appSemVerParts = appVersionName.substringBefore('-').split('.').map { it.toIntOrNull() ?: 0 }
 val appVersionCode = (findProperty("versionCode") as String?)?.toIntOrNull()
     ?: (appSemVerParts.getOrElse(0) { 1 } * 10000 +

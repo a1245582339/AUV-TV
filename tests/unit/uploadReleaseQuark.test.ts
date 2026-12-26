@@ -10,7 +10,9 @@ import {
   isUserFacingReleaseAsset,
   mergeSetCookies,
   normalizeDirSegments,
+  parseInstallerSlot,
   selectOldReleaseEntriesToPrune,
+  selectStaleSlotFilesToPrune,
   selectUserFacingAssets,
   stripCookieKey,
   // @ts-expect-error ESM helper script without .d.ts
@@ -244,5 +246,104 @@ describe('upload-release-quark helpers', () => {
       'fid_154_dup',
       'fid_old_apk',
     ]);
+  });
+
+  it('replaces only updated platform slots in flat folder and migrates other platforms out of legacy version folders', async () => {
+    expect(isReleaseVersionTag('android-v1.5.6')).toBe(true);
+    expect(isReleaseVersionTag('macos-v1.5.6')).toBe(true);
+    expect(parseInstallerSlot('AUV-v1.5.6-Android-Phone-Tablet-arm64.apk')).toEqual({
+      versionTag: 'v1.5.6',
+      slotKey: 'android-phone-tablet-arm64.apk',
+    });
+
+    const staleInFlat = selectStaleSlotFilesToPrune(
+      [
+        { fid: 'apk_155', file_name: 'AUV-v1.5.5-Android-Phone-Tablet-arm64.apk', dir: false },
+        { fid: 'apk_156', file_name: 'AUV-v1.5.6-Android-Phone-Tablet-arm64.apk', dir: false },
+        { fid: 'mac_155', file_name: 'AUV-v1.5.5-macOS-AppleSilicon-M1-M4.dmg', dir: false },
+        { fid: 'win_155', file_name: 'AUV-v1.5.5-Windows-64bit-Setup.exe', dir: false },
+      ],
+      [{ fid: 'apk_156', fileName: 'AUV-v1.5.6-Android-Phone-Tablet-arm64.apk' }]
+    );
+    // Only old Android APK is deleted; macOS and Windows v1.5.5 stay untouched!
+    expect(staleInFlat.map((s: { fid: string }) => s.fid)).toEqual(['apk_155']);
+
+    // Simulate first independent android-v1.5.6 sync when legacy v1.5.5/ folder still holds Desktop installers
+    let rootListCalls = 0;
+    const movedFilelists: string[][] = [];
+    const deletedFilelists: string[][] = [];
+
+    const mockFetch = vi.fn(async (url: string | URL, init: RequestInit = {}) => {
+      const u = String(url);
+      const mkJsonRes = (data: unknown) => ({
+        ok: true,
+        status: 200,
+        headers: { get: () => null, getSetCookie: () => [] },
+        json: async () => data,
+        text: async () => JSON.stringify(data),
+      });
+      if (u.includes('auth/pc/flush')) return mkJsonRes({ code: 0 });
+      if (u.includes('file/sort') && u.includes('pdir_fid=parent_fid')) {
+        rootListCalls += 1;
+        if (rootListCalls === 1) {
+          return mkJsonRes({
+            code: 0,
+            data: {
+              list: [
+                { fid: 'apk_156', file_name: 'AUV-v1.5.6-Android-Phone-Tablet-arm64.apk', dir: false },
+                { fid: 'dir_155', file_name: 'v1.5.5', dir: true },
+              ],
+            },
+          });
+        }
+        return mkJsonRes({
+          code: 0,
+          data: {
+            list: [
+              { fid: 'apk_156', file_name: 'AUV-v1.5.6-Android-Phone-Tablet-arm64.apk', dir: false },
+              { fid: 'mac_155', file_name: 'AUV-v1.5.5-macOS-AppleSilicon-M1-M4.dmg', dir: false },
+              { fid: 'win_155', file_name: 'AUV-v1.5.5-Windows-64bit-Setup.exe', dir: false },
+            ],
+          },
+        });
+      }
+      if (u.includes('file/sort') && u.includes('pdir_fid=dir_155')) {
+        return mkJsonRes({
+          code: 0,
+          data: {
+            list: [
+              { fid: 'apk_155_legacy', file_name: 'AUV-v1.5.5-Android-Phone-Tablet-arm64.apk', dir: false },
+              { fid: 'mac_155', file_name: 'AUV-v1.5.5-macOS-AppleSilicon-M1-M4.dmg', dir: false },
+              { fid: 'win_155', file_name: 'AUV-v1.5.5-Windows-64bit-Setup.exe', dir: false },
+            ],
+          },
+        });
+      }
+      if (u.includes('file/move')) {
+        const parsed = JSON.parse(String(init.body)) as { filelist: string[]; to_pdir_fid: string };
+        expect(parsed.to_pdir_fid).toBe('parent_fid');
+        movedFilelists.push(parsed.filelist);
+        return mkJsonRes({ code: 0 });
+      }
+      if (u.includes('file/delete')) {
+        const parsed = JSON.parse(String(init.body)) as { filelist: string[] };
+        deletedFilelists.push(parsed.filelist);
+        return mkJsonRes({ code: 0 });
+      }
+      throw new Error(`Unexpected fetch URL: ${u}`);
+    });
+
+    const client = createQuarkClient('__pus=master; __puus=ok', { fetchImpl: mockFetch });
+    const summary = await client.reconcileFlatLatestFolder('parent_fid', [
+      { fid: 'apk_156', fileName: 'AUV-v1.5.6-Android-Phone-Tablet-arm64.apk' },
+    ]);
+    // macOS & Windows v1.5.5 were promoted to root (old Android v1.5.5 left inside dir_155 and pruned with dir_155)
+    expect(movedFilelists).toEqual([['mac_155', 'win_155']]);
+    expect(summary.migratedFiles).toEqual([
+      'AUV-v1.5.5-macOS-AppleSilicon-M1-M4.dmg',
+      'AUV-v1.5.5-Windows-64bit-Setup.exe',
+    ]);
+    expect(deletedFilelists).toEqual([['dir_155']]);
+    expect(summary.prunedFiles).toEqual([]);
   });
 });

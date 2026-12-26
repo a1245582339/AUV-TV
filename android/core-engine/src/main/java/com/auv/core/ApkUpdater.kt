@@ -53,6 +53,17 @@ data class AndroidUpdateArtifact(
 )
 
 @Serializable
+data class PlatformVersionRef(
+    val version: String = "",
+    val tag: String = "",
+)
+
+@Serializable
+data class VersionsIndexManifest(
+    val android: PlatformVersionRef? = null,
+)
+
+@Serializable
 data class LatestUpdateManifest(
     val version: String = "",
     val tag: String = "",
@@ -259,34 +270,89 @@ object ApkUpdater {
         result
     }
 
+    private fun fetchJsonManifest(
+        url: String,
+        activeCalls: CopyOnWriteArrayList<Call>,
+    ): LatestUpdateManifest? {
+        val req = Request.Builder()
+            .url(url)
+            .header("Accept", "application/json")
+            .build()
+        val call = checkHttp.newCall(req)
+        activeCalls.add(call)
+        return try {
+            call.execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val body = resp.body?.string() ?: return null
+                json.decodeFromString<LatestUpdateManifest>(body)
+            }
+        } finally {
+            activeCalls.remove(call)
+        }
+    }
+
+    /**
+     * Resolves Android's independent latest release via `versions.json` on a fast China GitHub mirror,
+     * then fetches `android-latest.json` (or legacy `latest.json` for unified `v*` tags) so desktop-only
+     * releases (`macos-v*`, `windows-v*`, `linux-v*`) never cause false Android update prompts.
+     */
+    private fun fetchAndroidManifestViaMirrorVersions(
+        mirrorPrefix: String,
+        activeCalls: CopyOnWriteArrayList<Call>,
+    ): LatestUpdateManifest? {
+        val versionsUrl = "${mirrorPrefix}https://raw.githubusercontent.com/$DEFAULT_GITHUB_REPO/main/versions.json"
+        val req = Request.Builder()
+            .url(versionsUrl)
+            .header("Accept", "application/json")
+            .build()
+        val call = checkHttp.newCall(req)
+        activeCalls.add(call)
+        val androidRef = try {
+            call.execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val body = resp.body?.string() ?: return null
+                json.decodeFromString<VersionsIndexManifest>(body).android
+            }
+        } finally {
+            activeCalls.remove(call)
+        } ?: return null
+
+        val tag = androidRef.tag.trim()
+        if (tag.isEmpty()) return null
+        val assetCandidates = if (tag.startsWith("android-v")) {
+            listOf("android-latest.json")
+        } else {
+            listOf("android-latest.json", "latest.json")
+        }
+        for (asset in assetCandidates) {
+            val url = "${mirrorPrefix}https://github.com/$DEFAULT_GITHUB_REPO/releases/download/$tag/$asset"
+            val manifest = runCatching { fetchJsonManifest(url, activeCalls) }.getOrNull()
+            if (manifest != null && manifest.version.trim().isNotEmpty()) {
+                return if (manifest.tag.isBlank()) manifest.copy(tag = tag) else manifest
+            }
+        }
+        return null
+    }
+
     suspend fun checkForUpdateDetailed(
         currentVersion: String,
         variantKey: String, // e.g. "mobile-arm64", "tv-arm64", "tv-armv7"
     ): UpdateCheckResult = withContext(Dispatchers.IO) {
-        val githubLatestJson = "https://github.com/$DEFAULT_GITHUB_REPO/releases/latest/download/latest.json"
-        val endpoints = orderedProxyHosts().map { "https://$it/api/desktop/latest.json" } + listOf(
-            "https://ghproxy.io/$githubLatestJson",
-            "https://edgeone.gh-proxy.org/$githubLatestJson",
+        val proxyEndpoints = orderedProxyHosts().map { "https://$it/api/desktop/latest.json?target=android" }
+        val mirrorTargets = listOf(
+            "mirror://https://ghproxy.io/",
+            "mirror://https://edgeone.gh-proxy.org/",
         )
+        val endpoints = proxyEndpoints + mirrorTargets
         val activeCalls = CopyOnWriteArrayList<Call>()
 
         val winningPair = raceEndpoints(
             endpoints = endpoints,
             fetchOne = { ep ->
-                val req = Request.Builder()
-                    .url(ep)
-                    .header("Accept", "application/json")
-                    .build()
-                val call = checkHttp.newCall(req)
-                activeCalls.add(call)
-                try {
-                    call.execute().use { resp ->
-                        if (!resp.isSuccessful) return@use null
-                        val body = resp.body?.string() ?: return@use null
-                        json.decodeFromString<LatestUpdateManifest>(body)
-                    }
-                } finally {
-                    activeCalls.remove(call)
+                if (ep.startsWith("mirror://")) {
+                    fetchAndroidManifestViaMirrorVersions(ep.removePrefix("mirror://"), activeCalls)
+                } else {
+                    fetchJsonManifest(ep, activeCalls)
                 }
             },
             onCancelPending = {
@@ -330,7 +396,7 @@ object ApkUpdater {
         else -> null
     }
 
-    private fun resolveAndroidArtifactUrl(
+    internal fun resolveAndroidArtifactUrl(
         manifest: LatestUpdateManifest,
         endpointUrl: String,
         variantKey: String,
@@ -338,15 +404,23 @@ object ApkUpdater {
         val explicit = manifest.android[variantKey]?.url?.trim().orEmpty()
         if (explicit.isNotBlank()) return explicit
 
-        val tag = manifest.tag.trim().ifBlank {
-            val v = manifest.version.trim().trimStart('v', 'V')
-            if (v.isNotBlank()) "v$v" else ""
+        val rawTag = manifest.tag.trim()
+        // Never synthesize an Android APK URL from a desktop-only release tag.
+        if (rawTag.startsWith("macos-") || rawTag.startsWith("windows-") || rawTag.startsWith("linux-") || rawTag.startsWith("desktop-")) {
+            return ""
         }
-        if (tag.isBlank()) return ""
+        val cleanVer = manifest.version.trim().replace(Regex("^(?:android-)?v", RegexOption.IGNORE_CASE), "")
+        val tag = rawTag.ifBlank { if (cleanVer.isNotBlank()) "v$cleanVer" else "" }
+        val assetTag = if (cleanVer.isNotBlank()) {
+            "v$cleanVer"
+        } else {
+            "v" + tag.replace(Regex("^(?:android-)?v", RegexOption.IGNORE_CASE), "")
+        }
+        if (tag.isBlank() || assetTag == "v") return ""
         val assetName = when (variantKey) {
-            "mobile-arm64" -> "AUV-$tag-Android-Phone-Tablet-arm64.apk"
-            "tv-arm64" -> "AUV-$tag-AndroidTV-64bit-arm64.apk"
-            "tv-armv7" -> "AUV-$tag-AndroidTV-32bit-armv7.apk"
+            "mobile-arm64" -> "AUV-$assetTag-Android-Phone-Tablet-arm64.apk"
+            "tv-arm64" -> "AUV-$assetTag-AndroidTV-64bit-arm64.apk"
+            "tv-armv7" -> "AUV-$assetTag-AndroidTV-32bit-armv7.apk"
             else -> return ""
         }
         val host = runCatching { Uri.parse(endpointUrl).host }.getOrNull()

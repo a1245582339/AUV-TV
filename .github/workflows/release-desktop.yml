@@ -3,11 +3,15 @@ name: Release Desktop Client (Tauri v2)
 on:
   push:
     tags:
+      - 'macos-v*'
+      - 'windows-v*'
+      - 'linux-v*'
+      - 'desktop-v*'
       - 'v*'
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release tag name (e.g. v1.4.3, defaults to v<package.json version>)'
+        description: 'Release tag name (e.g. macos-v1.5.6, windows-v1.5.6, linux-v1.5.6, desktop-v1.5.6, or v1.5.6)'
         required: false
         default: ''
       release_notes:
@@ -15,9 +19,9 @@ on:
         required: false
         default: ''
       target_filter:
-        description: 'Optional target to build (all, macos-all, macos-arm64, macos-intel, windows-x64, linux-x64)'
+        description: 'Optional target override (auto, all, macos-all, macos-arm64, macos-intel, windows-x64, linux-x64)'
         required: false
-        default: 'all'
+        default: 'auto'
       warm_cache_only:
         description: 'Build & verify installers on main to warm caches without creating/modifying any GitHub Release'
         type: boolean
@@ -32,6 +36,9 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag_name: ${{ steps.resolve.outputs.tag_name }}
+      semver: ${{ steps.resolve.outputs.semver }}
+      asset_tag: ${{ steps.resolve.outputs.asset_tag }}
+      effective_filter: ${{ steps.resolve.outputs.effective_filter }}
       matrix: ${{ steps.resolve.outputs.matrix }}
       warm_cache_only: ${{ steps.resolve.outputs.warm_cache_only }}
     steps:
@@ -53,16 +60,40 @@ jobs:
               TAG="${INPUT_TAG_NAME}"
             else
               PKG_VER=$(node -p "require('./package.json').version")
-              TAG="v${PKG_VER}"
+              TAG="desktop-v${PKG_VER}"
             fi
           fi
+
+          SEMVER="$(echo "${TAG}" | sed -E 's/^(macos-|windows-|linux-|desktop-)?v//')"
+          if [[ ! "${SEMVER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid Desktop release tag: ${TAG} (expected macos-vX.Y.Z, windows-vX.Y.Z, linux-vX.Y.Z, desktop-vX.Y.Z, or vX.Y.Z)"
+            exit 1
+          fi
+          ASSET_TAG="v${SEMVER}"
+
+          RAW_FILTER="${INPUT_TARGET_FILTER:-auto}"
+          if [[ -z "${RAW_FILTER}" || "${RAW_FILTER}" == "auto" ]]; then
+            case "${TAG}" in
+              macos-v*)   EFFECTIVE_FILTER="macos-all" ;;
+              windows-v*) EFFECTIVE_FILTER="windows-x64" ;;
+              linux-v*)   EFFECTIVE_FILTER="linux-x64" ;;
+              *)          EFFECTIVE_FILTER="all" ;;
+            esac
+          else
+            EFFECTIVE_FILTER="${RAW_FILTER}"
+          fi
+
           echo "tag_name=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "semver=${SEMVER}" >> "$GITHUB_OUTPUT"
+          echo "asset_tag=${ASSET_TAG}" >> "$GITHUB_OUTPUT"
+          echo "effective_filter=${EFFECTIVE_FILTER}" >> "$GITHUB_OUTPUT"
           echo "warm_cache_only=${WARM_ONLY}" >> "$GITHUB_OUTPUT"
+          echo "Resolved Desktop release: tag=${TAG}, semver=${SEMVER}, asset_tag=${ASSET_TAG}, filter=${EFFECTIVE_FILTER}"
 
           # Run BOTH macOS Apple Silicon (native) and macOS Intel (x86_64 cross-compile + cross-jlink)
           # inside one fast macos-latest (Apple Silicon) runner so we never queue on legacy macos-15 / macos-15-intel pools.
-          MATRIX_JSON=$(node -e '
-            const filter = (process.env.INPUT_TARGET_FILTER || "").trim() || "all";
+          MATRIX_JSON=$(EFFECTIVE_FILTER="${EFFECTIVE_FILTER}" node -e '
+            const filter = (process.env.EFFECTIVE_FILTER || "").trim() || "all";
             const entries = [];
             if (filter === "all") {
               entries.push(
@@ -141,37 +172,95 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.resolve.outputs.tag_name }}
+          ASSET_TAG: ${{ steps.resolve.outputs.asset_tag }}
+          EFFECTIVE_FILTER: ${{ steps.resolve.outputs.effective_filter }}
           CUSTOM_RELEASE_NOTES: ${{ inputs.release_notes }}
         shell: bash
         run: |
           set -euo pipefail
-          TITLE="地道影视 桌面客户端 ${TAG}"
           TEMPLATE_FILE="$(mktemp)"
           NOTES_FILE="$(mktemp)"
           trap 'rm -f "$TEMPLATE_FILE" "$NOTES_FILE"' EXIT
 
-          cat <<'EOF' > "$TEMPLATE_FILE"
-          ## 地道影视 全平台客户端 __TAG__
+          case "${TAG}" in
+            macos-v*)
+              TITLE="地道影视 macOS 客户端 ${ASSET_TAG}"
+              cat <<'EOF' > "$TEMPLATE_FILE"
+          ## 地道影视 macOS 客户端 __ASSET_TAG__（独立版本发布）
 
-          - **播放器前后台无缝恢复 & Loading 体验修复**：切后台自动保存进度并暂停播放不再漏音，切回前台自动在原进度无缝续播（彻底解决切回报错）；加载与缓冲态自动隐藏画面中央播放键避免遮挡 Loading 卡片
-          - **顶部控制栏显示真实视频分辨率**：手机与电视端播放器顶栏实时展示解码分辨率（如 `4K · 3840×2160`、`1080P · 1920×1080`）与实时网速
-          - **线路状态精准对齐 & 极速更新**：消除可播线路误标「不可用」的矛盾、修正点播报错文案，同时延续 4 线程分片高速更新与实时下载速率展示
+          本版本仅更新 **macOS 客户端（Apple Silicon + Intel）**；其他平台保持各自最新稳定版，可前往 [官网下载页](https://docs.auvtv.ccwu.cc/download) 或 [夸克网盘永久链接](https://pan.quark.cn/s/bb4fcb8535cc) 下载。
 
-          ---
+          | 你的设备 | 请下载这个文件 | 安装后应用名 / 说明 |
+          | :--- | :--- | :--- |
+          | **苹果 Mac（新款 M1 / M2 / M3 / M4 芯片）** | `AUV-__ASSET_TAG__-macOS-AppleSilicon-M1-M4.dmg` | 安装后为 **`地道影视.app`**（2020 年底及之后新款 Mac） |
+          | **苹果 Mac（老款 Intel 芯片）** | `AUV-__ASSET_TAG__-macOS-Intel.dmg` | 安装后为 **`地道影视.app`**（2020 年及之前老款 Mac） |
+
+          - **首次打开提示安全拦截**：双击 `.dmg` 拖入「应用程序」后，在 **系统设置 → 隐私与安全性** 点击 **「仍要打开」** 即可。
+          EOF
+              ;;
+            windows-v*)
+              TITLE="地道影视 Windows 客户端 ${ASSET_TAG}"
+              cat <<'EOF' > "$TEMPLATE_FILE"
+          ## 地道影视 Windows 客户端 __ASSET_TAG__（独立版本发布）
+
+          本版本仅更新 **Windows 64 位客户端**；其他平台保持各自最新稳定版，可前往 [官网下载页](https://docs.auvtv.ccwu.cc/download) 或 [夸克网盘永久链接](https://pan.quark.cn/s/bb4fcb8535cc) 下载。
+
+          | 你的设备 | 请下载这个文件 | 安装后应用名 / 说明 |
+          | :--- | :--- | :--- |
+          | **Windows 电脑**（Win 10 / 11，推荐） | `AUV-__ASSET_TAG__-Windows-64bit-Setup.exe` | 安装后为 **`地道影视`**，大多数 Windows 用户直接选这个 |
+          | **Windows 电脑**（备用安装包） | `AUV-__ASSET_TAG__-Windows-64bit-MSI.msi` | `.exe` 装不上时换用这个 |
+
+          - **提示「Windows 已保护你的电脑」**：点击 **「更多信息」→「仍要运行」** 即可完成安装。
+          EOF
+              ;;
+            linux-v*)
+              TITLE="地道影视 Linux 客户端 ${ASSET_TAG}"
+              cat <<'EOF' > "$TEMPLATE_FILE"
+          ## 地道影视 Linux 客户端 __ASSET_TAG__（独立版本发布）
+
+          本版本仅更新 **Linux 64 位客户端**；其他平台保持各自最新稳定版，可前往 [官网下载页](https://docs.auvtv.ccwu.cc/download) 或 [夸克网盘永久链接](https://pan.quark.cn/s/bb4fcb8535cc) 下载。
+
+          | 你的设备 | 请下载这个文件 | 说明 |
+          | :--- | :--- | :--- |
+          | **Linux 电脑（通用免安装版）** | `AUV-__ASSET_TAG__-Linux-64bit.AppImage` | 赋予可执行权限后直接运行（`chmod +x`） |
+          | **Linux 电脑（Ubuntu / Debian）** | `AUV-__ASSET_TAG__-Linux-64bit-Ubuntu-Debian.deb` | Ubuntu / Debian 系统安装包（包名 `auv-desktop`） |
+          EOF
+              ;;
+            desktop-v*)
+              TITLE="地道影视 桌面客户端 ${ASSET_TAG}"
+              cat <<'EOF' > "$TEMPLATE_FILE"
+          ## 地道影视 桌面客户端 __ASSET_TAG__（macOS · Windows · Linux）
+
+          本版本包含全部电脑桌面客户端；安卓手机与电视端保持各自最新稳定版，详见 [官网下载页](https://docs.auvtv.ccwu.cc/download) 或 [夸克网盘永久链接](https://pan.quark.cn/s/bb4fcb8535cc)。
+
+          | 你的设备 | 请下载这个文件 | 安装后应用名 / 说明 |
+          | :--- | :--- | :--- |
+          | **苹果 Mac（新款 M1 / M2 / M3 / M4 芯片）** | `AUV-__ASSET_TAG__-macOS-AppleSilicon-M1-M4.dmg` | 安装后为 **`地道影视.app`**（2020 年底及之后新款 Mac） |
+          | **苹果 Mac（老款 Intel 芯片）** | `AUV-__ASSET_TAG__-macOS-Intel.dmg` | 安装后为 **`地道影视.app`**（2020 年及之前老款 Mac） |
+          | **Windows 电脑**（Win 10 / 11，推荐） | `AUV-__ASSET_TAG__-Windows-64bit-Setup.exe` | 安装后为 **`地道影视`**，大多数 Windows 用户直接选这个 |
+          | **Windows 电脑**（备用安装包） | `AUV-__ASSET_TAG__-Windows-64bit-MSI.msi` | `.exe` 装不上时换用这个 |
+          | **Linux 电脑（通用免安装版）** | `AUV-__ASSET_TAG__-Linux-64bit.AppImage` | 赋予可执行权限后直接运行 |
+          | **Linux 电脑（Ubuntu / Debian）** | `AUV-__ASSET_TAG__-Linux-64bit-Ubuntu-Debian.deb` | Ubuntu / Debian 系统安装包（包名 `auv-desktop`） |
+          EOF
+              ;;
+            *)
+              TITLE="地道影视 全平台客户端 ${ASSET_TAG}"
+              cat <<'EOF' > "$TEMPLATE_FILE"
+          ## 地道影视 全平台客户端 __ASSET_TAG__
 
           ### 10 秒看懂该下载哪个文件
 
           | 你的设备 | 请下载这个文件 | 安装后应用名 / 说明 |
           | :--- | :--- | :--- |
-          | **安卓手机 / 安卓平板**（主流 64 位） | `AUV-__TAG__-Android-Phone-Tablet-arm64.apk` | 原生触屏版（推荐所有安卓手机/平板） |
-          | **安卓电视 / 盒子（64 位）** | `AUV-__TAG__-AndroidTV-64bit-arm64.apk` | 遥控器大屏专用版（新款电视/盒子） |
-          | **老安卓电视 / 盒子（32 位）** | `AUV-__TAG__-AndroidTV-32bit-armv7.apk` | 遥控器大屏专用版（32 位系统/老盒子） |
-          | **苹果 Mac（新款 M1 / M2 / M3 / M4 芯片）** | `AUV-__TAG__-macOS-AppleSilicon-M1-M4.dmg` | 安装后为 **`地道影视.app`**（2020 年底及之后新款 Mac） |
-          | **苹果 Mac（老款 Intel 芯片）** | `AUV-__TAG__-macOS-Intel.dmg` | 安装后为 **`地道影视.app`**（2020 年及之前老款 Mac） |
-          | **Windows 电脑**（Win 10 / 11，推荐） | `AUV-__TAG__-Windows-64bit-Setup.exe` | 安装后为 **`地道影视`**，大多数 Windows 用户直接选这个 |
-          | **Windows 电脑**（备用安装包） | `AUV-__TAG__-Windows-64bit-MSI.msi` | `.exe` 装不上时换用这个 |
-          | **Linux 电脑（通用免安装版）** | `AUV-__TAG__-Linux-64bit.AppImage` | 赋予可执行权限后直接运行 |
-          | **Linux 电脑（Ubuntu / Debian）** | `AUV-__TAG__-Linux-64bit-Ubuntu-Debian.deb` | Ubuntu / Debian 系统安装包（包名 `auv-desktop`） |
+          | **安卓手机 / 安卓平板**（主流 64 位） | `AUV-__ASSET_TAG__-Android-Phone-Tablet-arm64.apk` | 原生触屏版（推荐所有安卓手机/平板） |
+          | **安卓电视 / 盒子（64 位）** | `AUV-__ASSET_TAG__-AndroidTV-64bit-arm64.apk` | 遥控器大屏专用版（新款电视/盒子） |
+          | **老安卓电视 / 盒子（32 位）** | `AUV-__ASSET_TAG__-AndroidTV-32bit-armv7.apk` | 遥控器大屏专用版（32 位系统/老盒子） |
+          | **苹果 Mac（新款 M1 / M2 / M3 / M4 芯片）** | `AUV-__ASSET_TAG__-macOS-AppleSilicon-M1-M4.dmg` | 安装后为 **`地道影视.app`**（2020 年底及之后新款 Mac） |
+          | **苹果 Mac（老款 Intel 芯片）** | `AUV-__ASSET_TAG__-macOS-Intel.dmg` | 安装后为 **`地道影视.app`**（2020 年及之前老款 Mac） |
+          | **Windows 电脑**（Win 10 / 11，推荐） | `AUV-__ASSET_TAG__-Windows-64bit-Setup.exe` | 安装后为 **`地道影视`**，大多数 Windows 用户直接选这个 |
+          | **Windows 电脑**（备用安装包） | `AUV-__ASSET_TAG__-Windows-64bit-MSI.msi` | `.exe` 装不上时换用这个 |
+          | **Linux 电脑（通用免安装版）** | `AUV-__ASSET_TAG__-Linux-64bit.AppImage` | 赋予可执行权限后直接运行 |
+          | **Linux 电脑（Ubuntu / Debian）** | `AUV-__ASSET_TAG__-Linux-64bit-Ubuntu-Debian.deb` | Ubuntu / Debian 系统安装包（包名 `auv-desktop`） |
 
           > **怎么看苹果 Mac 是哪种芯片？**
           > 点屏幕左上角 **🍎 苹果图标 → 关于本机**：看到 `Apple M1 / M2 / M3 / M4` 下 `macOS-AppleSilicon-M1-M4.dmg`，看到 `Intel` 下 `macOS-Intel.dmg`。
@@ -182,17 +271,19 @@ jobs:
 
           - **苹果 Mac 安装说明**：双击 `.dmg` 后将 **`地道影视.app`** 拖进 **「应用程序」** 文件夹即可打开；首次打开如系统弹出安全提示，前往 **「系统设置 → 隐私与安全性」** 点击 **「仍要打开」** 即可直接使用。
           - **Windows 提示「Windows 已保护你的电脑」**：点击 **「更多信息」→「仍要运行」** 即可完成安装。
-          - **Linux 双击 `.AppImage` 没反应**：右键文件 →「属性」→「权限」勾选「允许作为程序执行」，或运行 `chmod +x AUV-__TAG__-Linux-64bit.AppImage`。
+          - **Linux 双击 `.AppImage` 没反应**：右键文件 →「属性」→「权限」勾选「允许作为程序执行」，或运行 `chmod +x AUV-__ASSET_TAG__-Linux-64bit.AppImage`。
           - **详细新手图文说明**：https://docs.auvtv.ccwu.cc/download
           EOF
+              ;;
+          esac
 
           if [[ -n "${CUSTOM_RELEASE_NOTES:-}" ]]; then
             {
               printf '### 本次更新内容\n\n%s\n\n---\n\n' "${CUSTOM_RELEASE_NOTES}"
-              sed "s|__TAG__|${TAG}|g" "$TEMPLATE_FILE"
+              sed "s|__ASSET_TAG__|${ASSET_TAG}|g" "$TEMPLATE_FILE"
             } > "$NOTES_FILE"
           else
-            sed "s|__TAG__|${TAG}|g" "$TEMPLATE_FILE" > "$NOTES_FILE"
+            sed "s|__ASSET_TAG__|${ASSET_TAG}|g" "$TEMPLATE_FILE" > "$NOTES_FILE"
           fi
 
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -243,6 +334,35 @@ jobs:
           workspaces: |
             crates -> target
             src-tauri -> target
+
+      - name: Align Tauri & Web build version with release tag semver
+        env:
+          SEMVER: ${{ needs.prepare-release.outputs.semver }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("fs");
+            const ver = process.env.SEMVER.trim();
+            const tauriPath = "src-tauri/tauri.conf.json";
+            const tauriConf = JSON.parse(fs.readFileSync(tauriPath, "utf8"));
+            if (tauriConf.version !== ver) {
+              tauriConf.version = ver;
+              fs.writeFileSync(tauriPath, JSON.stringify(tauriConf, null, 2) + "\n");
+            }
+            const cargoPath = "src-tauri/Cargo.toml";
+            const cargo = fs.readFileSync(cargoPath, "utf8");
+            const nextCargo = cargo.replace(/(\[package\][\s\S]*?\nversion\s*=\s*")[^"]+(")/, `$1${ver}$2`);
+            if (nextCargo !== cargo) fs.writeFileSync(cargoPath, nextCargo);
+            const lockPath = "src-tauri/Cargo.lock";
+            if (fs.existsSync(lockPath)) {
+              const lock = fs.readFileSync(lockPath, "utf8");
+              const nextLock = lock.replace(/(\[\[package\]\]\nname = "auv-tv"\nversion = ")[^"]+(")/, `$1${ver}$2`);
+              if (nextLock !== lock) fs.writeFileSync(lockPath, nextLock);
+            }
+            console.log("Aligned desktop build version to", ver);
+          '
+          echo "AUV_APP_VERSION=${SEMVER}" >> "$GITHUB_ENV"
 
       - name: Install frontend dependencies & build web dist once
         shell: bash
@@ -453,6 +573,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare-release.outputs.tag_name }}
+          ASSET_TAG: ${{ needs.prepare-release.outputs.asset_tag }}
           WARM_CACHE_ONLY: ${{ needs.prepare-release.outputs.warm_cache_only }}
           TARGETS: ${{ matrix.targets }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -668,17 +789,17 @@ jobs:
 
             case "${TARGET_ID}" in
               macos-arm64)
-                copy_asset "${BUNDLE_DIR}/dmg" "*.dmg" "$OUT_DIR" "AUV-${TAG}-macOS-AppleSilicon-M1-M4.dmg"
+                copy_asset "${BUNDLE_DIR}/dmg" "*.dmg" "$OUT_DIR" "AUV-${ASSET_TAG}-macOS-AppleSilicon-M1-M4.dmg"
                 if [[ "${SIGNING_ENABLED}" == "true" ]]; then
-                  copy_asset "${BUNDLE_DIR}/macos" "*.app.tar.gz" "$OUT_DIR" "AUV-${TAG}-macOS-AppleSilicon-M1-M4.app.tar.gz"
-                  copy_asset "${BUNDLE_DIR}/macos" "*.app.tar.gz.sig" "$OUT_DIR" "AUV-${TAG}-macOS-AppleSilicon-M1-M4.app.tar.gz.sig"
+                  copy_asset "${BUNDLE_DIR}/macos" "*.app.tar.gz" "$OUT_DIR" "AUV-${ASSET_TAG}-macOS-AppleSilicon-M1-M4.app.tar.gz"
+                  copy_asset "${BUNDLE_DIR}/macos" "*.app.tar.gz.sig" "$OUT_DIR" "AUV-${ASSET_TAG}-macOS-AppleSilicon-M1-M4.app.tar.gz.sig"
                 fi
                 ;;
               macos-intel)
-                copy_asset "${BUNDLE_DIR}/dmg" "*.dmg" "$OUT_DIR" "AUV-${TAG}-macOS-Intel.dmg"
+                copy_asset "${BUNDLE_DIR}/dmg" "*.dmg" "$OUT_DIR" "AUV-${ASSET_TAG}-macOS-Intel.dmg"
                 if [[ "${SIGNING_ENABLED}" == "true" ]]; then
-                  copy_asset "${BUNDLE_DIR}/macos" "*.app.tar.gz" "$OUT_DIR" "AUV-${TAG}-macOS-Intel.app.tar.gz"
-                  copy_asset "${BUNDLE_DIR}/macos" "*.app.tar.gz.sig" "$OUT_DIR" "AUV-${TAG}-macOS-Intel.app.tar.gz.sig"
+                  copy_asset "${BUNDLE_DIR}/macos" "*.app.tar.gz" "$OUT_DIR" "AUV-${ASSET_TAG}-macOS-Intel.app.tar.gz"
+                  copy_asset "${BUNDLE_DIR}/macos" "*.app.tar.gz.sig" "$OUT_DIR" "AUV-${ASSET_TAG}-macOS-Intel.app.tar.gz.sig"
                 fi
                 ;;
               windows-x64)
@@ -694,8 +815,8 @@ jobs:
                   fi
                   NSIS_SRC="${exe_matches[0]}"
                 fi
-                cp -f "$NSIS_SRC" "${OUT_DIR}/AUV-${TAG}-Windows-64bit-Setup.exe"
-                echo "Staged ${NSIS_SRC} -> ${OUT_DIR}/AUV-${TAG}-Windows-64bit-Setup.exe"
+                cp -f "$NSIS_SRC" "${OUT_DIR}/AUV-${ASSET_TAG}-Windows-64bit-Setup.exe"
+                echo "Staged ${NSIS_SRC} -> ${OUT_DIR}/AUV-${ASSET_TAG}-Windows-64bit-Setup.exe"
 
                 msi_matches=( "${BUNDLE_DIR}/msi"/*.msi )
                 if [[ ${#msi_matches[@]} -eq 0 ]]; then
@@ -704,25 +825,25 @@ jobs:
                   exit 1
                 fi
                 MSI_SRC="${msi_matches[0]}"
-                cp -f "$MSI_SRC" "${OUT_DIR}/AUV-${TAG}-Windows-64bit-MSI.msi"
-                echo "Staged ${MSI_SRC} -> ${OUT_DIR}/AUV-${TAG}-Windows-64bit-MSI.msi"
+                cp -f "$MSI_SRC" "${OUT_DIR}/AUV-${ASSET_TAG}-Windows-64bit-MSI.msi"
+                echo "Staged ${MSI_SRC} -> ${OUT_DIR}/AUV-${ASSET_TAG}-Windows-64bit-MSI.msi"
 
                 if [[ "${SIGNING_ENABLED}" == "true" ]]; then
                   if [[ -f "${NSIS_SRC}.sig" ]]; then
-                    cp -f "${NSIS_SRC}.sig" "${OUT_DIR}/AUV-${TAG}-Windows-64bit-Setup.exe.sig"
+                    cp -f "${NSIS_SRC}.sig" "${OUT_DIR}/AUV-${ASSET_TAG}-Windows-64bit-Setup.exe.sig"
                   else
-                    copy_asset "${BUNDLE_DIR}/nsis" "*.exe.sig" "$OUT_DIR" "AUV-${TAG}-Windows-64bit-Setup.exe.sig"
+                    copy_asset "${BUNDLE_DIR}/nsis" "*.exe.sig" "$OUT_DIR" "AUV-${ASSET_TAG}-Windows-64bit-Setup.exe.sig"
                   fi
                   if [[ -f "${MSI_SRC}.sig" ]]; then
-                    cp -f "${MSI_SRC}.sig" "${OUT_DIR}/AUV-${TAG}-Windows-64bit-MSI.msi.sig"
+                    cp -f "${MSI_SRC}.sig" "${OUT_DIR}/AUV-${ASSET_TAG}-Windows-64bit-MSI.msi.sig"
                   else
-                    copy_asset "${BUNDLE_DIR}/msi" "*.msi.sig" "$OUT_DIR" "AUV-${TAG}-Windows-64bit-MSI.msi.sig"
+                    copy_asset "${BUNDLE_DIR}/msi" "*.msi.sig" "$OUT_DIR" "AUV-${ASSET_TAG}-Windows-64bit-MSI.msi.sig"
                   fi
                 fi
                 ;;
               linux-x64)
-                copy_asset "${BUNDLE_DIR}/appimage" "*.AppImage" "$OUT_DIR" "AUV-${TAG}-Linux-64bit.AppImage"
-                copy_asset "${BUNDLE_DIR}/deb" "*.deb" "$OUT_DIR" "AUV-${TAG}-Linux-64bit-Ubuntu-Debian.deb"
+                copy_asset "${BUNDLE_DIR}/appimage" "*.AppImage" "$OUT_DIR" "AUV-${ASSET_TAG}-Linux-64bit.AppImage"
+                copy_asset "${BUNDLE_DIR}/deb" "*.deb" "$OUT_DIR" "AUV-${ASSET_TAG}-Linux-64bit-Ubuntu-Debian.deb"
                 ;;
             esac
           done
@@ -770,7 +891,7 @@ jobs:
 
   publish-updater-manifest:
     needs: [prepare-release, publish-tauri]
-    if: success() && needs.prepare-release.outputs.warm_cache_only != 'true'
+    if: success() && needs.prepare-release.outputs.warm_cache_only != 'true' && needs.prepare-release.outputs.effective_filter != 'linux-x64'
     runs-on: ubuntu-latest
     name: Publish Tauri Updater Manifest (latest.json)
     steps:
@@ -778,6 +899,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare-release.outputs.tag_name }}
+          SEMVER: ${{ needs.prepare-release.outputs.semver }}
+          ASSET_TAG: ${{ needs.prepare-release.outputs.asset_tag }}
+          EFFECTIVE_FILTER: ${{ needs.prepare-release.outputs.effective_filter }}
           REPO: ${{ github.repository }}
           CUSTOM_RELEASE_NOTES: ${{ inputs.release_notes }}
           SIGNING_ENABLED: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
@@ -788,7 +912,7 @@ jobs:
           WORK_DIR="$(mktemp -d)"
           trap 'rm -rf "$WORK_DIR"' EXIT
 
-          echo "Downloading signature files for ${TAG} from ${REPO}..."
+          echo "Downloading signature files for ${TAG} (filter=${EFFECTIVE_FILTER}) from ${REPO}..."
           if ! gh release download "$TAG" --repo "$REPO" --pattern '*.sig' --dir "$WORK_DIR"; then
             if [[ "${SIGNING_ENABLED}" == "true" ]]; then
               echo "::error::TAURI_SIGNING_PRIVATE_KEY is enabled but failed to download .sig files from release ${TAG}."
@@ -809,33 +933,39 @@ jobs:
 
           work_dir = pathlib.Path(os.environ["WORK_DIR"])
           tag = os.environ["TAG"].strip()
+          version = os.environ["SEMVER"].strip()
+          asset_tag = os.environ["ASSET_TAG"].strip()
+          effective_filter = os.environ["EFFECTIVE_FILTER"].strip() or "all"
           repo = os.environ["REPO"].strip()
           custom_notes = os.environ.get("CUSTOM_RELEASE_NOTES", "").strip()
           signing_enabled = os.environ.get("SIGNING_ENABLED", "false").lower() == "true"
 
-          version = tag[1:] if tag.startswith("v") else tag
           if not version:
-              print("::error::Resolved empty semver version from TAG", file=sys.stderr)
+              print("::error::Resolved empty semver version from SEMVER", file=sys.stderr)
               sys.exit(1)
 
           pub_date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
           if custom_notes:
               notes = custom_notes
+          elif tag.startswith("macos-v"):
+              notes = f"地道影视 macOS 客户端 v{version} 更新发布。"
+          elif tag.startswith("windows-v"):
+              notes = f"地道影视 Windows 客户端 v{version} 更新发布。"
           else:
-              notes = (
-                  f"地道影视 v{version} 更新内容：\n"
-                  "- 播放器前后台无缝恢复：切后台自动暂停不再漏音，切回前台原进度续播不再误报错\n"
-                  "- 顶部控制栏展示真实视频分辨率（4K / 1080P / 720P），Loading 缓冲时自动隐藏居中播放按钮\n"
-                  "- 修复点播报错误提示直播流，消除可播放线路误标「不可用」的矛盾"
-              )
+              notes = f"地道影视 桌面客户端 v{version} 更新发布。"
 
           base_url = f"https://github.com/{repo}/releases/download/{tag}"
 
+          all_specs = [
+              ("darwin-aarch64", f"AUV-{asset_tag}-macOS-AppleSilicon-M1-M4.app.tar.gz", {"all", "macos-all", "macos-arm64"}),
+              ("darwin-x86_64", f"AUV-{asset_tag}-macOS-Intel.app.tar.gz", {"all", "macos-all", "macos-intel"}),
+              ("windows-x86_64-nsis", f"AUV-{asset_tag}-Windows-64bit-Setup.exe", {"all", "windows-x64"}),
+              ("windows-x86_64-msi", f"AUV-{asset_tag}-Windows-64bit-MSI.msi", {"all", "windows-x64"}),
+          ]
           platform_specs = [
-              ("darwin-aarch64", f"AUV-{tag}-macOS-AppleSilicon-M1-M4.app.tar.gz"),
-              ("darwin-x86_64", f"AUV-{tag}-macOS-Intel.app.tar.gz"),
-              ("windows-x86_64-nsis", f"AUV-{tag}-Windows-64bit-Setup.exe"),
-              ("windows-x86_64-msi", f"AUV-{tag}-Windows-64bit-MSI.msi"),
+              (platform_key, asset_name)
+              for platform_key, asset_name, filters in all_specs
+              if effective_filter in filters
           ]
 
           platforms = {}
@@ -871,32 +1001,35 @@ jobs:
               print("::warning::No valid platform signatures found; skipping latest.json.")
               sys.exit(0)
 
-          android = {
-              "mobile-arm64": {
-                  "url": f"{base_url}/AUV-{tag}-Android-Phone-Tablet-arm64.apk",
-              },
-              "tv-arm64": {
-                  "url": f"{base_url}/AUV-{tag}-AndroidTV-64bit-arm64.apk",
-              },
-              "tv-armv7": {
-                  "url": f"{base_url}/AUV-{tag}-AndroidTV-32bit-armv7.apk",
-              },
-          }
-
           manifest = {
               "version": version,
+              "tag": tag,
               "notes": notes,
               "pub_date": pub_date,
               "platforms": platforms,
-              "android": android,
           }
+
+          # Only include Android APK URLs on unified all-platform v* releases;
+          # desktop-only releases (macos-v*, windows-v*, desktop-v*) keep Android independent.
+          if tag.startswith("v"):
+              manifest["android"] = {
+                  "mobile-arm64": {
+                      "url": f"{base_url}/AUV-{asset_tag}-Android-Phone-Tablet-arm64.apk",
+                  },
+                  "tv-arm64": {
+                      "url": f"{base_url}/AUV-{asset_tag}-AndroidTV-64bit-arm64.apk",
+                  },
+                  "tv-armv7": {
+                      "url": f"{base_url}/AUV-{asset_tag}-AndroidTV-32bit-armv7.apk",
+                  },
+              }
 
           manifest_path = work_dir / "latest.json"
           manifest_path.write_text(
               json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
               encoding="utf-8",
           )
-          print(f"Generated latest.json for version {version} ({pub_date}) with platforms: {', '.join(platforms.keys())}")
+          print(f"Generated latest.json for {tag} (v{version}, {pub_date}) with platforms: {', '.join(platforms.keys())}")
           PY
 
           if [[ ! -f "$WORK_DIR/latest.json" ]]; then
