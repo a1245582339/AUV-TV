@@ -4,10 +4,13 @@ import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import {
   buildCompleteMultipartXml,
+  compareSemVerTags,
   createQuarkClient,
+  isReleaseVersionTag,
   isUserFacingReleaseAsset,
   mergeSetCookies,
   normalizeDirSegments,
+  selectOldReleaseEntriesToPrune,
   selectUserFacingAssets,
   stripCookieKey,
   // @ts-expect-error ESM helper script without .d.ts
@@ -180,5 +183,66 @@ describe('upload-release-quark helpers', () => {
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('prunes strictly older release folders and stray older installers while preserving current and newer versions', async () => {
+    expect(isReleaseVersionTag('v1.5.4')).toBe(true);
+    expect(isReleaseVersionTag('v1.5.4-beta.1')).toBe(true);
+    expect(isReleaseVersionTag('说明文档')).toBe(false);
+    expect(compareSemVerTags('v1.5.3', 'v1.5.4')).toBeLessThan(0);
+    expect(compareSemVerTags('v1.5.4', 'v1.5.3')).toBeGreaterThan(0);
+    expect(compareSemVerTags('v1.5.4', 'v1.5.4')).toBe(0);
+
+    const dirEntries = [
+      { fid: 'fid_150', file_name: 'v1.5.0', dir: true },
+      { fid: 'fid_152', file_name: 'v1.5.2', dir: true },
+      { fid: 'fid_153', file_name: 'v1.5.3', dir: true },
+      { fid: 'fid_154', file_name: 'v1.5.4', dir: true },
+      { fid: 'fid_154_dup', file_name: 'v1.5.4', dir: true },
+      { fid: 'fid_160', file_name: 'v1.6.0', dir: true },
+      { fid: 'fid_notes', file_name: '使用说明', dir: true },
+      { fid: 'fid_old_apk', file_name: 'AUV-v1.5.2-Android-Phone-Tablet-arm64.apk', dir: false },
+      { fid: 'fid_cur_apk', file_name: 'AUV-v1.5.4-Android-Phone-Tablet-arm64.apk', dir: false },
+      { fid: 'fid_readme', file_name: 'README.txt', dir: false },
+    ];
+
+    const selected = selectOldReleaseEntriesToPrune(dirEntries, 'v1.5.4', 'fid_154');
+    expect(selected.map((s: { fid: string }) => s.fid)).toEqual([
+      'fid_150',
+      'fid_152',
+      'fid_153',
+      'fid_154_dup',
+      'fid_old_apk',
+    ]);
+
+    let deletedFilelist: string[] = [];
+    const mockFetch = vi.fn(async (url: string | URL, init: RequestInit = {}) => {
+      const u = String(url);
+      const mkJsonRes = (data: unknown) => ({
+        ok: true,
+        status: 200,
+        headers: { get: () => null, getSetCookie: () => [] },
+        json: async () => data,
+        text: async () => JSON.stringify(data),
+      });
+      if (u.includes('auth/pc/flush')) return mkJsonRes({ code: 0 });
+      if (u.includes('file/sort')) return mkJsonRes({ code: 0, data: { list: dirEntries } });
+      if (u.includes('file/delete')) {
+        deletedFilelist = (JSON.parse(String(init.body)) as { filelist: string[] }).filelist;
+        return mkJsonRes({ code: 0 });
+      }
+      throw new Error(`Unexpected fetch URL: ${u}`);
+    });
+
+    const client = createQuarkClient('__pus=master; __puus=ok', { fetchImpl: mockFetch });
+    const pruned = await client.pruneOldReleases('parent_fid', 'v1.5.4', 'fid_154');
+    expect(pruned).toHaveLength(5);
+    expect(deletedFilelist).toEqual([
+      'fid_150',
+      'fid_152',
+      'fid_153',
+      'fid_154_dup',
+      'fid_old_apk',
+    ]);
   });
 });

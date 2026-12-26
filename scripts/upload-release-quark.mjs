@@ -35,6 +35,58 @@ const MIN_PART_SIZE = 1024 * 1024; // 1 MiB
 const MAX_PART_SIZE = 32 * 1024 * 1024; // 32 MiB
 
 const USER_FACING_EXTS = ['.apk', '.dmg', '.exe', '.msi', '.appimage', '.deb'];
+const RELEASE_TAG_REGEX = /^v(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?$/i;
+const ROOT_ASSET_TAG_REGEX = /^AUV-(v\d+\.\d+\.\d+)-/i;
+
+export function isReleaseVersionTag(name) {
+  return RELEASE_TAG_REGEX.test(String(name || '').trim());
+}
+
+export function compareSemVerTags(tagA, tagB) {
+  const mA = String(tagA || '').trim().match(RELEASE_TAG_REGEX);
+  const mB = String(tagB || '').trim().match(RELEASE_TAG_REGEX);
+  if (!mA || !mB) return 0;
+  for (let i = 1; i <= 3; i += 1) {
+    const diff = Number(mA[i]) - Number(mB[i]);
+    if (diff !== 0) return diff;
+  }
+  const hasPreA = String(tagA).includes('-');
+  const hasPreB = String(tagB).includes('-');
+  if (hasPreA !== hasPreB) return hasPreA ? -1 : 1;
+  return String(tagA).localeCompare(String(tagB));
+}
+
+export function selectOldReleaseEntriesToPrune(entries, currentTag, currentVersionFid = '') {
+  const cleanCurrent = String(currentTag || '').trim();
+  if (!isReleaseVersionTag(cleanCurrent)) return [];
+
+  const toPrune = [];
+  for (const item of entries || []) {
+    if (!item?.fid) continue;
+    if (currentVersionFid && item.fid === currentVersionFid) continue;
+    const name = String(item.file_name || '').trim();
+    if (!name) continue;
+
+    const isDir = item.dir === true || (item.file === false && item.dir !== false);
+    if (isDir && isReleaseVersionTag(name)) {
+      const cmp = compareSemVerTags(name, cleanCurrent);
+      // Delete strictly older version folders, and any duplicate folder with the same tag name & different fid.
+      if (cmp < 0 || (cmp === 0 && name.toLowerCase() === cleanCurrent.toLowerCase())) {
+        toPrune.push({ fid: item.fid, name });
+      }
+      continue;
+    }
+
+    // Also prune any stray older release installer files dropped directly in the parent release folder.
+    if (!isDir && isUserFacingReleaseAsset(name)) {
+      const match = name.match(ROOT_ASSET_TAG_REGEX);
+      if (match && compareSemVerTags(match[1], cleanCurrent) < 0) {
+        toPrune.push({ fid: item.fid, name });
+      }
+    }
+  }
+  return toPrune;
+}
 
 export function isUserFacingReleaseAsset(fileName) {
   const lower = String(fileName || '').trim().toLowerCase();
@@ -562,12 +614,36 @@ export function createQuarkClient(rawCookie, { fetchImpl = fetch } = {}) {
     return { fileName, size, fid: newFid, status };
   };
 
+  const deleteFids = async (fids) => {
+    const unique = [...new Set((fids || []).filter(Boolean))];
+    if (unique.length === 0) return 0;
+    await apiJson('file/delete', {
+      method: 'POST',
+      body: {
+        action_type: 2,
+        filelist: unique,
+        exclude_fids: [],
+      },
+    });
+    return unique.length;
+  };
+
+  const pruneOldReleases = async (parentFid, currentTag, currentVersionFid = '') => {
+    const entries = await listDir(parentFid);
+    const stale = selectOldReleaseEntriesToPrune(entries, currentTag, currentVersionFid);
+    if (stale.length === 0) return [];
+    await deleteFids(stale.map((item) => item.fid));
+    return stale;
+  };
+
   return {
     apiJson,
     listDir,
     ensureChildDir,
     ensureDirPath,
     uploadFile,
+    deleteFids,
+    pruneOldReleases,
   };
 }
 
@@ -647,6 +723,15 @@ async function main() {
   }
 
   console.log(`[quark-upload] Completed syncing ${selected.length} file(s) for ${args.tag}.`);
+
+  const pruned = await client.pruneOldReleases(parentFid, args.tag, versionFid);
+  if (pruned.length > 0) {
+    console.log(
+      `[quark-upload] Pruned ${pruned.length} old release item(s): ${pruned.map((p) => p.name).join(', ')}`
+    );
+  } else {
+    console.log(`[quark-upload] No older release folders to prune; only ${args.tag} remains.`);
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
