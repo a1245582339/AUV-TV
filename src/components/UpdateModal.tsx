@@ -171,7 +171,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
         <div className="tv-update-layout">
           <div className="tv-update-icon-col" aria-hidden="true">
             <div className="tv-update-icon-frame">
-              <img src="/favicon.svg" alt="地道影视 AUV" className="tv-update-app-icon" />
+              <img src="/favicon.svg?v=2" alt="地道影视 AUV" className="tv-update-app-icon" />
             </div>
           </div>
 

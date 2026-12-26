@@ -237,7 +237,7 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
             title="返回首页"
           >
             <img
-              src="/favicon.svg"
+              src="/favicon.svg?v=2"
               alt=""
               width={22}
               height={22}
