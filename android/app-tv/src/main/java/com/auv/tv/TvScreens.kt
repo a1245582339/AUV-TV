@@ -3227,7 +3227,7 @@ private fun TvCloudStage(
     )
 
     Column(modifier = Modifier.fillMaxSize().padding(horizontal = 44.dp)) {
-        Text("个人网盘 · 本机并发满速直连", color = TvCinema.TextPrimary, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+        Text("个人网盘", color = TvCinema.TextPrimary, fontSize = 26.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(14.dp))
         val activeEnum = SyncDriveProvider.fromKey(activeProvider) ?: SyncDriveProvider.QUARK
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {

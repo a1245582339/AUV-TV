@@ -2988,9 +2988,7 @@ private fun MobileCloudScreen(
     Column(modifier = Modifier.fillMaxSize().statusBarsPadding().padding(horizontal = 16.dp)) {
         Spacer(Modifier.height(14.dp))
         Text("个人网盘", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 22.sp)
-        Spacer(Modifier.height(4.dp))
-        Text("本机并发满速代理，播放原画绝不降级", color = CinemaTheme.TextMuted, fontSize = 12.sp)
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(12.dp))
 
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             items(providers) { (key, label, authed) ->
@@ -3033,7 +3031,7 @@ private fun MobileCloudScreen(
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = CinemaTheme.AccentCyan) }
         } else if (files.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("绑定网盘后，可直接高速点播原画文件", color = CinemaTheme.TextMuted, fontSize = 13.sp)
+                Text("暂无文件", color = CinemaTheme.TextMuted, fontSize = 13.sp)
             }
         } else {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(bottom = 104.dp)) {
@@ -3118,6 +3116,7 @@ private fun MobileSettingsScreen(
         modifier = Modifier
             .fillMaxSize()
             .statusBarsPadding()
+            .navigationBarsPadding()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(18.dp),
@@ -3216,7 +3215,7 @@ private fun MobileSettingsScreen(
                     Spacer(Modifier.width(12.dp))
                     Column {
                         Text("启动时自动检查更新", color = CinemaTheme.TextPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
-                        Text("当前版本 v${BuildConfig.VERSION_NAME} · arm64 原生版", color = CinemaTheme.TextMuted, fontSize = 11.5.sp)
+                        Text("当前版本 v${BuildConfig.VERSION_NAME}", color = CinemaTheme.TextMuted, fontSize = 11.5.sp)
                     }
                 }
                 Switch(
@@ -3244,7 +3243,7 @@ private fun MobileSettingsScreen(
             HorizontalDivider(thickness = 0.5.dp, color = CinemaTheme.Hairline, modifier = Modifier.padding(horizontal = 16.dp))
             SettingsClickableRow(Icons.Rounded.DeleteOutline, "清空本地页面缓存", "已缓存 $cacheCount 项", danger = true) { confirmClearCache = true }
         }
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(104.dp))
     }
 
     confirmUnlinkDevice?.let { target ->

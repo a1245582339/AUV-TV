@@ -92,16 +92,57 @@ class AuvRepository(
         core.buildMediaProxyUrl(rawUrl, ua, referer, null, true)
 
     fun buildPosterProxyUrl(rawPic: String): String {
-        val clean = rawPic.trim()
-        if (clean.isEmpty() || clean.startsWith("http://127.0.0.1")) return clean
-        val needsProxy = clean.contains("doubanio.com") || clean.startsWith("http://")
+        var clean = rawPic.trim()
+        if (clean.isEmpty()) return ""
+
+        // Unwrap relative or stale-port proxy URLs (e.g. synced from Web /api/proxy?url=... or Desktop 127.0.0.1:<oldPort>/api/proxy?url=...)
+        if (clean.contains("/api/proxy?")) {
+            runCatching {
+                val parsed = android.net.Uri.parse(if (clean.startsWith("/")) "http://127.0.0.1$clean" else clean)
+                val inner = parsed.getQueryParameter("url")?.trim()
+                if (!inner.isNullOrBlank()) {
+                    clean = inner
+                }
+            }
+        }
+
+        // Parse TVBox header suffix syntax: https://host/a.jpg@Referer=https://...&User-Agent=...
+        var explicitReferer: String? = null
+        var explicitUa: String? = null
+        var explicitCookie: String? = null
+        val atIdx = clean.indexOf('@')
+        if (atIdx > 0 && clean.substring(atIdx + 1).contains('=')) {
+            val suffix = clean.substring(atIdx + 1)
+            clean = clean.substring(0, atIdx).trim()
+            suffix.split('@', '&').forEach { part ->
+                val eq = part.indexOf('=')
+                if (eq > 0) {
+                    val k = part.substring(0, eq).trim().lowercase()
+                    val v = part.substring(eq + 1).trim()
+                    when (k) {
+                        "referer" -> if (v.isNotBlank()) explicitReferer = v
+                        "user-agent", "ua" -> if (v.isNotBlank()) explicitUa = v
+                        "cookie" -> if (v.isNotBlank()) explicitCookie = v
+                    }
+                }
+            }
+        }
+
+        if (clean.startsWith("//")) {
+            clean = "https:$clean"
+        }
+        if (clean.isEmpty() || clean.startsWith("http://127.0.0.1:$proxyPort/")) return clean
+
+        val hasCustomHeaders = explicitReferer != null || explicitUa != null || explicitCookie != null
+        val needsProxy = hasCustomHeaders || clean.contains("doubanio.com") || clean.startsWith("http://")
         if (!needsProxy || proxyPort <= 0) return clean
-        val referer = if (clean.contains("doubanio.com")) "https://movie.douban.com/" else null
+        val referer = explicitReferer ?: if (clean.contains("doubanio.com")) "https://movie.douban.com/" else null
+        val ua = explicitUa ?: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         val proxied = core.buildMediaProxyUrl(
             clean,
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            ua,
             referer,
-            null,
+            explicitCookie,
             false,
         )
         // Never route poster images through the 32x video Range accelerator (`&media=1`).
@@ -804,7 +845,7 @@ class AuvRepository(
                 id = if (h.siteKey.isNotBlank() && h.vodId.isNotBlank()) "${h.siteKey}::${h.vodId}" else "sync::$norm",
                 vodId = h.vodId,
                 vodName = h.title,
-                vodPic = h.poster,
+                vodPic = h.poster.ifBlank { existing?.vodPic.orEmpty() },
                 siteKey = h.siteKey,
                 siteName = h.siteName,
                 lineIndex = h.lineIndex,

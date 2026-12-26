@@ -657,7 +657,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         _overlayRoute.value = MobileOverlayRoute.Detail(item.siteKey, item.vodId, item.vodName)
-        loadDetail(item.siteKey, item.vodId)
+        loadDetail(item.siteKey, item.vodId, fallbackPic = item.vodPic)
     }
 
     fun openAggregatePan(siteKey: String, siteName: String, keyword: String) {
@@ -685,7 +685,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun loadDetail(siteKey: String, vodId: String, forceRefresh: Boolean = false) {
+    fun loadDetail(siteKey: String, vodId: String, forceRefresh: Boolean = false, fallbackPic: String = "") {
         detailProbeJob?.cancel()
         viewModelScope.launch {
             _detailLoading.value = true
@@ -694,7 +694,12 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
             _lineProbes.value = emptyMap()
             _lineProbing.value = false
             runCatching { repo.vodDetail(siteKey, vodId, forceRefresh) }
-                .onSuccess { baseDetail ->
+                .onSuccess { rawDetail ->
+                    val baseDetail = if (rawDetail.vodPic.isBlank() && fallbackPic.isNotBlank()) {
+                        rawDetail.copy(vodPic = fallbackPic)
+                    } else {
+                        rawDetail
+                    }
                     _currentDetail.value = baseDetail
                     _cacheCount.value = repo.store.getPageCacheEntryCount()
                     startDetailCandidateProbing(baseDetail)
@@ -755,10 +760,15 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                     if (target.switchedSite) {
                         showToast("已匹配「${target.detail.siteName}」继续播放")
                     }
+                    val detailWithPic = if (target.detail.vodPic.isBlank() && item.vodPic.isNotBlank()) {
+                        target.detail.copy(vodPic = item.vodPic)
+                    } else {
+                        target.detail
+                    }
                     // Prime candidate probes in background for smooth stall failover inside player
-                    startDetailCandidateProbing(target.detail)
+                    startDetailCandidateProbing(detailWithPic)
                     openPlayer(
-                        detail = target.detail,
+                        detail = detailWithPic,
                         lineIndex = target.lineIndex,
                         episodeIndex = target.episodeIndex,
                         startPositionMs = target.startPositionMs,

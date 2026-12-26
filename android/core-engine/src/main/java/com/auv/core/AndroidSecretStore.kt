@@ -219,8 +219,14 @@ class AndroidSecretStore(context: Context) : NativeSecretStoreCallback {
 
     fun upsertWatchHistory(item: WatchHistoryItem) {
         val norm = item.normKey.ifBlank { MediaTitleNormalizer.normalizeTitle(item.vodName) }
-        val normalizedItem = item.copy(normKey = norm, deleted = false)
         val list = loadAllWatchHistoryRaw().toMutableList()
+        val existingMatch = list.firstOrNull {
+            it.id == item.id ||
+                (it.siteKey == item.siteKey && it.vodId == item.vodId && item.vodId.isNotBlank()) ||
+                (norm.isNotBlank() && (it.normKey.ifBlank { MediaTitleNormalizer.normalizeTitle(it.vodName) }) == norm)
+        }
+        val effectivePic = item.vodPic.ifBlank { existingMatch?.vodPic.orEmpty() }
+        val normalizedItem = item.copy(vodPic = effectivePic, normKey = norm, deleted = false)
         list.removeAll {
             it.id == normalizedItem.id ||
                 (it.siteKey == normalizedItem.siteKey && it.vodId == normalizedItem.vodId && normalizedItem.vodId.isNotBlank()) ||
