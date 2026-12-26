@@ -14,9 +14,10 @@ description: 地道影视 · AUV 官方客户端下载中心：提供原生 Andr
 
 ## 第 1 步：打开官方免费下载页
 
-所有客户端安装包均公开托管在 GitHub Releases 页面，**不用登录账号即可直接免费下载**：
+提供 **GitHub 官方源** 与 **夸克网盘（国内高速・免提取码）** 两条免费下载通道，每次发版均自动同步最新版本文件夹：
 
-- **[前往下载最新版本（GitHub Releases Latest）](https://github.com/a1245582339/AUV-TV/releases/latest)**
+- **[国内高速下载（夸克网盘・永久链接・免提取码）](https://pan.quark.cn/s/bb4fcb8535cc)** — 打不开 GitHub 或下载慢时优先用这个，点进对应版本号目录（如 `v1.5.0`）直接下
+- **[前往下载最新版本（GitHub Releases Latest）](https://github.com/a1245582339/AUV-TV/releases/latest)** — 不用登录账号即可直接免费下载
 - **[查看全部历史版本](https://github.com/a1245582339/AUV-TV/releases)**
 - **[不想装软件？直接打开在线网页版](https://auvtv.bbroot.com)**
 

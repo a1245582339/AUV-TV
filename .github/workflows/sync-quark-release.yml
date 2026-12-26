@@ -104,7 +104,7 @@ jobs:
             --clobber || true
 
           ls -lh "$OUT_DIR"
-          echo "assets_dir=${OUT_DIR}" >> "$GITHUB_ENV"
+          echo "ASSETS_DIR=${OUT_DIR}" >> "$GITHUB_ENV"
 
       - name: Upload installers to Quark Netdisk
         if: steps.check_secret.outputs.enabled == 'true'

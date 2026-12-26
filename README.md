@@ -75,7 +75,7 @@
 
 ## 全平台下载指引（10 秒看懂你的设备下哪个包）
 
-前往 **[GitHub Releases 最新版下载页](https://github.com/a1245582339/AUV-TV/releases/latest)**（图文安装说明见 **[官网下载指南](https://docs.auvtv.ccwu.cc/download)**）：
+前往 **[GitHub Releases 最新版下载页](https://github.com/a1245582339/AUV-TV/releases/latest)** 或 **[国内高速下载 · 夸克网盘（永久链接・免提取码）](https://pan.quark.cn/s/bb4fcb8535cc)**（图文安装说明见 **[官网下载指南](https://docs.auvtv.ccwu.cc/download)**）：
 
 | 你的设备 | 推荐方式 / 对应安装包文件名 | 小白选包说明 |
 | :--- | :--- | :--- |

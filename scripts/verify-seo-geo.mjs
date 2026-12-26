@@ -633,6 +633,14 @@ function isUrlAllowedForPrivacyGate(rawUrl, relPath) {
     return true;
   }
 
+  // Official Quark Netdisk client release download folder (permanent share)
+  if (
+    host === 'pan.quark.cn' &&
+    pathname === '/s/bb4fcb8535cc'
+  ) {
+    return true;
+  }
+
   // PostHog analytics UI host in VitePress theme script only
   if (
     host === 'us.posthog.com' &&
