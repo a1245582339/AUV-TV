@@ -1,7 +1,7 @@
 {
   "productName": "地道影视",
   "mainBinaryName": "auv-desktop",
-  "version": "1.5.3",
+  "version": "1.5.4",
   "identifier": "com.auv.desktop",
   "build": {
     "beforeBuildCommand": "npm run build:web",
