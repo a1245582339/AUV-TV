@@ -36,9 +36,9 @@ interface GitHubReleaseResponse {
 }
 
 export const DEFAULT_DESKTOP_RELEASE_REPO = 'a1245582339/AUV-TV';
-export const RELEASE_TAG_REGEX = /^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+export const RELEASE_TAG_REGEX = /^(?:latest|v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/;
 export const RELEASE_ASSET_REGEX =
-  /^AUV-[0-9A-Za-z._-]+\.(?:app\.tar\.gz|dmg|exe|msi|AppImage|deb)$/;
+  /^AUV-[0-9A-Za-z._-]+\.(?:app\.tar\.gz|dmg|exe|msi|AppImage|deb|apk)$/;
 
 const UPDATER_USER_AGENT = 'AUV-Desktop-Updater';
 const GITHUB_API_VERSION = '2022-11-28';
@@ -128,7 +128,7 @@ function extractParams(context: PagesContext): {
     };
   }
 
-  const match = pathname.match(/^\/api\/desktop\/download\/([^/]+)\/([^/]+)$/);
+  const match = pathname.match(/^\/api\/(?:desktop|release)\/download\/([^/]+)\/([^/]+)$/);
   if (!match) {
     return { rawTag: undefined, rawAsset: undefined, hasUnsafePath: true };
   }
@@ -136,6 +136,7 @@ function extractParams(context: PagesContext): {
 }
 
 function inferContentType(asset: string): string {
+  if (asset.endsWith('.apk')) return 'application/vnd.android.package-archive';
   if (asset.endsWith('.app.tar.gz')) return 'application/gzip';
   if (asset.endsWith('.dmg')) return 'application/x-apple-diskimage';
   if (asset.endsWith('.msi')) return 'application/x-msi';
@@ -262,15 +263,17 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
       Authorization: `Bearer ${token}`,
     });
 
+    const apiReleaseUrl =
+      tag === 'latest'
+        ? `https://api.github.com/repos/${repo}/releases/latest`
+        : `https://api.github.com/repos/${repo}/releases/tags/${encodeURIComponent(tag)}`;
+
     let releaseRes: Response;
     try {
-      releaseRes = await fetch(
-        `https://api.github.com/repos/${repo}/releases/tags/${encodeURIComponent(tag)}`,
-        {
-          method: 'GET',
-          headers: releaseHeaders,
-        }
-      );
+      releaseRes = await fetch(apiReleaseUrl, {
+        method: 'GET',
+        headers: releaseHeaders,
+      });
     } catch {
       return jsonError(502, 'Failed to reach GitHub Releases API');
     }
@@ -283,7 +286,10 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
     if (releaseRes.status === 403 || releaseRes.status === 429) {
       // Fall back to direct public release download URL on API rate-limit.
       await releaseRes.body?.cancel?.();
-      downloadUrl = `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(asset)}`;
+      downloadUrl =
+        tag === 'latest'
+          ? `https://github.com/${repo}/releases/latest/download/${encodeURIComponent(asset)}`
+          : `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(asset)}`;
     } else if (!releaseRes.ok) {
       await releaseRes.body?.cancel?.();
       return jsonError(502, `GitHub Releases API error (${releaseRes.status})`);
@@ -312,7 +318,10 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
   } else {
     // Public repo mode: stream directly from github.com release download URL to avoid
     // GitHub's 60 req/hr unauthenticated api.github.com rate limit on shared Cloudflare egress IPs.
-    downloadUrl = `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(asset)}`;
+    downloadUrl =
+      tag === 'latest'
+        ? `https://github.com/${repo}/releases/latest/download/${encodeURIComponent(asset)}`
+        : `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(asset)}`;
   }
 
   const rangeHeader = request.headers.get('Range');

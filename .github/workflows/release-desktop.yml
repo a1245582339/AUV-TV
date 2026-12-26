@@ -868,11 +868,24 @@ jobs:
               print("::warning::No valid platform signatures found; skipping latest.json.")
               sys.exit(0)
 
+          android = {
+              "mobile-arm64": {
+                  "url": f"{base_url}/AUV-{tag}-Android-Phone-Tablet-arm64.apk",
+              },
+              "tv-arm64": {
+                  "url": f"{base_url}/AUV-{tag}-AndroidTV-64bit-arm64.apk",
+              },
+              "tv-armv7": {
+                  "url": f"{base_url}/AUV-{tag}-AndroidTV-32bit-armv7.apk",
+              },
+          }
+
           manifest = {
               "version": version,
               "notes": notes,
               "pub_date": pub_date,
               "platforms": platforms,
+              "android": android,
           }
 
           manifest_path = work_dir / "latest.json"

@@ -788,9 +788,6 @@ describe('Desktop vs Web Settings & TopNavBar Separation + Bottom Web Admin Logi
     expect(container.querySelector('[data-testid="settings-auto-update-row"]')).not.toBeNull();
     expect(container.querySelector('[data-testid="settings-check-update-row"]')).not.toBeNull();
     expect(container.querySelector('[data-testid="settings-desktop-env-card"]')).not.toBeNull();
-    expect(container.querySelector('[data-testid="settings-local-proxy-status"]')?.textContent).toContain(
-      '运行中 · 127.0.0.1:19321'
-    );
     expect(container.textContent).toContain('当前版本：v1.4.2 · macOS Apple Silicon');
     expect(container.querySelector('[data-testid="settings-update-available-pill"]')?.textContent).toContain(
       '发现 v1.5.0'

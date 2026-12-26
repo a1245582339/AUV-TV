@@ -30,6 +30,7 @@ import com.auv.core.SyncDriveProvider
 import com.auv.core.SyncSourceMatcher
 import com.auv.core.TvBoxLiveSource
 import com.auv.core.TvBoxSubscription
+import com.auv.core.UpdateCheckResult
 import com.auv.core.VodDetail
 import com.auv.core.VodItem
 import com.auv.core.WatchHistoryItem
@@ -450,7 +451,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                         val nextKey = first?.key ?: "__douban__"
                         selectSite(nextKey)
                         if (!fromSync) {
-                            showToast("已加载点播源（${sub.sites.size} 个站点）")
+                            showToast("已加载点播源")
                             if (repo.getSyncStatus().isLinked) {
                                 scheduleDebouncedSyncPush()
                             }
@@ -508,7 +509,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                     _activeLiveSourceIdx.value = 0
                     loadLiveSource(0, forceRefresh = true)
                     if (!fromSync) {
-                        showToast("已加载直播源（${res.sources.size} 条路线）")
+                        showToast("已加载直播源")
                         if (repo.getSyncStatus().isLinked) {
                             scheduleDebouncedSyncPush()
                         }
@@ -562,7 +563,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                     refreshHealthySiteFlows()
                     if (manual) {
                         val aliveCnt = outcomes.count { it.alive }
-                        showToast("测速完成：可用活源 $aliveCnt / ${outcomes.size} 个")
+                        showToast("已刷新，$aliveCnt 个站点可用")
                     }
                     // Auto-hop if current active site was found dead and home was empty
                     val currentKey = _activeSiteKey.value
@@ -575,7 +576,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
                 .onFailure {
-                    if (manual) showToast(friendlyError(it, "站点测速巡检失败"))
+                    if (manual) showToast(friendlyError(it, "刷新失败，请稍后重试"))
                 }
             _siteProbing.value = false
         }
@@ -584,7 +585,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     fun resetSiteCircuitBreakers() {
         repo.resetAllSiteCircuitBreakers()
         refreshHealthySiteFlows()
-        showToast("已重置离线源熔断状态")
+        showToast("已恢复隐藏站点")
     }
 
     private fun friendlyError(t: Throwable, fallback: String): String = when (t) {
@@ -757,9 +758,6 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
             runCatching { repo.resolveRelayPlayback(item) }
                 .onSuccess { target ->
                     _relayResolvingTitle.value = null
-                    if (target.switchedSite) {
-                        showToast("已匹配「${target.detail.siteName}」继续播放")
-                    }
                     val detailWithPic = if (target.detail.vodPic.isBlank() && item.vodPic.isNotBlank()) {
                         target.detail.copy(vodPic = item.vodPic)
                     } else {
@@ -1389,13 +1387,22 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
 
     fun checkAppUpdate(silent: Boolean = false) {
         viewModelScope.launch {
-            val found = ApkUpdater.checkForUpdate(BuildConfig.VERSION_NAME, "mobile-arm64")
-            if (found != null) {
-                if (!silent || repo.store.skippedUpdateVersion != found.version) {
-                    _availableUpdate.value = found
+            when (val res = ApkUpdater.checkForUpdateDetailed(BuildConfig.VERSION_NAME, "mobile-arm64")) {
+                is UpdateCheckResult.Available -> {
+                    if (!silent || repo.store.skippedUpdateVersion != res.update.version) {
+                        _availableUpdate.value = res.update
+                    }
                 }
-            } else if (!silent) {
-                showToast("当前已是最新版本 v${BuildConfig.VERSION_NAME}")
+                is UpdateCheckResult.UpToDate -> {
+                    if (!silent) {
+                        showToast("当前已是最新版本 v${BuildConfig.VERSION_NAME}")
+                    }
+                }
+                UpdateCheckResult.Failed -> {
+                    if (!silent) {
+                        showToast("检查更新失败，请稍后重试")
+                    }
+                }
             }
         }
     }

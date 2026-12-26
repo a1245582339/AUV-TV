@@ -29,7 +29,7 @@ function formatHealthStatusChip(rec: SiteHealthRecord | undefined, now: number):
 } | null {
   if (!rec) return null;
   if (rec.cooldownUntil > now) {
-    return { text: '已熔断', tone: 'dead' };
+    return { text: '不可用', tone: 'dead' };
   }
   if (rec.avgLatencyMs > 0) {
     if (rec.score >= 82) {
@@ -178,10 +178,10 @@ export const SourcePickerModal: React.FC<SourcePickerModalProps> = ({
                 className="tv-pill-btn is-subtle"
                 data-testid="reset-circuit-breakers-btn"
                 onClick={handleResetCircuitBreakers}
-                title="解除全部 24 小时离线死源熔断冷却"
+                title="恢复全部已隐藏站点"
               >
                 <RotateCcw size={13} />
-                <span>重置熔断 ({totalCooledCount})</span>
+                <span>恢复隐藏 ({totalCooledCount})</span>
               </button>
             )}
             <button type="button" className="tv-pill-btn is-subtle" onClick={onOpenConfigModal}>
@@ -241,7 +241,7 @@ export const SourcePickerModal: React.FC<SourcePickerModalProps> = ({
                 onClick={() => setShowCooledDown((v) => !v)}
               >
                 <span>
-                  已自动沉底折叠 {cooledDownSites.length} 个连续无响应死源（24 小时熔断冷却中）
+                  已隐藏 {cooledDownSites.length} 个不可用站点
                 </span>
                 {showCooledDown ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
               </button>

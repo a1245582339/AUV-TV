@@ -514,4 +514,76 @@ describe('Cloudflare Pages Desktop Release Proxy (/api/desktop/download/[tag]/[a
     });
     expect(postRes.status).toBe(405);
   });
+
+  it('populates proxied Android APK update & download URLs in latest.json and streams .apk with latest tag support', async () => {
+    expect(validateReleaseTag('latest')).toBe('latest');
+    expect(validateReleaseAsset('AUV-v1.5.0-Android-Phone-Tablet-arm64.apk')).toBe(
+      'AUV-v1.5.0-Android-Phone-Tablet-arm64.apk'
+    );
+    expect(validateReleaseAsset('AUV-v1.5.0-AndroidTV-32bit-armv7.apk')).toBe(
+      'AUV-v1.5.0-AndroidTV-32bit-armv7.apk'
+    );
+
+    const apkBytes = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x11, 0x22]);
+    installFetchMock(async (input) => {
+      const url = String(input);
+      if (url === 'https://github.com/a1245582339/AUV-TV/releases/latest/download/latest.json') {
+        return new Response(
+          JSON.stringify({
+            version: '1.5.0',
+            notes: 'v1.5.0',
+            pub_date: '2026-12-26T02:14:34Z',
+            platforms: {
+              'darwin-aarch64': {
+                signature: 'SIG_MAC',
+                url: 'https://github.com/a1245582339/AUV-TV/releases/download/v1.5.0/AUV-v1.5.0-macOS-AppleSilicon-M1-M4.app.tar.gz',
+              },
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (
+        url ===
+        'https://github.com/a1245582339/AUV-TV/releases/download/v1.5.0/AUV-v1.5.0-Android-Phone-Tablet-arm64.apk'
+      ) {
+        return new Response(apkBytes, {
+          status: 200,
+          headers: { 'Content-Length': String(apkBytes.byteLength) },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    const feedRes = await latestOnRequest({
+      request: new Request('https://auvtv.bbroot.com/api/desktop/latest.json'),
+      env: {},
+    });
+    expect(feedRes.status).toBe(200);
+    const manifest = await feedRes.json();
+    expect(manifest.tag).toBe('v1.5.0');
+    expect(manifest.android['mobile-arm64'].url).toBe(
+      'https://auvtv.bbroot.com/api/desktop/download/v1.5.0/AUV-v1.5.0-Android-Phone-Tablet-arm64.apk'
+    );
+    expect(manifest.android['tv-arm64'].url).toBe(
+      'https://auvtv.bbroot.com/api/desktop/download/v1.5.0/AUV-v1.5.0-AndroidTV-64bit-arm64.apk'
+    );
+    expect(manifest.android['tv-armv7'].url).toBe(
+      'https://auvtv.bbroot.com/api/desktop/download/v1.5.0/AUV-v1.5.0-AndroidTV-32bit-armv7.apk'
+    );
+    expect(manifest.downloads['macos-arm64']).toBe(
+      'https://auvtv.bbroot.com/api/desktop/download/v1.5.0/AUV-v1.5.0-macOS-AppleSilicon-M1-M4.dmg'
+    );
+
+    const apkRes = await downloadOnRequest({
+      request: new Request(
+        'https://auvtv.bbroot.com/api/release/download/v1.5.0/AUV-v1.5.0-Android-Phone-Tablet-arm64.apk'
+      ),
+      params: { tag: 'v1.5.0', asset: 'AUV-v1.5.0-Android-Phone-Tablet-arm64.apk' },
+      env: {},
+    });
+    expect(apkRes.status).toBe(200);
+    expect(apkRes.headers.get('Content-Type')).toBe('application/vnd.android.package-archive');
+    expect(Array.from(new Uint8Array(await apkRes.arrayBuffer()))).toEqual(Array.from(apkBytes));
+  });
 });

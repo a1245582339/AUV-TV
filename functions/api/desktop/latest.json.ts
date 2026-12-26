@@ -40,12 +40,51 @@ export interface TauriUpdaterPlatformEntry {
   [key: string]: unknown;
 }
 
+export interface AndroidUpdateArtifact {
+  url: string;
+  sha256?: string;
+}
+
 export interface TauriUpdaterManifest {
   version: string;
+  tag?: string;
   notes?: string;
   pub_date?: string;
   platforms: Record<string, TauriUpdaterPlatformEntry>;
+  android?: Record<string, AndroidUpdateArtifact>;
+  downloads?: Record<string, string>;
   [key: string]: unknown;
+}
+
+const ANDROID_ASSET_TEMPLATES: ReadonlyArray<readonly [string, (tag: string) => string]> = [
+  ['mobile-arm64', (tag) => `AUV-${tag}-Android-Phone-Tablet-arm64.apk`],
+  ['tv-arm64', (tag) => `AUV-${tag}-AndroidTV-64bit-arm64.apk`],
+  ['tv-armv7', (tag) => `AUV-${tag}-AndroidTV-32bit-armv7.apk`],
+];
+
+const USER_DOWNLOAD_TEMPLATES: ReadonlyArray<readonly [string, (tag: string) => string]> = [
+  ['android-mobile-arm64', (tag) => `AUV-${tag}-Android-Phone-Tablet-arm64.apk`],
+  ['android-tv-arm64', (tag) => `AUV-${tag}-AndroidTV-64bit-arm64.apk`],
+  ['android-tv-armv7', (tag) => `AUV-${tag}-AndroidTV-32bit-armv7.apk`],
+  ['macos-arm64', (tag) => `AUV-${tag}-macOS-AppleSilicon-M1-M4.dmg`],
+  ['macos-intel', (tag) => `AUV-${tag}-macOS-Intel.dmg`],
+  ['windows-x64-exe', (tag) => `AUV-${tag}-Windows-64bit-Setup.exe`],
+  ['windows-x64-msi', (tag) => `AUV-${tag}-Windows-64bit-MSI.msi`],
+  ['linux-x64-appimage', (tag) => `AUV-${tag}-Linux-64bit.AppImage`],
+  ['linux-x64-deb', (tag) => `AUV-${tag}-Linux-64bit-Ubuntu-Debian.deb`],
+];
+
+function normalizeReleaseTagFromVersion(version: string, releaseTag?: string): string {
+  const cleanTag = (releaseTag || '').trim();
+  if (/^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(cleanTag)) {
+    return cleanTag;
+  }
+  const cleanVer = version.trim().replace(/^v/i, '');
+  return cleanVer ? `v${cleanVer}` : '';
+}
+
+function buildProxiedDownloadUrl(requestHost: string, tag: string, assetName: string): string {
+  return `https://${requestHost}/api/desktop/download/${encodeURIComponent(tag)}/${encodeURIComponent(assetName)}`;
 }
 
 export const DEFAULT_DESKTOP_RELEASE_REPO = 'a1245582339/AUV-TV';
@@ -210,10 +249,42 @@ export function validateAndRewriteManifest(
     rewrittenPlatforms[platformKey] = nextEntry as TauriUpdaterPlatformEntry;
   }
 
+  const resolvedTag = normalizeReleaseTagFromVersion(version, releaseTag);
+  const existingAndroid = isPlainObject(rawManifest.android) ? rawManifest.android : {};
+  const rewrittenAndroid: Record<string, AndroidUpdateArtifact> = {};
+
+  for (const [variantKey, entry] of Object.entries(existingAndroid)) {
+    if (!isPlainObject(entry) || typeof entry.url !== 'string' || !entry.url.trim()) continue;
+    rewrittenAndroid[variantKey] = {
+      ...entry,
+      url: rewritePlatformAssetUrl(entry.url.trim(), requestHost, resolvedTag, releaseAssets),
+    } as AndroidUpdateArtifact;
+  }
+
+  if (resolvedTag) {
+    for (const [variantKey, buildName] of ANDROID_ASSET_TEMPLATES) {
+      if (!rewrittenAndroid[variantKey]) {
+        rewrittenAndroid[variantKey] = {
+          url: buildProxiedDownloadUrl(requestHost, resolvedTag, buildName(resolvedTag)),
+        };
+      }
+    }
+  }
+
+  const downloads: Record<string, string> = {};
+  if (resolvedTag) {
+    for (const [dlKey, buildName] of USER_DOWNLOAD_TEMPLATES) {
+      downloads[dlKey] = buildProxiedDownloadUrl(requestHost, resolvedTag, buildName(resolvedTag));
+    }
+  }
+
   return {
     ...rawManifest,
     version: version.trim(),
+    ...(resolvedTag ? { tag: resolvedTag } : {}),
     platforms: rewrittenPlatforms,
+    ...(Object.keys(rewrittenAndroid).length > 0 ? { android: rewrittenAndroid } : {}),
+    ...(Object.keys(downloads).length > 0 ? { downloads } : {}),
   };
 }
 

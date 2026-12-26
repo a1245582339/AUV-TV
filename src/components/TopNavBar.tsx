@@ -480,7 +480,7 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
               </div>
 
               <p className="tv-docs-subtitle">
-                地道影视 · AUV 是一款永久免费、零广告的纯空壳影视播放器，不内置任何影视片源。按以下几步即可开始观影：
+                地道影视 · AUV 不内置片源，配置订阅后即可开始观影：
               </p>
 
               <div className="tv-docs-steps">
@@ -517,9 +517,9 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
                 <div className="tv-docs-step-card">
                   <span className="tv-docs-step-num">04</span>
                   <div className="tv-docs-step-body">
-                    <strong>纯空壳架构，配置仅存本地</strong>
+                    <strong>配置仅存本地</strong>
                     <p>
-                      所有订阅地址、观看记录与播放偏好都保存在你自己的设备本地，不托管、不上传任何内容。
+                      订阅地址、观看记录与偏好默认保存在当前设备本地。
                     </p>
                   </div>
                 </div>

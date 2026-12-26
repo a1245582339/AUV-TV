@@ -348,7 +348,7 @@ fun MobileRootScreen(vm: MobileViewModel) {
                 ) {
                     CircularProgressIndicator(color = CinemaTheme.AccentCyan, strokeWidth = 2.5.dp, modifier = Modifier.size(32.dp))
                     Spacer(Modifier.height(14.dp))
-                    Text("正在为您匹配最佳线路续播", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    Text("正在打开...", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                     Spacer(Modifier.height(4.dp))
                     Text("《$title》", color = CinemaTheme.AccentCyan, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
@@ -1111,7 +1111,7 @@ private fun MobileSyncDrivePickerDialog(
             Column {
                 Text("选择同步网盘", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 17.sp)
                 Spacer(Modifier.height(3.dp))
-                Text("同步数据保存在您的个人网盘「/地道影视同步/」目录", color = CinemaTheme.TextMuted, fontSize = 12.sp)
+                Text("同步数据保存在你的个人网盘", color = CinemaTheme.TextMuted, fontSize = 12.sp)
             }
         },
         text = {
@@ -1819,7 +1819,7 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
                     Column {
                         Text("切换片源站点", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 17.sp)
                         if (filteredDeadCount > 0) {
-                            Text("已自动隐藏 $filteredDeadCount 个离线站点", color = CinemaTheme.TextMuted, fontSize = 11.5.sp)
+                            Text("已隐藏 $filteredDeadCount 个不可用站点", color = CinemaTheme.TextMuted, fontSize = 11.5.sp)
                         }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -2810,10 +2810,8 @@ private fun MobileDetailScreen(vm: MobileViewModel, titleHint: String, onBack: (
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     CircularProgressIndicator(color = CinemaTheme.AccentCyan, strokeWidth = 1.6.dp, modifier = Modifier.size(11.dp))
                                     Spacer(Modifier.width(5.dp))
-                                    Text("线路测速中...", color = CinemaTheme.AccentCyan, fontSize = 11.sp)
+                                    Text("测速中...", color = CinemaTheme.AccentCyan, fontSize = 11.sp)
                                 }
-                            } else if (lineProbes.isNotEmpty()) {
-                                Text("已按实测速度优选最快线路", color = CinemaTheme.TextMuted, fontSize = 11.sp)
                             }
                         }
                         Spacer(Modifier.height(8.dp))
@@ -3136,8 +3134,8 @@ private fun MobileSettingsScreen(
             onRequestUnlinkDevice = { dev -> confirmUnlinkDevice = dev },
         )
 
-        // 2. SUBSCRIPTION SOURCES & SITE SPEED PATROL
-        SettingsGroupSection(title = "片源配置与测速过滤") {
+        // 2. SUBSCRIPTION SOURCES
+        SettingsGroupSection(title = "片源配置") {
             Column(modifier = Modifier.padding(16.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     SettingsIconBadge(Icons.Rounded.Link)
@@ -3146,9 +3144,9 @@ private fun MobileSettingsScreen(
                         Text("点播订阅源", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.5.sp)
                         Text(
                             if (sub != null) {
-                                "已加载 ${sub!!.sites.size} 个站点 · 可用活源 ${healthySites.size} 个"
+                                "${healthySites.size} 个可用站点"
                             } else {
-                                "支持标准 TVBox JSON / 多仓 / 加密源"
+                                "未配置"
                             },
                             color = if (sub != null) CinemaTheme.Success else CinemaTheme.TextMuted,
                             fontSize = 11.5.sp,
@@ -3156,7 +3154,7 @@ private fun MobileSettingsScreen(
                     }
                 }
                 Spacer(Modifier.height(12.dp))
-                SleekUrlInput(vodInput, { vodInput = it }, "粘贴点播订阅配置地址") { vm.applyVodSubscription(vodInput) }
+                SleekUrlInput(vodInput, { vodInput = it }, "输入点播源地址") { vm.applyVodSubscription(vodInput) }
                 Spacer(Modifier.height(10.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -3164,14 +3162,14 @@ private fun MobileSettingsScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     if (sub != null) {
-                        FrostedGlassPill(if (siteProbing) "测速巡检中..." else "重新测速刷新") {
+                        FrostedGlassPill(if (siteProbing) "刷新中..." else "刷新站点") {
                             if (!siteProbing) vm.triggerSiteHealthPatrol(forceRefresh = true, manual = true)
                         }
                         if (allSitesHealth.size > healthySites.size) {
-                            FrostedGlassPill("重置熔断") { vm.resetSiteCircuitBreakers() }
+                            FrostedGlassPill("恢复隐藏") { vm.resetSiteCircuitBreakers() }
                         }
                     }
-                    WhitePrimaryPill(if (homeLoading) "正在解析..." else "保存并加载", enabled = !homeLoading) {
+                    WhitePrimaryPill(if (homeLoading) "加载中..." else "保存并加载", enabled = !homeLoading) {
                         vm.applyVodSubscription(vodInput)
                     }
                 }
@@ -3184,19 +3182,19 @@ private fun MobileSettingsScreen(
                     SettingsIconBadge(Icons.Rounded.LiveTv)
                     Spacer(Modifier.width(10.dp))
                     Column {
-                        Text("电视直播源（独立配置）", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.5.sp)
+                        Text("电视直播源", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.5.sp)
                         Text(
-                            if (liveSources.isNotEmpty()) "已就绪 ${liveSources.size} 条直播路线" else "支持 M3U / TXT 直播表或独立 TVBox 直播地址",
+                            if (liveSources.isNotEmpty()) "${liveSources.size} 条直播路线" else "未配置",
                             color = if (liveSources.isNotEmpty()) CinemaTheme.Success else CinemaTheme.TextMuted,
                             fontSize = 11.5.sp,
                         )
                     }
                 }
                 Spacer(Modifier.height(12.dp))
-                SleekUrlInput(liveInput, { liveInput = it }, "粘贴 M3U / TXT 直播源地址") { vm.applyLiveSubscription(liveInput) }
+                SleekUrlInput(liveInput, { liveInput = it }, "输入直播源地址") { vm.applyLiveSubscription(liveInput) }
                 Spacer(Modifier.height(10.dp))
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    WhitePrimaryPill(if (liveLoading) "正在解析..." else "保存并加载直播源", enabled = !liveLoading) {
+                    WhitePrimaryPill(if (liveLoading) "加载中..." else "保存并加载", enabled = !liveLoading) {
                         vm.applyLiveSubscription(liveInput)
                     }
                 }
@@ -3232,16 +3230,16 @@ private fun MobileSettingsScreen(
             }
 
             HorizontalDivider(thickness = 0.5.dp, color = CinemaTheme.Hairline, modifier = Modifier.padding(horizontal = 16.dp))
-            SettingsClickableRow(Icons.Rounded.NotificationsActive, "追更列表立即巡检", "${follows.size} 部在追") {
+            SettingsClickableRow(Icons.Rounded.NotificationsActive, "检查追更更新", "${follows.size} 部在追") {
                 vm.checkFollowedSeriesSilently()
-                vm.showToast("正在后台检查追更剧集最新集数")
+                vm.showToast("正在检查更新")
             }
             HorizontalDivider(thickness = 0.5.dp, color = CinemaTheme.Hairline, modifier = Modifier.padding(horizontal = 16.dp))
-            SettingsClickableRow(Icons.Rounded.Tune, "立即检查应用更新", "v${BuildConfig.VERSION_NAME}") { vm.checkAppUpdate(silent = false) }
+            SettingsClickableRow(Icons.Rounded.Tune, "检查应用更新", "v${BuildConfig.VERSION_NAME}") { vm.checkAppUpdate(silent = false) }
             HorizontalDivider(thickness = 0.5.dp, color = CinemaTheme.Hairline, modifier = Modifier.padding(horizontal = 16.dp))
-            SettingsClickableRow(Icons.Rounded.History, "观看历史记录", "${history.size} 条") { vm.selectTab(MobileTab.HISTORY) }
+            SettingsClickableRow(Icons.Rounded.History, "观看历史", "${history.size} 条") { vm.selectTab(MobileTab.HISTORY) }
             HorizontalDivider(thickness = 0.5.dp, color = CinemaTheme.Hairline, modifier = Modifier.padding(horizontal = 16.dp))
-            SettingsClickableRow(Icons.Rounded.DeleteOutline, "清空本地页面缓存", "已缓存 $cacheCount 项", danger = true) { confirmClearCache = true }
+            SettingsClickableRow(Icons.Rounded.DeleteOutline, "清空本地缓存", "已缓存 $cacheCount 项", danger = true) { confirmClearCache = true }
         }
         Spacer(Modifier.height(104.dp))
     }

@@ -26,8 +26,7 @@ export const AppDownloadGateCard: React.FC<AppDownloadGateProps> = ({
         {contextLabel ? `「${contextLabel}」属于网盘片源` : '网盘功能请下载桌面客户端 App'}
       </h2>
       <p className="tv-app-gate-desc">
-        网页端网盘解析与高码率云盘播放受限于云端代理流量额度。下载安装地道影视（AUV）桌面客户端后，将在本机运行高速代理直连夸克、UC、百度、阿里云盘及
-        123 云盘，无任何流量与画质限制。
+        请下载安装地道影视桌面客户端，绑定夸克、UC、百度、阿里云盘及 123 云盘后直接观看。
       </p>
       <p className="tv-app-gate-subnote">
         网页端在线点播与电视直播不受限制，可直接免费观看。

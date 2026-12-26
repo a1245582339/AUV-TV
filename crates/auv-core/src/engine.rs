@@ -959,7 +959,7 @@ impl AuvEngine {
                 !matches!(
                     s.capability,
                     Some(SiteCapability::Config) | Some(SiteCapability::Notice)
-                )
+                ) && !s.api.to_ascii_lowercase().contains("bili")
             })
             .collect();
 

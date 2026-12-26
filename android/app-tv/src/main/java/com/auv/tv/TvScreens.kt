@@ -341,7 +341,7 @@ fun TvRootScreen(vm: TvViewModel) {
                 ) {
                     CircularProgressIndicator(color = TvCinema.AccentCyan, strokeWidth = 3.dp, modifier = Modifier.size(38.dp))
                     Spacer(Modifier.height(16.dp))
-                    Text("正在为您匹配最佳线路续播", color = TvCinema.TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                    Text("正在打开...", color = TvCinema.TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                     Spacer(Modifier.height(6.dp))
                     Text("《$title》", color = TvCinema.AccentCyan, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
@@ -1320,7 +1320,7 @@ private fun TvSyncDrivePickerDialog(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text("选择同步网盘", color = TvCinema.TextPrimary, fontSize = 21.sp, fontWeight = FontWeight.ExtraBold)
-                Text("同步数据保存在个人网盘「/地道影视同步/」目录", color = TvCinema.TextMuted, fontSize = 13.sp)
+                Text("同步数据保存在你的个人网盘", color = TvCinema.TextMuted, fontSize = 13.sp)
                 Spacer(Modifier.height(4.dp))
                 SyncDriveProvider.entries.forEachIndexed { idx, provider ->
                     val logged = loggedMap[provider]
@@ -2160,7 +2160,7 @@ private fun TvHomeStage(
                     Column {
                         Text("切换片源站点", color = TvCinema.TextPrimary, fontWeight = FontWeight.Bold)
                         if (filteredDeadCount > 0) {
-                            Text("已自动隐藏 $filteredDeadCount 个离线站点", color = TvCinema.TextMuted, fontSize = 12.sp)
+                            Text("已隐藏 $filteredDeadCount 个不可用站点", color = TvCinema.TextMuted, fontSize = 12.sp)
                         }
                     }
                     TvFocusCard(
@@ -2840,9 +2840,7 @@ private fun TvDetailStage(vm: TvViewModel, titleHint: String, onBack: () -> Unit
                 ) {
                     Text("播放线路", color = TvCinema.TextSecondary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                     if (lineProbing) {
-                        Text("正在对候选线路测速优选...", color = TvCinema.AccentCyan, fontSize = 12.5.sp)
-                    } else if (lineProbes.isNotEmpty()) {
-                        Text("已自动优选实测最快线路", color = TvCinema.TextMuted, fontSize = 12.5.sp)
+                        Text("测速中...", color = TvCinema.AccentCyan, fontSize = 12.5.sp)
                     }
                 }
                 Spacer(Modifier.height(8.dp))
@@ -3262,7 +3260,7 @@ private fun TvCloudStage(
             }
         } else if (files.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("选择上方网盘并登录，绑定后即可大屏直连播放原画", color = TvCinema.TextMuted, fontSize = 16.sp)
+                Text("请先选择并登录网盘", color = TvCinema.TextMuted, fontSize = 16.sp)
             }
         } else {
             LazyColumn(
@@ -3414,7 +3412,7 @@ private fun TvSettingsStage(
                         CircularProgressIndicator(color = TvCinema.AccentCyan, modifier = Modifier.size(28.dp))
                     }
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("局域网扫码推送（附加网盘凭证）", color = TvCinema.TextPrimary, fontSize = 15.5.sp, fontWeight = FontWeight.Bold)
+                        Text("手机扫码推送", color = TvCinema.TextPrimary, fontSize = 15.5.sp, fontWeight = FontWeight.Bold)
                         Spacer(Modifier.height(4.dp))
                         Text(
                             lanStatus.ifBlank { "同一局域网下手机扫码可推送订阅地址与个人网盘凭证" },
@@ -3497,7 +3495,7 @@ private fun TvSettingsStage(
                 TvFocusCard(
                     onClick = {
                         vm.checkFollowedSeriesSilently()
-                        vm.showBanner("正在后台检查 ${follows.size} 部追更剧集最新正片")
+                        vm.showBanner("正在检查更新")
                     },
                     cornerRadius = 14.dp,
                     scaleOnFocus = 1.03f,

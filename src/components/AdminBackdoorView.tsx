@@ -196,7 +196,7 @@ export const AdminBackdoorView: React.FC<AdminBackdoorViewProps> = ({
               返回设置
             </button>
           </div>
-          <p className="tv-admin-hint">桌面客户端走本机代理，无需网页端管理员鉴权。</p>
+          <p className="tv-admin-hint">桌面端无需此项登录。</p>
         </div>
       </section>
     );

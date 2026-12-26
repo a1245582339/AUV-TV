@@ -31,6 +31,7 @@ import com.auv.core.SyncDriveProvider
 import com.auv.core.SyncSourceMatcher
 import com.auv.core.TvBoxLiveSource
 import com.auv.core.TvBoxSubscription
+import com.auv.core.UpdateCheckResult
 import com.auv.core.VodDetail
 import com.auv.core.VodItem
 import com.auv.core.WatchHistoryItem
@@ -567,7 +568,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
                     refreshHealthySiteFlows()
                     if (manual) {
                         val aliveCnt = outcomes.count { it.alive }
-                        showBanner("测速完成：可用活源 $aliveCnt / ${outcomes.size} 个")
+                        showBanner("已刷新，$aliveCnt 个站点可用")
                     }
                     val currentKey = _activeSiteKey.value
                     if (currentKey != "__douban__" &&
@@ -579,7 +580,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
                 .onFailure {
-                    if (manual) showBanner(friendlyError(it, "站点测速巡检失败"))
+                    if (manual) showBanner(friendlyError(it, "刷新失败，请稍后重试"))
                 }
             _siteProbing.value = false
         }
@@ -588,7 +589,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     fun resetSiteCircuitBreakers() {
         repo.resetAllSiteCircuitBreakers()
         refreshHealthySiteFlows()
-        showBanner("已重置全部离线源熔断状态")
+        showBanner("已恢复隐藏站点")
     }
 
     private fun friendlyError(t: Throwable, fallback: String): String = when (t) {
@@ -768,12 +769,14 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
             runCatching { repo.resolveRelayPlayback(item) }
                 .onSuccess { target ->
                     _relayResolvingTitle.value = null
-                    if (target.switchedSite) {
-                        showBanner("已匹配「${target.detail.siteName}」继续播放")
+                    val detailWithPic = if (target.detail.vodPic.isBlank() && item.vodPic.isNotBlank()) {
+                        target.detail.copy(vodPic = item.vodPic)
+                    } else {
+                        target.detail
                     }
-                    startDetailCandidateProbing(target.detail)
+                    startDetailCandidateProbing(detailWithPic)
                     openPlayer(
-                        detail = target.detail,
+                        detail = detailWithPic,
                         lineIndex = target.lineIndex,
                         episodeIndex = target.episodeIndex,
                         startPositionMs = target.startPositionMs,
@@ -1427,11 +1430,20 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     fun checkAppUpdate(silent: Boolean = false) {
         viewModelScope.launch {
             val variant = if (Build.SUPPORTED_64_BIT_ABIS.isNotEmpty()) "tv-arm64" else "tv-armv7"
-            val found = ApkUpdater.checkForUpdate(BuildConfig.VERSION_NAME, variant)
-            if (found != null) {
-                _availableUpdate.value = found
-            } else if (!silent) {
-                showBanner("当前已是最新版本 v${BuildConfig.VERSION_NAME}")
+            when (val res = ApkUpdater.checkForUpdateDetailed(BuildConfig.VERSION_NAME, variant)) {
+                is UpdateCheckResult.Available -> {
+                    _availableUpdate.value = res.update
+                }
+                is UpdateCheckResult.UpToDate -> {
+                    if (!silent) {
+                        showBanner("当前已是最新版本 v${BuildConfig.VERSION_NAME}")
+                    }
+                }
+                UpdateCheckResult.Failed -> {
+                    if (!silent) {
+                        showBanner("检查更新失败，请稍后重试")
+                    }
+                }
             }
         }
     }

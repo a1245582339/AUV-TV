@@ -23,6 +23,7 @@ data class AndroidUpdateArtifact(
 @Serializable
 data class LatestUpdateManifest(
     val version: String = "",
+    val tag: String = "",
     val notes: String = "",
     val pub_date: String = "",
     val android: Map<String, AndroidUpdateArtifact> = emptyMap(),
@@ -34,44 +35,115 @@ data class AvailableApkUpdate(
     val downloadUrl: String,
 )
 
+sealed interface UpdateCheckResult {
+    data class Available(val update: AvailableApkUpdate) : UpdateCheckResult
+    data class UpToDate(val latestVersion: String) : UpdateCheckResult
+    data object Failed : UpdateCheckResult
+}
+
 object ApkUpdater {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+    private val checkHttp = OkHttpClient.Builder()
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
+        .callTimeout(10, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .build()
+
     private val http = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
+        .followRedirects(true)
         .build()
 
-    private val endpoints = listOf(
-        "https://auvtv.bbroot.com/api/desktop/latest.json",
-        "https://auvtv.ccwu.cc/api/desktop/latest.json",
-        "https://auvbox.bbroot.com/api/desktop/latest.json",
+    private val proxyHosts = listOf(
+        "auvtv.bbroot.com",
+        "auvbox.bbroot.com",
+        "auvtv.ccwu.cc",
+        "tvbox-web-87r.pages.dev",
     )
 
-    suspend fun checkForUpdate(
+    private val endpoints = proxyHosts.map { "https://$it/api/desktop/latest.json" }
+
+    suspend fun checkForUpdateDetailed(
         currentVersion: String,
         variantKey: String, // e.g. "mobile-arm64", "tv-arm64", "tv-armv7"
-    ): AvailableApkUpdate? = withContext(Dispatchers.IO) {
+    ): UpdateCheckResult = withContext(Dispatchers.IO) {
         for (ep in endpoints) {
             val res = runCatching {
                 val req = Request.Builder().url(ep).build()
-                http.newCall(req).execute().use { resp ->
+                checkHttp.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) return@use null
                     val body = resp.body?.string() ?: return@use null
                     json.decodeFromString<LatestUpdateManifest>(body)
                 }
             }.getOrNull() ?: continue
 
-            val artifact = res.android[variantKey] ?: continue
-            if (artifact.url.isNotBlank() && isNewerSemVer(res.version, currentVersion)) {
-                return@withContext AvailableApkUpdate(
-                    version = res.version,
-                    notes = res.notes,
-                    downloadUrl = artifact.url,
+            val cleanVersion = res.version.trim()
+            if (cleanVersion.isEmpty()) continue
+
+            val artifactUrl = resolveAndroidArtifactUrl(res, ep, variantKey)
+            if (artifactUrl.isNotBlank() && isNewerSemVer(cleanVersion, currentVersion)) {
+                return@withContext UpdateCheckResult.Available(
+                    AvailableApkUpdate(
+                        version = cleanVersion,
+                        notes = res.notes,
+                        downloadUrl = artifactUrl,
+                    ),
                 )
             }
-            return@withContext null
+            return@withContext UpdateCheckResult.UpToDate(cleanVersion)
         }
-        null
+        UpdateCheckResult.Failed
+    }
+
+    suspend fun checkForUpdate(
+        currentVersion: String,
+        variantKey: String,
+    ): AvailableApkUpdate? = when (val result = checkForUpdateDetailed(currentVersion, variantKey)) {
+        is UpdateCheckResult.Available -> result.update
+        else -> null
+    }
+
+    private fun resolveAndroidArtifactUrl(
+        manifest: LatestUpdateManifest,
+        endpointUrl: String,
+        variantKey: String,
+    ): String {
+        val explicit = manifest.android[variantKey]?.url?.trim().orEmpty()
+        if (explicit.isNotBlank()) return explicit
+
+        val tag = manifest.tag.trim().ifBlank {
+            val v = manifest.version.trim().trimStart('v', 'V')
+            if (v.isNotBlank()) "v$v" else ""
+        }
+        if (tag.isBlank()) return ""
+        val assetName = when (variantKey) {
+            "mobile-arm64" -> "AUV-$tag-Android-Phone-Tablet-arm64.apk"
+            "tv-arm64" -> "AUV-$tag-AndroidTV-64bit-arm64.apk"
+            "tv-armv7" -> "AUV-$tag-AndroidTV-32bit-armv7.apk"
+            else -> return ""
+        }
+        val host = runCatching { Uri.parse(endpointUrl).host }.getOrNull()
+            ?.takeIf { it.isNotBlank() }
+            ?: proxyHosts.first()
+        return "https://$host/api/desktop/download/$tag/$assetName"
+    }
+
+    private fun expandMirrorDownloadUrls(primaryUrl: String): List<String> {
+        val clean = primaryUrl.trim()
+        if (clean.isEmpty()) return emptyList()
+        val parsed = runCatching { Uri.parse(clean) }.getOrNull() ?: return listOf(clean)
+        val path = parsed.encodedPath ?: return listOf(clean)
+        if (!path.startsWith("/api/desktop/download/") && !path.startsWith("/api/release/download/")) {
+            return listOf(clean)
+        }
+        val urls = LinkedHashSet<String>()
+        urls.add(clean)
+        for (host in proxyHosts) {
+            urls.add("https://$host$path")
+        }
+        return urls.toList()
     }
 
     suspend fun downloadAndInstallApk(
@@ -82,30 +154,35 @@ object ApkUpdater {
     ): Boolean = withContext(Dispatchers.IO) {
         val dir = File(context.cacheDir, "apk_updates").apply { mkdirs() }
         val apkFile = File(dir, "auv_update.apk")
-        val ok = runCatching {
-            val req = Request.Builder().url(downloadUrl).build()
-            http.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use false
-                val body = resp.body ?: return@use false
-                val total = body.contentLength()
-                var written = 0L
-                body.byteStream().use { input ->
-                    apkFile.outputStream().use { output ->
-                        val buf = ByteArray(16 * 1024)
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n < 0) break
-                            output.write(buf, 0, n)
-                            written += n
-                            if (total > 0) {
-                                onProgress((written.toFloat() / total.toFloat()).coerceIn(0f, 1f))
+        val candidates = expandMirrorDownloadUrls(downloadUrl)
+        var ok = false
+        for (candidateUrl in candidates) {
+            ok = runCatching {
+                val req = Request.Builder().url(candidateUrl).build()
+                http.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use false
+                    val body = resp.body ?: return@use false
+                    val total = body.contentLength()
+                    var written = 0L
+                    body.byteStream().use { input ->
+                        apkFile.outputStream().use { output ->
+                            val buf = ByteArray(16 * 1024)
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n < 0) break
+                                output.write(buf, 0, n)
+                                written += n
+                                if (total > 0) {
+                                    onProgress((written.toFloat() / total.toFloat()).coerceIn(0f, 1f))
+                                }
                             }
                         }
                     }
+                    written > 1024L
                 }
-                true
-            }
-        }.getOrDefault(false)
+            }.getOrDefault(false)
+            if (ok) break
+        }
 
         if (!ok) return@withContext false
 

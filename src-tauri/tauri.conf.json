@@ -63,7 +63,8 @@
       "endpoints": [
         "https://auvtv.bbroot.com/api/desktop/latest.json",
         "https://auvbox.bbroot.com/api/desktop/latest.json",
-        "https://auvtv.ccwu.cc/api/desktop/latest.json"
+        "https://auvtv.ccwu.cc/api/desktop/latest.json",
+        "https://tvbox-web-87r.pages.dev/api/desktop/latest.json"
       ],
       "windows": {
         "installMode": "passive"

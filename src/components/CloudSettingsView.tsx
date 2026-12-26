@@ -927,11 +927,7 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
           <div className="tv-setting-row ph-no-capture" data-ph-no-capture="true">
             <div className="tv-setting-info">
               <strong>自定义代理节点</strong>
-              <span>
-                {webAccess.isDesktopClient
-                  ? '留空默认使用本机 32 线程高速代理（仅高级用户填写）'
-                  : '留空默认使用网页内置代理'}
-              </span>
+              <span>留空使用默认线路</span>
             </div>
             <input
               type="text"
@@ -1149,75 +1145,13 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
           className="tv-settings-card tv-settings-section-gap"
           data-testid="settings-desktop-env-card"
         >
-          <h2>桌面客户端环境</h2>
+          <h2>快捷工具</h2>
 
           <div className="tv-settings-rows">
-            <div className="tv-setting-row" data-testid="settings-local-proxy-row">
-              <div className="tv-setting-info">
-                <strong>本机高速代理</strong>
-                <span>本机 Rust 24 线程多连接加速引擎，支持网盘并发分片与慢节点自动对冲</span>
-              </div>
-              <span
-                className={`tv-proxy-status-pill ${localProxyPort > 0 ? 'is-running' : ''}`}
-                data-testid="settings-local-proxy-status"
-              >
-                <span className="tv-proxy-status-dot" aria-hidden="true" />
-                {localProxyPort > 0 ? `运行中 · 127.0.0.1:${localProxyPort}` : '初始化中'}
-              </span>
-            </div>
-
-            <div className="tv-setting-row" data-testid="settings-native-mpv-row">
-              <div className="tv-setting-info">
-                <strong>原生 HDR 播放内核</strong>
-                <span>
-                  {mpvAvailability?.available
-                    ? mpvAvailability.backend
-                    : '未检测到本地 libmpv 动态库，当前自动使用内置 WebView 兼容内核'}
-                </span>
-              </div>
-              <span
-                className={`tv-proxy-status-pill ${mpvAvailability?.available ? 'is-running' : ''}`}
-                data-testid="settings-native-mpv-status"
-              >
-                <span className="tv-proxy-status-dot" aria-hidden="true" />
-                {mpvAvailability === null
-                  ? '检测中'
-                  : mpvAvailability.available
-                    ? `libmpv ${mpvAvailability.apiVersion} 已就绪`
-                    : 'WebView 兼容模式'}
-              </span>
-            </div>
-
-            <div className="tv-setting-row" data-testid="settings-native-engine-row">
-              <div className="tv-setting-info">
-                <strong>原生解析与 Java 爬虫内核</strong>
-                <span>
-                  {javaSpiderStatus?.running
-                    ? `原生 Rust 核心（免 Wasm）· Java spider.jar 引擎运行中（127.0.0.1:${javaSpiderStatus.port}）`
-                    : javaSpiderStatus?.available
-                      ? `原生 Rust 核心（免 Wasm）· TVBox spider.jar 运行时已就绪（${javaSpiderStatus.bundledJre ? '内置精简 JRE 17' : '系统 Java 运行时'}）`
-                      : '原生 Rust 核心（免 Wasm）· 未检测到 Java 运行时，自动使用 TypeScript 适配内核'}
-                </span>
-              </div>
-              <span
-                className={`tv-proxy-status-pill ${javaSpiderStatus?.available ? 'is-running' : ''}`}
-                data-testid="settings-native-engine-status"
-              >
-                <span className="tv-proxy-status-dot" aria-hidden="true" />
-                {javaSpiderStatus === null
-                  ? '检测中'
-                  : javaSpiderStatus.running
-                    ? `Java 运行中 · :${javaSpiderStatus.port}`
-                    : javaSpiderStatus.available
-                      ? 'Rust + Java 就绪'
-                      : 'Rust 原生核心'}
-              </span>
-            </div>
-
             <div className="tv-setting-row" data-testid="settings-desktop-tools-row">
               <div className="tv-setting-info">
-                <strong>快捷工具</strong>
-                <span>快速打开本地应用数据目录或查阅完整桌面端使用指南</span>
+                <strong>应用目录与帮助</strong>
+                <span>打开本地数据目录或查阅使用指南</span>
               </div>
               <div className="tv-row-btns">
                 <button
@@ -1256,8 +1190,8 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
               <strong>本地缓存清理</strong>
               <span>
                 {cacheStats.entries > 0
-                  ? `已缓存 ${cacheStats.entries} 个页面数据（约 ${Math.max(1, Math.round(cacheStats.bytes / 1024))} KB），再次打开秒显示`
-                  : '清空页面缓存、搜索历史与播放进度记录'}
+                  ? `已缓存 ${cacheStats.entries} 项（约 ${Math.max(1, Math.round(cacheStats.bytes / 1024))} KB）`
+                  : '清空缓存、搜索与观看记录'}
               </span>
             </div>
             <div className="tv-row-btns">
@@ -1300,7 +1234,7 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
             <div className="tv-setting-row" data-testid="settings-desktop-download-row">
               <div className="tv-setting-info">
                 <strong>桌面客户端下载</strong>
-                <span>支持 macOS / Windows / Linux，本机高速代理无网盘流量限制</span>
+                <span>支持 macOS / Windows / Linux</span>
               </div>
               <a
                 href={DESKTOP_DOWNLOAD_PAGE_URL}

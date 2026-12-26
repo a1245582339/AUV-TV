@@ -12,16 +12,17 @@ description: 地道影视 · AUV 官方客户端下载中心：提供原生 Andr
 
 ---
 
-## 第 1 步：打开官方免费下载页
+## 第 1 步：选择下载渠道
 
-提供 **GitHub 官方源** 与 **夸克网盘（国内高速・免提取码）** 两条免费下载通道，每次发版均自动同步最新版本文件夹：
+提供 **国内直连代理（免翻墙）**、**夸克网盘（免提取码）** 与 **GitHub 官方源** 三条免费下载通道：
 
-- **[国内高速下载（夸克网盘・永久链接・免提取码）](https://pan.quark.cn/s/bb4fcb8535cc)** — 打不开 GitHub 或下载慢时优先用这个，点进对应版本号目录（如 `v1.5.0`）直接下
-- **[前往下载最新版本（GitHub Releases Latest）](https://github.com/a1245582339/AUV-TV/releases/latest)** — 不用登录账号即可直接免费下载
-- **[查看全部历史版本](https://github.com/a1245582339/AUV-TV/releases)**
+- **[国内高速下载（夸克网盘・永久链接・免提取码）](https://pan.quark.cn/s/bb4fcb8535cc)** — 点进对应版本号目录（如 `v1.5.0`）直接下
+- **[国内服务端直连下载（安卓手机 64 位 APK）](https://auvtv.bbroot.com/api/release/download/v1.5.0/AUV-v1.5.0-Android-Phone-Tablet-arm64.apk)** · **[安卓电视 64 位 APK](https://auvtv.bbroot.com/api/release/download/v1.5.0/AUV-v1.5.0-AndroidTV-64bit-arm64.apk)** · **[老电视/盒子 32 位 APK](https://auvtv.bbroot.com/api/release/download/v1.5.0/AUV-v1.5.0-AndroidTV-32bit-armv7.apk)**
+- **[国内服务端直连下载（Mac M 芯片）](https://auvtv.bbroot.com/api/release/download/v1.5.0/AUV-v1.5.0-macOS-AppleSilicon-M1-M4.dmg)** · **[Mac Intel](https://auvtv.bbroot.com/api/release/download/v1.5.0/AUV-v1.5.0-macOS-Intel.dmg)** · **[Windows 64 位](https://auvtv.bbroot.com/api/release/download/v1.5.0/AUV-v1.5.0-Windows-64bit-Setup.exe)**
+- **[前往下载最新版本（GitHub Releases Latest）](https://github.com/a1245582339/AUV-TV/releases/latest)** — 查看全部平台与历史版本
 - **[不想装软件？直接打开在线网页版](https://auvtv.bbroot.com)**
 
-安装过一次之后，后续电脑桌面端与安卓客户端都支持在软件 **「设置」** 页检查新版本并升级。
+安装过一次之后，电脑桌面端与安卓客户端均支持在 **「设置」** 页通过国内代理自动检查与下载新版本。
 
 ---
 
