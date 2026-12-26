@@ -62,6 +62,7 @@ export interface DesktopUpdaterProgress {
   downloadedBytes: number;
   totalBytes: number | null;
   percent: number | null;
+  speedBytesPerSec: number;
 }
 
 export interface AvailableUpdateInfo {
@@ -251,6 +252,14 @@ export function formatDownloadBytes(bytes: number): string {
   if (mb >= 0.1) return `${mb.toFixed(1)} MB`;
   const kb = bytes / 1024;
   return `${Math.max(1, Math.round(kb))} KB`;
+}
+
+export function formatDownloadSpeed(bytesPerSec: number): string {
+  if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return '0 KB/s';
+  if (bytesPerSec >= 1024 * 1024) {
+    return `${(bytesPerSec / (1024 * 1024)).toFixed(1)} MB/s`;
+  }
+  return `${Math.max(1, Math.round(bytesPerSec / 1024))} KB/s`;
 }
 
 export function formatUpdaterError(
@@ -505,6 +514,7 @@ const EMPTY_PROGRESS: DesktopUpdaterProgress = {
   downloadedBytes: 0,
   totalBytes: null,
   percent: null,
+  speedBytesPerSec: 0,
 };
 
 export function createInitialUpdaterState(): DesktopUpdaterState {
@@ -787,12 +797,16 @@ export function useDesktopUpdater(
     const isWin = detectWindowsFallback(stateRef.current.desktopEnv);
     let downloadedBytes = 0;
     let totalBytes: number | null = null;
+    const speedWindowMs = 1_500;
+    const speedSamples: Array<{ at: number; bytes: number }> = [];
+    let speedWindowBytes = 0;
+    let startedAtMs = nowRef.current();
 
     setState((prev) => ({
       ...prev,
       phase: 'downloading',
       modalOpen: true,
-      progress: { downloadedBytes: 0, totalBytes: null, percent: null },
+      progress: { downloadedBytes: 0, totalBytes: null, percent: null, speedBytesPerSec: 0 },
       errorTitle: '',
       errorMessage: '',
       isWindowsPlatform: isWin,
@@ -808,6 +822,9 @@ export function useDesktopUpdater(
           const len = event.data.contentLength;
           totalBytes = typeof len === 'number' && len > 0 ? len : null;
           downloadedBytes = 0;
+          speedSamples.length = 0;
+          speedWindowBytes = 0;
+          startedAtMs = nowRef.current();
           setState((prev) => ({
             ...prev,
             phase: 'downloading',
@@ -815,10 +832,24 @@ export function useDesktopUpdater(
               downloadedBytes: 0,
               totalBytes,
               percent: totalBytes ? 0 : null,
+              speedBytesPerSec: 0,
             },
           }));
         } else if (event.event === 'Progress') {
-          downloadedBytes += Math.max(0, event.data.chunkLength || 0);
+          const chunk = Math.max(0, event.data.chunkLength || 0);
+          downloadedBytes += chunk;
+          const nowTs = nowRef.current();
+          if (chunk > 0) {
+            speedSamples.push({ at: nowTs, bytes: chunk });
+            speedWindowBytes += chunk;
+          }
+          const cutoff = nowTs - speedWindowMs;
+          while (speedSamples.length > 0 && speedSamples[0].at < cutoff) {
+            speedWindowBytes -= speedSamples.shift()!.bytes;
+          }
+          const oldestAt = speedSamples.length > 0 ? speedSamples[0].at : startedAtMs;
+          const spanMs = Math.max(250, Math.min(speedWindowMs, nowTs - oldestAt));
+          const speedBytesPerSec = speedWindowBytes > 0 ? Math.round((speedWindowBytes * 1000) / spanMs) : 0;
           const percent = totalBytes
             ? Math.min(100, Math.round((downloadedBytes / totalBytes) * 100))
             : null;
@@ -829,6 +860,7 @@ export function useDesktopUpdater(
               downloadedBytes,
               totalBytes,
               percent,
+              speedBytesPerSec,
             },
           }));
         } else if (event.event === 'Finished') {
@@ -839,6 +871,7 @@ export function useDesktopUpdater(
               downloadedBytes: totalBytes ?? downloadedBytes,
               totalBytes,
               percent: 100,
+              speedBytesPerSec: 0,
             },
             installingHint: isWin
               ? '正在启动安装程序并自动重启…'
@@ -858,6 +891,7 @@ export function useDesktopUpdater(
           downloadedBytes: prev.progress.totalBytes ?? prev.progress.downloadedBytes,
           totalBytes: prev.progress.totalBytes,
           percent: 100,
+          speedBytesPerSec: 0,
         },
         installingHint: isWin
           ? '安装程序已启动，如未自动重启请点击下方「立即重启应用」。'

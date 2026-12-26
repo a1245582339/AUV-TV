@@ -5048,6 +5048,18 @@ body,
   font-variant-numeric: tabular-nums;
 }
 
+.tv-update-stats-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.tv-update-speed-text {
+  color: #38d6f5;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
 .tv-update-percent-text {
   color: #eef4ff;
   font-weight: 600;

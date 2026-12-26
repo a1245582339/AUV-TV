@@ -44,6 +44,72 @@ const UPDATER_USER_AGENT = 'AUV-Desktop-Updater';
 const GITHUB_API_VERSION = '2022-11-28';
 const REPO_SLUG_REGEX = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 const MAX_REDIRECT_HOPS = 5;
+const MIRROR_PROBE_TIMEOUT_MS = 2_500;
+const MIRROR_CACHE_TTL_MS = 5 * 60 * 1000;
+
+export const FAST_REDIRECT_MIRROR_PREFIXES: readonly string[] = [
+  'https://ghproxy.io/',
+  'https://edgeone.gh-proxy.org/',
+];
+
+interface CachedMirrorHit {
+  url: string;
+  cachedAt: number;
+}
+
+const healthyMirrorCache = new Map<string, CachedMirrorHit>();
+
+export function resetDownloadMirrorCacheForTests(): void {
+  healthyMirrorCache.clear();
+}
+
+function createProbeTimeoutSignal(ms: number): AbortSignal | undefined {
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    return AbortSignal.timeout(ms);
+  }
+  return undefined;
+}
+
+async function resolveFastMirrorRedirect(
+  repo: string,
+  tag: string,
+  asset: string
+): Promise<string | null> {
+  const cacheKey = `${repo}::${tag}::${asset}`;
+  const cached = healthyMirrorCache.get(cacheKey);
+  if (cached && Date.now() - cached.cachedAt < MIRROR_CACHE_TTL_MS) {
+    return cached.url;
+  }
+
+  const githubUrl =
+    tag === 'latest'
+      ? `https://github.com/${repo}/releases/latest/download/${encodeURIComponent(asset)}`
+      : `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(asset)}`;
+
+  for (const prefix of FAST_REDIRECT_MIRROR_PREFIXES) {
+    const candidate = `${prefix}${githubUrl}`;
+    try {
+      const res = await fetch(candidate, {
+        method: 'HEAD',
+        headers: { 'User-Agent': UPDATER_USER_AGENT },
+        redirect: 'follow',
+        signal: createProbeTimeoutSignal(MIRROR_PROBE_TIMEOUT_MS),
+      });
+      await res.body?.cancel?.();
+      const contentLen = Number(res.headers.get('Content-Length') || '0');
+      const contentType = (res.headers.get('Content-Type') || '').toLowerCase();
+      const looksLikeHtml = contentType.includes('text/html');
+      if (res.ok && !looksLikeHtml && (contentLen === 0 || contentLen > 1024)) {
+        healthyMirrorCache.set(cacheKey, { url: candidate, cachedAt: Date.now() });
+        return candidate;
+      }
+    } catch {
+      // Mirror unreachable or timed out; try next mirror or fall back to CF proxy stream.
+    }
+  }
+
+  return null;
+}
 
 const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',
@@ -249,6 +315,28 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
 
   const repo = resolveDesktopReleaseRepo(env?.DESKTOP_RELEASE_REPO);
   const token = resolveGitHubToken(env?.GITHUB_RELEASE_TOKEN);
+  const requestUrl = new URL(request.url);
+  const forceProxy = requestUrl.searchParams.get('proxy') === '1';
+  const rangeHeader = request.headers.get('Range');
+
+  // For public repo full-file GET downloads (e.g. browser downloads, Tauri updater, and older Android clients),
+  // redirect directly to a verified fast mainland-accessible GitHub mirror so large binaries (20–100MB)
+  // bypass Cloudflare Free Tier's ~30 KB/s China egress bottleneck. If all mirrors fail the quick HEAD
+  // probe, fall through seamlessly to streaming via Cloudflare.
+  if (!token && method === 'GET' && !forceProxy && !rangeHeader) {
+    const mirrorUrl = await resolveFastMirrorRedirect(repo, tag, asset);
+    if (mirrorUrl) {
+      return new Response(null, {
+        status: 302,
+        headers: {
+          ...CORS_HEADERS,
+          Location: mirrorUrl,
+          'Cache-Control': 'public, max-age=300',
+          'X-Download-Mode': 'mirror-redirect',
+        },
+      });
+    }
+  }
 
   let matched: GitHubReleaseAsset | undefined;
   let useApiAssetEndpoint = false;
@@ -324,7 +412,6 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
         : `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(asset)}`;
   }
 
-  const rangeHeader = request.headers.get('Range');
   const upstreamMethod: 'GET' | 'HEAD' = method === 'HEAD' && !useApiAssetEndpoint ? 'HEAD' : 'GET';
   let binaryRes: Response;
   try {

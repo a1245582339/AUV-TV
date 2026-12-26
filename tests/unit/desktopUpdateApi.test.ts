@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   onRequest as downloadOnRequest,
+  resetDownloadMirrorCacheForTests,
   validateReleaseAsset,
   validateReleaseTag,
 } from '../../functions/api/desktop/download/[tag]/[asset]';
@@ -26,6 +27,7 @@ function getHeader(init: RequestInit | undefined, name: string): string | null {
 
 afterEach(() => {
   resetManifestCacheForTests();
+  resetDownloadMirrorCacheForTests();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -638,5 +640,80 @@ describe('Cloudflare Pages Desktop Release Proxy (/api/desktop/download/[tag]/[a
     expect(apkRes.status).toBe(200);
     expect(apkRes.headers.get('Content-Type')).toBe('application/vnd.android.package-archive');
     expect(Array.from(new Uint8Array(await apkRes.arrayBuffer()))).toEqual(Array.from(apkBytes));
+  });
+
+  it('populates Android mirror list in latest.json, redirects full GET downloads to healthy fast mirror, and honors ?proxy=1', async () => {
+    const apkBytes = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0xaa, 0xbb]);
+    const ghAssetUrl =
+      'https://github.com/a1245582339/AUV-TV/releases/download/v1.5.3/AUV-v1.5.3-Android-Phone-Tablet-arm64.apk';
+    const expectedMirrorUrl = `https://ghproxy.io/${ghAssetUrl}`;
+
+    installFetchMock(async (input, init) => {
+      const url = String(input);
+      if (url === 'https://github.com/a1245582339/AUV-TV/releases/latest/download/latest.json') {
+        return new Response(
+          JSON.stringify({
+            version: '1.5.3',
+            notes: 'v1.5.3',
+            platforms: {
+              'darwin-aarch64': {
+                signature: 'SIG',
+                url: 'https://github.com/a1245582339/AUV-TV/releases/download/v1.5.3/AUV-v1.5.3-macOS-AppleSilicon-M1-M4.app.tar.gz',
+              },
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === expectedMirrorUrl && init?.method === 'HEAD') {
+        return new Response(null, {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/vnd.android.package-archive',
+            'Content-Length': '22307140',
+          },
+        });
+      }
+      if (url === ghAssetUrl) {
+        return new Response(apkBytes, {
+          status: 200,
+          headers: { 'Content-Length': String(apkBytes.byteLength) },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    const feedRes = await latestOnRequest({
+      request: new Request('https://auvtv.bbroot.com/api/desktop/latest.json'),
+      env: {},
+    });
+    const manifest = await feedRes.json();
+    expect(manifest.android['mobile-arm64'].mirrors).toContain(expectedMirrorUrl);
+    expect(manifest.android['mobile-arm64'].mirrors).toContain(ghAssetUrl);
+    expect(manifest.android['mobile-arm64'].mirrors.at(-1)).toBe(
+      'https://auvtv.bbroot.com/api/desktop/download/v1.5.3/AUV-v1.5.3-Android-Phone-Tablet-arm64.apk?proxy=1'
+    );
+
+    const redirectRes = await downloadOnRequest({
+      request: new Request(
+        'https://auvtv.bbroot.com/api/desktop/download/v1.5.3/AUV-v1.5.3-Android-Phone-Tablet-arm64.apk'
+      ),
+      params: { tag: 'v1.5.3', asset: 'AUV-v1.5.3-Android-Phone-Tablet-arm64.apk' },
+      env: {},
+    });
+    expect(redirectRes.status).toBe(302);
+    expect(redirectRes.headers.get('Location')).toBe(expectedMirrorUrl);
+    expect(redirectRes.headers.get('X-Download-Mode')).toBe('mirror-redirect');
+
+    // Explicit ?proxy=1 must bypass redirect and stream bytes directly
+    const forcedProxyRes = await downloadOnRequest({
+      request: new Request(
+        'https://auvtv.bbroot.com/api/desktop/download/v1.5.3/AUV-v1.5.3-Android-Phone-Tablet-arm64.apk?proxy=1'
+      ),
+      params: { tag: 'v1.5.3', asset: 'AUV-v1.5.3-Android-Phone-Tablet-arm64.apk' },
+      env: {},
+    });
+    expect(forcedProxyRes.status).toBe(200);
+    expect(Array.from(new Uint8Array(await forcedProxyRes.arrayBuffer()))).toEqual(Array.from(apkBytes));
   });
 });

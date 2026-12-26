@@ -122,6 +122,7 @@ import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.auv.core.AmbientPalette
+import com.auv.core.ApkDownloadProgress
 import com.auv.core.ApkUpdater
 import com.auv.core.AuvMediaPlayer
 import com.auv.core.FollowedSeriesItem
@@ -138,6 +139,7 @@ import com.auv.core.VodDetail
 import com.auv.core.VodItem
 import com.auv.core.WatchHistoryItem
 import com.auv.core.cleanSiteDisplayName
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -178,7 +180,8 @@ fun TvRootScreen(vm: TvViewModel) {
     val activity = context as? Activity
     val scope = rememberCoroutineScope()
     var lastBackMs by remember { mutableLongStateOf(0L) }
-    var downloadProgress by remember { mutableStateOf<Float?>(null) }
+    var downloadState by remember { mutableStateOf<ApkDownloadProgress?>(null) }
+    var downloadJob by remember { mutableStateOf<Job?>(null) }
     var tvClaimErrorEpoch by remember { mutableIntStateOf(0) }
     var showDrivePickerDialog by remember { mutableStateOf(false) }
     var showPan123LoginDialog by remember { mutableStateOf(false) }
@@ -687,35 +690,83 @@ fun TvRootScreen(vm: TvViewModel) {
         // In-app APK update modal
         availableUpdate?.let { upd ->
             AlertDialog(
-                onDismissRequest = { vm.dismissUpdate() },
+                onDismissRequest = {
+                    if (downloadState == null) vm.dismissUpdate()
+                },
                 containerColor = TvCinema.SurfaceCard,
                 shape = RoundedCornerShape(20.dp),
                 title = { Text("发现新版地道影视 TV v${upd.version}", color = TvCinema.TextPrimary, fontWeight = FontWeight.Bold) },
                 text = {
                     Column {
                         Text(upd.notes.ifBlank { "包含最新播放与界面优化，建议更新。" }, color = TvCinema.TextSecondary)
-                        downloadProgress?.let { p ->
+                        downloadState?.let { ds ->
+                            val frac = ds.fraction.coerceIn(0f, 1f)
+                            val pct = (frac * 100f).toInt()
+                            val leftLabel = ds.stageLabel.ifBlank { "正在下载 $pct%" }
+                            val rightLabel = buildString {
+                                if (ds.speedBytesPerSec > 0L) {
+                                    append(ApkUpdater.formatDownloadSpeed(ds.speedBytesPerSec))
+                                } else if (ds.stageLabel.isBlank()) {
+                                    append("0 KB/s")
+                                }
+                                if (ds.totalBytes > 0L) {
+                                    if (isNotEmpty()) append(" · ")
+                                    append("${ApkUpdater.formatByteSize(ds.downloadedBytes)} / ${ApkUpdater.formatByteSize(ds.totalBytes)}")
+                                } else if (ds.downloadedBytes > 0L) {
+                                    if (isNotEmpty()) append(" · ")
+                                    append(ApkUpdater.formatByteSize(ds.downloadedBytes))
+                                }
+                            }
                             Spacer(Modifier.height(12.dp))
-                            TvStreamProgressBar(progress = p, height = 5.dp)
+                            TvStreamProgressBar(
+                                progress = if (ds.stageLabel.isNotBlank() && frac <= 0f) 0.06f else frac,
+                                height = 5.dp,
+                            )
                             Spacer(Modifier.height(6.dp))
-                            Text("正在下载 ${(p * 100).toInt()}%", color = TvCinema.AccentCyan, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = leftLabel,
+                                    color = TvCinema.TextPrimary,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                if (rightLabel.isNotBlank()) {
+                                    Text(
+                                        text = rightLabel,
+                                        color = TvCinema.AccentCyan,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                }
+                            }
                         }
                     }
                 },
                 confirmButton = {
                     TvFocusCard(
                         onClick = {
-                            if (downloadProgress == null) {
-                                scope.launch {
-                                    downloadProgress = 0.01f
-                                    val ok = ApkUpdater.downloadAndInstallApk(
-                                        context,
-                                        upd.downloadUrl,
-                                        "${BuildConfig.APPLICATION_ID}.fileprovider",
-                                        onProgress = { downloadProgress = it },
-                                    )
-                                    downloadProgress = null
-                                    if (ok) vm.dismissUpdate() else vm.showBanner("更新包下载失败")
+                            if (downloadState == null) {
+                                downloadJob?.cancel()
+                                downloadJob = scope.launch {
+                                    downloadState = ApkDownloadProgress(fraction = 0f, stageLabel = "正在优选最快通道…")
+                                    var ok = false
+                                    try {
+                                        ok = ApkUpdater.downloadAndInstallApk(
+                                            context = context,
+                                            downloadUrl = upd.downloadUrl,
+                                            fileProviderAuthority = "${BuildConfig.APPLICATION_ID}.fileprovider",
+                                            mirrors = upd.mirrors,
+                                            onProgressUpdate = { downloadState = it },
+                                        )
+                                    } finally {
+                                        downloadState = null
+                                        downloadJob = null
+                                    }
+                                    if (ok) vm.dismissUpdate() else vm.showBanner("更新包下载失败，请稍后重试")
                                 }
                             }
                         },
@@ -723,7 +774,7 @@ fun TvRootScreen(vm: TvViewModel) {
                         cornerRadius = 999.dp,
                     ) {
                         Text(
-                            if (downloadProgress != null) "下载中" else "立即安装更新",
+                            if (downloadState != null) "下载中" else "立即安装更新",
                             color = TvCinema.OnPrimaryCta,
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
@@ -731,8 +782,18 @@ fun TvRootScreen(vm: TvViewModel) {
                     }
                 },
                 dismissButton = {
-                    TextButton(onClick = { vm.dismissUpdate() }) {
-                        Text("稍后再说", color = TvCinema.TextMuted)
+                    TextButton(
+                        onClick = {
+                            if (downloadState != null) {
+                                downloadJob?.cancel()
+                                downloadJob = null
+                                downloadState = null
+                            } else {
+                                vm.dismissUpdate()
+                            }
+                        },
+                    ) {
+                        Text(if (downloadState != null) "取消下载" else "稍后再说", color = TvCinema.TextMuted)
                     }
                 },
             )

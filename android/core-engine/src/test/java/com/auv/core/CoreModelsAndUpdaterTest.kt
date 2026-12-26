@@ -607,4 +607,43 @@ class CoreModelsAndUpdaterTest {
         assertEquals(1, SearchSiteCandidatePlanner.filterResultsBySite(merged, "pan_1").size)
         assertEquals(3, SearchSiteCandidatePlanner.filterResultsBySite(merged, SearchSiteCandidatePlanner.ALL_SITES_KEY).size)
     }
+
+    @Test
+    fun apkUpdaterExpandsFastChinaMirrorsBeforeCfFallbackAndMeasuresTransferSpeed() {
+        val urls = ApkUpdater.expandMirrorDownloadUrls(
+            primaryUrl = "https://auvtv.bbroot.com/api/desktop/download/v1.5.3/AUV-v1.5.3-Android-Phone-Tablet-arm64.apk",
+            explicitMirrors = listOf(
+                "https://ghproxy.io/https://github.com/a1245582339/AUV-TV/releases/download/v1.5.3/AUV-v1.5.3-Android-Phone-Tablet-arm64.apk",
+                "https://auvtv.bbroot.com/api/desktop/download/v1.5.3/AUV-v1.5.3-Android-Phone-Tablet-arm64.apk?proxy=1",
+            ),
+        )
+        assertTrue(urls.isNotEmpty())
+        val firstMirrorIdx = urls.indexOfFirst { it.startsWith("https://ghproxy.io/") }
+        val directGhIdx = urls.indexOfFirst { it.startsWith("https://github.com/") }
+        val firstCfProxyIdx = urls.indexOfFirst { it.contains("auvtv.bbroot.com") }
+        assertTrue("ghproxy.io mirror must be present", firstMirrorIdx >= 0)
+        assertTrue("direct GitHub fallback must be present", directGhIdx > firstMirrorIdx)
+        assertTrue("CF proxy fallback must come after fast mirrors", firstCfProxyIdx > directGhIdx)
+        assertTrue(urls.any { it.contains("?proxy=1") })
+
+        assertEquals(22307140L, ApkUpdater.parseContentRangeTotal("bytes 0-65535/22307140"))
+        assertEquals(-1L, ApkUpdater.parseContentRangeTotal("bytes 0-65535/*"))
+        assertTrue(ApkUpdater.isZipMagic(byteArrayOf(0x50, 0x4B, 0x03, 0x04, 0x00)))
+        assertFalse(ApkUpdater.isZipMagic("<html>403</html>".toByteArray()))
+
+        assertEquals("0 KB/s", ApkUpdater.formatDownloadSpeed(0L))
+        assertEquals("512 KB/s", ApkUpdater.formatDownloadSpeed(512 * 1024L))
+        assertEquals("2.5 MB/s", ApkUpdater.formatDownloadSpeed((2.5 * 1024 * 1024).toLong()))
+        assertEquals("21.3 MB", ApkUpdater.formatByteSize(22307140L))
+
+        var fakeNow = 1_000L
+        val meter = TransferSpeedMeter(windowMs = 1_600L, nowMs = { fakeNow })
+        meter.record(512 * 1024L)
+        fakeNow += 500L
+        meter.record(512 * 1024L)
+        val bps = meter.bytesPerSecond()
+        assertTrue("Expected ~2 MB/s, got $bps", bps in 1_800_000L..2_400_000L)
+        fakeNow += 3_500L
+        assertEquals(0L, meter.bytesPerSecond())
+    }
 }

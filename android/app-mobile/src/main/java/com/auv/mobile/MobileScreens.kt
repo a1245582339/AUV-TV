@@ -159,6 +159,7 @@ import dev.chrisbanes.haze.HazeTint
 import dev.chrisbanes.haze.haze
 import dev.chrisbanes.haze.hazeChild
 import com.auv.core.AmbientPalette
+import com.auv.core.ApkDownloadProgress
 import com.auv.core.ApkUpdater
 import com.auv.core.AuvMediaPlayer
 import com.auv.core.FollowedSeriesItem
@@ -176,6 +177,7 @@ import com.auv.core.VodDetail
 import com.auv.core.VodItem
 import com.auv.core.cleanSiteDisplayName
 import com.auv.core.WatchHistoryItem
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -224,7 +226,8 @@ fun MobileRootScreen(vm: MobileViewModel) {
     val activity = context as? Activity
     val scope = rememberCoroutineScope()
     var lastBackPressMs by remember { mutableLongStateOf(0L) }
-    var downloadProgress by remember { mutableStateOf<Float?>(null) }
+    var downloadState by remember { mutableStateOf<ApkDownloadProgress?>(null) }
+    var downloadJob by remember { mutableStateOf<Job?>(null) }
     var showInputCodeModal by remember { mutableStateOf(false) }
     var showDrivePickerModal by remember { mutableStateOf(false) }
     var showPan123LoginModal by remember { mutableStateOf(false) }
@@ -738,14 +741,33 @@ fun MobileRootScreen(vm: MobileViewModel) {
 
         availableUpdate?.let { upd ->
             AlertDialog(
-                onDismissRequest = { vm.dismissUpdate() },
+                onDismissRequest = {
+                    if (downloadState == null) vm.dismissUpdate()
+                },
                 containerColor = CinemaTheme.SurfacePanel,
                 shape = RoundedCornerShape(22.dp),
                 title = { Text("发现新版本 v${upd.version}", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold) },
                 text = {
                     Column {
                         Text(upd.notes.ifBlank { "包含最新播放与界面优化，建议更新。" }, color = CinemaTheme.TextSecondary, fontSize = 13.sp)
-                        downloadProgress?.let { p ->
+                        downloadState?.let { ds ->
+                            val frac = ds.fraction.coerceIn(0f, 1f)
+                            val pct = (frac * 100f).toInt()
+                            val leftLabel = ds.stageLabel.ifBlank { "正在下载 $pct%" }
+                            val rightLabel = buildString {
+                                if (ds.speedBytesPerSec > 0L) {
+                                    append(ApkUpdater.formatDownloadSpeed(ds.speedBytesPerSec))
+                                } else if (ds.stageLabel.isBlank()) {
+                                    append("0 KB/s")
+                                }
+                                if (ds.totalBytes > 0L) {
+                                    if (isNotEmpty()) append(" · ")
+                                    append("${ApkUpdater.formatByteSize(ds.downloadedBytes)} / ${ApkUpdater.formatByteSize(ds.totalBytes)}")
+                                } else if (ds.downloadedBytes > 0L) {
+                                    if (isNotEmpty()) append(" · ")
+                                    append(ApkUpdater.formatByteSize(ds.downloadedBytes))
+                                }
+                            }
                             Spacer(Modifier.height(14.dp))
                             Box(
                                 modifier = Modifier
@@ -756,39 +778,76 @@ fun MobileRootScreen(vm: MobileViewModel) {
                             ) {
                                 Box(
                                     modifier = Modifier
-                                        .fillMaxWidth(p.coerceIn(0f, 1f))
+                                        .fillMaxWidth(if (ds.stageLabel.isNotBlank() && frac <= 0f) 0.06f else frac)
                                         .fillMaxHeight()
                                         .clip(RoundedCornerShape(999.dp))
                                         .background(CinemaTheme.ProgressGradientBrush),
                                 )
                             }
-                            Spacer(Modifier.height(5.dp))
-                            Text("正在下载 ${(p * 100).toInt()}%", color = CinemaTheme.AccentCyan, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                            Spacer(Modifier.height(6.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = leftLabel,
+                                    color = CinemaTheme.TextPrimary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                if (rightLabel.isNotBlank()) {
+                                    Text(
+                                        text = rightLabel,
+                                        color = CinemaTheme.AccentCyan,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        style = TextStyle(fontFeatureSettings = "tnum"),
+                                    )
+                                }
+                            }
                         }
                     }
                 },
                 confirmButton = {
                     WhitePrimaryPill(
-                        label = if (downloadProgress != null) "下载中" else "立即更新",
-                        enabled = downloadProgress == null,
+                        label = if (downloadState != null) "下载中" else "立即更新",
+                        enabled = downloadState == null,
                         onClick = {
-                            scope.launch {
-                                downloadProgress = 0.01f
-                                val ok = ApkUpdater.downloadAndInstallApk(
-                                    context = context,
-                                    downloadUrl = upd.downloadUrl,
-                                    fileProviderAuthority = "${BuildConfig.APPLICATION_ID}.fileprovider",
-                                    onProgress = { downloadProgress = it },
-                                )
-                                downloadProgress = null
-                                if (ok) vm.dismissUpdate() else vm.showToast("更新包下载失败")
+                            downloadJob?.cancel()
+                            downloadJob = scope.launch {
+                                downloadState = ApkDownloadProgress(fraction = 0f, stageLabel = "正在优选最快通道…")
+                                var ok = false
+                                try {
+                                    ok = ApkUpdater.downloadAndInstallApk(
+                                        context = context,
+                                        downloadUrl = upd.downloadUrl,
+                                        fileProviderAuthority = "${BuildConfig.APPLICATION_ID}.fileprovider",
+                                        mirrors = upd.mirrors,
+                                        onProgressUpdate = { downloadState = it },
+                                    )
+                                } finally {
+                                    downloadState = null
+                                    downloadJob = null
+                                }
+                                if (ok) vm.dismissUpdate() else vm.showToast("更新包下载失败，请稍后重试")
                             }
                         },
                     )
                 },
                 dismissButton = {
-                    TextButton(onClick = { vm.dismissUpdate() }) {
-                        Text("稍后再说", color = CinemaTheme.TextMuted)
+                    TextButton(
+                        onClick = {
+                            if (downloadState != null) {
+                                downloadJob?.cancel()
+                                downloadJob = null
+                                downloadState = null
+                            } else {
+                                vm.dismissUpdate()
+                            }
+                        },
+                    ) {
+                        Text(if (downloadState != null) "取消下载" else "稍后再说", color = CinemaTheme.TextMuted)
                     }
                 },
             )

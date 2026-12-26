@@ -4,6 +4,7 @@ import { ExternalLink, RefreshCw, Sparkles } from 'lucide-react';
 import { useBackdropClose } from '../hooks/useBackdropClose';
 import {
   formatDownloadBytes,
+  formatDownloadSpeed,
   formatVersion,
   type DesktopUpdaterState,
 } from '../updater/desktopUpdater';
@@ -339,9 +340,14 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                       ? `${formatDownloadBytes(progress.downloadedBytes)} / ${formatDownloadBytes(progress.totalBytes)}`
                       : `已下载 ${formatDownloadBytes(progress.downloadedBytes)}`}
                   </span>
-                  {hasDeterminateProgress && (
-                    <span className="tv-update-percent-text">{progressPercent}%</span>
-                  )}
+                  <span className="tv-update-stats-right">
+                    <span className="tv-update-speed-text" data-testid="update-download-speed">
+                      {formatDownloadSpeed(progress.speedBytesPerSec)}
+                    </span>
+                    {hasDeterminateProgress && (
+                      <span className="tv-update-percent-text">{progressPercent}%</span>
+                    )}
+                  </span>
                 </div>
 
                 <div className="tv-update-actions is-end">

@@ -5,10 +5,20 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import androidx.core.content.FileProvider
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -18,17 +28,28 @@ import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
+import java.io.RandomAccessFile
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
+import java.nio.ByteBuffer
+import java.util.Locale
+import java.util.concurrent.ConcurrentLinkedDeque
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
 
 @Serializable
 data class AndroidUpdateArtifact(
     val url: String = "",
     val sha256: String? = null,
+    val mirrors: List<String> = emptyList(),
 )
 
 @Serializable
@@ -44,6 +65,15 @@ data class AvailableApkUpdate(
     val version: String,
     val notes: String,
     val downloadUrl: String,
+    val mirrors: List<String> = emptyList(),
+)
+
+data class ApkDownloadProgress(
+    val fraction: Float = 0f,
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long = -1L,
+    val speedBytesPerSec: Long = 0L,
+    val stageLabel: String = "",
 )
 
 sealed interface UpdateCheckResult {
@@ -66,9 +96,65 @@ internal object Ipv4FirstDns : Dns {
     }
 }
 
+/**
+ * Thread-safe sliding-window transfer speed meter (1.6s rolling window).
+ */
+internal class TransferSpeedMeter(
+    private val windowMs: Long = 1_600L,
+    private val nowMs: () -> Long = { System.currentTimeMillis() },
+) {
+    private data class Sample(val atMs: Long, val bytes: Long)
+
+    private val samples = ConcurrentLinkedDeque<Sample>()
+    private val windowBytes = AtomicLong(0L)
+    private val firstSampleAt = AtomicLong(0L)
+    private val lastSampleAt = AtomicLong(0L)
+
+    fun record(bytes: Long) {
+        if (bytes <= 0L) return
+        val now = nowMs()
+        firstSampleAt.compareAndSet(0L, now)
+        lastSampleAt.set(now)
+        samples.addLast(Sample(now, bytes))
+        windowBytes.addAndGet(bytes)
+        prune(now)
+    }
+
+    fun bytesPerSecond(): Long {
+        val now = nowMs()
+        prune(now)
+        val last = lastSampleAt.get()
+        if (last == 0L || now - last > 2_800L) return 0L
+        val bytes = windowBytes.get()
+        if (bytes <= 0L) return 0L
+        val oldest = samples.peekFirst()?.atMs ?: firstSampleAt.get()
+        val elapsedMs = max(250L, min(windowMs, now - oldest))
+        return (bytes * 1_000L) / elapsedMs
+    }
+
+    private fun prune(now: Long) {
+        val cutoff = now - windowMs
+        while (true) {
+            val head = samples.peekFirst() ?: break
+            if (head.atMs >= cutoff) break
+            if (samples.removeFirstOccurrence(head)) {
+                windowBytes.addAndGet(-head.bytes)
+            }
+        }
+    }
+}
+
 object ApkUpdater {
+    private const val DEFAULT_GITHUB_REPO = "a1245582339/AUV-TV"
+    private const val PROBE_SAMPLE_BYTES = 64 * 1024L
+    private const val RANGE_CHUNK_BYTES = 1_536 * 1024L // 1.5 MB dynamic chunks
+    private const val MAX_PARALLEL_WORKERS = 4
+    private const val MAX_CONNS_PER_MIRROR = 3
+    private const val MIN_ACCEPTABLE_CHUNK_BPS = 35 * 1024L
+    private const val SLOW_CHUNK_GRACE_MS = 4_000L
+
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
-    private val sharedPool = ConnectionPool(6, 5, TimeUnit.MINUTES)
+    private val sharedPool = ConnectionPool(12, 5, TimeUnit.MINUTES)
 
     private val checkHttp = OkHttpClient.Builder()
         .dns(Ipv4FirstDns)
@@ -79,11 +165,29 @@ object ApkUpdater {
         .followRedirects(true)
         .build()
 
-    private val http = OkHttpClient.Builder()
+    private val probeHttp = OkHttpClient.Builder()
+        .dns(Ipv4FirstDns)
+        .connectionPool(sharedPool)
+        .connectTimeout(3, TimeUnit.SECONDS)
+        .readTimeout(4, TimeUnit.SECONDS)
+        .callTimeout(5, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .build()
+
+    private val chunkHttp = OkHttpClient.Builder()
+        .dns(Ipv4FirstDns)
+        .connectionPool(sharedPool)
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
+        .callTimeout(28, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .build()
+
+    private val streamHttp = OkHttpClient.Builder()
         .dns(Ipv4FirstDns)
         .connectionPool(sharedPool)
         .connectTimeout(6, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
 
@@ -94,6 +198,14 @@ object ApkUpdater {
         "tvbox-web-87r.pages.dev",
     )
 
+    internal val chinaMirrorPrefixes = listOf(
+        "https://ghproxy.io/",
+        "https://ghfast.top/",
+        "https://edgeone.gh-proxy.org/",
+        "https://hk.gh-proxy.org/",
+        "https://ghproxy.net/",
+    )
+
     @Volatile
     private var lastFastestHost: String? = null
 
@@ -101,6 +213,24 @@ object ApkUpdater {
         val fastest = lastFastestHost
         if (fastest == null || fastest !in proxyHosts) return proxyHosts
         return listOf(fastest) + proxyHosts.filter { it != fastest }
+    }
+
+    fun formatDownloadSpeed(bytesPerSec: Long): String {
+        if (bytesPerSec <= 0L) return "0 KB/s"
+        if (bytesPerSec >= 1_048_576L) {
+            return String.format(Locale.US, "%.1f MB/s", bytesPerSec / 1_048_576.0)
+        }
+        val kb = max(1, (bytesPerSec / 1024.0).roundToInt())
+        return "$kb KB/s"
+    }
+
+    fun formatByteSize(bytes: Long): String {
+        if (bytes <= 0L) return "0.0 MB"
+        if (bytes >= 102_400L) {
+            return String.format(Locale.US, "%.1f MB", bytes / 1_048_576.0)
+        }
+        val kb = max(1, (bytes / 1024.0).roundToInt())
+        return "$kb KB"
     }
 
     internal suspend fun raceEndpoints(
@@ -133,7 +263,11 @@ object ApkUpdater {
         currentVersion: String,
         variantKey: String, // e.g. "mobile-arm64", "tv-arm64", "tv-armv7"
     ): UpdateCheckResult = withContext(Dispatchers.IO) {
-        val endpoints = orderedProxyHosts().map { "https://$it/api/desktop/latest.json" }
+        val githubLatestJson = "https://github.com/$DEFAULT_GITHUB_REPO/releases/latest/download/latest.json"
+        val endpoints = orderedProxyHosts().map { "https://$it/api/desktop/latest.json" } + listOf(
+            "https://ghproxy.io/$githubLatestJson",
+            "https://edgeone.gh-proxy.org/$githubLatestJson",
+        )
         val activeCalls = CopyOnWriteArrayList<Call>()
 
         val winningPair = raceEndpoints(
@@ -163,19 +297,24 @@ object ApkUpdater {
         val (winningEndpoint, res) = winningPair
         runCatching { Uri.parse(winningEndpoint).host }
             .getOrNull()
-            ?.takeIf { it.isNotBlank() }
+            ?.takeIf { it.isNotBlank() && it in proxyHosts }
             ?.let { lastFastestHost = it }
 
         val cleanVersion = res.version.trim()
         if (cleanVersion.isEmpty()) return@withContext UpdateCheckResult.Failed
 
         val artifactUrl = resolveAndroidArtifactUrl(res, winningEndpoint, variantKey)
+        val mirrors = res.android[variantKey]?.mirrors
+            ?.map { it.trim() }
+            ?.filter { it.startsWith("https://") || it.startsWith("http://") }
+            .orEmpty()
         if (artifactUrl.isNotBlank() && isNewerSemVer(cleanVersion, currentVersion)) {
             UpdateCheckResult.Available(
                 AvailableApkUpdate(
                     version = cleanVersion,
                     notes = res.notes,
                     downloadUrl = artifactUrl,
+                    mirrors = mirrors,
                 ),
             )
         } else {
@@ -211,67 +350,589 @@ object ApkUpdater {
             else -> return ""
         }
         val host = runCatching { Uri.parse(endpointUrl).host }.getOrNull()
-            ?.takeIf { it.isNotBlank() }
+            ?.takeIf { it.isNotBlank() && it in proxyHosts }
             ?: orderedProxyHosts().first()
         return "https://$host/api/desktop/download/$tag/$assetName"
     }
 
-    private fun expandMirrorDownloadUrls(primaryUrl: String): List<String> {
+    internal fun extractReleaseTagAndAsset(url: String): Pair<String, String>? {
+        val clean = url.trim()
+        if (clean.isEmpty()) return null
+        val proxyMatch = Regex("/api/(?:desktop|release)/download/([^/?#]+)/([^/?#]+)").find(clean)
+        if (proxyMatch != null) {
+            return proxyMatch.groupValues[1] to proxyMatch.groupValues[2]
+        }
+        val ghMatch = Regex("github\\.com/[^/]+/[^/]+/releases/download/([^/?#]+)/([^/?#]+)").find(clean)
+        if (ghMatch != null) {
+            return ghMatch.groupValues[1] to ghMatch.groupValues[2]
+        }
+        return null
+    }
+
+    internal fun expandMirrorDownloadUrls(
+        primaryUrl: String,
+        explicitMirrors: List<String> = emptyList(),
+    ): List<String> {
         val clean = primaryUrl.trim()
-        if (clean.isEmpty()) return emptyList()
-        val parsed = runCatching { Uri.parse(clean) }.getOrNull() ?: return listOf(clean)
-        val path = parsed.encodedPath ?: return listOf(clean)
-        if (!path.startsWith("/api/desktop/download/") && !path.startsWith("/api/release/download/")) {
-            return listOf(clean)
+        val fastCandidates = LinkedHashSet<String>()
+        val fallbackProxyCandidates = LinkedHashSet<String>()
+
+        fun classifyAndAdd(raw: String) {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return
+            val isCfProxy = proxyHosts.any { host ->
+                trimmed.startsWith("https://$host/", ignoreCase = true) ||
+                    trimmed.startsWith("http://$host/", ignoreCase = true)
+            }
+            if (isCfProxy) {
+                fallbackProxyCandidates.add(trimmed)
+            } else {
+                fastCandidates.add(trimmed)
+            }
         }
-        val urls = LinkedHashSet<String>()
-        lastFastestHost?.let { urls.add("https://$it$path") }
-        urls.add(clean)
-        for (host in orderedProxyHosts()) {
-            urls.add("https://$host$path")
+
+        for (m in explicitMirrors) classifyAndAdd(m)
+
+        val tagAsset = extractReleaseTagAndAsset(clean)
+            ?: explicitMirrors.firstNotNullOfOrNull { extractReleaseTagAndAsset(it) }
+
+        if (tagAsset != null) {
+            val (tag, asset) = tagAsset
+            val githubRaw = "https://github.com/$DEFAULT_GITHUB_REPO/releases/download/$tag/$asset"
+            for (prefix in chinaMirrorPrefixes) {
+                fastCandidates.add("$prefix$githubRaw")
+            }
+            fastCandidates.add(githubRaw)
+
+            val proxyPath = "/api/desktop/download/$tag/$asset?proxy=1"
+            lastFastestHost?.let { fallbackProxyCandidates.add("https://$it$proxyPath") }
+            for (host in orderedProxyHosts()) {
+                fallbackProxyCandidates.add("https://$host$proxyPath")
+            }
         }
-        return urls.toList()
+
+        if (clean.isNotEmpty()) {
+            classifyAndAdd(clean)
+        }
+
+        return fastCandidates.toList() + fallbackProxyCandidates.toList()
+    }
+
+    internal fun parseContentRangeTotal(contentRange: String?): Long {
+        if (contentRange.isNullOrBlank()) return -1L
+        val slash = contentRange.lastIndexOf('/')
+        if (slash < 0 || slash >= contentRange.length - 1) return -1L
+        val totalPart = contentRange.substring(slash + 1).trim()
+        return totalPart.toLongOrNull()?.takeIf { it > 0L } ?: -1L
+    }
+
+    internal fun isZipMagic(bytes: ByteArray, length: Int = bytes.size): Boolean {
+        return length >= 4 &&
+            bytes[0] == 0x50.toByte() &&
+            bytes[1] == 0x4B.toByte() &&
+            bytes[2] == 0x03.toByte() &&
+            bytes[3] == 0x04.toByte()
+    }
+
+    private data class MirrorProbeResult(
+        val url: String,
+        val supportsRange: Boolean,
+        val totalBytes: Long,
+        val speedBytesPerSec: Long,
+        val initialBytes: ByteArray,
+    )
+
+    private data class ChunkRange(
+        val start: Long,
+        val end: Long,
+        var attempts: Int = 0,
+    )
+
+    private class MirrorSlot(
+        val url: String,
+        val supportsRange: Boolean,
+        @Volatile var scoreBps: Long,
+    ) {
+        val semaphore = Semaphore(MAX_CONNS_PER_MIRROR)
+        val cooldownUntilMs = AtomicLong(0L)
+        val failures = AtomicInteger(0)
+
+        fun isAvailable(now: Long): Boolean = now >= cooldownUntilMs.get() && failures.get() < 4
+
+        fun penalize(cooldownMs: Long, severe: Boolean = false) {
+            cooldownUntilMs.set(System.currentTimeMillis() + cooldownMs)
+            scoreBps = max(10_000L, scoreBps / 2)
+            if (severe) failures.incrementAndGet()
+        }
+
+        fun reward(observedBps: Long) {
+            if (observedBps > 0L) {
+                scoreBps = ((scoreBps * 2L) + observedBps) / 3L
+                failures.set(0)
+            }
+        }
+    }
+
+    private suspend fun probeFastestMirrors(
+        candidates: List<String>,
+    ): List<MirrorProbeResult> = supervisorScope {
+        if (candidates.isEmpty()) return@supervisorScope emptyList()
+        val probeTargets = candidates.take(8)
+        val results = CopyOnWriteArrayList<MirrorProbeResult>()
+        val activeCalls = CopyOnWriteArrayList<Call>()
+        val doneSignal = CompletableDeferred<Unit>()
+        val remaining = AtomicInteger(probeTargets.size)
+        val firstWinnerAt = AtomicLong(0L)
+
+        val jobs = probeTargets.map { url ->
+            launch(Dispatchers.IO) {
+                val startNs = System.nanoTime()
+                val req = Request.Builder()
+                    .url(url)
+                    .header("Range", "bytes=0-${PROBE_SAMPLE_BYTES - 1}")
+                    .header("Accept-Encoding", "identity")
+                    .build()
+                val call = probeHttp.newCall(req)
+                activeCalls.add(call)
+                try {
+                    call.execute().use { resp ->
+                        if (resp.code != 206 && resp.code != 200) return@use
+                        val body = resp.body ?: return@use
+                        val supportsRange = resp.code == 206 ||
+                            resp.header("Accept-Ranges")?.contains("bytes", ignoreCase = true) == true
+                        val totalBytes = if (resp.code == 206) {
+                            parseContentRangeTotal(resp.header("Content-Range"))
+                        } else {
+                            body.contentLength().takeIf { it > 0L } ?: -1L
+                        }
+                        val sample = ByteArray(PROBE_SAMPLE_BYTES.toInt())
+                        var readTotal = 0
+                        body.byteStream().use { input ->
+                            while (readTotal < sample.size) {
+                                val n = input.read(sample, readTotal, sample.size - readTotal)
+                                if (n < 0) break
+                                readTotal += n
+                            }
+                        }
+                        if (resp.code == 200) {
+                            runCatching { call.cancel() }
+                        }
+                        if (readTotal < 4 || !isZipMagic(sample, readTotal)) return@use
+                        val elapsedMs = max(50L, (System.nanoTime() - startNs) / 1_000_000L)
+                        val bps = (readTotal.toLong() * 1_000L) / elapsedMs
+                        val trimmedSample = if (readTotal == sample.size) sample else sample.copyOf(readTotal)
+                        results.add(
+                            MirrorProbeResult(
+                                url = url,
+                                supportsRange = supportsRange,
+                                totalBytes = totalBytes,
+                                speedBytesPerSec = bps,
+                                initialBytes = trimmedSample,
+                            ),
+                        )
+                        firstWinnerAt.compareAndSet(0L, System.currentTimeMillis())
+                        val fastWinners = results.count { it.supportsRange && it.totalBytes > 0L && it.speedBytesPerSec >= 180_000L }
+                        if (fastWinners >= 2) {
+                            doneSignal.complete(Unit)
+                        }
+                    }
+                } catch (_: Throwable) {
+                    // Ignore failed mirror probe
+                } finally {
+                    activeCalls.remove(call)
+                    if (remaining.decrementAndGet() == 0) {
+                        doneSignal.complete(Unit)
+                    }
+                }
+            }
+        }
+
+        // Wait until 2 fast winners arrive, or 1.1s after first winner, or 4.5s max probe window.
+        val watchdog = launch {
+            val deadline = System.currentTimeMillis() + 4_500L
+            while (isActive && !doneSignal.isCompleted) {
+                val now = System.currentTimeMillis()
+                val first = firstWinnerAt.get()
+                if (first > 0L && now - first >= 1_100L) {
+                    doneSignal.complete(Unit)
+                    break
+                }
+                if (now >= deadline) {
+                    doneSignal.complete(Unit)
+                    break
+                }
+                delay(80L)
+            }
+        }
+
+        doneSignal.await()
+        watchdog.cancel()
+        activeCalls.forEach { runCatching { it.cancel() } }
+        jobs.forEach { it.cancel() }
+
+        results.sortedByDescending { it.speedBytesPerSec }
+    }
+
+    private suspend fun downloadParallelRange(
+        apkFile: File,
+        totalBytes: Long,
+        probed: List<MirrorProbeResult>,
+        fallbackUrls: List<String>,
+        onProgress: (ApkDownloadProgress) -> Unit,
+    ): Boolean = coroutineScope {
+        val slots = LinkedHashMap<String, MirrorSlot>()
+        for (p in probed) {
+            if (p.supportsRange) {
+                slots[p.url] = MirrorSlot(p.url, true, max(50_000L, p.speedBytesPerSec))
+            }
+        }
+        for (u in fallbackUrls) {
+            if (!slots.containsKey(u)) {
+                slots[u] = MirrorSlot(u, true, 30_000L)
+            }
+        }
+        val mirrorList = slots.values.toList()
+        if (mirrorList.isEmpty()) return@coroutineScope false
+
+        val raf = RandomAccessFile(apkFile, "rw")
+        val channel = raf.channel
+        val activeCalls = CopyOnWriteArrayList<Call>()
+        val aborted = AtomicBoolean(false)
+        val downloaded = AtomicLong(0L)
+        val speedMeter = TransferSpeedMeter()
+
+        try {
+            raf.setLength(totalBytes)
+
+            // Persist the already-downloaded initial 64 KB probe block immediately so progress starts fast.
+            val seed = probed.firstOrNull { it.initialBytes.isNotEmpty() && isZipMagic(it.initialBytes) }
+            val startOffset = if (seed != null && seed.initialBytes.size.toLong() < totalBytes) {
+                val seedBuf = ByteBuffer.wrap(seed.initialBytes)
+                var pos = 0L
+                while (seedBuf.hasRemaining()) {
+                    pos += channel.write(seedBuf, pos)
+                }
+                downloaded.addAndGet(seed.initialBytes.size.toLong())
+                speedMeter.record(seed.initialBytes.size.toLong())
+                seed.initialBytes.size.toLong()
+            } else {
+                0L
+            }
+
+            val queue = ConcurrentLinkedQueue<ChunkRange>()
+            var off = startOffset
+            while (off < totalBytes) {
+                val end = min(totalBytes - 1L, off + RANGE_CHUNK_BYTES - 1L)
+                queue.add(ChunkRange(off, end))
+                off = end + 1L
+            }
+
+            // Smooth ~6 Hz progress emitter with real-time sliding-window speed.
+            val tickerJob = launch(Dispatchers.IO) {
+                while (isActive && !aborted.get()) {
+                    val cur = downloaded.get().coerceAtMost(totalBytes)
+                    onProgress(
+                        ApkDownloadProgress(
+                            fraction = (cur.toFloat() / totalBytes.toFloat()).coerceIn(0f, 0.999f),
+                            downloadedBytes = cur,
+                            totalBytes = totalBytes,
+                            speedBytesPerSec = speedMeter.bytesPerSecond(),
+                            stageLabel = "",
+                        ),
+                    )
+                    delay(150L)
+                }
+            }
+
+            fun pickMirror(exclude: Set<String>): MirrorSlot? {
+                val now = System.currentTimeMillis()
+                val ready = mirrorList.filter { it.isAvailable(now) && it.url !in exclude }
+                    .sortedByDescending { it.scoreBps }
+                if (ready.isNotEmpty()) return ready.first()
+                val anyAvailable = mirrorList.filter { it.isAvailable(now) }.sortedByDescending { it.scoreBps }
+                if (anyAvailable.isNotEmpty()) return anyAvailable.first()
+                return mirrorList.minByOrNull { it.cooldownUntilMs.get() }
+            }
+
+            val workerCount = min(MAX_PARALLEL_WORKERS, max(1, queue.size))
+            val workerJobs = (0 until workerCount).map {
+                async(Dispatchers.IO) {
+                    val buf = ByteArray(32 * 1024)
+                    while (isActive && !aborted.get()) {
+                        val chunk = queue.poll() ?: break
+                        val triedMirrors = HashSet<String>()
+                        var chunkPos = chunk.start
+                        var chunkDone = false
+
+                        while (isActive && !aborted.get() && !chunkDone && chunk.attempts < 6) {
+                            chunk.attempts++
+                            val slot = pickMirror(triedMirrors) ?: break
+                            triedMirrors.add(slot.url)
+
+                            slot.semaphore.acquire()
+                            var call: Call? = null
+                            try {
+                                val expected = chunk.end - chunkPos + 1L
+                                val req = Request.Builder()
+                                    .url(slot.url)
+                                    .header("Range", "bytes=$chunkPos-${chunk.end}")
+                                    .header("Accept-Encoding", "identity")
+                                    .build()
+                                call = chunkHttp.newCall(req)
+                                activeCalls.add(call)
+                                val chunkStartMs = System.currentTimeMillis()
+                                var attemptWritten = 0L
+
+                                call.execute().use { resp ->
+                                    if (resp.code == 429 || resp.code == 503) {
+                                        slot.penalize(cooldownMs = 5_000L, severe = false)
+                                        return@use
+                                    }
+                                    if (resp.code != 206 && !(resp.code == 200 && chunkPos == 0L && chunk.end == totalBytes - 1L)) {
+                                        slot.penalize(cooldownMs = 15_000L, severe = true)
+                                        return@use
+                                    }
+                                    val body = resp.body ?: run {
+                                        slot.penalize(cooldownMs = 10_000L, severe = true)
+                                        return@use
+                                    }
+                                    val hasFasterAlternative = mirrorList.any {
+                                        it !== slot && it.isAvailable(System.currentTimeMillis()) && it.scoreBps >= MIN_ACCEPTABLE_CHUNK_BPS * 2
+                                    }
+
+                                    body.byteStream().use { input ->
+                                        while (attemptWritten < expected) {
+                                            currentCoroutineContext().ensureActive()
+                                            val toRead = min(buf.size.toLong(), expected - attemptWritten).toInt()
+                                            val n = input.read(buf, 0, toRead)
+                                            if (n < 0) break
+                                            if (n > 0) {
+                                                val bb = ByteBuffer.wrap(buf, 0, n)
+                                                var writeAt = chunkPos + attemptWritten
+                                                while (bb.hasRemaining()) {
+                                                    writeAt += channel.write(bb, writeAt)
+                                                }
+                                                attemptWritten += n.toLong()
+                                                downloaded.addAndGet(n.toLong())
+                                                speedMeter.record(n.toLong())
+
+                                                if (hasFasterAlternative) {
+                                                    val elapsed = System.currentTimeMillis() - chunkStartMs
+                                                    if (elapsed >= SLOW_CHUNK_GRACE_MS) {
+                                                        val avgBps = (attemptWritten * 1_000L) / elapsed
+                                                        if (avgBps < MIN_ACCEPTABLE_CHUNK_BPS) {
+                                                            slot.penalize(cooldownMs = 12_000L, severe = false)
+                                                            call?.cancel()
+                                                            break
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                chunkPos += attemptWritten
+                                val elapsed = max(1L, System.currentTimeMillis() - chunkStartMs)
+                                if (chunkPos > chunk.end) {
+                                    slot.reward((attemptWritten * 1_000L) / elapsed)
+                                    chunkDone = true
+                                } else if (attemptWritten == 0L) {
+                                    slot.penalize(cooldownMs = 8_000L, severe = true)
+                                }
+                            } catch (t: Throwable) {
+                                if (t is CancellationException || !isActive) throw t
+                                slot.penalize(cooldownMs = 8_000L, severe = true)
+                            } finally {
+                                call?.let { activeCalls.remove(it) }
+                                slot.semaphore.release()
+                            }
+                        }
+
+                        if (!chunkDone) {
+                            aborted.set(true)
+                            return@async false
+                        }
+                    }
+                    true
+                }
+            }
+
+            val allOk = workerJobs.awaitAll().all { it }
+            tickerJob.cancel()
+            if (allOk && !aborted.get() && downloaded.get() >= totalBytes) {
+                channel.force(false)
+                onProgress(
+                    ApkDownloadProgress(
+                        fraction = 1f,
+                        downloadedBytes = totalBytes,
+                        totalBytes = totalBytes,
+                        speedBytesPerSec = speedMeter.bytesPerSecond(),
+                        stageLabel = "",
+                    ),
+                )
+                true
+            } else {
+                false
+            }
+        } finally {
+            withContext(NonCancellable) {
+                activeCalls.forEach { runCatching { it.cancel() } }
+                runCatching { channel.close() }
+                runCatching { raf.close() }
+            }
+        }
+    }
+
+    private suspend fun downloadSingleStream(
+        apkFile: File,
+        candidates: List<String>,
+        onProgress: (ApkDownloadProgress) -> Unit,
+    ): Boolean {
+        for (candidateUrl in candidates) {
+            currentCoroutineContext().ensureActive()
+            val speedMeter = TransferSpeedMeter()
+            val ok = runCatching {
+                val req = Request.Builder()
+                    .url(candidateUrl)
+                    .header("Accept-Encoding", "identity")
+                    .build()
+                streamHttp.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use false
+                    val body = resp.body ?: return@use false
+                    val total = body.contentLength()
+                    var written = 0L
+                    var lastEmitMs = 0L
+                    var verifiedMagic = false
+                    body.byteStream().use { input ->
+                        apkFile.outputStream().use { output ->
+                            val buf = ByteArray(32 * 1024)
+                            while (true) {
+                                currentCoroutineContext().ensureActive()
+                                val n = input.read(buf)
+                                if (n < 0) break
+                                if (n == 0) continue
+                                if (!verifiedMagic) {
+                                    if (written == 0L && n >= 4 && !isZipMagic(buf, n)) {
+                                        return@use false
+                                    }
+                                    verifiedMagic = true
+                                }
+                                output.write(buf, 0, n)
+                                written += n.toLong()
+                                speedMeter.record(n.toLong())
+                                val now = System.currentTimeMillis()
+                                if (now - lastEmitMs >= 150L) {
+                                    lastEmitMs = now
+                                    val frac = if (total > 0L) (written.toFloat() / total.toFloat()).coerceIn(0f, 0.999f) else 0f
+                                    onProgress(
+                                        ApkDownloadProgress(
+                                            fraction = frac,
+                                            downloadedBytes = written,
+                                            totalBytes = total,
+                                            speedBytesPerSec = speedMeter.bytesPerSecond(),
+                                            stageLabel = "",
+                                        ),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if (written > 1024L && (total <= 0L || written == total)) {
+                        onProgress(
+                            ApkDownloadProgress(
+                                fraction = 1f,
+                                downloadedBytes = written,
+                                totalBytes = if (total > 0L) total else written,
+                                speedBytesPerSec = speedMeter.bytesPerSecond(),
+                                stageLabel = "",
+                            ),
+                        )
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }.getOrDefault(false)
+            if (ok) return true
+        }
+        return false
+    }
+
+    private fun verifyDownloadedApk(context: Context, apkFile: File, expectedTotalBytes: Long): Boolean {
+        if (!apkFile.exists() || apkFile.length() <= 1024L) return false
+        if (expectedTotalBytes > 0L && apkFile.length() != expectedTotalBytes) return false
+        val header = ByteArray(4)
+        val read = runCatching {
+            apkFile.inputStream().use { it.read(header) }
+        }.getOrDefault(0)
+        if (!isZipMagic(header, read)) return false
+
+        // Reject mismatched APK packages (e.g., captive portal / wrong archive).
+        val pkgInfo = runCatching {
+            @Suppress("DEPRECATION")
+            context.packageManager.getPackageArchiveInfo(apkFile.absolutePath, 0)
+        }.getOrNull()
+        if (pkgInfo != null && pkgInfo.packageName != context.packageName) {
+            return false
+        }
+        return true
     }
 
     suspend fun downloadAndInstallApk(
         context: Context,
         downloadUrl: String,
         fileProviderAuthority: String,
-        onProgress: (Float) -> Unit,
+        mirrors: List<String> = emptyList(),
+        onProgressUpdate: (ApkDownloadProgress) -> Unit,
     ): Boolean = withContext(Dispatchers.IO) {
         val dir = File(context.cacheDir, "apk_updates").apply { mkdirs() }
         val apkFile = File(dir, "auv_update.apk")
-        val candidates = expandMirrorDownloadUrls(downloadUrl)
+        val tmpFile = File(dir, "auv_update.apk.part")
+        if (tmpFile.exists()) tmpFile.delete()
+
+        val candidates = expandMirrorDownloadUrls(downloadUrl, mirrors)
+        if (candidates.isEmpty()) return@withContext false
+
+        onProgressUpdate(ApkDownloadProgress(fraction = 0f, stageLabel = "正在优选最快通道…"))
+
+        val probed = probeFastestMirrors(candidates)
+        val rangeWinners = probed.filter { it.supportsRange && it.totalBytes > 256 * 1024L }
+        val expectedTotalBytes = rangeWinners.firstOrNull()?.totalBytes
+            ?: probed.firstOrNull { it.totalBytes > 0L }?.totalBytes
+            ?: -1L
+
         var ok = false
-        for (candidateUrl in candidates) {
-            ok = runCatching {
-                val req = Request.Builder().url(candidateUrl).build()
-                http.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use false
-                    val body = resp.body ?: return@use false
-                    val total = body.contentLength()
-                    var written = 0L
-                    body.byteStream().use { input ->
-                        apkFile.outputStream().use { output ->
-                            val buf = ByteArray(16 * 1024)
-                            while (true) {
-                                val n = input.read(buf)
-                                if (n < 0) break
-                                output.write(buf, 0, n)
-                                written += n
-                                if (total > 0) {
-                                    onProgress((written.toFloat() / total.toFloat()).coerceIn(0f, 1f))
-                                }
-                            }
-                        }
-                    }
-                    written > 1024L
-                }
-            }.getOrDefault(false)
-            if (ok) break
+        if (rangeWinners.isNotEmpty() && expectedTotalBytes > 256 * 1024L) {
+            ok = downloadParallelRange(
+                apkFile = tmpFile,
+                totalBytes = expectedTotalBytes,
+                probed = rangeWinners,
+                fallbackUrls = candidates,
+                onProgress = onProgressUpdate,
+            )
         }
 
-        if (!ok) return@withContext false
+        if (!ok) {
+            if (tmpFile.exists()) tmpFile.delete()
+            val orderedStreamUrls = (probed.map { it.url } + candidates).distinct()
+            ok = downloadSingleStream(
+                apkFile = tmpFile,
+                candidates = orderedStreamUrls,
+                onProgress = onProgressUpdate,
+            )
+        }
+
+        if (!ok || !verifyDownloadedApk(context, tmpFile, expectedTotalBytes)) {
+            if (tmpFile.exists()) tmpFile.delete()
+            return@withContext false
+        }
+
+        if (apkFile.exists()) apkFile.delete()
+        if (!tmpFile.renameTo(apkFile)) {
+            tmpFile.copyTo(apkFile, overwrite = true)
+            tmpFile.delete()
+        }
 
         val uri: Uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             FileProvider.getUriForFile(context, fileProviderAuthority, apkFile)
@@ -285,6 +946,20 @@ object ApkUpdater {
         context.startActivity(intent)
         true
     }
+
+    /** Backwards-compatible overload emitting simple 0f..1f progress fraction. */
+    suspend fun downloadAndInstallApk(
+        context: Context,
+        downloadUrl: String,
+        fileProviderAuthority: String,
+        onProgress: (Float) -> Unit,
+    ): Boolean = downloadAndInstallApk(
+        context = context,
+        downloadUrl = downloadUrl,
+        fileProviderAuthority = fileProviderAuthority,
+        mirrors = emptyList(),
+        onProgressUpdate = { onProgress(it.fraction) },
+    )
 
     fun isNewerSemVer(candidate: String, current: String): Boolean {
         val a = candidate.trimStart('v', 'V').split('.').map { it.toIntOrNull() ?: 0 }

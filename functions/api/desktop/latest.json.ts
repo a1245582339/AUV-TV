@@ -44,6 +44,7 @@ export interface TauriUpdaterPlatformEntry {
 export interface AndroidUpdateArtifact {
   url: string;
   sha256?: string;
+  mirrors?: string[];
 }
 
 export interface TauriUpdaterManifest {
@@ -84,8 +85,32 @@ function normalizeReleaseTagFromVersion(version: string, releaseTag?: string): s
   return cleanVer ? `v${cleanVer}` : '';
 }
 
+export const CHINA_GITHUB_MIRROR_PREFIXES: readonly string[] = [
+  'https://ghproxy.io/',
+  'https://ghfast.top/',
+  'https://edgeone.gh-proxy.org/',
+  'https://hk.gh-proxy.org/',
+  'https://ghproxy.net/',
+];
+
 function buildProxiedDownloadUrl(requestHost: string, tag: string, assetName: string): string {
   return `https://${requestHost}/api/desktop/download/${encodeURIComponent(tag)}/${encodeURIComponent(assetName)}`;
+}
+
+export function buildReleaseMirrorUrls(
+  repo: string,
+  requestHost: string,
+  tag: string,
+  assetName: string
+): string[] {
+  const encodedTag = encodeURIComponent(tag);
+  const encodedAsset = encodeURIComponent(assetName);
+  const githubRaw = `https://github.com/${repo}/releases/download/${encodedTag}/${encodedAsset}`;
+  return [
+    ...CHINA_GITHUB_MIRROR_PREFIXES.map((prefix) => `${prefix}${githubRaw}`),
+    githubRaw,
+    `https://${requestHost}/api/desktop/download/${encodedTag}/${encodedAsset}?proxy=1`,
+  ];
 }
 
 export const DEFAULT_DESKTOP_RELEASE_REPO = 'a1245582339/AUV-TV';
@@ -245,7 +270,8 @@ export function validateAndRewriteManifest(
   rawManifest: unknown,
   requestHost: string,
   releaseTag?: string,
-  releaseAssets?: GitHubReleaseAsset[]
+  releaseAssets?: GitHubReleaseAsset[],
+  repo: string = DEFAULT_DESKTOP_RELEASE_REPO
 ): TauriUpdaterManifest | null {
   if (!isPlainObject(rawManifest)) {
     return null;
@@ -292,9 +318,17 @@ export function validateAndRewriteManifest(
 
   if (resolvedTag) {
     for (const [variantKey, buildName] of ANDROID_ASSET_TEMPLATES) {
+      const assetName = buildName(resolvedTag);
+      const mirrors = buildReleaseMirrorUrls(repo, requestHost, resolvedTag, assetName);
       if (!rewrittenAndroid[variantKey]) {
         rewrittenAndroid[variantKey] = {
-          url: buildProxiedDownloadUrl(requestHost, resolvedTag, buildName(resolvedTag)),
+          url: buildProxiedDownloadUrl(requestHost, resolvedTag, assetName),
+          mirrors,
+        };
+      } else if (!Array.isArray(rewrittenAndroid[variantKey].mirrors) || rewrittenAndroid[variantKey].mirrors!.length === 0) {
+        rewrittenAndroid[variantKey] = {
+          ...rewrittenAndroid[variantKey],
+          mirrors,
         };
       }
     }
@@ -547,7 +581,8 @@ async function fetchUpstreamManifest(
     parsedManifest,
     requestHost,
     releaseTag || redirectResolvedTag,
-    assets
+    assets,
+    repo
   );
   if (!rewritten) {
     return { kind: 'no-manifest' };

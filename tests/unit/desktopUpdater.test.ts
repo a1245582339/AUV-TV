@@ -11,6 +11,7 @@ import {
   AUTO_UPDATE_STARTUP_DELAY_MS,
   createInitialUpdaterState,
   DESKTOP_DOWNLOAD_PAGE_URL,
+  formatDownloadSpeed,
   formatUpdaterError,
   getAutoCheckUpdates,
   getLastUpdateCheckAt,
@@ -640,7 +641,11 @@ describe('UpdateModal UI — All 6 Sparkle/RetroWin States', () => {
     expect(handlers.onInstallUpdate).toHaveBeenCalledTimes(1);
   });
 
-  it('renders downloading state with live MB & percentage, and blocks backdrop/Escape dismiss', () => {
+  it('renders downloading state with live MB, speed & percentage, and blocks backdrop/Escape dismiss', () => {
+    expect(formatDownloadSpeed(0)).toBe('0 KB/s');
+    expect(formatDownloadSpeed(512 * 1024)).toBe('512 KB/s');
+    expect(formatDownloadSpeed(2.5 * 1024 * 1024)).toBe('2.5 MB/s');
+
     const handlers = renderModal({
       phase: 'downloading',
       availableUpdate: { version: '1.2.0', currentVersion: '1.1.1', body: '' },
@@ -648,13 +653,16 @@ describe('UpdateModal UI — All 6 Sparkle/RetroWin States', () => {
         downloadedBytes: 5 * 1024 * 1024,
         totalBytes: 10 * 1024 * 1024,
         percent: 50,
+        speedBytesPerSec: Math.round(2.5 * 1024 * 1024),
       },
     });
     const modal = document.body.querySelector('[data-testid="update-modal"]') as HTMLElement;
     expect(modal.textContent).toContain('正在下载更新…');
     const stats = modal.querySelector('[data-testid="update-download-stats"]') as HTMLElement;
     expect(stats.textContent).toContain('5.0 MB / 10.0 MB');
+    expect(stats.textContent).toContain('2.5 MB/s');
     expect(stats.textContent).toContain('50%');
+    expect(modal.querySelector('[data-testid="update-download-speed"]')?.textContent).toBe('2.5 MB/s');
 
     // Backdrop click and Escape must NOT close during downloading
     dispatchDirectBackdropClick(modal);
