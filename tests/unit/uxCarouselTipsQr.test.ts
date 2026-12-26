@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CloudSettingsView } from '../../src/components/CloudSettingsView';
 import { HomeVodView } from '../../src/components/HomeVodView';
 import { QrLoginModal } from '../../src/components/QrLoginModal';
+import { SearchView } from '../../src/components/SearchView';
 import * as cloudQrAuth from '../../src/engine/cloudQrAuth';
 import type { TvBoxSite, VodItem } from '../../src/types/tvbox';
 
@@ -223,5 +224,27 @@ describe('Hero Carousel, Settings My Devices Order + Tips Modal, and QR Scanned 
       await vi.advanceTimersByTimeAsync(700);
     });
     expect(onSuccess).toHaveBeenCalledWith('quark', '测试用户');
+  });
+
+  it('shows strict empty-shell prompt with config CTA in SearchView when no subscription is configured', () => {
+    const onOpenConfig = vi.fn();
+    act(() => {
+      root!.render(
+        React.createElement(SearchView, {
+          sites: [],
+          hasSubscription: false,
+          onSelectVod: vi.fn(),
+          onOpenConfig,
+        })
+      );
+    });
+
+    expect(container.textContent).toContain('尚未配置点播订阅源');
+    const cfgBtn = container.querySelector('[data-testid="search-open-config-btn"]') as HTMLButtonElement;
+    expect(cfgBtn).toBeTruthy();
+    act(() => {
+      cfgBtn.click();
+    });
+    expect(onOpenConfig).toHaveBeenCalledTimes(1);
   });
 });

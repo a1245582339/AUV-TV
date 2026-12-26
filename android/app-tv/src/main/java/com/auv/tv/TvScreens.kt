@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -128,6 +129,7 @@ import com.auv.core.LoggedInSyncDrive
 import com.auv.core.NetdiskSyncStatus
 import com.auv.core.PairingCodeSession
 import com.auv.core.QrCodeBitmap
+import com.auv.core.SearchSiteCandidatePlanner
 import com.auv.core.SiteWithHealth
 import com.auv.core.SyncClockAnchor
 import com.auv.core.SyncDriveProvider
@@ -135,6 +137,7 @@ import com.auv.core.SyncedDeviceInfo
 import com.auv.core.VodDetail
 import com.auv.core.VodItem
 import com.auv.core.WatchHistoryItem
+import com.auv.core.cleanSiteDisplayName
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -2492,8 +2495,17 @@ private fun TvPosterTile(
     onFocus: () -> Unit,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    showSiteBadge: Boolean = false,
 ) {
     val score = remember(item) { extractTvScore(item.vodScore, item.vodRemarks) }
+    val siteBadgeLabel = remember(item.siteName, item.siteKey, showSiteBadge) {
+        if (!showSiteBadge) {
+            null
+        } else {
+            cleanSiteDisplayName(item.siteName.ifBlank { item.siteKey }, compact = true)
+                .takeIf { it.isNotBlank() }
+        }
+    }
     Column(modifier = modifier) {
         TvFocusCard(
             onClick = onClick,
@@ -2512,6 +2524,27 @@ private fun TvPosterTile(
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
             )
+            if (siteBadgeLabel != null) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(7.dp)
+                        .widthIn(max = 104.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(Color(0xD90B0F19))
+                        .border(0.75.dp, TvCinema.AccentCyanBorder, RoundedCornerShape(6.dp))
+                        .padding(horizontal = 7.dp, vertical = 2.5.dp),
+                ) {
+                    Text(
+                        text = siteBadgeLabel,
+                        color = TvCinema.AccentCyan,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
             if (score != null) {
                 Row(
                     modifier = Modifier
@@ -3131,21 +3164,81 @@ private fun TvDetailStage(vm: TvViewModel, titleHint: String, onBack: () -> Unit
 
 @Composable
 private fun TvSearchStage(vm: TvViewModel) {
+    val sub by vm.subscription.collectAsState()
     val query by vm.searchQuery.collectAsState()
     val results by vm.searchResults.collectAsState()
+    val siteFilter by vm.searchSiteFilter.collectAsState()
+    val progress by vm.searchProgress.collectAsState()
     val loading by vm.searchLoading.collectAsState()
     var input by remember(query) { mutableStateOf(query) }
     val hotTerms = listOf("庆余年", "洛基", "流浪地球", "鬼灭之刃", "漫威", "沙丘")
+    val hasSubscription = !sub?.sites.isNullOrEmpty()
 
-    BackHandler(enabled = results.isNotEmpty() || query.isNotBlank()) {
-        input = ""
-        vm.clearSearch()
+    val siteOptions = remember(results) { SearchSiteCandidatePlanner.computeSiteHitCounts(results) }
+    val effectiveFilter = remember(siteFilter, siteOptions) {
+        if (siteFilter == SearchSiteCandidatePlanner.ALL_SITES_KEY ||
+            siteOptions.any { it.siteKey == siteFilter }
+        ) {
+            siteFilter
+        } else {
+            SearchSiteCandidatePlanner.ALL_SITES_KEY
+        }
+    }
+    val filteredResults = remember(results, effectiveFilter) {
+        SearchSiteCandidatePlanner.filterResultsBySite(results, effectiveFilter)
+    }
+
+    BackHandler(enabled = effectiveFilter != SearchSiteCandidatePlanner.ALL_SITES_KEY || results.isNotEmpty() || query.isNotBlank() || loading) {
+        if (effectiveFilter != SearchSiteCandidatePlanner.ALL_SITES_KEY) {
+            vm.selectSearchSiteFilter(SearchSiteCandidatePlanner.ALL_SITES_KEY)
+        } else {
+            input = ""
+            vm.clearSearch()
+        }
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
         Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 44.dp)) {
             Text("全网聚合搜索", color = TvCinema.TextPrimary, fontSize = 26.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(14.dp))
+            if (!hasSubscription) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier
+                            .width(560.dp)
+                            .tvFrostedModal(RoundedCornerShape(24.dp))
+                            .padding(horizontal = 36.dp, vertical = 32.dp),
+                    ) {
+                        Icon(Icons.Rounded.Search, null, tint = TvCinema.AccentCyan, modifier = Modifier.size(44.dp))
+                        Spacer(Modifier.height(14.dp))
+                        Text("尚未配置点播订阅源", color = TvCinema.TextPrimary, fontSize = 21.sp, fontWeight = FontWeight.Bold)
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "前往「设置」关联其他设备同步或手机扫码推送点播订阅源，即可聚合搜索影片与网盘片源",
+                            color = TvCinema.TextMuted,
+                            fontSize = 14.sp,
+                            textAlign = TextAlign.Center,
+                        )
+                        Spacer(Modifier.height(22.dp))
+                        TvFocusCard(
+                            onClick = { vm.selectTab(TvTab.SETTINGS) },
+                            style = TvFocusStyle.PrimaryCta,
+                            cornerRadius = 999.dp,
+                        ) {
+                            Text(
+                                "前往设置配置",
+                                color = TvCinema.OnPrimaryCta,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp,
+                                modifier = Modifier.padding(horizontal = 28.dp, vertical = 12.dp),
+                            )
+                        }
+                    }
+                }
+                return
+            }
+
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(
                     value = input,
@@ -3183,16 +3276,61 @@ private fun TvSearchStage(vm: TvViewModel) {
                 }
             }
         }
-        Spacer(Modifier.height(12.dp))
 
-        if (loading) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(color = TvCinema.AccentCyan)
+        if (results.isNotEmpty()) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 44.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "共 ${results.size} 条结果 · ${siteOptions.size} 个来源",
+                    color = TvCinema.TextMuted,
+                    fontSize = 13.sp,
+                )
+                if (loading && progress.second > 0) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        CircularProgressIndicator(
+                            color = TvCinema.AccentCyan,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Text(
+                            text = "正在搜源 ${progress.first}/${progress.second}",
+                            color = TvCinema.AccentCyan,
+                            fontSize = 13.sp,
+                        )
+                    }
+                }
             }
-        } else {
-            val rows = results.chunked(5)
+
+            if (siteOptions.isNotEmpty()) {
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 44.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    item(key = SearchSiteCandidatePlanner.ALL_SITES_KEY) {
+                        TvCategoryPill(
+                            label = "全部 · ${results.size}",
+                            selected = effectiveFilter == SearchSiteCandidatePlanner.ALL_SITES_KEY,
+                        ) {
+                            vm.selectSearchSiteFilter(SearchSiteCandidatePlanner.ALL_SITES_KEY)
+                        }
+                    }
+                    items(siteOptions, key = { it.siteKey }) { opt ->
+                        TvCategoryPill(
+                            label = "${opt.displayName} · ${opt.count}",
+                            selected = effectiveFilter == opt.siteKey,
+                        ) {
+                            vm.selectSearchSiteFilter(opt.siteKey)
+                        }
+                    }
+                }
+            }
+
+            val rows = filteredResults.chunked(5)
             LazyColumn(
-                contentPadding = PaddingValues(horizontal = 44.dp, vertical = 12.dp),
+                contentPadding = PaddingValues(horizontal = 44.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
                 modifier = Modifier.weight(1f).fillMaxWidth(),
             ) {
@@ -3205,6 +3343,7 @@ private fun TvSearchStage(vm: TvViewModel) {
                             TvPosterTile(
                                 item = item,
                                 posterUrl = vm.repo.buildPosterProxyUrl(item.vodPic),
+                                showSiteBadge = true,
                                 onFocus = {},
                                 onClick = { vm.openVodItem(item) },
                                 modifier = Modifier.weight(1f),
@@ -3213,6 +3352,26 @@ private fun TvSearchStage(vm: TvViewModel) {
                         repeat(5 - chunk.size) { Spacer(Modifier.weight(1f)) }
                     }
                 }
+            }
+        } else if (loading) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    CircularProgressIndicator(color = TvCinema.AccentCyan)
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        text = if (progress.second > 0) "正在搜源 (${progress.first}/${progress.second})..." else "正在搜源...",
+                        color = TvCinema.TextMuted,
+                        fontSize = 14.sp,
+                    )
+                }
+            }
+        } else {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text(
+                    text = if (query.isBlank()) "输入片名关键词开始搜索" else "未找到与「$query」匹配的片源",
+                    color = TvCinema.TextMuted,
+                    fontSize = 15.sp,
+                )
             }
         }
     }

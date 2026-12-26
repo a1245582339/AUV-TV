@@ -520,4 +520,91 @@ class CoreModelsAndUpdaterTest {
             ),
         )
     }
+
+    @Test
+    fun cleanSiteDisplayNameAndSearchSiteCandidatePlannerUnlockFantaiyingAndComputeFilters() {
+        assertEquals("厂长", cleanSiteDisplayName("📔厂长┃不卡", compact = true))
+        assertEquals("玩偶哥哥", cleanSiteDisplayName("👽玩偶哥哥┃4K弹幕", compact = true))
+        assertEquals("立播", cleanSiteDisplayName("🌟立播┃不卡", compact = true))
+        assertEquals("文采", cleanSiteDisplayName("💮文采┃秒播", compact = true))
+        assertEquals("聚剧", cleanSiteDisplayName("💡聚剧┃四盘", compact = true))
+        assertEquals("哔哔合集", cleanSiteDisplayName("🅱哔哔合集┃弹幕", compact = true))
+
+        // Build a Fantaiying-like site list with noise + 18 drama sites + 6 netdisk sites
+        val sites = mutableListOf(
+            TvBoxSite(key = "douban", name = "片单", api = "csp_DouDouGuard", searchable = false),
+            TvBoxSite(key = "mdrive", name = "我的云盘", api = "csp_MyDriveGuard", capability = "config", searchable = true),
+            TvBoxSite(key = "huya", name = "🐯虎牙┃直播", api = "drpy2.min.js", searchable = true),
+            TvBoxSite(key = "notice", name = "请勿信广告", api = "csp_XPathGuard", capability = "notice", searchable = true),
+        )
+        for (i in 1..16) {
+            val isFlagship = i in listOf(1, 2, 3, 4)
+            val name = when (i) {
+                1 -> "📔厂长┃不卡"
+                2 -> "🌟立播┃不卡"
+                3 -> "👀瓜子┃不卡"
+                4 -> "💮文采┃秒播"
+                else -> "影视站$i"
+            }
+            sites.add(
+                TvBoxSite(
+                    key = "drama_$i",
+                    name = name,
+                    siteType = 3,
+                    api = if (isFlagship) "csp_NewCzGuard" else "csp_Drama${i}Guard",
+                    capability = "bridge",
+                    searchable = true,
+                ),
+            )
+        }
+        for (i in 1..6) {
+            sites.add(
+                TvBoxSite(
+                    key = "pan_$i",
+                    name = "网盘$i",
+                    siteType = 3,
+                    api = "csp_Pan${i}Guard",
+                    capability = "netdisk",
+                    searchable = true,
+                ),
+            )
+        }
+
+        // Empty list returns empty (strict empty-shell)
+        assertTrue(SearchSiteCandidatePlanner.planSearchSites(emptyList()).isEmpty())
+
+        // Planned list drops DouDou/config/notice/live noise and keeps >12 real sites (all 22!)
+        val planned = SearchSiteCandidatePlanner.planSearchSites(sites, maxSites = 26)
+        assertEquals(22, planned.size)
+        assertTrue(planned.none { it.key in setOf("douban", "mdrive", "huya", "notice") })
+        // Flagship drama and netdisk sites are interleaved early for fast first-second hits
+        assertTrue(planned.take(8).any { it.key == "drama_1" })
+        assertTrue(planned.take(8).any { it.key == "pan_1" })
+
+        // Merge + cover backfill + source filter counts
+        val hitsA = listOf(
+            VodItem(vodId = "1", vodName = "庆余年", vodPic = "https://img.test/qyn.jpg", siteKey = "drama_1", siteName = "📔厂长┃不卡"),
+            VodItem(vodId = "2", vodName = "庆余年 第二季", vodPic = "https://img.test/qyn2.jpg", siteKey = "drama_1", siteName = "📔厂长┃不卡"),
+        )
+        val hitsB = listOf(
+            VodItem(vodId = "nd1", vodName = "庆余年", vodPic = "", siteKey = "pan_1", siteName = "👽玩偶哥哥┃4K弹幕"),
+        )
+        val merged = SearchSiteCandidatePlanner.mergeAndRankSearchResults(hitsA, hitsB, "庆余年")
+        assertEquals(3, merged.size)
+        // Missing cover on netdisk hit gets backfilled from sibling VOD hit
+        val netdiskHit = merged.first { it.siteKey == "pan_1" }
+        assertEquals("https://img.test/qyn.jpg", netdiskHit.vodPic)
+
+        val options = SearchSiteCandidatePlanner.computeSiteHitCounts(merged)
+        assertEquals(2, options.size)
+        assertEquals("drama_1", options[0].siteKey)
+        assertEquals("厂长", options[0].displayName)
+        assertEquals(2, options[0].count)
+        assertEquals("pan_1", options[1].siteKey)
+        assertEquals("玩偶哥哥", options[1].displayName)
+        assertEquals(1, options[1].count)
+
+        assertEquals(1, SearchSiteCandidatePlanner.filterResultsBySite(merged, "pan_1").size)
+        assertEquals(3, SearchSiteCandidatePlanner.filterResultsBySite(merged, SearchSiteCandidatePlanner.ALL_SITES_KEY).size)
+    }
 }

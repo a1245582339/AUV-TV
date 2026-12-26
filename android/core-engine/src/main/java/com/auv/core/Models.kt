@@ -754,3 +754,236 @@ object LiveSourceLoadPolicy {
         return null
     }
 }
+
+data class SearchSiteFilterOption(
+    val siteKey: String,
+    val displayName: String,
+    val count: Int,
+)
+
+data class StreamingSearchUpdate(
+    val results: List<VodItem>,
+    val completedSites: Int,
+    val totalSites: Int,
+)
+
+/**
+ * Strips leading/trailing emojis and noisy TVBox decorators (`┃不卡`, `┃4K弹幕`, `┃秒播`, etc.)
+ * so source badges and filter pills stay clean and compact across Mobile and TV.
+ */
+fun cleanSiteDisplayName(raw: String?, compact: Boolean = true): String {
+    val strippedHtml = raw.orEmpty()
+        .replace("\uFFFD", "")
+        .replace(Regex("<[^>]*>"), "")
+        .trim()
+    if (strippedHtml.isEmpty()) return ""
+
+    fun isLeadingOrTrailingDecor(cp: Int): Boolean {
+        if (Character.isWhitespace(cp)) return true
+        return cp in 0x1F100..0x1FAFF ||
+            cp in 0x2600..0x27BF ||
+            cp in 0x2300..0x23FF ||
+            cp == 0xFE0F ||
+            cp == 0x200D ||
+            cp == '┃'.code ||
+            cp == '|'.code ||
+            cp == '丨'.code ||
+            cp == '•'.code ||
+            cp == '·'.code ||
+            cp == '【'.code ||
+            cp == '】'.code ||
+            cp == '['.code ||
+            cp == ']'.code
+    }
+
+    var start = 0
+    while (start < strippedHtml.length) {
+        val cp = strippedHtml.codePointAt(start)
+        if (!isLeadingOrTrailingDecor(cp)) break
+        start += Character.charCount(cp)
+    }
+    var end = strippedHtml.length
+    while (end > start) {
+        val cp = strippedHtml.codePointBefore(end)
+        if (!isLeadingOrTrailingDecor(cp)) break
+        end -= Character.charCount(cp)
+    }
+
+    var cleaned = strippedHtml.substring(start, end).trim()
+    if (compact) {
+        cleaned = cleaned
+            .replace(
+                Regex("\\s*(?:[┃|丨•·]\\s*(?:4K[^┃|丨•·]*|直连|网盘|云盘|APP|影视|官方|弹幕|不卡|秒播|多线|磁力|搜搜|四盘|夸父|嘟嘟|港剧|外剧|动漫)|\\s*\\[[^\\]]*\\])\\s*$", RegexOption.IGNORE_CASE),
+                "",
+            )
+            .replace(Regex("^(?:影视|官源|动漫|网盘)\\s*[┃|丨•·]\\s*", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("\\s*[┃|丨•·]\\s*"), " · ")
+            .trim()
+    } else {
+        cleaned = cleaned.replace(Regex("\\s*[┃|丨•·]\\s*"), " · ").trim()
+    }
+    return cleaned.ifBlank { strippedHtml }
+}
+
+/**
+ * Shared site prioritization, source-filter aggregation, poster enrichment, and relevance ranking
+ * for streaming multi-site VOD search on Android Mobile & TV.
+ */
+object SearchSiteCandidatePlanner {
+    const val ALL_SITES_KEY = "__all__"
+
+    private val noiseKeywords = listOf(
+        "虎牙", "斗鱼", "直播", "MV", "演唱会", "听书", "相声", "小品", "戏曲",
+        "少儿", "儿童", "小学", "初中", "高中", "课堂", "兔小贝", "贝乐虎",
+        "蜻蜓", "DJ", "急救", "看球", "回放", "音乐", "易听", "有声", "小说", "教学",
+    )
+
+    private val flagshipKeywords = listOf(
+        "厂长", "czsapp", "newcz", "立播", "libvio", "瓜子", "appgz", "光影",
+        "文采", "jpys", "糯米", "nmys", "花生", "huashu", "比特", "bttwoo",
+        "奶酪", "热播", "apptt", "橘猫", "jumi", "荐片", "风云", "皮蛋",
+        "低端", "苹果", "南瓜",
+    )
+
+    fun isNoiseSite(site: TvBoxSite): Boolean {
+        if (!site.searchable) return true
+        if (site.capability == "config" || site.capability == "notice") return true
+        if (site.api.contains("DouDou", ignoreCase = true)) return true
+        val label = "${site.key} ${site.name} ${site.api}"
+        return noiseKeywords.any { label.contains(it, ignoreCase = true) }
+    }
+
+    fun isFlagshipDramaSite(site: TvBoxSite): Boolean {
+        val label = "${site.key} ${site.name} ${site.api}".lowercase()
+        return flagshipKeywords.any { label.contains(it) }
+    }
+
+    fun planSearchSites(sites: List<TvBoxSite>, maxSites: Int = 26): List<TvBoxSite> {
+        if (sites.isEmpty() || maxSites <= 0) return emptyList()
+        val eligible = sites.filter { !isNoiseSite(it) }
+        if (eligible.isEmpty()) return emptyList()
+
+        val directCms = mutableListOf<TvBoxSite>()
+        val flagshipDrama = mutableListOf<TvBoxSite>()
+        val otherDrama = mutableListOf<TvBoxSite>()
+        val netdiskSites = mutableListOf<TvBoxSite>()
+
+        for (site in eligible) {
+            when {
+                site.siteType in setOf(0, 1, 4) && site.api.startsWith("http") -> directCms.add(site)
+                site.capability == "netdisk" || site.isAggregatePan -> netdiskSites.add(site)
+                isFlagshipDramaSite(site) -> flagshipDrama.add(site)
+                else -> otherDrama.add(site)
+            }
+        }
+
+        val allDrama = flagshipDrama + otherDrama
+        val ordered = mutableListOf<TvBoxSite>()
+        ordered.addAll(directCms)
+
+        val maxLen = maxOf(allDrama.size, netdiskSites.size)
+        for (i in 0 until maxLen) {
+            if (i < allDrama.size) ordered.add(allDrama[i])
+            if (i < netdiskSites.size && i < 8) ordered.add(netdiskSites[i])
+        }
+
+        val seen = HashSet<String>()
+        val deduped = mutableListOf<TvBoxSite>()
+        for (site in ordered) {
+            if (seen.add(site.key)) {
+                deduped.add(site)
+                if (deduped.size >= maxSites) break
+            }
+        }
+        return deduped
+    }
+
+    fun computeSiteHitCounts(results: List<VodItem>): List<SearchSiteFilterOption> {
+        if (results.isEmpty()) return emptyList()
+        val counts = LinkedHashMap<String, Pair<String, Int>>()
+        for (item in results) {
+            val key = item.siteKey.ifBlank { item.siteName.ifBlank { "unknown" } }
+            val existing = counts[key]
+            if (existing != null) {
+                counts[key] = existing.first to (existing.second + 1)
+            } else {
+                val label = cleanSiteDisplayName(item.siteName.ifBlank { item.siteKey }, compact = true)
+                    .ifBlank { key }
+                counts[key] = label to 1
+            }
+        }
+        return counts.entries
+            .map { (k, pair) -> SearchSiteFilterOption(siteKey = k, displayName = pair.first, count = pair.second) }
+            .sortedByDescending { it.count }
+    }
+
+    fun filterResultsBySite(results: List<VodItem>, siteFilter: String): List<VodItem> {
+        if (siteFilter.isBlank() || siteFilter == ALL_SITES_KEY) return results
+        val filtered = results.filter { it.siteKey == siteFilter }
+        return filtered.ifEmpty { results }
+    }
+
+    fun scoreRelevance(item: VodItem, keyword: String): Int {
+        val q = MediaTitleNormalizer.normalizeTitle(keyword)
+        val title = MediaTitleNormalizer.normalizeTitle(item.vodName)
+        if (q.isEmpty() || title.isEmpty()) return 0
+        var score = when {
+            title == q -> 100
+            title.startsWith(q) -> 90
+            title.contains(q) -> 80
+            q.contains(title) -> 68
+            else -> {
+                val matched = q.count { title.contains(it) }
+                (matched * 60) / q.length.coerceAtLeast(1)
+            }
+        }
+        if (item.vodPic.isNotBlank()) score += 4
+        if (item.vodTag == "folder") score += 2
+        return score
+    }
+
+    fun mergeAndRankSearchResults(
+        existing: List<VodItem>,
+        incoming: List<VodItem>,
+        keyword: String,
+    ): List<VodItem> {
+        val seen = HashSet<String>(existing.size + incoming.size)
+        val merged = ArrayList<VodItem>(existing.size + incoming.size)
+        for (item in existing) {
+            val k = "${item.siteKey}::${item.vodId}::${item.vodName}"
+            if (seen.add(k)) merged.add(item)
+        }
+        for (item in incoming) {
+            val k = "${item.siteKey}::${item.vodId}::${item.vodName}"
+            if (seen.add(k)) merged.add(item)
+        }
+
+        val coverByNorm = HashMap<String, String>()
+        for (item in merged) {
+            if (item.vodPic.isNotBlank()) {
+                val norm = MediaTitleNormalizer.normalizeTitle(item.vodName)
+                if (norm.isNotEmpty() && !coverByNorm.containsKey(norm)) {
+                    coverByNorm[norm] = item.vodPic
+                }
+            }
+        }
+        val enriched = if (coverByNorm.isEmpty()) {
+            merged
+        } else {
+            merged.map { item ->
+                if (item.vodPic.isBlank()) {
+                    val norm = MediaTitleNormalizer.normalizeTitle(item.vodName)
+                    val cover = coverByNorm[norm]
+                    if (!cover.isNullOrBlank()) item.copy(vodPic = cover) else item
+                } else {
+                    item
+                }
+            }
+        }
+
+        return enriched.sortedWith(
+            compareByDescending<VodItem> { scoreRelevance(it, keyword) }
+                .thenByDescending { it.vodPic.isNotBlank() },
+        )
+    }
+}

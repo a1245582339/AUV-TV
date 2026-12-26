@@ -23,6 +23,7 @@ import com.auv.core.NetdiskSyncStatus
 import com.auv.core.PairingCodeSession
 import com.auv.core.PendingPairingOverwriteSession
 import com.auv.core.ResolvedStream
+import com.auv.core.SearchSiteCandidatePlanner
 import com.auv.core.SiteWithHealth
 import com.auv.core.StreamProbeResult
 import com.auv.core.SyncApplySummary
@@ -136,6 +137,12 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _searchResults = MutableStateFlow<List<VodItem>>(emptyList())
     val searchResults: StateFlow<List<VodItem>> = _searchResults.asStateFlow()
+
+    private val _searchSiteFilter = MutableStateFlow(SearchSiteCandidatePlanner.ALL_SITES_KEY)
+    val searchSiteFilter: StateFlow<String> = _searchSiteFilter.asStateFlow()
+
+    private val _searchProgress = MutableStateFlow(0 to 0)
+    val searchProgress: StateFlow<Pair<Int, Int>> = _searchProgress.asStateFlow()
 
     private val _searchLoading = MutableStateFlow(false)
     val searchLoading: StateFlow<Boolean> = _searchLoading.asStateFlow()
@@ -284,6 +291,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     private var qrPollJob: Job? = null
     private var qrAutoSelectForRefresh: Boolean = false
     private var relayResolveJob: Job? = null
+    private var searchJob: Job? = null
     private var liveLoadJob: Job? = null
     private var liveLoadSeq: Long = 0L
     private var activeLoadedLiveSourceUrl: String? = null
@@ -447,8 +455,17 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun clearSearch() {
+        searchJob?.cancel()
+        searchJob = null
         _searchQuery.value = ""
         _searchResults.value = emptyList()
+        _searchSiteFilter.value = SearchSiteCandidatePlanner.ALL_SITES_KEY
+        _searchProgress.value = 0 to 0
+        _searchLoading.value = false
+    }
+
+    fun selectSearchSiteFilter(siteKey: String) {
+        _searchSiteFilter.value = siteKey.ifBlank { SearchSiteCandidatePlanner.ALL_SITES_KEY }
     }
 
     fun cancelRelayResolve() {
@@ -518,6 +535,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         if (cleanUrl.isEmpty()) {
             if (fromSync) return
             repo.clearVodSubscription()
+            clearSearch()
             _subscription.value = null
             _multiRepos.value = emptyList()
             if (repo.store.liveSubUrl.isBlank()) {
@@ -840,17 +858,42 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun searchVod(query: String) {
-        _searchQuery.value = query
-        if (query.isBlank()) return
-        viewModelScope.launch {
-            _searchLoading.value = true
-            runCatching { repo.vodSearch(query.trim()) }
-                .onSuccess {
-                    _searchResults.value = it
-                    refreshHealthySiteFlows()
-                }
-                .onFailure { showToast(friendlyError(it, "搜索失败")) }
+        val clean = query.trim()
+        _searchQuery.value = clean
+        if (clean.isEmpty()) return
+        if (_subscription.value?.sites.isNullOrEmpty()) {
+            searchJob?.cancel()
+            searchJob = null
+            _searchResults.value = emptyList()
+            _searchSiteFilter.value = SearchSiteCandidatePlanner.ALL_SITES_KEY
+            _searchProgress.value = 0 to 0
             _searchLoading.value = false
+            showToast("请先在「设置」配置点播订阅源")
+            return
+        }
+        searchJob?.cancel()
+        _searchResults.value = emptyList()
+        _searchSiteFilter.value = SearchSiteCandidatePlanner.ALL_SITES_KEY
+        _searchProgress.value = 0 to 0
+        _searchLoading.value = true
+        searchJob = viewModelScope.launch {
+            try {
+                repo.vodSearchStreaming(
+                    keyword = clean,
+                    maxSites = 26,
+                    concurrency = 10,
+                ) { update ->
+                    _searchResults.value = update.results
+                    _searchProgress.value = update.completedSites to update.totalSites
+                }
+                refreshHealthySiteFlows()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                showToast(friendlyError(t, "搜索失败"))
+            } finally {
+                _searchLoading.value = false
+            }
         }
     }
 
@@ -867,6 +910,10 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                 if (tabBackStack.size > 8) tabBackStack.removeFirst()
             }
             _activeTab.value = MobileTab.SEARCH
+            if (_subscription.value?.sites.isNullOrEmpty()) {
+                showToast("请先配置点播订阅源后再搜索播放")
+                return
+            }
             searchVod(item.vodName)
             return
         }

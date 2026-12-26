@@ -511,4 +511,68 @@ mod tests {
         assert_eq!(real_upd[0].best_site_key.as_deref(), Some("fast_real"));
         assert_eq!(real_upd[0].best_vod_id.as_deref(), Some("a200"));
     }
+
+    #[tokio::test]
+    async fn test_vod_search_strict_empty_shell_and_unlocked_multi_site_coverage() {
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        struct RecordingTransport {
+            requests: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl HttpTransport for RecordingTransport {
+            async fn send(&self, req: HttpRequest) -> AuvResult<HttpResponse> {
+                self.requests.lock().unwrap().push(req.url.clone());
+                let idx = req
+                    .url
+                    .split("site")
+                    .nth(1)
+                    .and_then(|s| s.split('.').next())
+                    .unwrap_or("0");
+                let body = format!(
+                    r#"{{"list":[{{"vod_id":"v_{idx}","vod_name":"庆余年","vod_pic":"https://img.test/{idx}.jpg","vod_remarks":"46集全"}}]}}"#
+                );
+                Ok(HttpResponse {
+                    status: 200,
+                    final_url: req.url,
+                    body: body.into_bytes(),
+                    ..Default::default()
+                })
+            }
+        }
+
+        let engine = AuvEngine::with_transport(
+            Arc::new(RecordingTransport {
+                requests: requests.clone(),
+            }),
+            Arc::new(NoopSpiderHost),
+            Arc::new(MemorySecretStore::new()),
+        );
+
+        // 1. Unconfigured app MUST return 0 hits and make 0 HTTP calls (no hardcoded fallback upstreams)
+        let empty_hits = engine.vod_search("庆余年", vec![]).await.unwrap();
+        assert!(empty_hits.is_empty());
+        assert!(requests.lock().unwrap().is_empty());
+
+        // 2. Configured subscription with 18 sites MUST search all 18 (not capped at 12)
+        let sites: Vec<TvBoxSite> = (1..=18)
+            .map(|i| TvBoxSite {
+                key: format!("site_{i}"),
+                name: format!("站点{i}"),
+                site_type: 1,
+                api: format!("https://site{i}.example.test/api.php/provide/vod/"),
+                searchable: true,
+                ..Default::default()
+            })
+            .collect();
+        engine.set_active_subscription(TvBoxSubscription {
+            sites,
+            ..Default::default()
+        });
+
+        let hits = engine.vod_search("庆余年", vec![]).await.unwrap();
+        assert_eq!(hits.len(), 18);
+        assert_eq!(requests.lock().unwrap().len(), 18);
+    }
 }

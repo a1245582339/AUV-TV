@@ -166,6 +166,7 @@ import com.auv.core.LoggedInSyncDrive
 import com.auv.core.NetdiskSyncStatus
 import com.auv.core.PairingCodeSession
 import com.auv.core.QrCodeBitmap
+import com.auv.core.SearchSiteCandidatePlanner
 import com.auv.core.SiteWithHealth
 import com.auv.core.SyncClockAnchor
 import com.auv.core.SyncDriveProvider
@@ -173,6 +174,7 @@ import com.auv.core.SyncedDeviceInfo
 import com.auv.core.TvBoxSite
 import com.auv.core.VodDetail
 import com.auv.core.VodItem
+import com.auv.core.cleanSiteDisplayName
 import com.auv.core.WatchHistoryItem
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -2356,8 +2358,17 @@ private fun CinemaPosterCard(
     posterUrl: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    showSiteBadge: Boolean = false,
 ) {
     val score = remember(item) { extractPosterScore(item.vodScore, item.vodRemarks) }
+    val siteBadgeLabel = remember(item.siteName, item.siteKey, showSiteBadge) {
+        if (!showSiteBadge) {
+            null
+        } else {
+            cleanSiteDisplayName(item.siteName.ifBlank { item.siteKey }, compact = true)
+                .takeIf { it.isNotBlank() }
+        }
+    }
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
     val pressScale by animateFloatAsState(
@@ -2389,6 +2400,28 @@ private fun CinemaPosterCard(
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
             )
+            if (siteBadgeLabel != null) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(6.dp)
+                        .widthIn(max = 84.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(Color(0xCC0B0F19))
+                        .background(CinemaTheme.AccentCyanSoft)
+                        .border(0.6.dp, CinemaTheme.AccentCyanBorder, RoundedCornerShape(6.dp))
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        text = siteBadgeLabel,
+                        color = CinemaTheme.AccentCyan,
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
             if (score != null) {
                 Row(
                     modifier = Modifier
@@ -2633,22 +2666,78 @@ private fun MobileLiveScreen(vm: MobileViewModel) {
 
 @Composable
 private fun MobileSearchScreen(vm: MobileViewModel) {
+    val sub by vm.subscription.collectAsState()
     val query by vm.searchQuery.collectAsState()
     val results by vm.searchResults.collectAsState()
+    val siteFilter by vm.searchSiteFilter.collectAsState()
+    val progress by vm.searchProgress.collectAsState()
     val loading by vm.searchLoading.collectAsState()
     var input by remember(query) { mutableStateOf(query) }
     var searchFocused by remember { mutableStateOf(false) }
     val hotKeywords = remember { listOf("洛基", "庆余年", "漫威", "黑神话", "鬼灭之刃", "沙丘") }
+    val hasSubscription = !sub?.sites.isNullOrEmpty()
 
-    BackHandler(enabled = results.isNotEmpty() || query.isNotBlank()) {
-        input = ""
-        vm.clearSearch()
+    val siteOptions = remember(results) { SearchSiteCandidatePlanner.computeSiteHitCounts(results) }
+    val effectiveFilter = remember(siteFilter, siteOptions) {
+        if (siteFilter == SearchSiteCandidatePlanner.ALL_SITES_KEY ||
+            siteOptions.any { it.siteKey == siteFilter }
+        ) {
+            siteFilter
+        } else {
+            SearchSiteCandidatePlanner.ALL_SITES_KEY
+        }
+    }
+    val filteredResults = remember(results, effectiveFilter) {
+        SearchSiteCandidatePlanner.filterResultsBySite(results, effectiveFilter)
+    }
+
+    BackHandler(enabled = effectiveFilter != SearchSiteCandidatePlanner.ALL_SITES_KEY || results.isNotEmpty() || query.isNotBlank() || loading) {
+        if (effectiveFilter != SearchSiteCandidatePlanner.ALL_SITES_KEY) {
+            vm.selectSearchSiteFilter(SearchSiteCandidatePlanner.ALL_SITES_KEY)
+        } else {
+            input = ""
+            vm.clearSearch()
+        }
     }
 
     Column(modifier = Modifier.fillMaxSize().statusBarsPadding().padding(horizontal = 16.dp)) {
         Spacer(Modifier.height(14.dp))
         Text("探索与搜索", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 22.sp)
         Spacer(Modifier.height(14.dp))
+
+        if (!hasSubscription) {
+            Box(modifier = Modifier.fillMaxSize().padding(bottom = 84.dp), contentAlignment = Alignment.Center) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .frostedGlass(RoundedCornerShape(22.dp), elevated = true)
+                        .padding(horizontal = 24.dp, vertical = 28.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(56.dp)
+                            .cyanSelectedGlass(RoundedCornerShape(16.dp)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(Icons.Rounded.Search, null, tint = CinemaTheme.AccentCyan, modifier = Modifier.size(26.dp))
+                    }
+                    Spacer(Modifier.height(14.dp))
+                    Text("尚未配置点播订阅源", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "配置点播订阅源后即可聚合检索影片与网盘分享，或在「我的设备」关联其他设备同步片源",
+                        color = CinemaTheme.TextMuted,
+                        fontSize = 12.5.sp,
+                        textAlign = TextAlign.Center,
+                        lineHeight = 18.sp,
+                    )
+                    Spacer(Modifier.height(18.dp))
+                    WhitePrimaryPill("前往设置配置") { vm.selectTab(MobileTab.SETTINGS) }
+                }
+            }
+            return
+        }
 
         val searchShape = RoundedCornerShape(999.dp)
         Row(
@@ -2691,7 +2780,15 @@ private fun MobileSearchScreen(vm: MobileViewModel) {
                 )
             }
             if (input.isNotEmpty()) {
-                Icon(Icons.Rounded.Close, "清除", tint = CinemaTheme.TextMuted, modifier = Modifier.size(18.dp).clickable { input = "" })
+                Icon(
+                    Icons.Rounded.Close,
+                    "清除",
+                    tint = CinemaTheme.TextMuted,
+                    modifier = Modifier.size(18.dp).clickable {
+                        input = ""
+                        vm.clearSearch()
+                    },
+                )
                 Spacer(Modifier.width(8.dp))
             }
             Box(
@@ -2727,17 +2824,89 @@ private fun MobileSearchScreen(vm: MobileViewModel) {
             }
         }
 
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(12.dp))
 
-        if (loading) {
+        if (results.isNotEmpty()) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "共 ${results.size} 条 · ${siteOptions.size} 个来源",
+                    color = CinemaTheme.TextMuted,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+                if (loading && progress.second > 0) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        CircularProgressIndicator(
+                            color = CinemaTheme.AccentCyan,
+                            strokeWidth = 1.8.dp,
+                            modifier = Modifier.size(12.dp),
+                        )
+                        Text(
+                            text = "搜源中 ${progress.first}/${progress.second}",
+                            color = CinemaTheme.AccentCyan,
+                            fontSize = 11.5.sp,
+                        )
+                    }
+                }
+            }
+
+            if (siteOptions.isNotEmpty()) {
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                ) {
+                    item(key = SearchSiteCandidatePlanner.ALL_SITES_KEY) {
+                        CinemaFilterPill(
+                            label = "全部 · ${results.size}",
+                            selected = effectiveFilter == SearchSiteCandidatePlanner.ALL_SITES_KEY,
+                        ) {
+                            vm.selectSearchSiteFilter(SearchSiteCandidatePlanner.ALL_SITES_KEY)
+                        }
+                    }
+                    items(siteOptions, key = { it.siteKey }) { opt ->
+                        CinemaFilterPill(
+                            label = "${opt.displayName} · ${opt.count}",
+                            selected = effectiveFilter == opt.siteKey,
+                        ) {
+                            vm.selectSearchSiteFilter(opt.siteKey)
+                        }
+                    }
+                }
+            }
+
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(3),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+                contentPadding = PaddingValues(bottom = 104.dp),
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                items(filteredResults, key = { "${it.siteKey}:${it.vodId}:${it.vodName}" }) { item ->
+                    CinemaPosterCard(
+                        item = item,
+                        posterUrl = vm.repo.buildPosterProxyUrl(item.vodPic),
+                        showSiteBadge = true,
+                        onClick = { vm.openVodItem(item) },
+                    )
+                }
+            }
+        } else if (loading) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     CircularProgressIndicator(color = CinemaTheme.AccentCyan, strokeWidth = 2.5.dp)
                     Spacer(Modifier.height(10.dp))
-                    Text("正在搜索...", color = CinemaTheme.TextMuted, fontSize = 12.5.sp)
+                    Text(
+                        text = if (progress.second > 0) "正在搜索 (${progress.first}/${progress.second})..." else "正在搜索...",
+                        color = CinemaTheme.TextMuted,
+                        fontSize = 12.5.sp,
+                    )
                 }
             }
-        } else if (results.isEmpty()) {
+        } else {
             Column(modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
                 Text("热门搜索", color = CinemaTheme.TextMuted, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
                 Spacer(Modifier.height(10.dp))
@@ -2756,18 +2925,6 @@ private fun MobileSearchScreen(vm: MobileViewModel) {
                     fontSize = 13.sp,
                     modifier = Modifier.align(Alignment.CenterHorizontally),
                 )
-            }
-        } else {
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(3),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
-                contentPadding = PaddingValues(bottom = 104.dp),
-                modifier = Modifier.fillMaxSize(),
-            ) {
-                items(results, key = { "${it.siteKey}:${it.vodId}:${it.vodName}" }) { item ->
-                    CinemaPosterCard(item = item, posterUrl = vm.repo.buildPosterProxyUrl(item.vodPic), onClick = { vm.openVodItem(item) })
-                }
             }
         }
     }

@@ -76,6 +76,8 @@ object AuvHttpClients {
                 }
                 if (urlStr.contains("doubanio.com") && orig.header("Referer").isNullOrBlank()) {
                     rb.header("Referer", "https://movie.douban.com/")
+                } else if (urlStr.contains("hdslb.com") && orig.header("Referer").isNullOrBlank()) {
+                    rb.header("Referer", "https://www.bilibili.com/")
                 }
                 chain.proceed(rb.build())
             }

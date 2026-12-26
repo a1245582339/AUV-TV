@@ -21,6 +21,7 @@ import java.util.concurrent.TimeUnit
  */
 class AndroidDexSpiderHost(private val appContext: Context) : NativeSpiderCallback {
     private val http = OkHttpClient.Builder()
+        .dns(Ipv4FirstDns)
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .followRedirects(true)
@@ -29,9 +30,21 @@ class AndroidDexSpiderHost(private val appContext: Context) : NativeSpiderCallba
     private val loaderCache = ConcurrentHashMap<String, DexClassLoader>()
     private val jarLocks = ConcurrentHashMap<String, Any>()
     private val spiderCache = ConcurrentHashMap<String, Spider>()
+    private val spiderLocks = ConcurrentHashMap<String, Any>()
     private val executor = Executors.newCachedThreadPool()
 
     override fun isAvailable(): Boolean = true
+
+    /**
+     * Pre-downloads and loads the subscription's DEX spider JAR on a background thread so
+     * the first multi-site search does not pay JAR download / classloader startup latency.
+     */
+    fun prewarmJar(rawJarSpec: String?) {
+        val spec = rawJarSpec?.trim().orEmpty()
+        if (spec.isEmpty()) return
+        runCatching { getOrLoadDexClassLoader(spec) }
+            .onFailure { Log.w(TAG, "prewarmJar failed: ${it.message}") }
+    }
 
     override fun invokeSpider(
         jarUrl: String,
@@ -98,8 +111,9 @@ class AndroidDexSpiderHost(private val appContext: Context) : NativeSpiderCallba
             }
         }
 
+        val timeoutMs = if (action == "search") 7_500L else 18_000L
         return try {
-            future.get(18, TimeUnit.SECONDS)
+            future.get(timeoutMs, TimeUnit.MILLISECONDS)
         } catch (t: Throwable) {
             future.cancel(true)
             val msg = t.cause?.message ?: t.message ?: "Spider execution failed"
@@ -117,28 +131,33 @@ class AndroidDexSpiderHost(private val appContext: Context) : NativeSpiderCallba
         val cacheKey = "$rawJarSpec::$apiClass::$siteKey::${ext.hashCode()}"
         spiderCache[cacheKey]?.let { return it }
 
-        val loader = getOrLoadDexClassLoader(rawJarSpec)
-        val shortName = apiClass.removePrefix("csp_").trim()
-        val classCandidates = listOf(
-            "com.github.catvod.spider.$shortName",
-            apiClass,
-            shortName,
-        )
+        val lock = spiderLocks.computeIfAbsent(cacheKey) { Any() }
+        synchronized(lock) {
+            spiderCache[cacheKey]?.let { return it }
 
-        var clazz: Class<*>? = null
-        for (candidate in classCandidates) {
-            clazz = runCatching { loader.loadClass(candidate) }.getOrNull()
-            if (clazz != null) break
+            val loader = getOrLoadDexClassLoader(rawJarSpec)
+            val shortName = apiClass.removePrefix("csp_").trim()
+            val classCandidates = listOf(
+                "com.github.catvod.spider.$shortName",
+                apiClass,
+                shortName,
+            )
+
+            var clazz: Class<*>? = null
+            for (candidate in classCandidates) {
+                clazz = runCatching { loader.loadClass(candidate) }.getOrNull()
+                if (clazz != null) break
+            }
+            val resolvedClass = clazz
+                ?: throw IllegalStateException("Class not found in spider JAR: $apiClass")
+
+            val instance = resolvedClass.getDeclaredConstructor().newInstance()
+            val spider = instance as? Spider
+                ?: throw IllegalStateException("Loaded class does not extend Spider: ${resolvedClass.name}")
+            spider.init(appContext, ext)
+            spiderCache[cacheKey] = spider
+            return spider
         }
-        val resolvedClass = clazz
-            ?: throw IllegalStateException("Class not found in spider JAR: $apiClass")
-
-        val instance = resolvedClass.getDeclaredConstructor().newInstance()
-        val spider = instance as? Spider
-            ?: throw IllegalStateException("Loaded class does not extend Spider: ${resolvedClass.name}")
-        spider.init(appContext, ext)
-        spiderCache[cacheKey] = spider
-        return spider
     }
 
     private fun getOrLoadDexClassLoader(rawJarSpec: String): DexClassLoader {

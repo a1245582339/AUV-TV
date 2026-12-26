@@ -23,6 +23,7 @@ interface SearchViewProps {
   onBack?: () => void;
   onQueryChange?: (q: string) => void;
   onSelectVod: (item: VodItem) => void;
+  onOpenConfig?: () => void;
   onOpenAppDownloadGate?: () => void;
 }
 
@@ -48,6 +49,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
   onBack,
   onQueryChange,
   onSelectVod,
+  onOpenConfig,
   onOpenAppDownloadGate,
 }) => {
   const cleanInitProp = initialQuery.trim();
@@ -428,20 +430,39 @@ export const SearchView: React.FC<SearchViewProps> = ({
       ) : (
         <div className="tv-empty-stage">
           <div className="tv-empty-box">
-            <h3>{query ? `未找到 “${query}” 相关影片` : '搜索电影、剧集、动漫与综艺'}</h3>
-            {!query && (
-              <div className="tv-tags-wrap tv-justify-center">
-                {QUICK_SUGGESTIONS.map((kw) => (
+            {!(hasSubscription ?? sites.length > 0) && sites.length === 0 ? (
+              <>
+                <h3>尚未配置点播订阅源</h3>
+                <p>导入点播订阅源后即可全网聚合搜索影片与网盘资源</p>
+                {onOpenConfig && (
                   <button
-                    key={kw}
                     type="button"
-                    className="tv-mini-chip"
-                    onClick={() => void runSearch(kw)}
+                    className="tv-pill-btn is-primary"
+                    data-testid="search-open-config-btn"
+                    onClick={onOpenConfig}
                   >
-                    {kw}
+                    前往配置订阅源
                   </button>
-                ))}
-              </div>
+                )}
+              </>
+            ) : (
+              <>
+                <h3>{query ? `未找到 “${query}” 相关影片` : '搜索电影、剧集、动漫与综艺'}</h3>
+                {!query && (
+                  <div className="tv-tags-wrap tv-justify-center">
+                    {QUICK_SUGGESTIONS.map((kw) => (
+                      <button
+                        key={kw}
+                        type="button"
+                        className="tv-mini-chip"
+                        onClick={() => void runSearch(kw)}
+                      >
+                        {kw}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </>
             )}
           </div>
         </div>

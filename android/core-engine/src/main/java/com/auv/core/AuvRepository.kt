@@ -14,9 +14,12 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import uniffi.auv_core_ffi.AuvNativeCore
@@ -25,6 +28,7 @@ import uniffi.auv_core_ffi.NativeLanPushInfo
 import uniffi.auv_core_ffi.NativeProxyProfile
 import uniffi.auv_core_ffi.NativeProxyStats
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -73,9 +77,18 @@ class AuvRepository(
         store.removeLegacyCloudflareSyncConfig()
         store.readCachedSubscription()?.let { cached ->
             runCatching { core.setActiveSubscriptionJson(json.encodeToString(cached)) }
+            prewarmSubscriptionSpiderAsync(cached)
         }
         store.siteHealthLedgerJson.takeIf { it.isNotBlank() }?.let { savedLedger ->
             runCatching { core.importSiteHealthLedgerJson(savedLedger) }
+        }
+    }
+
+    private fun prewarmSubscriptionSpiderAsync(sub: TvBoxSubscription?) {
+        val jar = sub?.spider?.trim().orEmpty()
+        if (jar.isEmpty()) return
+        repoScope.launch {
+            spiderHost.prewarmJar(jar)
         }
     }
 
@@ -134,9 +147,16 @@ class AuvRepository(
         if (clean.isEmpty() || clean.startsWith("http://127.0.0.1:$proxyPort/")) return clean
 
         val hasCustomHeaders = explicitReferer != null || explicitUa != null || explicitCookie != null
-        val needsProxy = hasCustomHeaders || clean.contains("doubanio.com") || clean.startsWith("http://")
+        val needsProxy = hasCustomHeaders ||
+            clean.contains("doubanio.com") ||
+            clean.contains("hdslb.com") ||
+            clean.startsWith("http://")
         if (!needsProxy || proxyPort <= 0) return clean
-        val referer = explicitReferer ?: if (clean.contains("doubanio.com")) "https://movie.douban.com/" else null
+        val referer = explicitReferer ?: when {
+            clean.contains("doubanio.com") -> "https://movie.douban.com/"
+            clean.contains("hdslb.com") -> "https://www.bilibili.com/"
+            else -> null
+        }
         val ua = explicitUa ?: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         val proxied = core.buildMediaProxyUrl(
             clean,
@@ -154,6 +174,7 @@ class AuvRepository(
 
     private fun activateLoadedSingleSubscription(sub: TvBoxSubscription) {
         store.writeCachedSubscription(sub)
+        prewarmSubscriptionSpiderAsync(sub)
         val validSites = sub.sites.filter {
             it.capability != "config" && it.capability != "notice"
         }
@@ -249,10 +270,90 @@ class AuvRepository(
 
     suspend fun vodSearch(keyword: String, siteKeys: List<String> = emptyList()): List<VodItem> =
         withContext(Dispatchers.IO) {
+            val sub = store.readCachedSubscription()
+            if (sub == null || sub.sites.isEmpty()) return@withContext emptyList()
             val raw = core.vodSearchJson(keyword, siteKeys)
             persistSiteHealthLedger()
             json.decodeFromString(raw)
         }
+
+    /**
+     * Streams multi-site search results as soon as each site responds instead of blocking until the
+     * slowest spider times out. Returns immediately with an empty list when no VOD subscription is configured.
+     */
+    suspend fun vodSearchStreaming(
+        keyword: String,
+        maxSites: Int = 26,
+        concurrency: Int = 10,
+        onUpdate: suspend (StreamingSearchUpdate) -> Unit,
+    ): List<VodItem> = withContext(Dispatchers.IO) {
+        val kw = keyword.trim()
+        val sub = store.readCachedSubscription()
+        if (kw.isEmpty() || sub == null || sub.sites.isEmpty()) {
+            onUpdate(StreamingSearchUpdate(emptyList(), 0, 0))
+            return@withContext emptyList()
+        }
+
+        val healthy = getHealthySites(includeDead = false).map { it.site }
+        val basePool = healthy.ifEmpty { sub.sites }
+        val planned = SearchSiteCandidatePlanner.planSearchSites(basePool, maxSites = maxSites)
+        if (planned.isEmpty()) {
+            onUpdate(StreamingSearchUpdate(emptyList(), 0, 0))
+            return@withContext emptyList()
+        }
+
+        // Ensure the shared DEX spider JAR is loaded once before fanning out across concurrent workers
+        if (planned.any { it.api.startsWith("csp_") }) {
+            sub.spider?.takeIf { it.isNotBlank() }?.let { jar ->
+                withTimeoutOrNull(8_000L) { spiderHost.prewarmJar(jar) }
+            }
+        }
+
+        val totalSites = planned.size
+        onUpdate(StreamingSearchUpdate(emptyList(), 0, totalSites))
+
+        val sem = Semaphore(concurrency.coerceIn(1, 14))
+        val mergeLock = Mutex()
+        val completed = AtomicInteger(0)
+        var accumulated: List<VodItem> = emptyList()
+
+        coroutineScope {
+            planned.map { site ->
+                launch(Dispatchers.IO) {
+                    val timeoutMs = if (site.capability == "netdisk" || site.isAggregatePan) 8_000L else 6_500L
+                    val hits: List<VodItem> = sem.withPermit {
+                        withTimeoutOrNull(timeoutMs) {
+                            runCatching {
+                                val raw = core.vodSearchJson(kw, listOf(site.key))
+                                json.decodeFromString<List<VodItem>>(raw)
+                            }.getOrDefault(emptyList())
+                        }.orEmpty()
+                    }
+                    val doneCount = completed.incrementAndGet()
+                    val snapshot = mergeLock.withLock {
+                        if (hits.isNotEmpty()) {
+                            accumulated = SearchSiteCandidatePlanner.mergeAndRankSearchResults(
+                                existing = accumulated,
+                                incoming = hits,
+                                keyword = kw,
+                            )
+                        }
+                        accumulated
+                    }
+                    onUpdate(
+                        StreamingSearchUpdate(
+                            results = snapshot,
+                            completedSites = doneCount,
+                            totalSites = totalSites,
+                        ),
+                    )
+                }
+            }.forEach { it.join() }
+        }
+
+        persistSiteHealthLedger()
+        accumulated
+    }
 
     suspend fun vodDetail(siteKey: String, vodId: String, forceRefresh: Boolean = false): VodDetail =
         withContext(Dispatchers.IO) {

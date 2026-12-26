@@ -1626,6 +1626,7 @@ export const App: React.FC = () => {
               )
             }
             onSelectVod={handleOpenVodDetail}
+            onOpenConfig={() => openVodConfigModal()}
             onOpenAppDownloadGate={() => openAppDownloadGate()}
           />
         )}
