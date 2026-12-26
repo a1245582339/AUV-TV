@@ -89,6 +89,9 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     private val _overlay = MutableStateFlow<TvOverlay>(TvOverlay.None)
     val overlay: StateFlow<TvOverlay> = _overlay.asStateFlow()
 
+    private val overlayStack = ArrayDeque<TvOverlay>()
+    private val tabBackStack = ArrayDeque<TvTab>()
+
     private val _subscription = MutableStateFlow(repo.getCachedSubscription())
     val subscription: StateFlow<TvBoxSubscription?> = _subscription.asStateFlow()
 
@@ -235,14 +238,28 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     private val _credentials = MutableStateFlow(repo.getCredentials())
     val credentials: StateFlow<CloudCredentials> = _credentials.asStateFlow()
 
+    private val _aggSelectedDriveIdx = MutableStateFlow(-1)
+    val aggSelectedDriveIdx: StateFlow<Int> = _aggSelectedDriveIdx.asStateFlow()
+
     private val _cloudFiles = MutableStateFlow<List<CloudFileItem>>(emptyList())
     val cloudFiles: StateFlow<List<CloudFileItem>> = _cloudFiles.asStateFlow()
 
     private val _cloudLoading = MutableStateFlow(false)
     val cloudLoading: StateFlow<Boolean> = _cloudLoading.asStateFlow()
 
+    private val _cloudDirStack = MutableStateFlow<List<Pair<String, String>>>(listOf("0" to "全部文件"))
+    val cloudDirStack: StateFlow<List<Pair<String, String>>> = _cloudDirStack.asStateFlow()
+
+    private var activeCloudDirProvider: String = "quark"
+
     private val _qrSession = MutableStateFlow<CloudQrSession?>(null)
     val qrSession: StateFlow<CloudQrSession?> = _qrSession.asStateFlow()
+
+    private val _qrProvider = MutableStateFlow("")
+    val qrProvider: StateFlow<String> = _qrProvider.asStateFlow()
+
+    private val _qrPollState = MutableStateFlow("pending") // loading | pending | scanned | confirmed | expired | error
+    val qrPollState: StateFlow<String> = _qrPollState.asStateFlow()
 
     private val _qrStatus = MutableStateFlow("")
     val qrStatus: StateFlow<String> = _qrStatus.asStateFlow()
@@ -266,6 +283,8 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     val checkingUpdate: StateFlow<Boolean> = _checkingUpdate.asStateFlow()
 
     private var qrJob: Job? = null
+    private var qrAutoSelectForRefresh: Boolean = false
+    private var relayResolveJob: Job? = null
     private var pendingAutoSelectSyncDrive: String? = null
     private var detailProbeJob: Job? = null
     private var sitePatrolJob: Job? = null
@@ -345,6 +364,22 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun selectTab(tab: TvTab) {
+        val prevTab = _activeTab.value
+        if (overlayStack.isNotEmpty() || _overlay.value != TvOverlay.None) {
+            detailProbeJob?.cancel()
+            overlayStack.clear()
+            _overlay.value = TvOverlay.None
+        }
+        if (tab != prevTab) {
+            if (tab == TvTab.HISTORY) {
+                if (tabBackStack.lastOrNull() != prevTab) {
+                    tabBackStack.addLast(prevTab)
+                    if (tabBackStack.size > 8) tabBackStack.removeFirst()
+                }
+            } else {
+                tabBackStack.clear()
+            }
+        }
         _activeTab.value = tab
         if (tab == TvTab.LIVE && _liveGroups.value.isEmpty() && _liveSources.value.isNotEmpty()) {
             loadLiveSource(0)
@@ -358,9 +393,60 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun navigateBackTab(): Boolean {
+        if (tabBackStack.isNotEmpty()) {
+            val prev = tabBackStack.removeLast()
+            _activeTab.value = prev
+            if (prev == TvTab.HISTORY || prev == TvTab.HOME) {
+                refreshHistoryAndFollowFlows()
+            } else if (prev == TvTab.SETTINGS) {
+                refreshSyncFlows()
+                refreshHealthySiteFlows()
+            }
+            return true
+        }
+        if (_activeTab.value != TvTab.HOME) {
+            _activeTab.value = TvTab.HOME
+            refreshHistoryAndFollowFlows()
+            return true
+        }
+        return false
+    }
+
+    private fun pushOverlay(route: TvOverlay) {
+        val current = _overlay.value
+        if (current != TvOverlay.None) {
+            overlayStack.addLast(current)
+            if (overlayStack.size > 12) overlayStack.removeFirst()
+        }
+        _overlay.value = route
+    }
+
     fun dismissOverlay() {
-        detailProbeJob?.cancel()
-        _overlay.value = TvOverlay.None
+        val leaving = _overlay.value
+        if (leaving is TvOverlay.Detail) {
+            detailProbeJob?.cancel()
+        }
+        if (leaving is TvOverlay.AggregatePan) {
+            _aggSelectedDriveIdx.value = -1
+        }
+        val prev = if (overlayStack.isNotEmpty()) overlayStack.removeLast() else TvOverlay.None
+        _overlay.value = prev
+    }
+
+    fun selectAggDrive(index: Int) {
+        _aggSelectedDriveIdx.value = index
+    }
+
+    fun clearSearch() {
+        _searchQuery.value = ""
+        _searchResults.value = emptyList()
+    }
+
+    fun cancelRelayResolve() {
+        relayResolveJob?.cancel()
+        relayResolveJob = null
+        _relayResolvingTitle.value = null
     }
 
     fun setFocusedPreview(item: VodItem?) {
@@ -684,7 +770,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
 
     fun openDetailById(siteKey: String, vodId: String, titleHint: String) {
         detailProbeJob?.cancel()
-        _overlay.value = TvOverlay.Detail(siteKey, vodId, titleHint)
+        pushOverlay(TvOverlay.Detail(siteKey, vodId, titleHint))
         viewModelScope.launch {
             _detailLoading.value = true
             _detailError.value = null
@@ -732,7 +818,12 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun openAggregatePan(siteKey: String, siteName: String, keyword: String) {
-        _overlay.value = TvOverlay.AggregatePan(siteKey, siteName, keyword)
+        _aggSelectedDriveIdx.value = -1
+        if (_overlay.value is TvOverlay.AggregatePan) {
+            _overlay.value = TvOverlay.AggregatePan(siteKey, siteName, keyword)
+        } else {
+            pushOverlay(TvOverlay.AggregatePan(siteKey, siteName, keyword))
+        }
         viewModelScope.launch {
             _aggLoading.value = true
             runCatching { repo.aggregatePanDrives(keyword) }
@@ -743,7 +834,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun openAggregatePanShare(provider: String, shareUrl: String, title: String, siteKey: String, siteName: String) {
-        _overlay.value = TvOverlay.Detail(siteKey, "ndshare::$provider:$shareUrl", title)
+        pushOverlay(TvOverlay.Detail(siteKey, "ndshare::$provider:$shareUrl", title))
         viewModelScope.launch {
             _detailLoading.value = true
             _detailError.value = null
@@ -757,7 +848,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun openPlayer(detail: VodDetail, lineIndex: Int, episodeIndex: Int, startPositionMs: Long = 0L) {
-        _overlay.value = TvOverlay.Player(detail, lineIndex, episodeIndex, startPositionMs)
+        pushOverlay(TvOverlay.Player(detail, lineIndex, episodeIndex, startPositionMs))
         val norm = repo.normalizeTitle(detail.vodName)
         repo.store.findFollow(detail.vodName, norm)?.let {
             repo.store.markFollowRead(it.normKey, episodeIndex + 1)
@@ -767,7 +858,8 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun openHistoryItem(item: WatchHistoryItem) {
-        viewModelScope.launch {
+        relayResolveJob?.cancel()
+        relayResolveJob = viewModelScope.launch {
             _relayResolvingTitle.value = item.vodName
             runCatching { repo.resolveRelayPlayback(item) }
                 .onSuccess { target ->
@@ -786,8 +878,10 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
                 .onFailure {
-                    _relayResolvingTitle.value = null
-                    showBanner(friendlyError(it, "续播片源匹配失败"))
+                    if (it !is CancellationException) {
+                        _relayResolvingTitle.value = null
+                        showBanner(friendlyError(it, "续播片源匹配失败"))
+                    }
                 }
         }
     }
@@ -1323,45 +1417,85 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
 
     fun startCloudQr(provider: String, autoSelectAsSyncDrive: Boolean = false) {
         qrJob?.cancel()
+        qrAutoSelectForRefresh = autoSelectAsSyncDrive
         pendingAutoSelectSyncDrive = if (autoSelectAsSyncDrive) provider else null
+        _qrProvider.value = provider
+        _qrPollState.value = "loading"
+        _qrStatus.value = "正在生成登录二维码…"
         viewModelScope.launch {
-            _qrStatus.value = "正在生成登录二维码..."
             runCatching { repo.cloudQrStart(provider) }
                 .onSuccess { session ->
                     _qrSession.value = session
+                    _qrPollState.value = "pending"
                     _qrStatus.value = session.hint
                     qrJob = viewModelScope.launch {
-                        repeat(90) {
-                            delay(2000)
+                        repeat(120) {
+                            delay(1500)
                             val poll = runCatching { repo.cloudQrPoll(session) }.getOrNull() ?: return@repeat
-                            _qrStatus.value = poll.message
-                            if (poll.status == "confirmed") {
-                                val autoProv = pendingAutoSelectSyncDrive
-                                pendingAutoSelectSyncDrive = null
-                                val sessionProv = session.provider?.trim()?.lowercase()
-                                if (!autoProv.isNullOrBlank() && (sessionProv.isNullOrBlank() || sessionProv == autoProv)) {
-                                    repo.selectSyncDrive(autoProv)
-                                    refreshSyncFlows()
-                                    _qrSession.value = null
-                                    val name = SyncDriveProvider.fromKey(autoProv)?.displayName ?: "网盘"
-                                    showBanner("已登录「$name」并设为同步网盘")
-                                } else {
-                                    refreshSyncFlows()
-                                    _qrSession.value = null
-                                    showBanner(poll.message)
+                            when (poll.status) {
+                                "scanned" -> {
+                                    _qrPollState.value = "scanned"
+                                    _qrStatus.value = "扫码成功，请在手机端点击确认登录"
                                 }
-                                return@launch
-                            } else if (poll.status == "expired" || poll.status == "error") {
-                                return@launch
+                                "confirmed" -> {
+                                    _qrPollState.value = "confirmed"
+                                    _qrStatus.value = poll.message.ifBlank { "登录成功" }
+                                    val autoProv = pendingAutoSelectSyncDrive
+                                    pendingAutoSelectSyncDrive = null
+                                    val sessionProv = session.provider?.trim()?.lowercase()
+                                    if (!autoProv.isNullOrBlank() && (sessionProv.isNullOrBlank() || sessionProv == autoProv)) {
+                                        repo.selectSyncDrive(autoProv)
+                                    }
+                                    refreshSyncFlows()
+                                    delay(700L)
+                                    _qrSession.value = null
+                                    _qrPollState.value = "pending"
+                                    _qrStatus.value = ""
+                                    if (!autoProv.isNullOrBlank() && (sessionProv.isNullOrBlank() || sessionProv == autoProv)) {
+                                        val name = SyncDriveProvider.fromKey(autoProv)?.displayName ?: "网盘"
+                                        showBanner("已登录「$name」并设为同步网盘")
+                                    } else {
+                                        showBanner(poll.message.ifBlank { "登录成功" })
+                                    }
+                                    return@launch
+                                }
+                                "expired" -> {
+                                    _qrPollState.value = "expired"
+                                    _qrStatus.value = "二维码已过期，请点击刷新"
+                                    return@launch
+                                }
+                                "error" -> {
+                                    _qrPollState.value = "error"
+                                    _qrStatus.value = poll.message.ifBlank { "登录失败，请重试" }
+                                    return@launch
+                                }
+                                else -> {
+                                    if (_qrPollState.value != "scanned") {
+                                        _qrPollState.value = "pending"
+                                        _qrStatus.value = poll.message.ifBlank { session.hint }
+                                    }
+                                }
                             }
                         }
+                        _qrPollState.value = "expired"
+                        _qrStatus.value = "二维码已过期，请点击刷新"
                     }
                 }
                 .onFailure {
                     pendingAutoSelectSyncDrive = null
-                    _qrStatus.value = ""
-                    showBanner(friendlyError(it, "二维码获取失败"))
+                    _qrPollState.value = "error"
+                    _qrStatus.value = friendlyError(it, "二维码获取失败")
+                    if (_qrSession.value == null) {
+                        showBanner(_qrStatus.value)
+                    }
                 }
+        }
+    }
+
+    fun refreshCloudQr() {
+        val prov = _qrProvider.value.ifBlank { _qrSession.value?.provider.orEmpty() }
+        if (prov.isNotBlank()) {
+            startCloudQr(prov, autoSelectAsSyncDrive = qrAutoSelectForRefresh)
         }
     }
 
@@ -1369,6 +1503,9 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
         qrJob?.cancel()
         pendingAutoSelectSyncDrive = null
         _qrSession.value = null
+        _qrProvider.value = ""
+        _qrPollState.value = "pending"
+        _qrStatus.value = ""
     }
 
     fun loginPan123(
@@ -1407,7 +1544,16 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
         _pan123LoginError.value = null
     }
 
-    fun loadCloudDir(provider: String, dirId: String = "0") {
+    fun loadCloudDir(provider: String, dirId: String = "0", folderName: String? = null) {
+        if (provider != activeCloudDirProvider || dirId == "0" || dirId == "/" || dirId == "root") {
+            activeCloudDirProvider = provider
+            _cloudDirStack.value = listOf(dirId to "全部文件")
+        } else if (folderName != null) {
+            val cur = _cloudDirStack.value
+            if (cur.lastOrNull()?.first != dirId) {
+                _cloudDirStack.value = cur + (dirId to folderName)
+            }
+        }
         viewModelScope.launch {
             _cloudLoading.value = true
             runCatching { repo.cloudListDir(provider, dirId) }
@@ -1415,6 +1561,22 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
                 .onFailure { showBanner(friendlyError(it, "目录加载失败")) }
             _cloudLoading.value = false
         }
+    }
+
+    fun popCloudDir(): Boolean {
+        val stack = _cloudDirStack.value
+        if (stack.size <= 1) return false
+        val next = stack.dropLast(1)
+        _cloudDirStack.value = next
+        val target = next.last()
+        viewModelScope.launch {
+            _cloudLoading.value = true
+            runCatching { repo.cloudListDir(activeCloudDirProvider, target.first) }
+                .onSuccess { _cloudFiles.value = it }
+                .onFailure { showBanner(friendlyError(it, "目录加载失败")) }
+            _cloudLoading.value = false
+        }
+        return true
     }
 
     fun clearPageCache() {

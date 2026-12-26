@@ -5,11 +5,13 @@ import android.app.Activity
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.SystemClock
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -18,6 +20,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -44,6 +47,8 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.itemsIndexed as gridItemsIndexed
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -53,6 +58,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
@@ -60,6 +66,7 @@ import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Devices
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.History
@@ -77,6 +84,7 @@ import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Tune
@@ -189,6 +197,8 @@ fun MobileRootScreen(vm: MobileViewModel) {
     val overlay by vm.overlayRoute.collectAsState()
     val toastMsg by vm.toastMessage.collectAsState()
     val qrSession by vm.qrSession.collectAsState()
+    val qrProvider by vm.qrProvider.collectAsState()
+    val qrPollState by vm.qrPollState.collectAsState()
     val qrStatus by vm.qrStatusText.collectAsState()
     val availableUpdate by vm.availableUpdate.collectAsState()
     val multiRepos by vm.multiRepos.collectAsState()
@@ -209,7 +219,9 @@ fun MobileRootScreen(vm: MobileViewModel) {
     val cfg = LocalConfiguration.current
     val isTablet = cfg.screenWidthDp >= 600
     val context = LocalContext.current
+    val activity = context as? Activity
     val scope = rememberCoroutineScope()
+    var lastBackPressMs by remember { mutableLongStateOf(0L) }
     var downloadProgress by remember { mutableStateOf<Float?>(null) }
     var showInputCodeModal by remember { mutableStateOf(false) }
     var showDrivePickerModal by remember { mutableStateOf(false) }
@@ -217,6 +229,20 @@ fun MobileRootScreen(vm: MobileViewModel) {
     var pan123AutoSelectForSync by remember { mutableStateOf(false) }
     var claimErrorEpoch by remember { mutableIntStateOf(0) }
     val showCodeModal = showCodeModalOpen || pairingSession != null
+
+    // Lowest-priority root physical Back handler:
+    // Dialogs/BottomSheets > Overlays (Player/Detail/AggPan/Relay) > Tab sub-states (Fullscreen/CloudFolder/Search/Category) > Tab Back-Stack > Double-Back Exit
+    BackHandler(enabled = overlay == MobileOverlayRoute.None && relayTitle == null) {
+        if (!vm.navigateBackTab()) {
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastBackPressMs < 2000L) {
+                activity?.finish()
+            } else {
+                lastBackPressMs = now
+                vm.showToast("再按一次返回退出应用")
+            }
+        }
+    }
 
     val openDriveLogin: (SyncDriveProvider, Boolean) -> Unit = { provider, autoSelect ->
         if (provider.usesAccountPassword) {
@@ -287,7 +313,7 @@ fun MobileRootScreen(vm: MobileViewModel) {
                             MobileTab.SEARCH -> MobileSearchScreen(vm)
                             MobileTab.HISTORY -> MobileHistoryScreen(
                                 vm = vm,
-                                onBack = { vm.selectTab(MobileTab.HOME) },
+                                onBack = { vm.navigateBackTab() },
                             )
                             MobileTab.CLOUD -> MobileCloudScreen(
                                 vm = vm,
@@ -332,6 +358,7 @@ fun MobileRootScreen(vm: MobileViewModel) {
 
         // Cross-source seamless resume resolving frosted overlay
         relayTitle?.let { title ->
+            BackHandler { vm.cancelRelayResolve() }
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -507,41 +534,196 @@ fun MobileRootScreen(vm: MobileViewModel) {
             val qrBitmap = remember(session.qrContent, session.qrImageUrl) {
                 if (session.qrImageUrl.isNullOrBlank()) QrCodeBitmap.generate(session.qrContent, 520) else null
             }
+            val driveLabel = remember(qrProvider, session.provider) {
+                val key = qrProvider.ifBlank { session.provider.orEmpty() }
+                SyncDriveProvider.fromKey(key)?.displayName ?: "网盘"
+            }
+            val isScanned = qrPollState == "scanned"
+            val isConfirmed = qrPollState == "confirmed"
+            val isExpired = qrPollState == "expired"
+            val isError = qrPollState == "error"
+            val isLoading = qrPollState == "loading"
+            val hasMask = isScanned || isConfirmed || isExpired || isError
+
             AlertDialog(
                 onDismissRequest = { vm.cancelCloudQr() },
                 containerColor = CinemaTheme.SurfacePanel,
-                shape = RoundedCornerShape(22.dp),
-                title = { Text("扫码登录网盘", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 17.sp) },
+                shape = RoundedCornerShape(24.dp),
+                title = {
+                    Text(
+                        text = "登录$driveLabel",
+                        color = CinemaTheme.TextPrimary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 18.sp,
+                    )
+                },
                 text = {
                     Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
-                        if (!session.qrImageUrl.isNullOrBlank()) {
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(16.dp))
-                                    .background(Color.White)
-                                    .padding(12.dp),
-                            ) {
-                                AsyncImage(
-                                    model = vm.repo.buildPosterProxyUrl(session.qrImageUrl!!),
-                                    contentDescription = "网盘二维码",
-                                    contentScale = ContentScale.Fit,
-                                    modifier = Modifier.size(210.dp),
-                                )
+                        Box(
+                            modifier = Modifier
+                                .size(234.dp)
+                                .clip(RoundedCornerShape(18.dp))
+                                .background(Color.White)
+                                .border(
+                                    width = 1.5.dp,
+                                    color = when {
+                                        isScanned || isConfirmed -> Color(0xFF22C55E)
+                                        isExpired || isError -> Color(0x66F87171)
+                                        else -> CinemaTheme.AccentCyanBorder
+                                    },
+                                    shape = RoundedCornerShape(18.dp),
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (isLoading) {
+                                CircularProgressIndicator(color = CinemaTheme.AccentCyan, strokeWidth = 2.6.dp)
+                            } else {
+                                val qrMod = Modifier
+                                    .size(210.dp)
+                                    .then(if (hasMask) Modifier.blur(4.dp).alpha(0.26f) else Modifier)
+                                if (!session.qrImageUrl.isNullOrBlank()) {
+                                    AsyncImage(
+                                        model = vm.repo.buildPosterProxyUrl(session.qrImageUrl!!),
+                                        contentDescription = "网盘二维码",
+                                        contentScale = ContentScale.Fit,
+                                        modifier = qrMod,
+                                    )
+                                } else if (qrBitmap != null) {
+                                    Image(
+                                        bitmap = qrBitmap.asImageBitmap(),
+                                        contentDescription = "网盘二维码",
+                                        modifier = qrMod,
+                                    )
+                                } else {
+                                    CircularProgressIndicator(color = CinemaTheme.AccentCyan)
+                                }
                             }
-                        } else if (qrBitmap != null) {
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(16.dp))
-                                    .background(Color.White)
-                                    .padding(12.dp),
-                            ) {
-                                Image(bitmap = qrBitmap.asImageBitmap(), contentDescription = "网盘二维码", modifier = Modifier.size(210.dp))
+
+                            if (isScanned || isConfirmed) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(Color(0xD90B0F19))
+                                        .padding(16.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.Center,
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(60.dp)
+                                            .shadow(14.dp, CircleShape, ambientColor = Color(0x8022C55E), spotColor = Color(0x8022C55E))
+                                            .clip(CircleShape)
+                                            .background(
+                                                Brush.linearGradient(
+                                                    listOf(Color(0xFF22C55E), Color(0xFF10B981)),
+                                                ),
+                                            ),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Check,
+                                            contentDescription = if (isConfirmed) "登录成功" else "扫码成功",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(34.dp),
+                                        )
+                                    }
+                                    Spacer(Modifier.height(12.dp))
+                                    Text(
+                                        text = if (isConfirmed) "登录成功" else "扫码成功",
+                                        color = Color(0xFF4ADE80),
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 17.sp,
+                                    )
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(
+                                        text = if (isConfirmed) "正在进入…" else "请在手机端点击确认登录",
+                                        color = Color(0xDDF4F7FC),
+                                        fontSize = 12.5.sp,
+                                        textAlign = TextAlign.Center,
+                                    )
+                                }
+                            } else if (isExpired || isError) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(Color(0xDE0B0F19))
+                                        .padding(16.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.Center,
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(50.dp)
+                                            .clip(CircleShape)
+                                            .background(if (isError) Color(0x28F87171) else CinemaTheme.AccentCyanSoft)
+                                            .border(
+                                                1.dp,
+                                                if (isError) Color(0x66F87171) else CinemaTheme.AccentCyanBorder,
+                                                CircleShape,
+                                            ),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = if (isError) Icons.Rounded.ErrorOutline else Icons.Rounded.Refresh,
+                                            contentDescription = null,
+                                            tint = if (isError) CinemaTheme.Danger else CinemaTheme.AccentCyan,
+                                            modifier = Modifier.size(26.dp),
+                                        )
+                                    }
+                                    Spacer(Modifier.height(10.dp))
+                                    Text(
+                                        text = if (isExpired) "二维码已过期" else "授权未完成",
+                                        color = CinemaTheme.TextPrimary,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 15.sp,
+                                    )
+                                    Spacer(Modifier.height(10.dp))
+                                    WhitePrimaryPill(label = "点击刷新", icon = Icons.Rounded.Refresh) {
+                                        vm.refreshCloudQr()
+                                    }
+                                }
                             }
-                        } else {
-                            CircularProgressIndicator(color = CinemaTheme.AccentCyan)
                         }
+
                         Spacer(Modifier.height(14.dp))
-                        Text(qrStatus.ifBlank { session.hint }, color = CinemaTheme.TextSecondary, fontSize = 13.sp, textAlign = TextAlign.Center)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center,
+                        ) {
+                            if (isScanned) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Smartphone,
+                                    contentDescription = null,
+                                    tint = Color(0xFF4ADE80),
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(Modifier.width(5.dp))
+                            } else if (isConfirmed) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Check,
+                                    contentDescription = null,
+                                    tint = Color(0xFF4ADE80),
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(Modifier.width(5.dp))
+                            }
+                            Text(
+                                text = qrStatus.ifBlank { session.hint },
+                                color = when {
+                                    isScanned || isConfirmed -> Color(0xFF4ADE80)
+                                    isError -> CinemaTheme.Danger
+                                    else -> CinemaTheme.TextSecondary
+                                },
+                                fontSize = 13.sp,
+                                fontWeight = if (isScanned || isConfirmed) FontWeight.SemiBold else FontWeight.Normal,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { vm.refreshCloudQr() }) {
+                        Text(if (isScanned) "重新扫码" else "刷新二维码", color = CinemaTheme.AccentCyan)
                     }
                 },
                 confirmButton = {
@@ -1443,13 +1625,47 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
     }
 
     val allItems = if (activeCat == null) payload.recommend else catItems
-    val heroItem = if (activeCat == null) allItems.firstOrNull() else null
-    val gridItems = if (heroItem != null && allItems.size > 3) allItems.drop(1) else allItems
+    val heroSlides = remember(activeCat, allItems) {
+        if (activeCat == null) allItems.take(5) else emptyList()
+    }
+    val gridItems = if (heroSlides.isNotEmpty() && allItems.size > heroSlides.size + 3) {
+        allItems.drop(heroSlides.size)
+    } else if (heroSlides.isNotEmpty() && allItems.size > 3) {
+        allItems.drop(1)
+    } else {
+        allItems
+    }
+
+    val pagerState = rememberPagerState(pageCount = { heroSlides.size.coerceAtLeast(1) })
+    val isHeroDragged by pagerState.interactionSource.collectIsDraggedAsState()
+    val heroScope = rememberCoroutineScope()
+
+    LaunchedEffect(activeSiteKey, activeCat, heroSlides.firstOrNull()?.vodId) {
+        if (pagerState.currentPage != 0) {
+            pagerState.scrollToPage(0)
+        }
+    }
+
+    LaunchedEffect(heroSlides.size, isHeroDragged) {
+        if (heroSlides.size > 1 && !isHeroDragged) {
+            while (true) {
+                delay(5000L)
+                val next = (pagerState.currentPage + 1) % heroSlides.size
+                pagerState.animateScrollToPage(next)
+            }
+        }
+    }
+
+    val currentHeroItem = heroSlides.getOrNull(pagerState.currentPage)
+
+    BackHandler(enabled = activeCat != null) {
+        vm.selectCategory(null)
+    }
 
     var targetAmbient by remember { mutableStateOf(Color(0xFF1B3B6F)) }
-    LaunchedEffect(heroItem?.vodId) {
-        if (heroItem != null) {
-            targetAmbient = Color(AmbientPalette.fallbackColorInt("${heroItem.vodId}:${heroItem.vodName}"))
+    LaunchedEffect(currentHeroItem?.vodId) {
+        if (currentHeroItem != null) {
+            targetAmbient = Color(AmbientPalette.fallbackColorInt("${currentHeroItem.vodId}:${currentHeroItem.vodName}"))
         }
     }
     val ambientColor by animateColorAsState(targetAmbient, tween(550), label = "mobileAmbient")
@@ -1476,12 +1692,12 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
             verticalArrangement = Arrangement.spacedBy(16.dp),
             modifier = Modifier.fillMaxSize(),
         ) {
-            // FULL-BLEED CINEMA AMBIENT HERO
+            // FULL-BLEED CINEMA AMBIENT HERO CAROUSEL
             item(key = "cinema_hero") {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(if (heroItem != null) 418.dp else 112.dp),
+                        .height(if (heroSlides.isNotEmpty()) 434.dp else 112.dp),
                 ) {
                     Box(
                         modifier = Modifier
@@ -1496,111 +1712,162 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
                             .cinemaAmbientGlowOverlay(),
                     )
 
-                    if (heroItem != null) {
-                        val heroUrl = vm.repo.buildPosterProxyUrl(heroItem.vodPic)
-                        val score = extractPosterScore(heroItem.vodScore, heroItem.vodRemarks)
-
-                        AsyncImage(
-                            model = ImageRequest.Builder(context)
-                                .data(heroUrl)
-                                .allowHardware(false)
-                                .listener(
-                                    onSuccess = { _, result ->
-                                        val bmp = result.drawable.toBitmap()
-                                        targetAmbient = Color(AmbientPalette.extractAmbientColorInt(bmp, heroItem.vodId))
-                                    },
-                                )
-                                .build(),
-                            contentDescription = heroItem.vodName,
-                            contentScale = ContentScale.Crop,
+                    if (heroSlides.isNotEmpty()) {
+                        HorizontalPager(
+                            state = pagerState,
                             modifier = Modifier.fillMaxSize(),
-                        )
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .background(
-                                    Brush.verticalGradient(
-                                        0f to Color(0x880B0F19),
-                                        0.32f to ambientColor.copy(alpha = 0.22f),
-                                        0.68f to Color(0xD90B0F19),
-                                        1f to CinemaTheme.BgCanvas,
-                                    ),
-                                )
-                                .cinemaAmbientGlowOverlay(),
-                        )
+                        ) { pageIdx ->
+                            val slide = heroSlides[pageIdx]
+                            val slideUrl = vm.repo.buildPosterProxyUrl(slide.vodPic)
+                            val score = extractPosterScore(slide.vodScore, slide.vodRemarks)
 
-                        Column(
-                            modifier = Modifier
-                                .align(Alignment.BottomStart)
-                                .fillMaxWidth()
-                                .padding(horizontal = 18.dp, vertical = 16.dp),
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .clickable { vm.openVodItem(slide) },
                             ) {
+                                AsyncImage(
+                                    model = ImageRequest.Builder(context)
+                                        .data(slideUrl)
+                                        .allowHardware(false)
+                                        .listener(
+                                            onSuccess = { _, result ->
+                                                if (pageIdx == pagerState.currentPage) {
+                                                    val bmp = result.drawable.toBitmap()
+                                                    targetAmbient = Color(AmbientPalette.extractAmbientColorInt(bmp, slide.vodId))
+                                                }
+                                            },
+                                        )
+                                        .build(),
+                                    contentDescription = slide.vodName,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
                                 Box(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(999.dp))
-                                        .background(Color(0x990B0F19))
-                                        .background(CinemaTheme.WarmBadgeBg)
-                                        .border(0.75.dp, CinemaTheme.WarmBadgeBorder, RoundedCornerShape(999.dp))
-                                        .padding(horizontal = 10.dp, vertical = 3.dp),
+                                        .fillMaxSize()
+                                        .background(
+                                            Brush.verticalGradient(
+                                                0f to Color(0x880B0F19),
+                                                0.32f to ambientColor.copy(alpha = 0.22f),
+                                                0.68f to Color(0xD90B0F19),
+                                                1f to CinemaTheme.BgCanvas,
+                                            ),
+                                        )
+                                        .cinemaAmbientGlowOverlay(),
+                                )
+
+                                Column(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomStart)
+                                        .fillMaxWidth()
+                                        .padding(start = 18.dp, end = 18.dp, top = 16.dp, bottom = 36.dp),
                                 ) {
-                                    Text(
-                                        text = if (sub == null) "今日榜首" else "$activeSiteName · 精选",
-                                        color = CinemaTheme.WarmBadgeText,
-                                        fontSize = 11.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        letterSpacing = 0.5.sp,
-                                    )
-                                }
-                                if (score != null) {
                                     Row(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(999.dp))
-                                            .background(Color(0x990B0F19))
-                                            .background(CinemaTheme.WarmBadgeBg)
-                                            .border(0.75.dp, CinemaTheme.WarmBadgeBorder, RoundedCornerShape(999.dp))
-                                            .padding(horizontal = 8.dp, vertical = 3.dp),
                                         verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
-                                        Icon(Icons.Rounded.Star, null, tint = CinemaTheme.WarmBadgeText, modifier = Modifier.size(11.dp))
-                                        Spacer(Modifier.width(3.dp))
-                                        Text(
-                                            text = score,
-                                            color = CinemaTheme.WarmBadgeText,
-                                            fontSize = 11.5.sp,
-                                            fontWeight = FontWeight.Bold,
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(999.dp))
+                                                .background(Color(0x990B0F19))
+                                                .background(CinemaTheme.WarmBadgeBg)
+                                                .border(0.75.dp, CinemaTheme.WarmBadgeBorder, RoundedCornerShape(999.dp))
+                                                .padding(horizontal = 10.dp, vertical = 3.dp),
+                                        ) {
+                                            Text(
+                                                text = if (sub == null) "今日精选" else "$activeSiteName · 精选",
+                                                color = CinemaTheme.WarmBadgeText,
+                                                fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                letterSpacing = 0.5.sp,
+                                            )
+                                        }
+                                        if (score != null) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(999.dp))
+                                                    .background(Color(0x990B0F19))
+                                                    .background(CinemaTheme.WarmBadgeBg)
+                                                    .border(0.75.dp, CinemaTheme.WarmBadgeBorder, RoundedCornerShape(999.dp))
+                                                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                Icon(Icons.Rounded.Star, null, tint = CinemaTheme.WarmBadgeText, modifier = Modifier.size(11.dp))
+                                                Spacer(Modifier.width(3.dp))
+                                                Text(
+                                                    text = score,
+                                                    color = CinemaTheme.WarmBadgeText,
+                                                    fontSize = 11.5.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                )
+                                            }
+                                        }
+                                    }
+                                    Spacer(Modifier.height(7.dp))
+                                    Text(
+                                        text = slide.vodName,
+                                        color = CinemaTheme.TextPrimary,
+                                        fontSize = 27.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        lineHeight = 32.sp,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    slide.vodRemarks?.takeIf { it.isNotBlank() }?.let { rem ->
+                                        Spacer(Modifier.height(4.dp))
+                                        Text(rem, color = CinemaTheme.TextSecondary, fontSize = 12.5.sp, maxLines = 1)
+                                    }
+                                    Spacer(Modifier.height(14.dp))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        WhitePrimaryPill(
+                                            label = if (sub != null) "立即观看" else "全网检索",
+                                            icon = Icons.Rounded.PlayArrow,
+                                            onClick = { vm.openVodItem(slide) },
+                                        )
+                                        FrostedGlassPill(
+                                            label = if (sub == null) "配置订阅源" else "切换片源",
+                                            onClick = { if (sub == null) vm.selectTab(MobileTab.SETTINGS) else showSiteSheet = true },
                                         )
                                     }
                                 }
                             }
-                            Spacer(Modifier.height(7.dp))
-                            Text(
-                                text = heroItem.vodName,
-                                color = CinemaTheme.TextPrimary,
-                                fontSize = 27.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                lineHeight = 32.sp,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            heroItem.vodRemarks?.takeIf { it.isNotBlank() }?.let { rem ->
-                                Spacer(Modifier.height(4.dp))
-                                Text(rem, color = CinemaTheme.TextSecondary, fontSize = 12.5.sp, maxLines = 1)
-                            }
-                            Spacer(Modifier.height(14.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                WhitePrimaryPill(
-                                    label = if (sub != null) "立即观看" else "全网检索",
-                                    icon = Icons.Rounded.PlayArrow,
-                                    onClick = { vm.openVodItem(heroItem) },
-                                )
-                                FrostedGlassPill(
-                                    label = if (sub == null) "配置订阅源" else "切换片源",
-                                    onClick = { if (sub == null) vm.selectTab(MobileTab.SETTINGS) else showSiteSheet = true },
-                                )
+                        }
+
+                        // Carousel Pill Indicators
+                        if (heroSlides.size > 1) {
+                            Row(
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .padding(bottom = 10.dp)
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(Color(0x7A0B0F19))
+                                    .border(0.6.dp, Color(0x2894E2FF), RoundedCornerShape(999.dp))
+                                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                repeat(heroSlides.size) { idx ->
+                                    val active = idx == pagerState.currentPage
+                                    val dotWidth by animateDpAsState(
+                                        targetValue = if (active) 20.dp else 6.dp,
+                                        animationSpec = tween(220),
+                                        label = "heroDotW",
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .height(6.dp)
+                                            .width(dotWidth)
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .then(
+                                                if (active) Modifier.background(CinemaTheme.ProgressGradientBrush)
+                                                else Modifier.background(Color(0x59F4F7FC)),
+                                            )
+                                            .clickable {
+                                                heroScope.launch { pagerState.animateScrollToPage(idx) }
+                                            },
+                                    )
+                                }
                             }
                         }
                     }
@@ -2190,6 +2457,10 @@ private fun MobileLiveScreen(vm: MobileViewModel) {
     var selectedGroupIdx by remember { mutableIntStateOf(0) }
     var isFullscreen by remember { mutableStateOf(false) }
 
+    BackHandler(enabled = isFullscreen) {
+        isFullscreen = false
+    }
+
     val context = LocalContext.current
     val activity = context as? Activity
     val livePlayer = remember { AuvMediaPlayer(context, isTvLowMem = false) }
@@ -2360,6 +2631,11 @@ private fun MobileSearchScreen(vm: MobileViewModel) {
     var searchFocused by remember { mutableStateOf(false) }
     val hotKeywords = remember { listOf("洛基", "庆余年", "漫威", "黑神话", "鬼灭之刃", "沙丘") }
 
+    BackHandler(enabled = results.isNotEmpty() || query.isNotBlank()) {
+        input = ""
+        vm.clearSearch()
+    }
+
     Column(modifier = Modifier.fillMaxSize().statusBarsPadding().padding(horizontal = 16.dp)) {
         Spacer(Modifier.height(14.dp))
         Text("探索与搜索", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 22.sp)
@@ -2449,7 +2725,7 @@ private fun MobileSearchScreen(vm: MobileViewModel) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     CircularProgressIndicator(color = CinemaTheme.AccentCyan, strokeWidth = 2.5.dp)
                     Spacer(Modifier.height(10.dp))
-                    Text("正在并发检索高分活源与聚合盘...", color = CinemaTheme.TextMuted, fontSize = 12.5.sp)
+                    Text("正在搜索...", color = CinemaTheme.TextMuted, fontSize = 12.5.sp)
                 }
             }
         } else if (results.isEmpty()) {
@@ -2466,7 +2742,7 @@ private fun MobileSearchScreen(vm: MobileViewModel) {
                 }
                 Spacer(Modifier.height(48.dp))
                 Text(
-                    text = if (query.isBlank()) "支持点播站点、DEX 爬虫与聚合网盘多路搜索" else "未找到与「$query」匹配的片源",
+                    text = if (query.isBlank()) "输入关键词搜索影片与网盘分享" else "未找到与「$query」匹配的片源",
                     color = CinemaTheme.TextSubtle,
                     fontSize = 13.sp,
                     modifier = Modifier.align(Alignment.CenterHorizontally),
@@ -2498,12 +2774,16 @@ private fun MobileAggregatePanScreen(
 ) {
     val groups by vm.aggGroups.collectAsState()
     val loading by vm.aggLoading.collectAsState()
-    var selectedDriveIdx by remember { mutableIntStateOf(-1) }
+    val selectedDriveIdx by vm.aggSelectedDriveIdx.collectAsState()
     var searchKw by remember { mutableStateOf(keyword) }
+
+    BackHandler {
+        if (selectedDriveIdx >= 0) vm.selectAggDrive(-1) else onBack()
+    }
 
     Column(modifier = Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(horizontal = 16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 10.dp)) {
-            CircularBackButton { if (selectedDriveIdx >= 0) selectedDriveIdx = -1 else onBack() }
+            CircularBackButton { if (selectedDriveIdx >= 0) vm.selectAggDrive(-1) else onBack() }
             Spacer(Modifier.width(12.dp))
             Column {
                 Text(siteName.ifBlank { "聚合网盘" }, color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
@@ -2568,7 +2848,7 @@ private fun MobileAggregatePanScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .frostedGlass(RoundedCornerShape(16.dp))
-                            .clickable { selectedDriveIdx = idx }
+                            .clickable { vm.selectAggDrive(idx) }
                             .padding(16.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
@@ -2613,6 +2893,7 @@ private fun MobileAggregatePanScreen(
 
 @Composable
 private fun MobileDetailScreen(vm: MobileViewModel, titleHint: String, onBack: () -> Unit) {
+    BackHandler { onBack() }
     val loading by vm.detailLoading.collectAsState()
     val detail by vm.currentDetail.collectAsState()
     val error by vm.detailError.collectAsState()
@@ -2974,7 +3255,12 @@ private fun MobileCloudScreen(
     val creds by vm.credentials.collectAsState()
     val files by vm.cloudFiles.collectAsState()
     val loading by vm.cloudLoading.collectAsState()
+    val dirStack by vm.cloudDirStack.collectAsState()
     var activeProvider by remember { mutableStateOf("quark") }
+
+    BackHandler(enabled = dirStack.size > 1) {
+        vm.popCloudDir()
+    }
 
     val providers = listOf(
         Triple("quark", "夸克网盘", creds.quarkCookie.isNotBlank()),
@@ -3025,6 +3311,28 @@ private fun MobileCloudScreen(
             FrostedGlassPill("刷新目录") { vm.loadCloudDir(activeProvider, "0") }
         }
         Spacer(Modifier.height(14.dp))
+        if (dirStack.size > 1) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .frostedGlass(RoundedCornerShape(12.dp))
+                    .clickable { vm.popCloudDir() }
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回上级", tint = CinemaTheme.AccentCyan, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = "返回上级 · ${dirStack.last().second}",
+                    color = CinemaTheme.TextPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+        }
 
         if (loading) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = CinemaTheme.AccentCyan) }
@@ -3041,7 +3349,7 @@ private fun MobileCloudScreen(
                             .frostedGlass(RoundedCornerShape(14.dp))
                             .clickable {
                                 if (file.isDir) {
-                                    vm.loadCloudDir(activeProvider, file.fid)
+                                    vm.loadCloudDir(activeProvider, file.fid, file.fileName)
                                 } else if (file.playUrl != null) {
                                     val det = VodDetail(
                                         vodId = file.fid,
@@ -3111,6 +3419,7 @@ private fun MobileSettingsScreen(
     var autoUpdate by remember { mutableStateOf(vm.repo.store.autoCheckUpdates) }
     var confirmClearCache by remember { mutableStateOf(false) }
     var confirmUnlinkDevice by remember { mutableStateOf<SyncedDeviceInfo?>(null) }
+    var showSyncTipsModal by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -3123,20 +3432,7 @@ private fun MobileSettingsScreen(
     ) {
         Text("设置", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 24.sp)
 
-        // 1. WECHAT-INPUT-METHOD STYLE「我的设备」SECTION
-        MobileMyDevicesSection(
-            syncStatus = syncStatus,
-            loggedInDrives = loggedInDrives,
-            removingDeviceId = removingDeviceId,
-            onOpenDrivePicker = onOpenDrivePicker,
-            onLoginDriveForSync = onLoginDriveForSync,
-            onSelectLoggedDrive = { prov -> vm.selectSyncDrive(prov.key) },
-            onShowPairingCode = onOpenShowCodeModal,
-            onOpenLinkDevice = onOpenInputCodeModal,
-            onRequestUnlinkDevice = { dev -> confirmUnlinkDevice = dev },
-        )
-
-        // 2. SUBSCRIPTION SOURCES
+        // 1. SUBSCRIPTION SOURCES
         SettingsGroupSection(title = "片源配置") {
             Column(modifier = Modifier.padding(16.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -3203,6 +3499,20 @@ private fun MobileSettingsScreen(
             }
         }
 
+        // 2. WECHAT-INPUT-METHOD STYLE「我的设备」SECTION (moved below 片源配置 + Tips button)
+        MobileMyDevicesSection(
+            syncStatus = syncStatus,
+            loggedInDrives = loggedInDrives,
+            removingDeviceId = removingDeviceId,
+            onOpenTips = { showSyncTipsModal = true },
+            onOpenDrivePicker = onOpenDrivePicker,
+            onLoginDriveForSync = onLoginDriveForSync,
+            onSelectLoggedDrive = { prov -> vm.selectSyncDrive(prov.key) },
+            onShowPairingCode = onOpenShowCodeModal,
+            onOpenLinkDevice = onOpenInputCodeModal,
+            onRequestUnlinkDevice = { dev -> confirmUnlinkDevice = dev },
+        )
+
         // 3. APP & CACHE
         SettingsGroupSection(title = "应用与缓存") {
             Row(
@@ -3267,6 +3577,40 @@ private fun MobileSettingsScreen(
         )
     }
 
+    if (showSyncTipsModal) {
+        AlertDialog(
+            onDismissRequest = { showSyncTipsModal = false },
+            containerColor = CinemaTheme.SurfacePanel,
+            shape = RoundedCornerShape(22.dp),
+            title = {
+                Text("多端设备关联说明", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "「我的设备」通过将关联信息、订阅源、追更列表与观看历史保存在你自己的个人网盘中来实现多端同步。",
+                        color = CinemaTheme.TextSecondary,
+                        fontSize = 13.5.sp,
+                        lineHeight = 20.sp,
+                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .frostedGlass(RoundedCornerShape(14.dp))
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text("1. 先选择一个常用网盘登录（支持夸克、UC、阿里、百度、123 云盘）。", color = CinemaTheme.TextPrimary, fontSize = 12.5.sp, lineHeight = 18.sp)
+                        Text("2. 在另一台设备登录同一个网盘，输入本机 6 位匹配码，即可完成多台设备关联并自动同步观看历史。", color = CinemaTheme.TextPrimary, fontSize = 12.5.sp, lineHeight = 18.sp)
+                    }
+                }
+            },
+            confirmButton = {
+                WhitePrimaryPill("知道了") { showSyncTipsModal = false }
+            },
+        )
+    }
+
     if (confirmClearCache) {
         AlertDialog(
             onDismissRequest = { confirmClearCache = false },
@@ -3303,6 +3647,7 @@ private fun MobileMyDevicesSection(
     syncStatus: NetdiskSyncStatus,
     loggedInDrives: List<LoggedInSyncDrive>,
     removingDeviceId: String?,
+    onOpenTips: () -> Unit,
     onOpenDrivePicker: () -> Unit,
     onLoginDriveForSync: (SyncDriveProvider) -> Unit,
     onSelectLoggedDrive: (SyncDriveProvider) -> Unit,
@@ -3318,13 +3663,32 @@ private fun MobileMyDevicesSection(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
-                text = "我的设备",
-                color = CinemaTheme.IceCrystal,
-                fontSize = 12.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                letterSpacing = 0.6.sp,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = "我的设备",
+                    color = CinemaTheme.IceCrystal,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 0.6.sp,
+                )
+                Box(
+                    modifier = Modifier
+                        .size(22.dp)
+                        .frostedGlass(CircleShape)
+                        .clickable(onClick = onOpenTips),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.HelpOutline,
+                        contentDescription = "同步说明",
+                        tint = CinemaTheme.AccentCyan,
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
+            }
             syncStatus.providerEnum?.let { activeDrive ->
                 Row(
                     modifier = Modifier

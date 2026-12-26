@@ -86,6 +86,9 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     private val _overlayRoute = MutableStateFlow<MobileOverlayRoute>(MobileOverlayRoute.None)
     val overlayRoute: StateFlow<MobileOverlayRoute> = _overlayRoute.asStateFlow()
 
+    private val overlayStack = ArrayDeque<MobileOverlayRoute>()
+    private val tabBackStack = ArrayDeque<MobileTab>()
+
     private val _subscription = MutableStateFlow<TvBoxSubscription?>(repo.getCachedSubscription())
     val subscription: StateFlow<TvBoxSubscription?> = _subscription.asStateFlow()
 
@@ -233,14 +236,28 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     private val _credentials = MutableStateFlow(repo.getCredentials())
     val credentials: StateFlow<CloudCredentials> = _credentials.asStateFlow()
 
+    private val _aggSelectedDriveIdx = MutableStateFlow(-1)
+    val aggSelectedDriveIdx: StateFlow<Int> = _aggSelectedDriveIdx.asStateFlow()
+
     private val _cloudFiles = MutableStateFlow<List<CloudFileItem>>(emptyList())
     val cloudFiles: StateFlow<List<CloudFileItem>> = _cloudFiles.asStateFlow()
 
     private val _cloudLoading = MutableStateFlow(false)
     val cloudLoading: StateFlow<Boolean> = _cloudLoading.asStateFlow()
 
+    private val _cloudDirStack = MutableStateFlow<List<Pair<String, String>>>(listOf("0" to "全部文件"))
+    val cloudDirStack: StateFlow<List<Pair<String, String>>> = _cloudDirStack.asStateFlow()
+
+    private var activeCloudDirProvider: String = "quark"
+
     private val _qrSession = MutableStateFlow<CloudQrSession?>(null)
     val qrSession: StateFlow<CloudQrSession?> = _qrSession.asStateFlow()
+
+    private val _qrProvider = MutableStateFlow("")
+    val qrProvider: StateFlow<String> = _qrProvider.asStateFlow()
+
+    private val _qrPollState = MutableStateFlow("pending") // loading | pending | scanned | confirmed | expired | error
+    val qrPollState: StateFlow<String> = _qrPollState.asStateFlow()
 
     private val _qrStatusText = MutableStateFlow("")
     val qrStatusText: StateFlow<String> = _qrStatusText.asStateFlow()
@@ -258,6 +275,8 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     val cacheCount: StateFlow<Int> = _cacheCount.asStateFlow()
 
     private var qrPollJob: Job? = null
+    private var qrAutoSelectForRefresh: Boolean = false
+    private var relayResolveJob: Job? = null
     private var pendingAutoSelectSyncDrive: String? = null
     private var detailProbeJob: Job? = null
     private var sitePatrolJob: Job? = null
@@ -337,6 +356,23 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun selectTab(tab: MobileTab) {
+        val prevTab = _activeTab.value
+        if (overlayStack.isNotEmpty() || _overlayRoute.value != MobileOverlayRoute.None) {
+            detailProbeJob?.cancel()
+            overlayStack.clear()
+            _overlayRoute.value = MobileOverlayRoute.None
+        }
+        if (tab != prevTab) {
+            if (tab == MobileTab.HISTORY) {
+                if (tabBackStack.lastOrNull() != prevTab) {
+                    tabBackStack.addLast(prevTab)
+                    if (tabBackStack.size > 8) tabBackStack.removeFirst()
+                }
+            } else {
+                // Switching to any top-level bottom dock tab clears sub-page back history so Back returns cleanly to HOME
+                tabBackStack.clear()
+            }
+        }
         _activeTab.value = tab
         if (tab == MobileTab.LIVE && _liveGroups.value.isEmpty() && _liveSources.value.isNotEmpty()) {
             loadLiveSource(0)
@@ -350,9 +386,60 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun navigateBackTab(): Boolean {
+        if (tabBackStack.isNotEmpty()) {
+            val prev = tabBackStack.removeLast()
+            _activeTab.value = prev
+            if (prev == MobileTab.HISTORY || prev == MobileTab.HOME) {
+                refreshHistoryAndFollowFlows()
+            } else if (prev == MobileTab.SETTINGS) {
+                refreshSyncFlows()
+                refreshHealthySiteFlows()
+            }
+            return true
+        }
+        if (_activeTab.value != MobileTab.HOME) {
+            _activeTab.value = MobileTab.HOME
+            refreshHistoryAndFollowFlows()
+            return true
+        }
+        return false
+    }
+
+    private fun pushOverlay(route: MobileOverlayRoute) {
+        val current = _overlayRoute.value
+        if (current != MobileOverlayRoute.None) {
+            overlayStack.addLast(current)
+            if (overlayStack.size > 12) overlayStack.removeFirst()
+        }
+        _overlayRoute.value = route
+    }
+
     fun dismissOverlay() {
-        detailProbeJob?.cancel()
-        _overlayRoute.value = MobileOverlayRoute.None
+        val leaving = _overlayRoute.value
+        if (leaving is MobileOverlayRoute.Detail) {
+            detailProbeJob?.cancel()
+        }
+        if (leaving is MobileOverlayRoute.AggregatePan) {
+            _aggSelectedDriveIdx.value = -1
+        }
+        val prev = if (overlayStack.isNotEmpty()) overlayStack.removeLast() else MobileOverlayRoute.None
+        _overlayRoute.value = prev
+    }
+
+    fun selectAggDrive(index: Int) {
+        _aggSelectedDriveIdx.value = index
+    }
+
+    fun clearSearch() {
+        _searchQuery.value = ""
+        _searchResults.value = emptyList()
+    }
+
+    fun cancelRelayResolve() {
+        relayResolveJob?.cancel()
+        relayResolveJob = null
+        _relayResolvingTitle.value = null
     }
 
     fun selectSite(siteKey: String) {
@@ -656,16 +743,26 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         if (item.isMetaSearch || item.vodId.startsWith("msearch::")) {
+            val prevTab = _activeTab.value
+            if (prevTab != MobileTab.SEARCH) {
+                tabBackStack.addLast(prevTab)
+                if (tabBackStack.size > 8) tabBackStack.removeFirst()
+            }
             _activeTab.value = MobileTab.SEARCH
             searchVod(item.vodName)
             return
         }
-        _overlayRoute.value = MobileOverlayRoute.Detail(item.siteKey, item.vodId, item.vodName)
+        pushOverlay(MobileOverlayRoute.Detail(item.siteKey, item.vodId, item.vodName))
         loadDetail(item.siteKey, item.vodId, fallbackPic = item.vodPic)
     }
 
     fun openAggregatePan(siteKey: String, siteName: String, keyword: String) {
-        _overlayRoute.value = MobileOverlayRoute.AggregatePan(siteKey, siteName, keyword)
+        _aggSelectedDriveIdx.value = -1
+        if (_overlayRoute.value is MobileOverlayRoute.AggregatePan) {
+            _overlayRoute.value = MobileOverlayRoute.AggregatePan(siteKey, siteName, keyword)
+        } else {
+            pushOverlay(MobileOverlayRoute.AggregatePan(siteKey, siteName, keyword))
+        }
         viewModelScope.launch {
             _aggLoading.value = true
             runCatching { repo.aggregatePanDrives(keyword) }
@@ -676,7 +773,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun openAggregatePanShare(provider: String, shareUrl: String, title: String, siteKey: String, siteName: String) {
-        _overlayRoute.value = MobileOverlayRoute.Detail(siteKey, "ndshare::$provider:$shareUrl", title)
+        pushOverlay(MobileOverlayRoute.Detail(siteKey, "ndshare::$provider:$shareUrl", title))
         viewModelScope.launch {
             _detailLoading.value = true
             _detailError.value = null
@@ -745,7 +842,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun openPlayer(detail: VodDetail, lineIndex: Int, episodeIndex: Int, startPositionMs: Long = 0L) {
-        _overlayRoute.value = MobileOverlayRoute.Player(detail, lineIndex, episodeIndex, startPositionMs)
+        pushOverlay(MobileOverlayRoute.Player(detail, lineIndex, episodeIndex, startPositionMs))
         // Mark followed series read if user starts watching it
         val norm = repo.normalizeTitle(detail.vodName)
         repo.store.findFollow(detail.vodName, norm)?.let {
@@ -756,7 +853,8 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun openHistoryItem(item: WatchHistoryItem) {
-        viewModelScope.launch {
+        relayResolveJob?.cancel()
+        relayResolveJob = viewModelScope.launch {
             _relayResolvingTitle.value = item.vodName
             runCatching { repo.resolveRelayPlayback(item) }
                 .onSuccess { target ->
@@ -776,8 +874,10 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
                 .onFailure {
-                    _relayResolvingTitle.value = null
-                    showToast(friendlyError(it, "续播片源匹配失败"))
+                    if (it !is CancellationException) {
+                        _relayResolvingTitle.value = null
+                        showToast(friendlyError(it, "续播片源匹配失败"))
+                    }
                 }
         }
     }
@@ -1263,50 +1363,89 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
 
     fun startCloudQr(provider: String, autoSelectAsSyncDrive: Boolean = false) {
         qrPollJob?.cancel()
+        qrAutoSelectForRefresh = autoSelectAsSyncDrive
         pendingAutoSelectSyncDrive = if (autoSelectAsSyncDrive) provider else null
+        _qrProvider.value = provider
+        _qrPollState.value = "loading"
+        _qrStatusText.value = "正在生成二维码…"
         viewModelScope.launch {
-            _qrStatusText.value = "正在生成二维码..."
             runCatching { repo.cloudQrStart(provider) }
                 .onSuccess { session ->
                     _qrSession.value = session
+                    _qrPollState.value = "pending"
                     _qrStatusText.value = session.hint
                     startQrPolling(session)
                 }
                 .onFailure {
                     pendingAutoSelectSyncDrive = null
-                    _qrStatusText.value = ""
-                    showToast(friendlyError(it, "获取二维码失败"))
+                    _qrPollState.value = "error"
+                    _qrStatusText.value = friendlyError(it, "获取二维码失败")
+                    if (_qrSession.value == null) {
+                        showToast(_qrStatusText.value)
+                    }
                 }
+        }
+    }
+
+    fun refreshCloudQr() {
+        val prov = _qrProvider.value.ifBlank { _qrSession.value?.provider.orEmpty() }
+        if (prov.isNotBlank()) {
+            startCloudQr(prov, autoSelectAsSyncDrive = qrAutoSelectForRefresh)
         }
     }
 
     private fun startQrPolling(session: CloudQrSession) {
         qrPollJob = viewModelScope.launch {
-            repeat(90) {
-                delay(2000)
+            repeat(120) {
+                delay(1500)
                 val res: CloudQrPollResult = runCatching { repo.cloudQrPoll(session) }.getOrNull() ?: return@repeat
-                _qrStatusText.value = res.message
                 when (res.status) {
+                    "scanned" -> {
+                        _qrPollState.value = "scanned"
+                        _qrStatusText.value = "扫码成功，请在手机端点击确认登录"
+                    }
                     "confirmed" -> {
+                        _qrPollState.value = "confirmed"
+                        _qrStatusText.value = res.message.ifBlank { "登录成功" }
                         val autoProv = pendingAutoSelectSyncDrive
                         pendingAutoSelectSyncDrive = null
                         val sessionProv = session.provider?.trim()?.lowercase()
                         if (!autoProv.isNullOrBlank() && (sessionProv.isNullOrBlank() || sessionProv == autoProv)) {
                             repo.selectSyncDrive(autoProv)
-                            refreshSyncFlows()
-                            _qrSession.value = null
+                        }
+                        refreshSyncFlows()
+                        delay(700L)
+                        _qrSession.value = null
+                        _qrPollState.value = "pending"
+                        _qrStatusText.value = ""
+                        if (!autoProv.isNullOrBlank() && (sessionProv.isNullOrBlank() || sessionProv == autoProv)) {
                             val name = SyncDriveProvider.fromKey(autoProv)?.displayName ?: "网盘"
                             showToast("已登录「$name」并设为同步网盘")
                         } else {
-                            refreshSyncFlows()
-                            _qrSession.value = null
-                            showToast(res.message)
+                            showToast(res.message.ifBlank { "登录成功" })
                         }
                         return@launch
                     }
-                    "expired", "error" -> return@launch
+                    "expired" -> {
+                        _qrPollState.value = "expired"
+                        _qrStatusText.value = "二维码已过期，请点击刷新"
+                        return@launch
+                    }
+                    "error" -> {
+                        _qrPollState.value = "error"
+                        _qrStatusText.value = res.message.ifBlank { "登录失败，请重试" }
+                        return@launch
+                    }
+                    else -> {
+                        if (_qrPollState.value != "scanned") {
+                            _qrPollState.value = "pending"
+                            _qrStatusText.value = res.message.ifBlank { session.hint }
+                        }
+                    }
                 }
             }
+            _qrPollState.value = "expired"
+            _qrStatusText.value = "二维码已过期，请点击刷新"
         }
     }
 
@@ -1314,6 +1453,8 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         qrPollJob?.cancel()
         pendingAutoSelectSyncDrive = null
         _qrSession.value = null
+        _qrProvider.value = ""
+        _qrPollState.value = "pending"
         _qrStatusText.value = ""
     }
 
@@ -1359,7 +1500,16 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         showToast("网盘凭证已保存")
     }
 
-    fun loadCloudDir(provider: String, dirId: String = "0") {
+    fun loadCloudDir(provider: String, dirId: String = "0", folderName: String? = null) {
+        if (provider != activeCloudDirProvider || dirId == "0" || dirId == "/" || dirId == "root") {
+            activeCloudDirProvider = provider
+            _cloudDirStack.value = listOf(dirId to "全部文件")
+        } else if (folderName != null) {
+            val cur = _cloudDirStack.value
+            if (cur.lastOrNull()?.first != dirId) {
+                _cloudDirStack.value = cur + (dirId to folderName)
+            }
+        }
         viewModelScope.launch {
             _cloudLoading.value = true
             runCatching { repo.cloudListDir(provider, dirId) }
@@ -1367,6 +1517,22 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                 .onFailure { showToast(friendlyError(it, "加载网盘目录失败")) }
             _cloudLoading.value = false
         }
+    }
+
+    fun popCloudDir(): Boolean {
+        val stack = _cloudDirStack.value
+        if (stack.size <= 1) return false
+        val next = stack.dropLast(1)
+        _cloudDirStack.value = next
+        val target = next.last()
+        viewModelScope.launch {
+            _cloudLoading.value = true
+            runCatching { repo.cloudListDir(activeCloudDirProvider, target.first) }
+                .onSuccess { _cloudFiles.value = it }
+                .onFailure { showToast(friendlyError(it, "加载网盘目录失败")) }
+            _cloudLoading.value = false
+        }
+        return true
     }
 
     // --- Cache, history & updates ---

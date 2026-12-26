@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Check, RefreshCw, Smartphone, AlertCircle } from 'lucide-react';
 import {
   CLOUD_PROVIDER_META,
   loginPan123WithPassword,
@@ -48,7 +49,20 @@ export const QrLoginModal: React.FC<QrLoginModalProps> = ({
   const [submittingPassword, setSubmittingPassword] = useState(false);
 
   const pollTimerRef = useRef<number | null>(null);
+  const finishTimerRef = useRef<number | null>(null);
   const pollInFlightRef = useRef<boolean>(false);
+  const mountedRef = useRef<boolean>(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (finishTimerRef.current) {
+        window.clearTimeout(finishTimerRef.current);
+        finishTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     setProvider(initialProvider);
@@ -62,8 +76,16 @@ export const QrLoginModal: React.FC<QrLoginModalProps> = ({
     pollInFlightRef.current = false;
   };
 
+  const clearFinishTimer = () => {
+    if (finishTimerRef.current) {
+      window.clearTimeout(finishTimerRef.current);
+      finishTimerRef.current = null;
+    }
+  };
+
   const generateQr = useCallback(async (targetProvider: CloudProviderKey) => {
     clearPoll();
+    clearFinishTimer();
     setManualValue('');
     if (targetProvider === 'pan123') {
       setLoadingQr(false);
@@ -119,7 +141,15 @@ export const QrLoginModal: React.FC<QrLoginModalProps> = ({
 
         if (res.state === 'confirmed') {
           clearPoll();
-          onSuccess(session.provider, res.nickname || '已登录');
+          clearFinishTimer();
+          const nick = res.nickname || '已登录';
+          const confirmedProvider = session.provider;
+          finishTimerRef.current = window.setTimeout(() => {
+            finishTimerRef.current = null;
+            if (mountedRef.current) {
+              onSuccess(confirmedProvider, nick);
+            }
+          }, 650);
         } else if (res.state === 'expired') {
           clearPoll();
         }
@@ -132,7 +162,7 @@ export const QrLoginModal: React.FC<QrLoginModalProps> = ({
 
     pollTimerRef.current = window.setInterval(() => {
       void tick();
-    }, 2200);
+    }, 1500);
 
     return () => {
       cancelled = true;
@@ -188,12 +218,19 @@ export const QrLoginModal: React.FC<QrLoginModalProps> = ({
   const activeMeta = CLOUD_PROVIDER_META[provider];
   const backdropProps = useBackdropClose(onClose);
 
+  const hasOverlay =
+    statusState === 'scanned' ||
+    statusState === 'confirmed' ||
+    statusState === 'expired' ||
+    statusState === 'error';
+
   return (
     <div
       className="tv-modal-backdrop ph-no-capture"
       data-ph-no-capture="true"
       data-testid="qr-login-modal"
       data-provider={provider}
+      data-qr-state={statusState}
       {...backdropProps}
       onDoubleClick={(e) => e.stopPropagation()}
     >
@@ -294,12 +331,15 @@ export const QrLoginModal: React.FC<QrLoginModalProps> = ({
             {loadingQr ? (
               <div className="tv-qr-box is-loading">
                 <div className="tv-spinner" />
+                <span className="tv-qr-loading-label">正在生成二维码…</span>
               </div>
             ) : session?.qrImageDataUrl ? (
               <div
-                className={`tv-qr-box ${zoomed ? 'is-zoomed' : ''}`}
-                onClick={() => setZoomed((z) => !z)}
-                title="点击缩放二维码"
+                className={`tv-qr-box ${zoomed ? 'is-zoomed' : ''} ${hasOverlay ? 'is-dimmed' : ''}`}
+                onClick={() => {
+                  if (!hasOverlay) setZoomed((z) => !z);
+                }}
+                title={hasOverlay ? undefined : '点击缩放二维码'}
               >
                 <img
                   src={session.qrImageDataUrl}
@@ -307,9 +347,33 @@ export const QrLoginModal: React.FC<QrLoginModalProps> = ({
                   data-testid="qr-code-image"
                   data-qr-url={session.qrText}
                 />
+
+                {statusState === 'scanned' && (
+                  <div className="tv-qr-scanned-mask" data-testid="qr-scanned-overlay">
+                    <div className="tv-qr-check-circle" aria-hidden="true">
+                      <Check size={28} strokeWidth={3} />
+                    </div>
+                    <span className="tv-qr-overlay-title">扫码成功</span>
+                    <small className="tv-qr-overlay-sub">请在手机端点击确认登录</small>
+                  </div>
+                )}
+
+                {statusState === 'confirmed' && (
+                  <div className="tv-qr-scanned-mask is-confirmed" data-testid="qr-confirmed-overlay">
+                    <div className="tv-qr-check-circle" aria-hidden="true">
+                      <Check size={28} strokeWidth={3} />
+                    </div>
+                    <span className="tv-qr-overlay-title">登录成功</span>
+                    <small className="tv-qr-overlay-sub">正在进入…</small>
+                  </div>
+                )}
+
                 {statusState === 'expired' && (
-                  <div className="tv-qr-expired-mask">
-                    <span>二维码已过期</span>
+                  <div className="tv-qr-expired-mask" data-testid="qr-expired-overlay">
+                    <div className="tv-qr-expired-icon" aria-hidden="true">
+                      <RefreshCw size={24} />
+                    </div>
+                    <span className="tv-qr-overlay-title">二维码已过期</span>
                     <button
                       type="button"
                       className="tv-pill-btn is-primary"
@@ -318,14 +382,27 @@ export const QrLoginModal: React.FC<QrLoginModalProps> = ({
                         void generateQr(provider);
                       }}
                     >
-                      刷新
+                      点击刷新
                     </button>
                   </div>
                 )}
-                {statusState === 'scanned' && (
-                  <div className="tv-qr-scanned-mask">
-                    <span>已扫码</span>
-                    <small>请在手机上确认登录</small>
+
+                {statusState === 'error' && (
+                  <div className="tv-qr-expired-mask" data-testid="qr-error-overlay">
+                    <div className="tv-qr-expired-icon is-error" aria-hidden="true">
+                      <AlertCircle size={24} />
+                    </div>
+                    <span className="tv-qr-overlay-title">授权未完成</span>
+                    <button
+                      type="button"
+                      className="tv-pill-btn is-primary"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void generateQr(provider);
+                      }}
+                    >
+                      重新获取
+                    </button>
                   </div>
                 )}
               </div>
@@ -343,7 +420,19 @@ export const QrLoginModal: React.FC<QrLoginModalProps> = ({
             )}
 
             <div className={`tv-qr-status-banner is-${statusState}`} data-testid="qr-status-banner">
-              {statusText}
+              {statusState === 'scanned' ? (
+                <>
+                  <Smartphone size={15} aria-hidden="true" />
+                  <span>扫码成功，请在手机端确认登录</span>
+                </>
+              ) : statusState === 'confirmed' ? (
+                <>
+                  <Check size={15} aria-hidden="true" />
+                  <span>{statusText || '登录成功'}</span>
+                </>
+              ) : (
+                <span>{statusText}</span>
+              )}
             </div>
 
             <button
@@ -352,7 +441,7 @@ export const QrLoginModal: React.FC<QrLoginModalProps> = ({
               data-testid="qr-refresh-btn"
               onClick={() => void generateQr(provider)}
             >
-              刷新二维码
+              {statusState === 'scanned' ? '重新扫码' : '刷新二维码'}
             </button>
 
             <details className="tv-qr-manual-box">

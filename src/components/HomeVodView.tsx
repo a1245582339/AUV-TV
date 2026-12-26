@@ -1,6 +1,8 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BellRing,
+  ChevronLeft,
+  ChevronRight,
   Compass,
   FolderSearch,
   History,
@@ -102,19 +104,42 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
   onOpenCloudConfig,
 }) => {
   const [panSearchInput, setPanSearchInput] = useState('');
-  const [focusedHero, setFocusedHero] = useState<VodItem | null>(null);
+  const [activeSlideIdx, setActiveSlideIdx] = useState(0);
+  const [heroPaused, setHeroPaused] = useState(false);
+  const touchStartXRef = useRef<number | null>(null);
   const isAggPan = isAggregatePanSite(site);
 
-  const heroItem = useMemo(() => {
-    if (items.length === 0) return null;
-    if (
-      focusedHero &&
-      items.some((x) => x.vod_id === focusedHero.vod_id && x.siteKey === focusedHero.siteKey)
-    ) {
-      return focusedHero;
-    }
-    return items[0];
-  }, [items, focusedHero]);
+  const heroSlides = useMemo(
+    () => (activeCategoryId === '__recommend__' && !isAggPan ? items.slice(0, 6) : []),
+    [activeCategoryId, isAggPan, items]
+  );
+
+  const firstSlideKey = heroSlides[0]
+    ? `${heroSlides[0].siteKey}:${heroSlides[0].vod_id}`
+    : '';
+
+  useEffect(() => {
+    setActiveSlideIdx(0);
+  }, [site?.key, activeCategoryId, firstSlideKey]);
+
+  useEffect(() => {
+    if (heroSlides.length <= 1 || heroPaused) return;
+    const timer = window.setInterval(() => {
+      setActiveSlideIdx((prev) => (prev + 1) % heroSlides.length);
+    }, 5500);
+    return () => window.clearInterval(timer);
+  }, [heroSlides.length, heroPaused]);
+
+  const safeSlideIdx = heroSlides.length > 0 ? activeSlideIdx % heroSlides.length : 0;
+  const heroItem = heroSlides[safeSlideIdx] ?? null;
+
+  const stepHeroSlide = useCallback(
+    (delta: number) => {
+      if (heroSlides.length <= 1) return;
+      setActiveSlideIdx((prev) => (prev + delta + heroSlides.length) % heroSlides.length);
+    },
+    [heroSlides.length]
+  );
 
   const heroAmbientRgb = useMemo(
     () => pickAmbientRgb(heroItem ? `${heroItem.vod_id}:${heroItem.vod_name}` : 'auv'),
@@ -123,7 +148,7 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
 
   const heroPosterSrc = heroItem?.vod_pic ? formatPosterUrl(heroItem.vod_pic) : '';
   const showHero = activeCategoryId === '__recommend__' && !isAggPan && heroItem !== null;
-  const spotlightItems = useMemo(() => (showHero ? items.slice(0, 6) : []), [showHero, items]);
+  const spotlightItems = heroSlides;
   const showPersonalShelves =
     activeCategoryId === '__recommend__' &&
     (relayHistoryList.length > 0 || followedList.length > 0);
@@ -177,17 +202,72 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
       data-testid="home-vod-view"
       style={{ ['--cinema-ambient-rgb' as string]: heroAmbientRgb }}
     >
-      {/* Dynamic Frosted-Glass Hero Billboard */}
+      {/* Dynamic Frosted-Glass Hero Carousel Billboard */}
       {showHero && heroItem && (
-        <div className="tv-cinema-hero" data-testid="cinema-hero-billboard">
+        <div
+          className="tv-cinema-hero"
+          data-testid="cinema-hero-billboard"
+          data-slide-index={safeSlideIdx}
+          data-slide-count={heroSlides.length}
+          onMouseEnter={() => setHeroPaused(true)}
+          onMouseLeave={() => setHeroPaused(false)}
+          onFocusCapture={() => setHeroPaused(true)}
+          onBlurCapture={() => setHeroPaused(false)}
+          onTouchStart={(e) => {
+            touchStartXRef.current = e.touches[0]?.clientX ?? null;
+            setHeroPaused(true);
+          }}
+          onTouchEnd={(e) => {
+            const startX = touchStartXRef.current;
+            touchStartXRef.current = null;
+            const endX = e.changedTouches[0]?.clientX;
+            if (startX !== null && typeof endX === 'number') {
+              const dx = endX - startX;
+              if (Math.abs(dx) >= 40) {
+                stepHeroSlide(dx < 0 ? 1 : -1);
+              }
+            }
+            setHeroPaused(false);
+          }}
+        >
           <div className="tv-cinema-hero-wash" aria-hidden="true" />
           {heroPosterSrc && (
-            <div className="tv-cinema-hero-backdrop" aria-hidden="true">
+            <div
+              key={`hero-bg-${heroItem.siteKey}-${heroItem.vod_id}`}
+              className="tv-cinema-hero-backdrop tv-hero-slide-fade"
+              aria-hidden="true"
+            >
               <img src={heroPosterSrc} alt="" referrerPolicy="no-referrer" />
             </div>
           )}
 
-          <div className="tv-cinema-hero-inner">
+          {heroSlides.length > 1 && (
+            <>
+              <button
+                type="button"
+                className="tv-hero-nav-btn is-prev"
+                data-testid="hero-carousel-prev"
+                aria-label="上一张推荐"
+                onClick={() => stepHeroSlide(-1)}
+              >
+                <ChevronLeft size={18} />
+              </button>
+              <button
+                type="button"
+                className="tv-hero-nav-btn is-next"
+                data-testid="hero-carousel-next"
+                aria-label="下一张推荐"
+                onClick={() => stepHeroSlide(1)}
+              >
+                <ChevronRight size={18} />
+              </button>
+            </>
+          )}
+
+          <div
+            key={`hero-inner-${heroItem.siteKey}-${heroItem.vod_id}`}
+            className="tv-cinema-hero-inner tv-hero-slide-fade"
+          >
             <div className="tv-cinema-hero-copy">
               <div className="tv-cinema-hero-kicker">
                 <Sparkles size={13} />
@@ -260,25 +340,44 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
               </div>
             )}
           </div>
+
+          {heroSlides.length > 1 && (
+            <div className="tv-hero-dots" role="tablist" aria-label="推荐轮播指示器">
+              {heroSlides.map((slide, idx) => (
+                <button
+                  key={`hero-dot-${slide.siteKey}-${slide.vod_id}-${idx}`}
+                  type="button"
+                  role="tab"
+                  aria-selected={idx === safeSlideIdx}
+                  aria-label={`切换到第 ${idx + 1} 个推荐：${slide.vod_name}`}
+                  data-testid={`hero-carousel-dot-${idx}`}
+                  className={`tv-hero-dot ${idx === safeSlideIdx ? 'is-active' : ''}`}
+                  onClick={() => setActiveSlideIdx(idx)}
+                />
+              ))}
+            </div>
+          )}
         </div>
       )}
 
       {/* Wide Spotlight Row */}
       {showHero && spotlightItems.length >= 3 && (
-        <div className="tv-cinema-spotlight-row" aria-label="焦点推荐">
+        <div
+          className="tv-cinema-spotlight-row"
+          aria-label="焦点推荐"
+          onMouseEnter={() => setHeroPaused(true)}
+          onMouseLeave={() => setHeroPaused(false)}
+        >
           {spotlightItems.map((item, idx) => {
             const pic = item.vod_pic ? formatPosterUrl(item.vod_pic) : '';
-            const isActive =
-              focusedHero !== null &&
-              focusedHero.vod_id === item.vod_id &&
-              focusedHero.siteKey === item.siteKey;
+            const isActive = idx === safeSlideIdx;
             return (
               <button
                 key={`spot-${item.siteKey}-${item.vod_id}-${idx}`}
                 type="button"
                 className={`tv-cinema-spot-card ${isActive ? 'is-focused-hero' : ''}`}
-                onMouseEnter={() => setFocusedHero(item)}
-                onFocus={() => setFocusedHero(item)}
+                onMouseEnter={() => setActiveSlideIdx(idx)}
+                onFocus={() => setActiveSlideIdx(idx)}
                 onClick={() => onSelectVod(item)}
               >
                 {pic && (
@@ -553,7 +652,11 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
                 siteStyle={site.style}
                 onSelect={onSelectVod}
                 onHover={(hovered) => {
-                  if (showHero) setFocusedHero(hovered);
+                  if (!showHero) return;
+                  const slidePos = heroSlides.findIndex(
+                    (s) => s.vod_id === hovered.vod_id && s.siteKey === hovered.siteKey
+                  );
+                  if (slidePos >= 0) setActiveSlideIdx(slidePos);
                 }}
               />
             ))}

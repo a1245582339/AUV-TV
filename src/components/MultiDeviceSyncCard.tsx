@@ -7,6 +7,7 @@ import {
   Copy,
   Globe,
   HardDrive,
+  HelpCircle,
   Link2,
   Monitor,
   RefreshCw,
@@ -121,6 +122,9 @@ export const MultiDeviceSyncCard: React.FC<MultiDeviceSyncCardProps> = ({
   const [meta, setMeta] = useState<SyncRuntimeMeta>(getSyncRuntimeMeta);
   const [toastMsg, setToastMsg] = useState('');
   const [activeModal, setActiveModal] = useState<'none' | 'show-code' | 'enter-code'>('none');
+  const [tipsModalOpen, setTipsModalOpen] = useState(false);
+  const closeTipsModal = useCallback(() => setTipsModalOpen(false), []);
+  const tipsBackdropProps = useBackdropClose(closeTipsModal, tipsModalOpen);
   const [driveSwitcherOpen, setDriveSwitcherOpen] = useState(false);
   const [showOtherDrivesInPicker, setShowOtherDrivesInPicker] = useState(false);
   const [removingDeviceId, setRemovingDeviceId] = useState<string | null>(null);
@@ -252,6 +256,16 @@ export const MultiDeviceSyncCard: React.FC<MultiDeviceSyncCardProps> = ({
       <div className="tv-my-devices-header">
         <div className="tv-my-devices-title-wrap">
           <h2 className="tv-my-devices-heading">我的设备</h2>
+          <button
+            type="button"
+            className="tv-my-devices-tips-btn"
+            data-testid="my-devices-tips-btn"
+            aria-label="查看多端关联说明"
+            title="使用说明"
+            onClick={() => setTipsModalOpen(true)}
+          >
+            <HelpCircle size={15} aria-hidden="true" />
+          </button>
           {toastMsg && (
             <span className="tv-save-toast" data-testid="sync-toast-msg">
               {toastMsg}
@@ -519,6 +533,64 @@ export const MultiDeviceSyncCard: React.FC<MultiDeviceSyncCardProps> = ({
           }}
         />
       )}
+
+      {tipsModalOpen &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="tv-modal-backdrop"
+            data-testid="my-devices-tips-modal"
+            {...tipsBackdropProps}
+          >
+            <div
+              className="tv-modal-card tv-sync-dialog tv-sync-tips-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="my-devices-tips-title"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="tv-modal-header">
+                <h3 id="my-devices-tips-title" className="tv-modal-title">
+                  多端设备关联说明
+                </h3>
+                <button
+                  type="button"
+                  className="tv-icon-close-btn"
+                  aria-label="关闭"
+                  onClick={closeTipsModal}
+                >
+                  ✕
+                </button>
+              </div>
+              <div className="tv-sync-tips-body">
+                <p>
+                  「我的设备」通过将设备关联信息、订阅源、追更列表与观看历史安全保存在<strong>你自己的个人网盘</strong>中来实现多端同步。
+                </p>
+                <ol className="tv-sync-tips-steps">
+                  <li>
+                    <strong>第一步：登录网盘</strong>
+                    <span>先选择一个常用网盘（支持夸克、UC、阿里、百度或 123 云盘）完成登录。</span>
+                  </li>
+                  <li>
+                    <strong>第二步：生成并输入匹配码</strong>
+                    <span>在另一台设备上登录同一个网盘，点击「关联设备」输入本机 6 位匹配码，即可完成多台设备关联与自动同步。</span>
+                  </li>
+                </ol>
+              </div>
+              <div className="tv-sync-tips-footer">
+                <button
+                  type="button"
+                  className="tv-pill-btn is-primary"
+                  data-testid="my-devices-tips-ok-btn"
+                  onClick={closeTipsModal}
+                >
+                  知道了
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
     </div>
   );
 };

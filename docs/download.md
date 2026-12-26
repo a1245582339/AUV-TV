@@ -16,9 +16,9 @@ description: 地道影视 · AUV 官方客户端下载中心：提供原生 Andr
 
 提供 **国内直连代理（免翻墙）**、**夸克网盘（免提取码）** 与 **GitHub 官方源** 三条免费下载通道：
 
-- **[国内高速下载（夸克网盘・永久链接・免提取码）](https://pan.quark.cn/s/bb4fcb8535cc)** — 点进对应版本号目录（如 `v1.5.1`）直接下
-- **[国内服务端直连下载（安卓手机 64 位 APK）](https://auvtv.bbroot.com/api/release/download/v1.5.1/AUV-v1.5.1-Android-Phone-Tablet-arm64.apk)** · **[安卓电视 64 位 APK](https://auvtv.bbroot.com/api/release/download/v1.5.1/AUV-v1.5.1-AndroidTV-64bit-arm64.apk)** · **[老电视/盒子 32 位 APK](https://auvtv.bbroot.com/api/release/download/v1.5.1/AUV-v1.5.1-AndroidTV-32bit-armv7.apk)**
-- **[国内服务端直连下载（Mac M 芯片）](https://auvtv.bbroot.com/api/release/download/v1.5.1/AUV-v1.5.1-macOS-AppleSilicon-M1-M4.dmg)** · **[Mac Intel](https://auvtv.bbroot.com/api/release/download/v1.5.1/AUV-v1.5.1-macOS-Intel.dmg)** · **[Windows 64 位](https://auvtv.bbroot.com/api/release/download/v1.5.1/AUV-v1.5.1-Windows-64bit-Setup.exe)**
+- **[国内高速下载（夸克网盘・永久链接・免提取码）](https://pan.quark.cn/s/bb4fcb8535cc)** — 点进对应版本号目录（如 `v1.5.2`）直接下
+- **[国内服务端直连下载（安卓手机 64 位 APK）](https://auvtv.bbroot.com/api/release/download/v1.5.2/AUV-v1.5.2-Android-Phone-Tablet-arm64.apk)** · **[安卓电视 64 位 APK](https://auvtv.bbroot.com/api/release/download/v1.5.2/AUV-v1.5.2-AndroidTV-64bit-arm64.apk)** · **[老电视/盒子 32 位 APK](https://auvtv.bbroot.com/api/release/download/v1.5.2/AUV-v1.5.2-AndroidTV-32bit-armv7.apk)**
+- **[国内服务端直连下载（Mac M 芯片）](https://auvtv.bbroot.com/api/release/download/v1.5.2/AUV-v1.5.2-macOS-AppleSilicon-M1-M4.dmg)** · **[Mac Intel](https://auvtv.bbroot.com/api/release/download/v1.5.2/AUV-v1.5.2-macOS-Intel.dmg)** · **[Windows 64 位](https://auvtv.bbroot.com/api/release/download/v1.5.2/AUV-v1.5.2-Windows-64bit-Setup.exe)**
 - **[前往下载最新版本（GitHub Releases Latest）](https://github.com/a1245582339/AUV-TV/releases/latest)** — 查看全部平台与历史版本
 - **[不想装软件？直接打开在线网页版](https://auvtv.bbroot.com)**
 
@@ -28,7 +28,7 @@ description: 地道影视 · AUV 官方客户端下载中心：提供原生 Andr
 
 ## 第 2 步：对照你的设备，10 秒选对安装包
 
-点开最新版本页面下方的 **Assets（文件列表）**，找到你的设备对应的那一个文件下载即可（文件名里的 `<版本号>` 例如 `v1.5.1`）：
+点开最新版本页面下方的 **Assets（文件列表）**，找到你的设备对应的那一个文件下载即可（文件名里的 `<版本号>` 例如 `v1.5.2`）：
 
 ### 1）安卓手机 / 安卓平板（触屏专用版） {#android}
 
