@@ -42,7 +42,7 @@ export const DEFAULT_RELEASE_DIR = '/地道影视下载';
 const DEFAULT_PART_SIZE = 4 * 1024 * 1024; // 4 MiB fallback if metadata.part_size is omitted
 const MIN_PART_SIZE = 1024 * 1024; // 1 MiB
 const MAX_PART_SIZE = 32 * 1024 * 1024; // 32 MiB
-const MAX_CONCURRENT_OSS_PARTS = 5;
+const MAX_CONCURRENT_FILES = 3;
 
 const USER_FACING_EXTS = ['.apk', '.dmg', '.exe', '.msi', '.appimage', '.deb'];
 const RELEASE_TAG_REGEX =
@@ -585,96 +585,87 @@ export function createQuarkClient(rawCookie, { fetchImpl = fetch } = {}) {
         ? `https://${rawHost}/${pre.obj_key}`
         : `https://${pre.bucket}.${rawHost}/${pre.obj_key}`;
 
-      const uploadedParts = new Array(totalParts);
+      // Quark PDS OSS uses sequential multipart mode (`PartNotSequential` if out-of-order),
+      // so parts within a single file MUST be uploaded strictly 1 -> 2 -> ... -> N.
+      // Cross-file concurrency is handled at the batch level in `main()`.
+      const uploadedParts = [];
       const fh = await fsp.open(filePath, 'r');
-      let nextPartNumber = 1;
-      const uploadOnePart = async (partNumber) => {
-        const offset = (partNumber - 1) * partSize;
-        const length = Math.min(partSize, size - offset);
-        const buf = Buffer.allocUnsafe(length);
-        let bytesReadTotal = 0;
-        while (bytesReadTotal < length) {
-          const { bytesRead } = await fh.read(
-            buf,
-            bytesReadTotal,
-            length - bytesReadTotal,
-            offset + bytesReadTotal
-          );
-          if (bytesRead <= 0) break;
-          bytesReadTotal += bytesRead;
-        }
-        const partBytes = bytesReadTotal === length ? buf : buf.subarray(0, bytesReadTotal);
-        const partMd5Hex = crypto.createHash('md5').update(partBytes).digest('hex');
-
-        let etagQuoted = '';
-        let lastErr;
-        for (let attempt = 1; attempt <= 4; attempt += 1) {
-          try {
-            const putDate = new Date().toUTCString();
-            const putAuthMeta =
-              `PUT\n\n${mimeType}\n${putDate}\n` +
-              `x-oss-date:${putDate}\n` +
-              `x-oss-user-agent:${OSS_SDK_UA}\n` +
-              `/${pre.bucket}/${pre.obj_key}?partNumber=${partNumber}&uploadId=${pre.upload_id}`;
-
-            const putAuthJson = await apiJson('file/upload/auth', {
-              method: 'POST',
-              body: {
-                auth_info: pre.auth_info,
-                auth_meta: putAuthMeta,
-                task_id: pre.task_id,
-              },
-            });
-            const putAuthKey = putAuthJson?.data?.auth_key;
-            if (!putAuthKey) {
-              throw new Error(`Quark OSS part ${partNumber} auth_key missing for ${fileName}`);
-            }
-
-            const partPutUrl = `${ossBaseUrl}?partNumber=${partNumber}&uploadId=${encodeURIComponent(pre.upload_id)}`;
-            const putRes = await fetchImpl(partPutUrl, {
-              method: 'PUT',
-              headers: {
-                'User-Agent': QUARK_PC_UA,
-                'Content-Type': mimeType,
-                Authorization: putAuthKey,
-                'x-oss-date': putDate,
-                'x-oss-user-agent': OSS_SDK_UA,
-              },
-              body: partBytes,
-            });
-            if (putRes.ok) {
-              etagQuoted = formatOssQuotedEtag(putRes.headers.get('etag'), partMd5Hex);
-              lastErr = undefined;
-              break;
-            }
-            lastErr = new Error(
-              `OSS PUT failed for ${fileName} part ${partNumber}/${totalParts} (HTTP ${putRes.status})`
-            );
-          } catch (err) {
-            lastErr = err;
-          }
-          if (attempt < 4) {
-            await new Promise((r) => setTimeout(r, 1500 * attempt));
-          }
-        }
-        if (lastErr) {
-          throw lastErr;
-        }
-        uploadedParts[partNumber - 1] = { partNumber, etag: etagQuoted };
-      };
-
       try {
-        const workerCount = Math.min(MAX_CONCURRENT_OSS_PARTS, totalParts);
-        await Promise.all(
-          Array.from({ length: workerCount }, async () => {
-            while (true) {
-              const partNumber = nextPartNumber;
-              if (partNumber > totalParts) break;
-              nextPartNumber += 1;
-              await uploadOnePart(partNumber);
+        for (let partNumber = 1; partNumber <= totalParts; partNumber += 1) {
+          const offset = (partNumber - 1) * partSize;
+          const length = Math.min(partSize, size - offset);
+          const buf = Buffer.allocUnsafe(length);
+          let bytesReadTotal = 0;
+          while (bytesReadTotal < length) {
+            const { bytesRead } = await fh.read(
+              buf,
+              bytesReadTotal,
+              length - bytesReadTotal,
+              offset + bytesReadTotal
+            );
+            if (bytesRead <= 0) break;
+            bytesReadTotal += bytesRead;
+          }
+          const partBytes = bytesReadTotal === length ? buf : buf.subarray(0, bytesReadTotal);
+          const partMd5Hex = crypto.createHash('md5').update(partBytes).digest('hex');
+
+          let etagQuoted = '';
+          let lastErr;
+          for (let attempt = 1; attempt <= 4; attempt += 1) {
+            try {
+              const putDate = new Date().toUTCString();
+              const putAuthMeta =
+                `PUT\n\n${mimeType}\n${putDate}\n` +
+                `x-oss-date:${putDate}\n` +
+                `x-oss-user-agent:${OSS_SDK_UA}\n` +
+                `/${pre.bucket}/${pre.obj_key}?partNumber=${partNumber}&uploadId=${pre.upload_id}`;
+
+              const putAuthJson = await apiJson('file/upload/auth', {
+                method: 'POST',
+                body: {
+                  auth_info: pre.auth_info,
+                  auth_meta: putAuthMeta,
+                  task_id: pre.task_id,
+                },
+              });
+              const putAuthKey = putAuthJson?.data?.auth_key;
+              if (!putAuthKey) {
+                throw new Error(`Quark OSS part ${partNumber} auth_key missing for ${fileName}`);
+              }
+
+              const partPutUrl = `${ossBaseUrl}?partNumber=${partNumber}&uploadId=${encodeURIComponent(pre.upload_id)}`;
+              const putRes = await fetchImpl(partPutUrl, {
+                method: 'PUT',
+                headers: {
+                  'User-Agent': QUARK_PC_UA,
+                  'Content-Type': mimeType,
+                  Authorization: putAuthKey,
+                  'x-oss-date': putDate,
+                  'x-oss-user-agent': OSS_SDK_UA,
+                },
+                body: partBytes,
+              });
+              if (putRes.ok) {
+                etagQuoted = formatOssQuotedEtag(putRes.headers.get('etag'), partMd5Hex);
+                lastErr = undefined;
+                break;
+              }
+              const errText = await putRes.text().catch(() => '');
+              lastErr = new Error(
+                `OSS PUT failed for ${fileName} part ${partNumber}/${totalParts} (HTTP ${putRes.status})${errText ? `: ${errText.slice(0, 240)}` : ''}`
+              );
+            } catch (err) {
+              lastErr = err;
             }
-          })
-        );
+            if (attempt < 4) {
+              await new Promise((r) => setTimeout(r, 1500 * attempt));
+            }
+          }
+          if (lastErr) {
+            throw lastErr;
+          }
+          uploadedParts.push({ partNumber, etag: etagQuoted });
+        }
       } finally {
         await fh.close();
       }
@@ -980,19 +971,29 @@ async function main() {
     `[quark-upload] Target flat latest Quark folder ready: ${fixedFolderFid ? `fid:${fixedFolderFid}` : releaseDir} (fid=${parentFid})`
   );
 
-  const uploadedRecords = [];
-  for (const name of selected) {
-    const fullPath = path.join(absDir, name);
-    const t0 = Date.now();
-    const res = await client.uploadFile(parentFid, fullPath, {
-      skipIfSameSize: !args.force,
-    });
-    uploadedRecords.push(res);
-    const elapsedSec = ((Date.now() - t0) / 1000).toFixed(1);
-    console.log(
-      `[quark-upload] [${res.status}] ${res.fileName} (${(res.size / (1024 * 1024)).toFixed(1)} MB) in ${elapsedSec}s`
-    );
-  }
+  const uploadedRecords = new Array(selected.length);
+  let nextFileIndex = 0;
+  const fileWorkerCount = Math.min(MAX_CONCURRENT_FILES, selected.length);
+  await Promise.all(
+    Array.from({ length: fileWorkerCount }, async () => {
+      while (true) {
+        const idx = nextFileIndex;
+        if (idx >= selected.length) break;
+        nextFileIndex += 1;
+        const name = selected[idx];
+        const fullPath = path.join(absDir, name);
+        const t0 = Date.now();
+        const res = await client.uploadFile(parentFid, fullPath, {
+          skipIfSameSize: !args.force,
+        });
+        uploadedRecords[idx] = res;
+        const elapsedSec = ((Date.now() - t0) / 1000).toFixed(1);
+        console.log(
+          `[quark-upload] [${res.status}] ${res.fileName} (${(res.size / (1024 * 1024)).toFixed(1)} MB) in ${elapsedSec}s`
+        );
+      }
+    })
+  );
 
   console.log(`[quark-upload] Completed syncing ${selected.length} file(s) for ${args.tag}.`);
 
