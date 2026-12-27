@@ -340,13 +340,10 @@ fun TvRootScreen(vm: TvViewModel) {
                                     TvTab.CATEGORY -> TvCategoryStage(vm = vm)
                                     TvTab.SEARCH -> TvSearchStage(vm)
                                     TvTab.HISTORY -> TvHistoryStage(vm = vm)
-                                    TvTab.CLOUD -> TvCloudStage(
-                                        vm = vm,
-                                        onRequestDriveLogin = { prov -> openDriveLogin(prov, false) },
-                                    )
                                     TvTab.SETTINGS -> TvSettingsStage(
                                         vm = vm,
                                         onOpenDrivePicker = { showDrivePickerDialog = true },
+                                        onRequestDriveLogin = { prov -> openDriveLogin(prov, false) },
                                         onLoginDriveForSync = { prov -> openDriveLogin(prov, true) },
                                     )
                                     TvTab.LIVE -> {}
@@ -1725,7 +1722,6 @@ private fun TvFloatingTopNavBar(
         Triple(TvTab.CATEGORY, Icons.Rounded.GridView, "分类"),
         Triple(TvTab.SEARCH, Icons.Rounded.Search, "搜索"),
         Triple(TvTab.LIVE, Icons.Rounded.LiveTv, "直播"),
-        Triple(TvTab.CLOUD, Icons.Rounded.Cloud, "网盘"),
         Triple(TvTab.HISTORY, Icons.Rounded.History, "历史"),
         Triple(TvTab.SETTINGS, Icons.Rounded.Settings, "设置"),
     )
@@ -4255,141 +4251,6 @@ private fun TvHistoryStage(vm: TvViewModel) {
     }
 }
 
-@Composable
-private fun TvCloudStage(
-    vm: TvViewModel,
-    onRequestDriveLogin: (SyncDriveProvider) -> Unit,
-) {
-    val creds by vm.credentials.collectAsState()
-    val files by vm.cloudFiles.collectAsState()
-    val loading by vm.cloudLoading.collectAsState()
-    val dirStack by vm.cloudDirStack.collectAsState()
-    val activeProvider by vm.cloudActiveProvider.collectAsState()
-    val currentDirId = dirStack.lastOrNull()?.first ?: "0"
-
-    BackHandler(enabled = dirStack.size > 1) {
-        vm.popCloudDir()
-    }
-
-    val providers = listOf(
-        Triple("quark", "夸克网盘", creds.quarkCookie.isNotBlank()),
-        Triple("uc", "UC 网盘", creds.ucCookie.isNotBlank()),
-        Triple("baidu", "百度网盘", creds.baiduCookie.isNotBlank()),
-        Triple("ali", "阿里云盘", creds.aliRefreshToken.isNotBlank()),
-        Triple("pan123", "123 云盘", creds.pan123Token.isNotBlank()),
-    )
-
-    Column(modifier = Modifier.fillMaxSize().padding(horizontal = 44.dp)) {
-        Text("个人网盘", color = TvCinema.TextPrimary, fontSize = 26.sp, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(14.dp))
-        val activeEnum = SyncDriveProvider.fromKey(activeProvider) ?: SyncDriveProvider.QUARK
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-            providers.forEach { (key, label, authed) ->
-                TvCategoryPill(if (authed) "$label ✓" else label, activeProvider == key) {
-                    vm.selectCloudProvider(key)
-                    if (authed) vm.loadCloudDir(key, "0")
-                }
-            }
-            Spacer(Modifier.width(8.dp))
-            TvFocusCard(
-                onClick = { onRequestDriveLogin(activeEnum) },
-                style = TvFocusStyle.PrimaryCta,
-                cornerRadius = 999.dp,
-            ) {
-                Row(modifier = Modifier.padding(horizontal = 18.dp, vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Rounded.QrCode2, null, tint = TvCinema.OnPrimaryCta, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        if (activeEnum.usesAccountPassword) "账号登录" else "扫码登录",
-                        color = TvCinema.OnPrimaryCta,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 14.sp,
-                    )
-                }
-            }
-        }
-        Spacer(Modifier.height(14.dp))
-        if (dirStack.size > 1) {
-            TvFocusCard(
-                onClick = { vm.popCloudDir() },
-                cornerRadius = 12.dp,
-                scaleOnFocus = 1.02f,
-            ) { focused ->
-                Row(
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回上级", tint = if (focused) TvCinema.AccentCyan else TvCinema.TextSecondary, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("返回上级 · ${dirStack.last().second}", color = if (focused) TvCinema.AccentCyan else TvCinema.TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                }
-            }
-            Spacer(Modifier.height(10.dp))
-        }
-        if (loading) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(color = TvCinema.AccentCyan)
-            }
-        } else if (files.isEmpty()) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("请先选择并登录网盘", color = TvCinema.TextMuted, fontSize = 16.sp)
-            }
-        } else {
-            LazyColumn(
-                state = vm.getCloudListState(activeProvider, currentDirId),
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                items(files) { file ->
-                    TvFocusCard(
-                        onClick = {
-                            if (file.isDir) {
-                                vm.loadCloudDir(activeProvider, file.fid, file.fileName)
-                            } else if (file.playUrl != null) {
-                                val det = VodDetail(
-                                    vodId = file.fid,
-                                    vodName = file.fileName,
-                                    siteKey = activeProvider,
-                                    siteName = "个人网盘",
-                                    playLines = listOf(
-                                        com.auv.core.VodPlayLine(
-                                            name = "个人网盘原画",
-                                            siteKey = activeProvider,
-                                            siteName = "个人网盘",
-                                            episodes = listOf(com.auv.core.VodEpisode(name = file.fileName, url = file.playUrl!!)),
-                                        ),
-                                    ),
-                                )
-                                vm.openPlayer(det, 0, 0)
-                            }
-                        },
-                        cornerRadius = 12.dp,
-                        scaleOnFocus = 1.03f,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) { focused ->
-                        Row(modifier = Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                if (file.isDir) Icons.Rounded.Folder else Icons.Rounded.Movie,
-                                null,
-                                tint = if (file.isDir) TvCinema.AccentCyan else TvCinema.WarmBadgeText,
-                            )
-                            Spacer(Modifier.width(12.dp))
-                            Text(
-                                file.fileName,
-                                color = if (focused) TvCinema.AccentCyan else TvCinema.TextPrimary,
-                                fontSize = 16.sp,
-                                fontWeight = if (focused) FontWeight.SemiBold else FontWeight.Normal,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
 private fun tvDevicePlatformIcon(platform: String): ImageVector = when (platform.lowercase()) {
     "tv" -> Icons.Rounded.Tv
     "desktop" -> Icons.Rounded.Computer
@@ -4408,8 +4269,10 @@ private fun tvDevicePlatformLabel(platform: String): String = when (platform.low
 private fun TvSettingsStage(
     vm: TvViewModel,
     onOpenDrivePicker: () -> Unit,
+    onRequestDriveLogin: (SyncDriveProvider) -> Unit,
     onLoginDriveForSync: (SyncDriveProvider) -> Unit,
 ) {
+    val creds by vm.credentials.collectAsState()
     val lanInfo by vm.lanPushInfo.collectAsState()
     val lanStatus by vm.lanPushStatus.collectAsState()
     val cacheCount by vm.cacheCount.collectAsState()
@@ -4425,6 +4288,7 @@ private fun TvSettingsStage(
 
     var confirmClearCache by remember { mutableStateOf(false) }
     var confirmUnlinkDevice by remember { mutableStateOf<SyncedDeviceInfo?>(null) }
+    var manageConnectedDrive by remember { mutableStateOf<SyncDriveProvider?>(null) }
     var showSyncTipsDialog by remember { mutableStateOf(false) }
 
     DisposableEffect(Unit) {
@@ -4512,13 +4376,86 @@ private fun TvSettingsStage(
             }
         }
 
-        // Right Column: Source Status, Speed Patrol, Follow Patrol & System Controls
+        // Right Column: Connect Netdisk Accounts, Source Status, Speed Patrol, Follow Patrol & System Controls
         LazyColumn(
             state = vm.settingsRightListState,
             modifier = Modifier.weight(0.88f).fillMaxHeight(),
             contentPadding = PaddingValues(top = 2.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            item(key = "tv_connect_netdisk") {
+                val driveRows = listOf(
+                    Triple(SyncDriveProvider.QUARK, creds.quarkCookie.isNotBlank(), creds.quarkNickname),
+                    Triple(SyncDriveProvider.UC, creds.ucCookie.isNotBlank(), creds.ucNickname),
+                    Triple(SyncDriveProvider.BAIDU, creds.baiduCookie.isNotBlank(), creds.baiduNickname),
+                    Triple(SyncDriveProvider.ALI, creds.aliRefreshToken.isNotBlank(), creds.aliNickname),
+                    Triple(SyncDriveProvider.PAN123, creds.pan123Token.isNotBlank(), creds.pan123Nickname),
+                )
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .tvFrostedGlass(RoundedCornerShape(20.dp))
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text("连接网盘", color = TvCinema.TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                    driveRows.chunked(2).forEach { pair ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            pair.forEach { (provider, connected, nickname) ->
+                                TvFocusCard(
+                                    onClick = {
+                                        if (connected) manageConnectedDrive = provider
+                                        else onRequestDriveLogin(provider)
+                                    },
+                                    selected = connected,
+                                    cornerRadius = 13.dp,
+                                    scaleOnFocus = 1.03f,
+                                    modifier = Modifier.weight(1f),
+                                ) { focused ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 13.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(7.dp)
+                                                .clip(CircleShape)
+                                                .background(if (connected) TvCinema.Success else TvCinema.TextMuted),
+                                        )
+                                        Spacer(Modifier.width(9.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = provider.displayName,
+                                                color = if (focused || connected) TvCinema.AccentCyan else TvCinema.TextPrimary,
+                                                fontSize = 13.5.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                maxLines = 1,
+                                            )
+                                            Text(
+                                                text = when {
+                                                    connected -> nickname?.takeIf { it.isNotBlank() } ?: "已连接"
+                                                    provider.usesAccountPassword -> "账号登录"
+                                                    else -> "扫码登录"
+                                                },
+                                                color = if (connected) TvCinema.Success else TvCinema.TextMuted,
+                                                fontSize = 11.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            if (pair.size == 1) Spacer(Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
             item {
                 TvInfoGlassCard(
                     label = "当前点播订阅源",
@@ -4639,6 +4576,58 @@ private fun TvSettingsStage(
                 }
             }
         }
+    }
+
+    manageConnectedDrive?.let { targetDrive ->
+        AlertDialog(
+            onDismissRequest = { manageConnectedDrive = null },
+            containerColor = TvCinema.SurfaceCard,
+            shape = RoundedCornerShape(22.dp),
+            title = {
+                Text(targetDrive.displayName, color = TvCinema.TextPrimary, fontWeight = FontWeight.Bold)
+            },
+            text = {
+                Text("已连接当前账号，可切换账号或退出登录。", color = TvCinema.TextSecondary, fontSize = 14.sp)
+            },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    TvFocusCard(
+                        onClick = {
+                            manageConnectedDrive = null
+                            vm.logoutCloudProvider(targetDrive)
+                        },
+                        cornerRadius = 999.dp,
+                    ) { focused ->
+                        Text(
+                            "退出登录",
+                            color = if (focused) TvCinema.TextPrimary else TvCinema.Danger,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
+                        )
+                    }
+                    TvFocusCard(
+                        onClick = {
+                            manageConnectedDrive = null
+                            onRequestDriveLogin(targetDrive)
+                        },
+                        style = TvFocusStyle.PrimaryCta,
+                        cornerRadius = 999.dp,
+                    ) {
+                        Text(
+                            "切换账号",
+                            color = TvCinema.OnPrimaryCta,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 9.dp),
+                        )
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { manageConnectedDrive = null }) {
+                    Text("取消", color = TvCinema.TextSecondary)
+                }
+            },
+        )
     }
 
     confirmUnlinkDevice?.let { target ->

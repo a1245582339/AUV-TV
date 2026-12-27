@@ -418,11 +418,10 @@ describe('Privacy Masking (ph-no-capture) & UI Product Events', () => {
       container.querySelector('[data-testid="settings-admin-section"]')?.classList.contains('ph-no-capture')
     ).toBe(true);
 
-    // 3. CloudSettingsView (cloud mode: manual credentials details)
+    // 3. CloudSettingsView (settings with netdisk access: manual credentials details)
     act(() => {
       root.render(
         React.createElement(CloudSettingsView, {
-          mode: 'cloud',
           subscription: null,
           activeLiveUrl: '',
           webAccess: makeWebAccess({ canUseWebNetdisk: true }),

@@ -408,12 +408,13 @@ export function createQuarkClient(rawCookie, { fetchImpl = fetch } = {}) {
         headers['Content-Type'] = 'application/json';
       }
       let lastErr;
-      for (let attempt = 1; attempt <= 3; attempt += 1) {
+      for (let attempt = 1; attempt <= 5; attempt += 1) {
         try {
           const res = await fetchImpl(url, {
             method,
             headers,
             body: body !== undefined ? JSON.stringify(body) : undefined,
+            signal: AbortSignal.timeout(30_000),
           });
           const setCookies = getSetCookiesFromResponse(res);
           if (setCookies.length > 0) {
@@ -423,7 +424,7 @@ export function createQuarkClient(rawCookie, { fetchImpl = fetch } = {}) {
           return { res, json };
         } catch (err) {
           lastErr = err;
-          if (attempt < 3) {
+          if (attempt < 5) {
             await new Promise((r) => setTimeout(r, 1200 * attempt));
           }
         }
@@ -644,6 +645,7 @@ export function createQuarkClient(rawCookie, { fetchImpl = fetch } = {}) {
                   'x-oss-user-agent': OSS_SDK_UA,
                 },
                 body: partBytes,
+                signal: AbortSignal.timeout(60_000),
               });
               if (putRes.ok) {
                 etagQuoted = formatOssQuotedEtag(putRes.headers.get('etag'), partMd5Hex);
@@ -719,6 +721,7 @@ export function createQuarkClient(rawCookie, { fetchImpl = fetch } = {}) {
             method: 'POST',
             headers: completeHeaders,
             body: xmlBytes,
+            signal: AbortSignal.timeout(45_000),
           });
           if (completeRes.ok) {
             completeErr = undefined;

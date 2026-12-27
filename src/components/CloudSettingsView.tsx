@@ -53,7 +53,7 @@ import { getJavaSpiderStatus, type JavaSpiderStatus } from '../engine/javaSpider
 import { checkNativeMpvAvailability, type MpvAvailability } from '../player/nativeMpvBridge';
 
 interface CloudSettingsViewProps {
-  mode: 'cloud' | 'settings';
+  mode?: 'settings';
   subscription: TvBoxSubscription | null;
   activeLiveUrl: string;
   webAccess: WebAccessState;
@@ -85,7 +85,6 @@ function formatBytes(bytes: number): string {
 }
 
 export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
-  mode,
   subscription,
   activeLiveUrl,
   webAccess,
@@ -123,10 +122,8 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
   const [cacheStats, setCacheStats] = useState<{ entries: number; bytes: number }>(getPageCacheStats);
 
   useEffect(() => {
-    if (mode === 'settings') {
-      setCacheStats(getPageCacheStats());
-    }
-  }, [mode]);
+    setCacheStats(getPageCacheStats());
+  }, []);
 
   useEffect(() => {
     if (!webAccess.isDesktopClient) return;
@@ -276,16 +273,18 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
     []
   );
 
+  const [driveBrowserExpanded, setDriveBrowserExpanded] = useState(false);
+
   useEffect(() => {
-    if (mode === 'cloud' && webAccess.canUseWebNetdisk && hasBrowsableDrive) {
+    if (driveBrowserExpanded && webAccess.canUseWebNetdisk && hasBrowsableDrive) {
       void loadDriveFolder(activeBrowserDrive, currentFolder.fid);
     }
   }, [
     activeBrowserDrive,
     currentFolder.fid,
+    driveBrowserExpanded,
     hasBrowsableDrive,
     loadDriveFolder,
-    mode,
     webAccess.canUseWebNetdisk,
   ]);
 
@@ -502,328 +501,56 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
     savePlayerSettings(next);
   };
 
-  if (mode === 'cloud') {
-    if (!webAccess.isDesktopClient && !webAccess.loaded) {
-      return (
-        <section className="tv-settings-stage" data-testid="cloud-drive-view">
-          <div className="tv-loading-stage">
-            <div className="tv-spinner" />
-            <span>加载中…</span>
-          </div>
-        </section>
-      );
-    }
-
-    if (!webAccess.canUseWebNetdisk) {
-      return (
-        <section className="tv-settings-stage" data-testid="cloud-drive-view">
-          <AppDownloadGateCard webAccess={webAccess} placement="cloud_gate" />
-        </section>
-      );
-    }
-
-    const accountCards: Array<{
-      key: CloudProviderKey;
-      brand: string;
-      alias: string;
-      loggedIn: boolean;
-      nickname: string;
-    }> = [
-      {
-        key: 'quark',
-        brand: '夸克网盘',
-        alias: '夸父',
-        loggedIn: hasQuark,
-        nickname: creds.quarkNickname || '已连接',
-      },
-      {
-        key: 'uc',
-        brand: 'UC网盘',
-        alias: '优汐',
-        loggedIn: hasUc,
-        nickname: creds.ucNickname || '已连接',
-      },
-      {
-        key: 'baidu',
-        brand: '百度网盘',
-        alias: '嘟嘟',
-        loggedIn: hasBaidu,
-        nickname: creds.baiduNickname || '已连接',
-      },
-      {
-        key: 'ali',
-        brand: '阿里云盘',
-        alias: '阿狸',
-        loggedIn: hasAli,
-        nickname: creds.aliNickname || '已连接',
-      },
-      {
-        key: 'pan123',
-        brand: '123云盘',
-        alias: '123',
-        loggedIn: hasPan123,
-        nickname: creds.pan123Nickname || '已连接',
-      },
-      {
-        key: 'bili',
-        brand: '哔哩哔哩',
-        alias: 'B站',
-        loggedIn: hasBili,
-        nickname: creds.biliNickname || '已连接',
-      },
-    ];
-
-    return (
-      <section className="tv-settings-stage" data-testid="cloud-drive-view">
-        <div className="tv-settings-card">
-          <div className="tv-section-topbar">
-            <h2>网盘账号</h2>
-            {savedBanner && <span className="tv-save-toast">{savedBanner}</span>}
-          </div>
-
-          <div className="tv-cloud-accounts-grid" data-testid="cloud-qr-cards">
-            {accountCards.map((card) => (
-              <div
-                key={card.key}
-                className={`tv-cloud-account-card ${card.loggedIn ? 'is-logged-in' : ''}`}
-              >
-                <div className="tv-cloud-card-head">
-                  <div className="tv-cloud-brand-row">
-                    <strong>{card.brand}</strong>
-                    <span className="tv-cloud-alias-chip">{card.alias}</span>
-                  </div>
-                  <span className={`tv-status-dot ${card.loggedIn ? 'is-ok' : ''}`}>
-                    {card.loggedIn ? card.nickname : '未登录'}
-                  </span>
-                </div>
-                <div className="tv-row-btns">
-                  <button
-                    type="button"
-                    className={`tv-pill-btn is-subtle ${card.loggedIn ? '' : 'is-primary'}`}
-                    data-testid={`qr-login-btn-${card.key}`}
-                    onClick={() => onOpenQrLogin(card.key)}
-                  >
-                    {card.loggedIn ? '切换账号' : '登录'}
-                  </button>
-                  {card.loggedIn && (
-                    <button
-                      type="button"
-                      className="tv-pill-btn is-subtle"
-                      onClick={() => handleLogoutProvider(card.key)}
-                    >
-                      退出
-                    </button>
-                  )}
-                </div>
-              </div>
-            ))}
-          </div>
-
-          <div className="tv-cloud-share-box ph-no-capture" data-ph-no-capture="true">
-            <h3>分享链接播放</h3>
-            <form className="tv-config-form" onSubmit={handleParseShareLink}>
-              <input
-                type="text"
-                className="tv-text-input"
-                placeholder="粘贴夸克 / UC / 百度 / 阿里 / 123云盘分享链接"
-                value={shareInput}
-                onChange={(e) => setShareInput(e.target.value)}
-              />
-              <button
-                type="submit"
-                className="tv-pill-btn is-primary"
-                disabled={shareParsing || !shareInput.trim()}
-              >
-                {shareParsing ? '打开中…' : '打开'}
-              </button>
-            </form>
-            {shareError && <div className="tv-inline-alert">{shareError}</div>}
-          </div>
-
-          {hasBrowsableDrive && (
-            <div
-              className="tv-my-drive-browser ph-no-capture"
-              data-ph-no-capture="true"
-              data-testid="quark-drive-browser"
-            >
-              <div className="tv-row-btns" style={{ marginBottom: 10 }}>
-                {hasQuark && (
-                  <button
-                    type="button"
-                    data-testid="drive-tab-quark"
-                    className={`tv-pill-btn is-subtle ${activeBrowserDrive === 'quark' ? 'is-active' : ''}`}
-                    onClick={() => switchBrowserDrive('quark')}
-                  >
-                    夸克网盘
-                  </button>
-                )}
-                {hasBaidu && (
-                  <button
-                    type="button"
-                    data-testid="drive-tab-baidu"
-                    className={`tv-pill-btn is-subtle ${activeBrowserDrive === 'baidu' ? 'is-active' : ''}`}
-                    onClick={() => switchBrowserDrive('baidu')}
-                  >
-                    百度网盘
-                  </button>
-                )}
-                {hasAli && (
-                  <button
-                    type="button"
-                    data-testid="drive-tab-ali"
-                    className={`tv-pill-btn is-subtle ${activeBrowserDrive === 'ali' ? 'is-active' : ''}`}
-                    onClick={() => switchBrowserDrive('ali')}
-                  >
-                    阿里云盘
-                  </button>
-                )}
-              </div>
-              <div className="tv-section-topbar">
-                <div className="tv-drive-breadcrumbs">
-                  {folderStack.map((crumb, idx) => (
-                    <React.Fragment key={crumb.fid}>
-                      {idx > 0 && <span className="tv-crumb-sep">/</span>}
-                      <button
-                        type="button"
-                        className="tv-link-btn"
-                        onClick={() => setFolderStack(folderStack.slice(0, idx + 1))}
-                      >
-                        {crumb.name}
-                      </button>
-                    </React.Fragment>
-                  ))}
-                </div>
-                <button
-                  type="button"
-                  className="tv-text-action-btn"
-                  onClick={() => void loadDriveFolder(activeBrowserDrive, currentFolder.fid, true)}
-                >
-                  刷新
-                </button>
-              </div>
-
-              {driveLoading ? (
-                <div className="tv-drive-empty">加载中…</div>
-              ) : driveError ? (
-                <div className="tv-inline-alert">{driveError}</div>
-              ) : driveFiles.length === 0 ? (
-                <div className="tv-drive-empty">空文件夹</div>
-              ) : (
-                <div className="tv-drive-file-list">
-                  {driveFiles.map((entry) => (
-                    <button
-                      key={entry.fid}
-                      type="button"
-                      className="tv-drive-file-row"
-                      disabled={!entry.isDir && !entry.isVideo}
-                      onClick={() => {
-                        if (entry.isDir) {
-                          setFolderStack([...folderStack, { fid: entry.fid, name: entry.fileName }]);
-                        } else if (entry.isVideo) {
-                          handlePlayMyCloudVideo(entry);
-                        }
-                      }}
-                    >
-                      <span className="tv-drive-file-name">
-                        {entry.isDir ? '📁' : entry.isVideo ? '🎬' : '📄'} {entry.fileName}
-                      </span>
-                      <span className="tv-drive-file-meta">
-                        {entry.isDir ? '文件夹' : formatBytes(entry.sizeBytes)}
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-
-          <details className="tv-manual-creds-details ph-no-capture" data-ph-no-capture="true">
-            <summary>高级凭证与自建服务</summary>
-            <form className="tv-form-grid" onSubmit={handleSaveManualCreds}>
-              <label className="tv-field">
-                <span>夸克网盘 Cookie</span>
-                <input
-                  type="password"
-                  className="tv-text-input"
-                  data-testid="quark-cookie-input"
-                  placeholder="粘贴 Cookie"
-                  value={creds.quarkCookie}
-                  onChange={(e) => setCreds({ ...creds, quarkCookie: e.target.value })}
-                />
-              </label>
-
-              <label className="tv-field">
-                <span>UC网盘 Cookie</span>
-                <input
-                  type="password"
-                  className="tv-text-input"
-                  data-testid="uc-cookie-input"
-                  placeholder="粘贴 Cookie"
-                  value={creds.ucCookie}
-                  onChange={(e) => setCreds({ ...creds, ucCookie: e.target.value })}
-                />
-              </label>
-
-              <label className="tv-field">
-                <span>百度网盘 Cookie</span>
-                <input
-                  type="password"
-                  className="tv-text-input"
-                  data-testid="baidu-cookie-input"
-                  placeholder="粘贴含 BDUSS 的 Cookie"
-                  value={creds.baiduCookie}
-                  onChange={(e) => setCreds({ ...creds, baiduCookie: e.target.value })}
-                />
-              </label>
-
-              <label className="tv-field">
-                <span>阿里云盘 Refresh Token</span>
-                <input
-                  type="password"
-                  className="tv-text-input"
-                  placeholder="粘贴 refresh_token"
-                  value={creds.aliRefreshToken}
-                  onChange={(e) => setCreds({ ...creds, aliRefreshToken: e.target.value })}
-                />
-              </label>
-
-              <label className="tv-field">
-                <span>123云盘 Token</span>
-                <input
-                  type="password"
-                  className="tv-text-input"
-                  placeholder="粘贴 Bearer Token"
-                  value={creds.pan123Token}
-                  onChange={(e) => setCreds({ ...creds, pan123Token: e.target.value })}
-                />
-              </label>
-
-              <label className="tv-field">
-                <span>AList / OpenList 地址</span>
-                <input
-                  type="text"
-                  className="tv-text-input"
-                  placeholder="选填服务地址"
-                  value={creds.alistBaseUrl}
-                  onChange={(e) => setCreds({ ...creds, alistBaseUrl: e.target.value })}
-                />
-              </label>
-
-              <div className="tv-form-actions">
-                <button
-                  type="submit"
-                  className="tv-pill-btn is-primary"
-                  data-testid="save-cloud-creds-btn"
-                >
-                  保存
-                </button>
-              </div>
-            </form>
-          </details>
-        </div>
-      </section>
-    );
-  }
+  const accountCards: Array<{
+    key: CloudProviderKey;
+    brand: string;
+    alias: string;
+    loggedIn: boolean;
+    nickname: string;
+  }> = [
+    {
+      key: 'quark',
+      brand: '夸克网盘',
+      alias: '夸父',
+      loggedIn: hasQuark,
+      nickname: creds.quarkNickname || '已连接',
+    },
+    {
+      key: 'uc',
+      brand: 'UC网盘',
+      alias: '优汐',
+      loggedIn: hasUc,
+      nickname: creds.ucNickname || '已连接',
+    },
+    {
+      key: 'baidu',
+      brand: '百度网盘',
+      alias: '嘟嘟',
+      loggedIn: hasBaidu,
+      nickname: creds.baiduNickname || '已连接',
+    },
+    {
+      key: 'ali',
+      brand: '阿里云盘',
+      alias: '阿狸',
+      loggedIn: hasAli,
+      nickname: creds.aliNickname || '已连接',
+    },
+    {
+      key: 'pan123',
+      brand: '123云盘',
+      alias: '123',
+      loggedIn: hasPan123,
+      nickname: creds.pan123Nickname || '已连接',
+    },
+    {
+      key: 'bili',
+      brand: '哔哩哔哩',
+      alias: 'B站',
+      loggedIn: hasBili,
+      nickname: creds.biliNickname || '已连接',
+    },
+  ];
 
   const subLiveCount = subscription?.lives.length || 0;
   const appVersion =
@@ -932,6 +659,278 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
             />
           </div>
         </div>
+      </div>
+
+      {/* Connect Netdisk Section (moved cleanly into Settings) */}
+      <div
+        className="tv-settings-card tv-settings-section-gap"
+        data-testid="settings-cloud-accounts-card"
+      >
+        <div className="tv-section-topbar">
+          <h2>连接网盘</h2>
+        </div>
+
+        {!webAccess.isDesktopClient && !webAccess.loaded ? (
+          <div className="tv-loading-stage">
+            <div className="tv-spinner" />
+            <span>加载中…</span>
+          </div>
+        ) : !webAccess.canUseWebNetdisk ? (
+          <AppDownloadGateCard webAccess={webAccess} placement="cloud_gate" />
+        ) : (
+          <>
+            <div className="tv-cloud-accounts-grid" data-testid="cloud-qr-cards">
+              {accountCards.map((card) => (
+                <div
+                  key={card.key}
+                  className={`tv-cloud-account-card ${card.loggedIn ? 'is-logged-in' : ''}`}
+                >
+                  <div className="tv-cloud-card-head">
+                    <div className="tv-cloud-brand-row">
+                      <strong>{card.brand}</strong>
+                      <span className="tv-cloud-alias-chip">{card.alias}</span>
+                    </div>
+                    <span className={`tv-status-dot ${card.loggedIn ? 'is-ok' : ''}`}>
+                      {card.loggedIn ? card.nickname : '未登录'}
+                    </span>
+                  </div>
+                  <div className="tv-row-btns">
+                    <button
+                      type="button"
+                      className={`tv-pill-btn is-subtle ${card.loggedIn ? '' : 'is-primary'}`}
+                      data-testid={`qr-login-btn-${card.key}`}
+                      onClick={() => onOpenQrLogin(card.key)}
+                    >
+                      {card.loggedIn ? '切换账号' : '登录'}
+                    </button>
+                    {card.loggedIn && (
+                      <button
+                        type="button"
+                        className="tv-pill-btn is-subtle"
+                        onClick={() => handleLogoutProvider(card.key)}
+                      >
+                        退出
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div className="tv-cloud-share-box ph-no-capture" data-ph-no-capture="true">
+              <h3>分享链接播放</h3>
+              <form className="tv-config-form" onSubmit={handleParseShareLink}>
+                <input
+                  type="text"
+                  className="tv-text-input"
+                  placeholder="粘贴夸克 / UC / 百度 / 阿里 / 123云盘分享链接"
+                  value={shareInput}
+                  onChange={(e) => setShareInput(e.target.value)}
+                />
+                <button
+                  type="submit"
+                  className="tv-pill-btn is-primary"
+                  disabled={shareParsing || !shareInput.trim()}
+                >
+                  {shareParsing ? '打开中…' : '打开'}
+                </button>
+              </form>
+              {shareError && <div className="tv-inline-alert">{shareError}</div>}
+            </div>
+
+            {hasBrowsableDrive && (
+              <details
+                className="tv-manual-creds-details ph-no-capture"
+                data-ph-no-capture="true"
+                onToggle={(e) => setDriveBrowserExpanded(e.currentTarget.open)}
+              >
+                <summary>浏览个人网盘文件</summary>
+                <div
+                  className="tv-my-drive-browser"
+                  data-testid="quark-drive-browser"
+                >
+                  <div className="tv-row-btns" style={{ marginBottom: 10 }}>
+                    {hasQuark && (
+                      <button
+                        type="button"
+                        data-testid="drive-tab-quark"
+                        className={`tv-pill-btn is-subtle ${activeBrowserDrive === 'quark' ? 'is-active' : ''}`}
+                        onClick={() => switchBrowserDrive('quark')}
+                      >
+                        夸克网盘
+                      </button>
+                    )}
+                    {hasBaidu && (
+                      <button
+                        type="button"
+                        data-testid="drive-tab-baidu"
+                        className={`tv-pill-btn is-subtle ${activeBrowserDrive === 'baidu' ? 'is-active' : ''}`}
+                        onClick={() => switchBrowserDrive('baidu')}
+                      >
+                        百度网盘
+                      </button>
+                    )}
+                    {hasAli && (
+                      <button
+                        type="button"
+                        data-testid="drive-tab-ali"
+                        className={`tv-pill-btn is-subtle ${activeBrowserDrive === 'ali' ? 'is-active' : ''}`}
+                        onClick={() => switchBrowserDrive('ali')}
+                      >
+                        阿里云盘
+                      </button>
+                    )}
+                  </div>
+                  <div className="tv-section-topbar">
+                    <div className="tv-drive-breadcrumbs">
+                      {folderStack.map((crumb, idx) => (
+                        <React.Fragment key={crumb.fid}>
+                          {idx > 0 && <span className="tv-crumb-sep">/</span>}
+                          <button
+                            type="button"
+                            className="tv-link-btn"
+                            onClick={() => setFolderStack(folderStack.slice(0, idx + 1))}
+                          >
+                            {crumb.name}
+                          </button>
+                        </React.Fragment>
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      className="tv-text-action-btn"
+                      onClick={() =>
+                        void loadDriveFolder(activeBrowserDrive, currentFolder.fid, true)
+                      }
+                    >
+                      刷新
+                    </button>
+                  </div>
+
+                  {driveLoading ? (
+                    <div className="tv-drive-empty">加载中…</div>
+                  ) : driveError ? (
+                    <div className="tv-inline-alert">{driveError}</div>
+                  ) : driveFiles.length === 0 ? (
+                    <div className="tv-drive-empty">空文件夹</div>
+                  ) : (
+                    <div className="tv-drive-file-list">
+                      {driveFiles.map((entry) => (
+                        <button
+                          key={entry.fid}
+                          type="button"
+                          className="tv-drive-file-row"
+                          disabled={!entry.isDir && !entry.isVideo}
+                          onClick={() => {
+                            if (entry.isDir) {
+                              setFolderStack([
+                                ...folderStack,
+                                { fid: entry.fid, name: entry.fileName },
+                              ]);
+                            } else if (entry.isVideo) {
+                              handlePlayMyCloudVideo(entry);
+                            }
+                          }}
+                        >
+                          <span className="tv-drive-file-name">
+                            {entry.isDir ? '📁' : entry.isVideo ? '🎬' : '📄'} {entry.fileName}
+                          </span>
+                          <span className="tv-drive-file-meta">
+                            {entry.isDir ? '文件夹' : formatBytes(entry.sizeBytes)}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </details>
+            )}
+
+            <details className="tv-manual-creds-details ph-no-capture" data-ph-no-capture="true">
+              <summary>高级凭证与自建服务</summary>
+              <form className="tv-form-grid" onSubmit={handleSaveManualCreds}>
+                <label className="tv-field">
+                  <span>夸克网盘 Cookie</span>
+                  <input
+                    type="password"
+                    className="tv-text-input"
+                    data-testid="quark-cookie-input"
+                    placeholder="粘贴 Cookie"
+                    value={creds.quarkCookie}
+                    onChange={(e) => setCreds({ ...creds, quarkCookie: e.target.value })}
+                  />
+                </label>
+
+                <label className="tv-field">
+                  <span>UC网盘 Cookie</span>
+                  <input
+                    type="password"
+                    className="tv-text-input"
+                    data-testid="uc-cookie-input"
+                    placeholder="粘贴 Cookie"
+                    value={creds.ucCookie}
+                    onChange={(e) => setCreds({ ...creds, ucCookie: e.target.value })}
+                  />
+                </label>
+
+                <label className="tv-field">
+                  <span>百度网盘 Cookie</span>
+                  <input
+                    type="password"
+                    className="tv-text-input"
+                    data-testid="baidu-cookie-input"
+                    placeholder="粘贴含 BDUSS 的 Cookie"
+                    value={creds.baiduCookie}
+                    onChange={(e) => setCreds({ ...creds, baiduCookie: e.target.value })}
+                  />
+                </label>
+
+                <label className="tv-field">
+                  <span>阿里云盘 Refresh Token</span>
+                  <input
+                    type="password"
+                    className="tv-text-input"
+                    placeholder="粘贴 refresh_token"
+                    value={creds.aliRefreshToken}
+                    onChange={(e) => setCreds({ ...creds, aliRefreshToken: e.target.value })}
+                  />
+                </label>
+
+                <label className="tv-field">
+                  <span>123云盘 Token</span>
+                  <input
+                    type="password"
+                    className="tv-text-input"
+                    placeholder="粘贴 Bearer Token"
+                    value={creds.pan123Token}
+                    onChange={(e) => setCreds({ ...creds, pan123Token: e.target.value })}
+                  />
+                </label>
+
+                <label className="tv-field">
+                  <span>AList / OpenList 地址</span>
+                  <input
+                    type="text"
+                    className="tv-text-input"
+                    placeholder="选填服务地址"
+                    value={creds.alistBaseUrl}
+                    onChange={(e) => setCreds({ ...creds, alistBaseUrl: e.target.value })}
+                  />
+                </label>
+
+                <div className="tv-form-actions">
+                  <button
+                    type="submit"
+                    className="tv-pill-btn is-primary"
+                    data-testid="save-cloud-creds-btn"
+                  >
+                    保存
+                  </button>
+                </div>
+              </form>
+            </details>
+          </>
+        )}
       </div>
 
       <div className="tv-settings-section-gap">

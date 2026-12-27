@@ -1,19 +1,19 @@
 {
   "android": {
-    "version": "1.5.8",
-    "tag": "v1.5.8"
+    "version": "1.5.9",
+    "tag": "v1.5.9"
   },
   "macos": {
-    "version": "1.5.8",
-    "tag": "v1.5.8"
+    "version": "1.5.9",
+    "tag": "v1.5.9"
   },
   "windows": {
-    "version": "1.5.8",
-    "tag": "v1.5.8"
+    "version": "1.5.9",
+    "tag": "v1.5.9"
   },
   "linux": {
-    "version": "1.5.8",
-    "tag": "v1.5.8"
+    "version": "1.5.9",
+    "tag": "v1.5.9"
   },
-  "web": "1.5.8"
+  "web": "1.5.9"
 }

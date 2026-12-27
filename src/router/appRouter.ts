@@ -32,7 +32,6 @@ const VALID_TABS = new Set<TvTab>([
   'live',
   'search',
   'history',
-  'cloud',
   'settings',
 ]);
 
@@ -43,6 +42,16 @@ export function parseLocationToRoute(pathname: string, search: string, stateObj?
   const prevTab = VALID_TABS.has(st.fromTab as TvTab) ? (st.fromTab as TvTab) : 'vod';
 
   const parts = cleanPath.split('/').filter(Boolean);
+
+  if (parts[0] === 'cloud') {
+    return {
+      view: 'settings',
+      tab: 'settings',
+      lineIndex: 0,
+      episodeIndex: 0,
+      resumeSec: 0,
+    };
+  }
 
   if (parts[0] === 'admin') {
     return {

@@ -459,7 +459,6 @@ describe('Dynamic Document Title Helpers (src/utils/seoMeta.ts)', () => {
       '搜索「流浪地球」— 地道影视 · AUV'
     );
     expect(resolveDocumentTitle('history')).toBe('观看历史 — 地道影视 · AUV');
-    expect(resolveDocumentTitle('cloud')).toBe('个人网盘 — 地道影视 · AUV');
     expect(resolveDocumentTitle('settings')).toBe('设置与数据源 — 地道影视 · AUV');
     expect(resolveDocumentTitle('admin')).toBe('管理控制台 — 地道影视 · AUV');
     expect(resolveDocumentTitle('detail', { detailTitle: '三体' })).toBe('三体 — 地道影视 · AUV');

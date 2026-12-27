@@ -16,7 +16,6 @@ const VIEW_TITLES: Record<AppRouteView, string> = {
   live: `电视直播 — ${SITE_BRAND_NAME}`,
   search: `全站搜索 — ${SITE_BRAND_NAME}`,
   history: `观看历史 — ${SITE_BRAND_NAME}`,
-  cloud: `个人网盘 — ${SITE_BRAND_NAME}`,
   settings: `设置与数据源 — ${SITE_BRAND_NAME}`,
   admin: `管理控制台 — ${SITE_BRAND_NAME}`,
   pan: `聚合盘资源 — ${SITE_BRAND_NAME}`,

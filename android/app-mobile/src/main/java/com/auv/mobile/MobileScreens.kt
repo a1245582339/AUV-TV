@@ -200,7 +200,6 @@ private val DOCK_TABS = listOf(
     MobileTab.CATEGORY,
     MobileTab.LIVE,
     MobileTab.SEARCH,
-    MobileTab.CLOUD,
     MobileTab.SETTINGS,
 )
 
@@ -341,15 +340,12 @@ fun MobileRootScreen(vm: MobileViewModel) {
                                 vm = vm,
                                 onBack = { vm.navigateBackTab() },
                             )
-                            MobileTab.CLOUD -> MobileCloudScreen(
-                                vm = vm,
-                                onRequestDriveLogin = { prov -> openDriveLogin(prov, false) },
-                            )
                             MobileTab.SETTINGS -> MobileSettingsScreen(
                                 vm = vm,
                                 onOpenShowCodeModal = openShowCodeModal,
                                 onOpenInputCodeModal = openInputCodeModal,
                                 onOpenDrivePicker = { showDrivePickerModal = true },
+                                onRequestDriveLogin = { prov -> openDriveLogin(prov, false) },
                                 onLoginDriveForSync = { prov -> openDriveLogin(prov, true) },
                             )
                         }
@@ -1530,7 +1526,6 @@ private fun tabIcon(tab: MobileTab): ImageVector = when (tab) {
     MobileTab.LIVE -> Icons.Rounded.LiveTv
     MobileTab.SEARCH -> Icons.Rounded.Search
     MobileTab.HISTORY -> Icons.Rounded.History
-    MobileTab.CLOUD -> Icons.Rounded.Cloud
     MobileTab.SETTINGS -> Icons.Rounded.Settings
 }
 
@@ -1559,7 +1554,7 @@ private fun PhoneBottomDock(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .padding(start = 6.dp, end = 6.dp, top = 9.dp, bottom = 7.dp),
+                .padding(start = 10.dp, end = 10.dp, top = 10.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceEvenly,
         ) {
@@ -1575,7 +1570,7 @@ private fun PhoneBottomDock(
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(width = 44.dp, height = 28.dp)
+                            .size(width = 52.dp, height = 30.dp)
                             .clip(CircleShape)
                             .then(
                                 if (selected) {
@@ -1592,15 +1587,15 @@ private fun PhoneBottomDock(
                             imageVector = tabIcon(tab),
                             contentDescription = tab.label,
                             tint = if (selected) CinemaTheme.AccentCyan else DockInactiveTint,
-                            modifier = Modifier.size(20.dp),
+                            modifier = Modifier.size(21.dp),
                         )
                     }
-                    Spacer(Modifier.height(3.dp))
+                    Spacer(Modifier.height(4.dp))
                     Text(
                         text = tab.label,
                         color = if (selected) CinemaTheme.AccentCyan else DockInactiveTint,
-                        fontSize = 10.sp,
-                        lineHeight = 12.sp,
+                        fontSize = 10.5.sp,
+                        lineHeight = 13.sp,
                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                         maxLines = 1,
                     )
@@ -4183,157 +4178,15 @@ private fun MobileHistoryScreen(
 }
 
 @Composable
-private fun MobileCloudScreen(
-    vm: MobileViewModel,
-    onRequestDriveLogin: (SyncDriveProvider) -> Unit,
-) {
-    val creds by vm.credentials.collectAsState()
-    val files by vm.cloudFiles.collectAsState()
-    val loading by vm.cloudLoading.collectAsState()
-    val dirStack by vm.cloudDirStack.collectAsState()
-    val activeProvider by vm.cloudActiveProvider.collectAsState()
-    val currentDirId = dirStack.lastOrNull()?.first ?: "0"
-
-    BackHandler(enabled = dirStack.size > 1) {
-        vm.popCloudDir()
-    }
-
-    val providers = listOf(
-        Triple("quark", "夸克网盘", creds.quarkCookie.isNotBlank()),
-        Triple("uc", "UC 网盘", creds.ucCookie.isNotBlank()),
-        Triple("baidu", "百度网盘", creds.baiduCookie.isNotBlank()),
-        Triple("ali", "阿里云盘", creds.aliRefreshToken.isNotBlank()),
-        Triple("pan123", "123 云盘", creds.pan123Token.isNotBlank()),
-    )
-
-    Column(modifier = Modifier.fillMaxSize().statusBarsPadding().padding(horizontal = 16.dp)) {
-        Spacer(Modifier.height(14.dp))
-        Text("个人网盘", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 22.sp)
-        Spacer(Modifier.height(12.dp))
-
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(providers) { (key, label, authed) ->
-                val selected = activeProvider == key
-                val pillMod = if (selected) {
-                    Modifier.cyanSelectedGlass(RoundedCornerShape(999.dp))
-                } else {
-                    Modifier.frostedGlass(RoundedCornerShape(999.dp))
-                }
-                Row(
-                    modifier = pillMod
-                        .clickable {
-                            vm.selectCloudProvider(key)
-                            if (authed) vm.loadCloudDir(key, "0")
-                        }
-                        .padding(horizontal = 14.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(if (authed) CinemaTheme.Success else CinemaTheme.TextSubtle))
-                    Spacer(Modifier.width(6.dp))
-                    Text(label, color = if (selected) CinemaTheme.AccentCyan else CinemaTheme.TextSecondary, fontSize = 12.5.sp, fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium)
-                }
-            }
-        }
-
-        Spacer(Modifier.height(14.dp))
-        val activeEnum = SyncDriveProvider.fromKey(activeProvider) ?: SyncDriveProvider.QUARK
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            WhitePrimaryPill(
-                label = if (activeEnum.usesAccountPassword) "账号登录" else "扫码登录",
-                icon = Icons.Rounded.QrCode2,
-            ) {
-                onRequestDriveLogin(activeEnum)
-            }
-            FrostedGlassPill("刷新目录") { vm.loadCloudDir(activeProvider, "0") }
-        }
-        Spacer(Modifier.height(14.dp))
-        if (dirStack.size > 1) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .frostedGlass(RoundedCornerShape(12.dp))
-                    .clickable { vm.popCloudDir() }
-                    .padding(horizontal = 12.dp, vertical = 9.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回上级", tint = CinemaTheme.AccentCyan, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = "返回上级 · ${dirStack.last().second}",
-                    color = CinemaTheme.TextPrimary,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Spacer(Modifier.height(10.dp))
-        }
-
-        if (loading) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = CinemaTheme.AccentCyan) }
-        } else if (files.isEmpty()) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("暂无文件", color = CinemaTheme.TextMuted, fontSize = 13.sp)
-            }
-        } else {
-            LazyColumn(
-                state = vm.getCloudListState(activeProvider, currentDirId),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                contentPadding = PaddingValues(bottom = 104.dp),
-            ) {
-                items(files) { file ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .frostedGlass(RoundedCornerShape(14.dp))
-                            .clickable {
-                                if (file.isDir) {
-                                    vm.loadCloudDir(activeProvider, file.fid, file.fileName)
-                                } else if (file.playUrl != null) {
-                                    val det = VodDetail(
-                                        vodId = file.fid,
-                                        vodName = file.fileName,
-                                        siteKey = activeProvider,
-                                        siteName = "个人网盘",
-                                        playLines = listOf(
-                                            com.auv.core.VodPlayLine(
-                                                name = "个人网盘原画",
-                                                siteKey = activeProvider,
-                                                siteName = "个人网盘",
-                                                episodes = listOf(com.auv.core.VodEpisode(name = file.fileName, url = file.playUrl!!)),
-                                            ),
-                                        ),
-                                    )
-                                    vm.openPlayer(det, 0, 0)
-                                }
-                            }
-                            .padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(
-                            if (file.isDir) Icons.Rounded.Folder else Icons.Rounded.Movie,
-                            null,
-                            tint = if (file.isDir) CinemaTheme.AccentCyan else CinemaTheme.WarmBadgeText,
-                            modifier = Modifier.size(22.dp),
-                        )
-                        Spacer(Modifier.width(12.dp))
-                        Text(file.fileName, color = CinemaTheme.TextPrimary, fontSize = 13.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
 private fun MobileSettingsScreen(
     vm: MobileViewModel,
     onOpenShowCodeModal: () -> Unit,
     onOpenInputCodeModal: () -> Unit,
     onOpenDrivePicker: () -> Unit,
+    onRequestDriveLogin: (SyncDriveProvider) -> Unit,
     onLoginDriveForSync: (SyncDriveProvider) -> Unit,
 ) {
+    val creds by vm.credentials.collectAsState()
     val cacheCount by vm.cacheCount.collectAsState()
     val homeLoading by vm.homeLoading.collectAsState()
     val liveLoading by vm.liveLoading.collectAsState()
@@ -4439,7 +4292,101 @@ private fun MobileSettingsScreen(
             }
         }
 
-        // 2. WECHAT-INPUT-METHOD STYLE「我的设备」SECTION (moved below 片源配置 + Tips button)
+        // 2. CONNECT NETDISK ACCOUNTS (moved cleanly into Settings)
+        SettingsGroupSection(title = "连接网盘") {
+            val driveEntries = listOf(
+                Triple(SyncDriveProvider.QUARK, creds.quarkCookie.isNotBlank(), creds.quarkNickname),
+                Triple(SyncDriveProvider.UC, creds.ucCookie.isNotBlank(), creds.ucNickname),
+                Triple(SyncDriveProvider.BAIDU, creds.baiduCookie.isNotBlank(), creds.baiduNickname),
+                Triple(SyncDriveProvider.ALI, creds.aliRefreshToken.isNotBlank(), creds.aliNickname),
+                Triple(SyncDriveProvider.PAN123, creds.pan123Token.isNotBlank(), creds.pan123Nickname),
+            )
+            driveEntries.forEachIndexed { idx, (provider, connected, nickname) ->
+                if (idx > 0) {
+                    HorizontalDivider(
+                        thickness = 0.5.dp,
+                        color = CinemaTheme.Hairline,
+                        modifier = Modifier.padding(horizontal = 16.dp),
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    SettingsIconBadge(Icons.Rounded.Cloud, accentCyan = connected)
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = provider.displayName,
+                            color = CinemaTheme.TextPrimary,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 14.5.sp,
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(if (connected) CinemaTheme.Success else CinemaTheme.TextSubtle),
+                            )
+                            Text(
+                                text = if (connected) {
+                                    nickname?.takeIf { it.isNotBlank() } ?: "已连接"
+                                } else {
+                                    "未连接"
+                                },
+                                color = if (connected) CinemaTheme.Success else CinemaTheme.TextMuted,
+                                fontSize = 11.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (connected) {
+                            Box(
+                                modifier = Modifier
+                                    .frostedGlass(RoundedCornerShape(999.dp))
+                                    .clickable { onRequestDriveLogin(provider) }
+                                    .padding(horizontal = 11.dp, vertical = 6.dp),
+                            ) {
+                                Text("切换", color = CinemaTheme.AccentCyan, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .frostedGlass(RoundedCornerShape(999.dp))
+                                    .clickable { vm.logoutCloudProvider(provider) }
+                                    .padding(horizontal = 11.dp, vertical = 6.dp),
+                            ) {
+                                Text("退出", color = CinemaTheme.TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                            }
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .cyanSelectedGlass(RoundedCornerShape(999.dp))
+                                    .clickable { onRequestDriveLogin(provider) }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                Text(
+                                    text = if (provider.usesAccountPassword) "账号登录" else "扫码登录",
+                                    color = CinemaTheme.AccentCyan,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. WECHAT-INPUT-METHOD STYLE「我的设备」SECTION (moved below 片源配置 + Tips button)
         MobileMyDevicesSection(
             syncStatus = syncStatus,
             loggedInDrives = loggedInDrives,

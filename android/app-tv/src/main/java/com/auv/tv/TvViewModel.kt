@@ -59,7 +59,6 @@ enum class TvTab(val label: String) {
     LIVE("直播"),
     SEARCH("搜索"),
     HISTORY("历史"),
-    CLOUD("网盘"),
     SETTINGS("设置"),
 }
 
@@ -2196,6 +2195,20 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
 
     fun clearPan123LoginError() {
         _pan123LoginError.value = null
+    }
+
+    fun logoutCloudProvider(provider: SyncDriveProvider) {
+        val cur = repo.getCredentials()
+        val next = when (provider) {
+            SyncDriveProvider.QUARK -> cur.copy(quarkCookie = "", quarkNickname = null)
+            SyncDriveProvider.UC -> cur.copy(ucCookie = "", ucNickname = null)
+            SyncDriveProvider.ALI -> cur.copy(aliRefreshToken = "", aliNickname = null)
+            SyncDriveProvider.BAIDU -> cur.copy(baiduCookie = "", baiduNickname = null)
+            SyncDriveProvider.PAN123 -> cur.copy(pan123Token = "", pan123Nickname = null)
+        }
+        repo.saveCredentials(next)
+        refreshSyncFlows()
+        showBanner("已退出${provider.displayName}")
     }
 
     fun loadCloudDir(provider: String, dirId: String = "0", folderName: String? = null) {

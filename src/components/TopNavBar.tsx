@@ -3,7 +3,6 @@ import { createPortal } from 'react-dom';
 import {
   BookOpen,
   Check,
-  Cloud,
   Coffee,
   Copy,
   ExternalLink,
@@ -28,7 +27,7 @@ import type { TvBoxSite } from '../types/tvbox';
 import { openExternalUrl } from '../updater/desktopUpdater';
 import { cleanSiteDisplayName } from '../utils/displayClean';
 
-export type TvTab = 'vod' | 'category' | 'live' | 'search' | 'history' | 'cloud' | 'settings';
+export type TvTab = 'vod' | 'category' | 'live' | 'search' | 'history' | 'settings';
 
 export const DOCS_SITE_URL = 'https://docs.auvtv.ccwu.cc';
 export const GITHUB_REPO_URL = 'https://github.com/a1245582339/AUV-TV';
@@ -85,7 +84,6 @@ const NAV_ITEMS: Array<{ key: TvTab; label: string; Icon: LucideIcon }> = [
   { key: 'live', label: '直播', Icon: Tv },
   { key: 'search', label: '搜索', Icon: Search },
   { key: 'history', label: '历史', Icon: History },
-  { key: 'cloud', label: '网盘', Icon: Cloud },
   { key: 'settings', label: '设置', Icon: Settings },
 ];
 

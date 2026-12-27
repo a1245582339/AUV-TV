@@ -1754,7 +1754,7 @@ export const App: React.FC = () => {
         vodId: detail.vod_id,
         titleHint: detail.vod_name,
       },
-      { fromTab: 'cloud' }
+      { fromTab: 'settings' }
     );
   };
 
@@ -2023,8 +2023,8 @@ export const App: React.FC = () => {
               setSourcePickerOpen(true);
             }}
             onOpenCloudConfig={() => {
-              trackEvent('tab_switched', { tab: 'cloud' });
-              navigate({ view: 'cloud' }, { fromTab: 'cloud' });
+              trackEvent('tab_switched', { tab: 'settings' });
+              navigate({ view: 'settings' }, { fromTab: 'settings' });
             }}
             onOpenQrLogin={(provider) => openOnDemandQrLogin(provider)}
           />
@@ -2107,9 +2107,8 @@ export const App: React.FC = () => {
           />
         )}
 
-        {(route.view === 'cloud' || route.view === 'settings') && (
+        {route.view === 'settings' && (
           <CloudSettingsView
-            mode={route.view}
             subscription={subscription}
             activeLiveUrl={activeLiveUrl}
             webAccess={webAccess}

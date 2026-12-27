@@ -1527,9 +1527,9 @@ test.describe('TVBox v2.0 Acceptance: 影视仓/OK影视 Standard UX + UC __puus
       expect(liveVodPlayed).toBe(true);
       expect(czSpecificallyPlayed).toBe(true);
 
-      // 4. Verify live UC native App PC-login QR modal on Cloud tab
-      await page.getByTestId('nav-tab-cloud').click();
-      await expect(page.getByTestId('cloud-drive-view')).toBeVisible();
+      // 4. Verify live UC native App PC-login QR modal in Settings -> Connect Netdisk
+      await page.getByTestId('nav-tab-settings').click();
+      await expect(page.getByTestId('settings-cloud-accounts-card')).toBeVisible();
       await page.getByTestId('qr-login-btn-uc').click();
       await expect(page.getByTestId('qr-login-modal')).toBeVisible();
       const ucQrImg = page.getByTestId('qr-code-image');
