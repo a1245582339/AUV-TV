@@ -1456,16 +1456,30 @@ export const App: React.FC = () => {
     route.vodId,
   ]);
 
+  const isRestoringScrollRef = useRef(false);
+
   useEffect(() => {
     const el = mainViewportRef.current;
     if (!el) return;
     const savedY = getRouteScroll(scrollRouteKey);
-    const raf = window.requestAnimationFrame(() => {
+    isRestoringScrollRef.current = true;
+    let raf2 = 0;
+    const raf1 = window.requestAnimationFrame(() => {
       if (mainViewportRef.current) {
         mainViewportRef.current.scrollTop = savedY;
       }
+      raf2 = window.requestAnimationFrame(() => {
+        if (mainViewportRef.current) {
+          mainViewportRef.current.scrollTop = savedY;
+        }
+        isRestoringScrollRef.current = false;
+      });
     });
-    return () => window.cancelAnimationFrame(raf);
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      if (raf2) window.cancelAnimationFrame(raf2);
+      isRestoringScrollRef.current = false;
+    };
   }, [scrollRouteKey]);
 
   useEffect(() => {
@@ -1562,6 +1576,7 @@ export const App: React.FC = () => {
         ref={mainViewportRef}
         className="tv-main-viewport"
         onScroll={(e) => {
+          if (isRestoringScrollRef.current) return;
           saveRouteScroll(scrollRouteKey, e.currentTarget.scrollTop);
         }}
       >

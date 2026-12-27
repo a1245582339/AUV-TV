@@ -415,12 +415,176 @@ a:focus-visible {
   width: 100%;
   height: 100%;
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
-  background: linear-gradient(145deg, #1A243A, #11182A);
+  gap: 8px;
+  padding: 10px;
+  background:
+    radial-gradient(circle at 22% 22%, rgba(255, 95, 3, 0.22), transparent 64%),
+    radial-gradient(circle at 84% 80%, rgba(5, 213, 240, 0.18), transparent 62%),
+    linear-gradient(155deg, #162036, #0b0f19);
   color: var(--tv-text-muted);
-  font-size: 26px;
-  font-weight: 700;
+  user-select: none;
+}
+
+.tv-poster-placeholder.is-compact {
+  gap: 0;
+  padding: 6px;
+}
+
+.tv-poster-fallback-medallion {
+  width: 54px;
+  height: 54px;
+  border-radius: 15px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: linear-gradient(145deg, rgba(20, 29, 49, 0.92), rgba(11, 16, 29, 0.94));
+  border: 1px solid rgba(148, 226, 255, 0.32);
+  box-shadow: 0 8px 20px rgba(4, 8, 18, 0.42);
+  color: #ffffff;
+}
+
+.tv-poster-placeholder.is-compact .tv-poster-fallback-medallion {
+  width: 40px;
+  height: 40px;
+  border-radius: 11px;
+}
+
+.tv-fallback-svg {
+  width: 34px;
+  height: 34px;
+  display: block;
+}
+
+.tv-poster-placeholder.is-compact .tv-fallback-svg {
+  width: 24px;
+  height: 24px;
+}
+
+.tv-fallback-monogram {
+  font-size: 20px;
+  font-weight: 900;
+  letter-spacing: -0.04em;
+  line-height: 1;
+  color: #ffffff;
+}
+
+.tv-fallback-monogram.is-123 {
+  font-size: 16px;
+}
+
+.tv-poster-placeholder.is-compact .tv-fallback-monogram {
+  font-size: 15px;
+}
+
+.tv-poster-placeholder.is-compact .tv-fallback-monogram.is-123 {
+  font-size: 12px;
+}
+
+.tv-poster-fallback-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: rgba(182, 194, 217, 0.9);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tv-poster-placeholder.is-fallback-quark {
+  background:
+    radial-gradient(circle at 22% 22%, rgba(79, 70, 229, 0.32), transparent 64%),
+    radial-gradient(circle at 84% 80%, rgba(6, 182, 212, 0.24), transparent 62%),
+    linear-gradient(155deg, #131b38, #0a0f1e);
+}
+.tv-poster-placeholder.is-fallback-quark .tv-poster-fallback-medallion {
+  background: linear-gradient(135deg, #2563eb, #6d28d9);
+  border-color: rgba(147, 197, 253, 0.55);
+}
+.tv-poster-placeholder.is-fallback-quark .tv-poster-fallback-label {
+  color: #c7d2fe;
+}
+
+.tv-poster-placeholder.is-fallback-uc {
+  background:
+    radial-gradient(circle at 22% 22%, rgba(255, 106, 0, 0.34), transparent 64%),
+    radial-gradient(circle at 84% 80%, rgba(255, 176, 32, 0.2), transparent 62%),
+    linear-gradient(155deg, #241612, #0c0f19);
+}
+.tv-poster-placeholder.is-fallback-uc .tv-poster-fallback-medallion {
+  background: linear-gradient(135deg, #ff6a00, #ff9500);
+  border-color: rgba(253, 186, 116, 0.55);
+}
+.tv-poster-placeholder.is-fallback-uc .tv-poster-fallback-label {
+  color: #fed7aa;
+}
+
+.tv-poster-placeholder.is-fallback-baidu {
+  background:
+    radial-gradient(circle at 22% 22%, rgba(6, 167, 255, 0.3), transparent 64%),
+    radial-gradient(circle at 84% 80%, rgba(239, 68, 68, 0.2), transparent 62%),
+    linear-gradient(155deg, #101d38, #0b0f1a);
+}
+.tv-poster-placeholder.is-fallback-baidu .tv-poster-fallback-medallion {
+  background: linear-gradient(135deg, #1d4ed8, #0284c7);
+  border-color: rgba(125, 211, 252, 0.55);
+}
+.tv-poster-placeholder.is-fallback-baidu .tv-poster-fallback-label {
+  color: #bae6fd;
+}
+
+.tv-poster-placeholder.is-fallback-ali {
+  background:
+    radial-gradient(circle at 22% 22%, rgba(68, 109, 246, 0.3), transparent 64%),
+    radial-gradient(circle at 84% 80%, rgba(6, 182, 212, 0.25), transparent 62%),
+    linear-gradient(155deg, #131b36, #0a101e);
+}
+.tv-poster-placeholder.is-fallback-ali .tv-poster-fallback-medallion {
+  background: linear-gradient(135deg, #446df6, #06b6d4);
+  border-color: rgba(103, 232, 249, 0.55);
+}
+.tv-poster-placeholder.is-fallback-ali .tv-poster-fallback-label {
+  color: #cffafe;
+}
+
+.tv-poster-placeholder.is-fallback-pan123 {
+  background:
+    radial-gradient(circle at 22% 22%, rgba(22, 119, 255, 0.3), transparent 64%),
+    radial-gradient(circle at 84% 80%, rgba(56, 189, 248, 0.22), transparent 62%),
+    linear-gradient(155deg, #0f1e36, #090e1a);
+}
+.tv-poster-placeholder.is-fallback-pan123 .tv-poster-fallback-medallion {
+  background: linear-gradient(135deg, #1677ff, #38bdf8);
+  border-color: rgba(125, 211, 252, 0.55);
+}
+.tv-poster-placeholder.is-fallback-pan123 .tv-poster-fallback-label {
+  color: #bae6fd;
+}
+
+.tv-poster-placeholder.is-fallback-tianyi .tv-poster-fallback-medallion {
+  background: linear-gradient(135deg, #2563eb, #0ea5e9);
+  border-color: rgba(147, 197, 253, 0.55);
+}
+
+.tv-poster-placeholder.is-fallback-yidong .tv-poster-fallback-medallion {
+  background: linear-gradient(135deg, #0284c7, #10b981);
+  border-color: rgba(110, 231, 183, 0.55);
+}
+
+.tv-poster-placeholder.is-fallback-xunlei .tv-poster-fallback-medallion {
+  background: linear-gradient(135deg, #0077ff, #22d3ee);
+  border-color: rgba(103, 232, 249, 0.55);
+}
+
+.tv-poster-placeholder.is-fallback-generic-netdisk .tv-poster-fallback-medallion {
+  background: linear-gradient(135deg, #0e7490, #2563eb);
+  border-color: rgba(103, 232, 249, 0.55);
+}
+.tv-poster-placeholder.is-fallback-generic-netdisk .tv-poster-fallback-label {
+  color: #a5f3fc;
 }
 
 .tv-poster-card:hover,

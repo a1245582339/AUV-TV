@@ -43,6 +43,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -169,6 +170,8 @@ import com.auv.core.FollowedSeriesItem
 import com.auv.core.LoggedInSyncDrive
 import com.auv.core.NetdiskSyncStatus
 import com.auv.core.PairingCodeSession
+import com.auv.core.PosterFallbackKind
+import com.auv.core.PosterFallbackResolver
 import com.auv.core.QrCodeBitmap
 import com.auv.core.SearchSiteCandidatePlanner
 import com.auv.core.SiteWithHealth
@@ -1700,14 +1703,15 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
         allItems
     }
 
-    val pagerState = rememberPagerState(pageCount = { heroSlides.size.coerceAtLeast(1) })
+    val pagerState = rememberPagerState(
+        initialPage = vm.homeHeroPageIndex.coerceIn(0, (heroSlides.size - 1).coerceAtLeast(0)),
+        pageCount = { heroSlides.size.coerceAtLeast(1) },
+    )
     val isHeroDragged by pagerState.interactionSource.collectIsDraggedAsState()
     val heroScope = rememberCoroutineScope()
 
-    LaunchedEffect(activeSiteKey, activeCat, heroSlides.firstOrNull()?.vodId) {
-        if (pagerState.currentPage != 0) {
-            pagerState.scrollToPage(0)
-        }
+    LaunchedEffect(pagerState.currentPage) {
+        vm.homeHeroPageIndex = pagerState.currentPage
     }
 
     LaunchedEffect(heroSlides.size, isHeroDragged) {
@@ -1738,6 +1742,8 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
     val columns = if (cfg.screenWidthDp >= 720) 5 else if (cfg.screenWidthDp >= 540) 4 else 3
     val context = LocalContext.current
 
+    val homeListState = vm.getHomeListState(activeSiteKey, activeCat)
+
     if (loading && allItems.isEmpty() && history.isEmpty() && follows.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             CircularProgressIndicator(color = CinemaTheme.AccentCyan, strokeWidth = 2.5.dp)
@@ -1752,6 +1758,7 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
         }
     } else {
         LazyColumn(
+            state = homeListState,
             contentPadding = PaddingValues(bottom = 104.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
             modifier = Modifier.fillMaxSize(),
@@ -1783,6 +1790,9 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
                         ) { pageIdx ->
                             val slide = heroSlides[pageIdx]
                             val slideUrl = vm.repo.buildPosterProxyUrl(slide.vodPic)
+                            val slideFallbackKind = remember(slide.siteKey, slide.vodId, slide.siteName, slide.vodRemarks, sub) {
+                                PosterFallbackResolver.resolveForVod(slide, vm.findSiteByKey(slide.siteKey))
+                            }
                             val score = extractPosterScore(slide.vodScore, slide.vodRemarks)
 
                             Box(
@@ -1790,21 +1800,17 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
                                     .fillMaxSize()
                                     .clickable { vm.openVodItem(slide) },
                             ) {
-                                AsyncImage(
-                                    model = ImageRequest.Builder(context)
-                                        .data(slideUrl)
-                                        .allowHardware(false)
-                                        .listener(
-                                            onSuccess = { _, result ->
-                                                if (pageIdx == pagerState.currentPage) {
-                                                    val bmp = result.drawable.toBitmap()
-                                                    targetAmbient = Color(AmbientPalette.extractAmbientColorInt(bmp, slide.vodId))
-                                                }
-                                            },
-                                        )
-                                        .build(),
+                                CinemaPosterImage(
+                                    posterUrl = slideUrl,
                                     contentDescription = slide.vodName,
+                                    fallbackKind = slideFallbackKind,
                                     contentScale = ContentScale.Crop,
+                                    allowHardware = false,
+                                    onSuccessBitmap = { bmp ->
+                                        if (pageIdx == pagerState.currentPage) {
+                                            targetAmbient = Color(AmbientPalette.extractAmbientColorInt(bmp, slide.vodId))
+                                        }
+                                    },
                                     modifier = Modifier.fillMaxSize(),
                                 )
                                 Box(
@@ -2034,7 +2040,9 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
                 item(key = "continue_watching") {
                     ContinueWatchingShelf(
                         items = history.take(10),
+                        listState = vm.homeContinueRowState,
                         posterMapper = { vm.repo.buildPosterProxyUrl(it) },
+                        fallbackMapper = { h -> PosterFallbackResolver.resolveForHistory(h, vm.findSiteByKey(h.siteKey)) },
                         onResume = { vm.openHistoryItem(it) },
                         onSeeAll = { vm.selectTab(MobileTab.HISTORY) },
                     )
@@ -2046,7 +2054,9 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
                 item(key = "my_follows_shelf") {
                     FollowedSeriesShelf(
                         items = follows.take(12),
+                        listState = vm.homeFollowRowState,
                         posterMapper = { vm.repo.buildPosterProxyUrl(it) },
+                        fallbackMapper = { f -> PosterFallbackResolver.resolveForFollow(f, vm.findSiteByKey(f.lastBestSiteKey.orEmpty())) },
                         onOpen = { vm.openFollowedSeries(it) },
                     )
                 }
@@ -2056,6 +2066,7 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
             if (payload.categories.isNotEmpty()) {
                 item(key = "cat_pills") {
                     LazyRow(
+                        state = vm.homeCategoryPillsState,
                         contentPadding = PaddingValues(horizontal = 16.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
@@ -2109,6 +2120,7 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
                         CinemaPosterCard(
                             item = vod,
                             posterUrl = vm.repo.buildPosterProxyUrl(vod.vodPic),
+                            fallbackKind = PosterFallbackResolver.resolveForVod(vod, vm.findSiteByKey(vod.siteKey)),
                             onClick = { vm.openVodItem(vod) },
                             modifier = Modifier.weight(1f),
                         )
@@ -2236,7 +2248,9 @@ private fun SiteSheetRow(title: String, subtitle: String, selected: Boolean, bad
 @Composable
 private fun ContinueWatchingShelf(
     items: List<WatchHistoryItem>,
+    listState: LazyListState,
     posterMapper: (String) -> String,
+    fallbackMapper: (WatchHistoryItem) -> PosterFallbackKind,
     onResume: (WatchHistoryItem) -> Unit,
     onSeeAll: () -> Unit,
 ) {
@@ -2251,6 +2265,7 @@ private fun ContinueWatchingShelf(
         }
         Spacer(Modifier.height(8.dp))
         LazyRow(
+            state = listState,
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -2277,7 +2292,13 @@ private fun ContinueWatchingShelf(
                         .background(PosterCanvasBg)
                         .clickable(interactionSource = interactionSource, indication = null) { onResume(h) },
                 ) {
-                    AsyncImage(model = posterMapper(h.vodPic), contentDescription = h.vodName, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                    CinemaPosterImage(
+                        posterUrl = posterMapper(h.vodPic),
+                        contentDescription = h.vodName,
+                        fallbackKind = fallbackMapper(h),
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
                     Box(modifier = Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0x240B0F19), Color(0xEB0B0F19)))))
                     Column(modifier = Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(10.dp)) {
                         Text(h.vodName, color = CinemaTheme.TextPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -2311,7 +2332,9 @@ private fun ContinueWatchingShelf(
 @Composable
 private fun FollowedSeriesShelf(
     items: List<FollowedSeriesItem>,
+    listState: LazyListState,
     posterMapper: (String) -> String,
+    fallbackMapper: (FollowedSeriesItem) -> PosterFallbackKind,
     onOpen: (FollowedSeriesItem) -> Unit,
 ) {
     Column(modifier = Modifier.fillMaxWidth()) {
@@ -2325,6 +2348,7 @@ private fun FollowedSeriesShelf(
         }
         Spacer(Modifier.height(8.dp))
         LazyRow(
+            state = listState,
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -2354,9 +2378,10 @@ private fun FollowedSeriesShelf(
                             .clip(posterShape)
                             .background(PosterCanvasBg),
                     ) {
-                        AsyncImage(
-                            model = posterMapper(f.poster),
+                        CinemaPosterImage(
+                            posterUrl = posterMapper(f.poster),
                             contentDescription = f.title,
+                            fallbackKind = fallbackMapper(f),
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize(),
                         )
@@ -2418,6 +2443,7 @@ private fun FollowedSeriesShelf(
 private fun CinemaPosterCard(
     item: VodItem,
     posterUrl: String,
+    fallbackKind: PosterFallbackKind = PosterFallbackResolver.resolveForVod(item),
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     showSiteBadge: Boolean = false,
@@ -2456,9 +2482,10 @@ private fun CinemaPosterCard(
                 .clip(posterShape)
                 .background(PosterCanvasBg),
         ) {
-            AsyncImage(
-                model = posterUrl,
+            CinemaPosterImage(
+                posterUrl = posterUrl,
                 contentDescription = item.vodName,
+                fallbackKind = fallbackKind,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
             )
@@ -2730,7 +2757,11 @@ private fun MobileLiveScreen(vm: MobileViewModel) {
 
         if (!isFullscreen) {
             if (sources.size > 1) {
-                LazyRow(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                LazyRow(
+                    state = vm.liveSourceRowState,
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     itemsIndexed(sources, key = { idx, src -> "${idx}_${src.url}" }) { idx, src ->
                         val isLoadingThis = loadingSrcIdx == idx && idx != activeSrcIdx
                         val pillLabel = if (isLoadingThis) "${src.name} · 加载中" else src.name
@@ -2745,13 +2776,23 @@ private fun MobileLiveScreen(vm: MobileViewModel) {
 
             if (groups.isNotEmpty()) {
                 val safeGroupIdx = selectedGroupIdx.coerceIn(0, groups.lastIndex)
-                LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(bottom = 10.dp)) {
+                LazyRow(
+                    state = vm.liveGroupRowState,
+                    contentPadding = PaddingValues(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(bottom = 10.dp),
+                ) {
                     itemsIndexed(groups, key = { idx, g -> "${activeSrcIdx}_${idx}_${g.name}" }) { idx, g ->
                         CinemaFilterPill("${g.name} · ${g.channels.size}", idx == safeGroupIdx) { vm.selectLiveGroup(idx) }
                     }
                 }
                 val channels = groups.getOrNull(safeGroupIdx)?.channels.orEmpty()
-                LazyColumn(contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 104.dp), verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.weight(1f)) {
+                LazyColumn(
+                    state = vm.getLiveChannelListState(activeSrcIdx, safeGroupIdx),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 104.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
                     itemsIndexed(channels, key = { idx, ch -> "${activeSrcIdx}_${safeGroupIdx}_${ch.id}_$idx" }) { idx, ch ->
                         val active = activeChannel?.id == ch.id
                         val rowMod = if (active) {
@@ -2973,6 +3014,7 @@ private fun MobileSearchScreen(vm: MobileViewModel) {
 
             if (siteOptions.isNotEmpty()) {
                 LazyRow(
+                    state = vm.searchFilterRowState,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
                 ) {
@@ -2996,6 +3038,7 @@ private fun MobileSearchScreen(vm: MobileViewModel) {
             }
 
             LazyVerticalGrid(
+                state = vm.getSearchGridState(effectiveFilter),
                 columns = GridCells.Fixed(3),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -3006,6 +3049,7 @@ private fun MobileSearchScreen(vm: MobileViewModel) {
                     CinemaPosterCard(
                         item = item,
                         posterUrl = vm.repo.buildPosterProxyUrl(item.vodPic),
+                        fallbackKind = PosterFallbackResolver.resolveForVod(item, vm.findSiteByKey(item.siteKey)),
                         showSiteBadge = true,
                         onClick = { vm.openVodItem(item) },
                     )
@@ -3125,7 +3169,7 @@ private fun MobileAggregatePanScreen(
         if (loading) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = CinemaTheme.AccentCyan) }
         } else if (selectedDriveIdx < 0) {
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            LazyColumn(state = vm.aggDriveListState, verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 itemsIndexed(groups) { idx, grp ->
                     Row(
                         modifier = Modifier
@@ -3152,7 +3196,7 @@ private fun MobileAggregatePanScreen(
             }
         } else {
             val drive = groups.getOrNull(selectedDriveIdx)
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            LazyColumn(state = vm.getAggItemsListState(selectedDriveIdx), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(drive?.items.orEmpty()) { res ->
                     Column(
                         modifier = Modifier
@@ -3189,8 +3233,11 @@ private fun MobileDetailScreen(vm: MobileViewModel, titleHint: String, onBack: (
         contract = ActivityResultContracts.RequestPermission(),
     ) { _ -> }
 
-    var selectedLineIdx by remember(detail?.vodId) { mutableIntStateOf(0) }
-    var userManuallyPickedLine by remember(detail?.vodId) { mutableStateOf(false) }
+    val detailKey = remember(detail?.siteKey, detail?.vodId) {
+        "${detail?.siteKey.orEmpty()}::${detail?.vodId.orEmpty()}"
+    }
+    var selectedLineIdx by remember(detailKey) { mutableIntStateOf(vm.getDetailSelectedLine(detailKey).first) }
+    var userManuallyPickedLine by remember(detailKey) { mutableStateOf(vm.getDetailSelectedLine(detailKey).second) }
 
     // Auto-select fastest alive probed line unless user manually chose one
     LaunchedEffect(lineProbes, detail?.playLines?.size, userManuallyPickedLine) {
@@ -3201,9 +3248,13 @@ private fun MobileDetailScreen(vm: MobileViewModel, titleHint: String, onBack: (
             .maxByOrNull { it.value.speedKbps }
         if (bestAlive != null && bestAlive.key != selectedLineIdx) {
             selectedLineIdx = bestAlive.key
+            vm.setDetailSelectedLine(detailKey, bestAlive.key, false)
         } else if (lineProbes[selectedLineIdx]?.alive == false) {
             val firstNotDead = det.playLines.indices.firstOrNull { lineProbes[it]?.alive != false }
-            if (firstNotDead != null) selectedLineIdx = firstNotDead
+            if (firstNotDead != null) {
+                selectedLineIdx = firstNotDead
+                vm.setDetailSelectedLine(detailKey, firstNotDead, false)
+            }
         }
     }
 
@@ -3220,6 +3271,9 @@ private fun MobileDetailScreen(vm: MobileViewModel, titleHint: String, onBack: (
         } else {
             val det: VodDetail = detail!!
             val posterUrl = vm.repo.buildPosterProxyUrl(det.vodPic)
+            val detailFallbackKind = remember(det.siteKey, det.vodId, det.siteName, det.playLines) {
+                PosterFallbackResolver.resolveForDetail(det, vm.findSiteByKey(det.siteKey))
+            }
             val ambient = Color(AmbientPalette.fallbackColorInt("${det.vodId}:${det.vodName}"))
             val safeLineIdx = selectedLineIdx.coerceIn(0, (det.playLines.size - 1).coerceAtLeast(0))
             val firstLineEps = det.playLines.getOrNull(safeLineIdx)?.episodes.orEmpty()
@@ -3229,12 +3283,14 @@ private fun MobileDetailScreen(vm: MobileViewModel, titleHint: String, onBack: (
             }
 
             // Full-screen blurred poster ambient backdrop under frosted glass panels
-            AsyncImage(
-                model = posterUrl,
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize().blur(36.dp).alpha(0.42f),
-            )
+            if (PosterFallbackResolver.hasUsablePosterUrl(posterUrl)) {
+                AsyncImage(
+                    model = posterUrl,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize().blur(36.dp).alpha(0.42f),
+                )
+            }
             Box(
                 modifier = Modifier.fillMaxSize().background(
                     Brush.verticalGradient(
@@ -3264,9 +3320,10 @@ private fun MobileDetailScreen(vm: MobileViewModel, titleHint: String, onBack: (
                                 .clip(detailPosterShape)
                                 .background(PosterCanvasBg),
                         ) {
-                            AsyncImage(
-                                model = posterUrl,
+                            CinemaPosterImage(
+                                posterUrl = posterUrl,
                                 contentDescription = det.vodName,
+                                fallbackKind = detailFallbackKind,
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.fillMaxSize(),
                             )
@@ -3393,12 +3450,14 @@ private fun MobileDetailScreen(vm: MobileViewModel, titleHint: String, onBack: (
                                     CinemaFilterPill(pillText, idx == safeLineIdx) {
                                         userManuallyPickedLine = true
                                         selectedLineIdx = idx
+                                        vm.setDetailSelectedLine(detailKey, idx, true)
                                     }
                                 }
                             }
                         }
                         Spacer(Modifier.height(12.dp))
                         LazyVerticalGrid(
+                            state = vm.getDetailEpisodeGridState("$detailKey::$safeLineIdx"),
                             columns = GridCells.Adaptive(minSize = 88.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -3462,7 +3521,11 @@ private fun MobileHistoryScreen(
                 Text("观看过的影视将自动记录在这里", color = CinemaTheme.TextMuted, fontSize = 13.5.sp)
             }
         } else {
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(bottom = 104.dp)) {
+            LazyColumn(
+                state = vm.historyListState,
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = PaddingValues(bottom = 104.dp),
+            ) {
                 items(history, key = { it.id }) { item ->
                     Row(
                         modifier = Modifier
@@ -3479,9 +3542,10 @@ private fun MobileHistoryScreen(
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(PosterCanvasBg),
                         ) {
-                            AsyncImage(
-                                model = vm.repo.buildPosterProxyUrl(item.vodPic),
+                            CinemaPosterImage(
+                                posterUrl = vm.repo.buildPosterProxyUrl(item.vodPic),
                                 contentDescription = item.vodName,
+                                fallbackKind = PosterFallbackResolver.resolveForHistory(item, vm.findSiteByKey(item.siteKey)),
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.fillMaxSize(),
                             )
@@ -3534,7 +3598,8 @@ private fun MobileCloudScreen(
     val files by vm.cloudFiles.collectAsState()
     val loading by vm.cloudLoading.collectAsState()
     val dirStack by vm.cloudDirStack.collectAsState()
-    var activeProvider by remember { mutableStateOf("quark") }
+    val activeProvider by vm.cloudActiveProvider.collectAsState()
+    val currentDirId = dirStack.lastOrNull()?.first ?: "0"
 
     BackHandler(enabled = dirStack.size > 1) {
         vm.popCloudDir()
@@ -3564,7 +3629,7 @@ private fun MobileCloudScreen(
                 Row(
                     modifier = pillMod
                         .clickable {
-                            activeProvider = key
+                            vm.selectCloudProvider(key)
                             if (authed) vm.loadCloudDir(key, "0")
                         }
                         .padding(horizontal = 14.dp, vertical = 8.dp),
@@ -3619,7 +3684,11 @@ private fun MobileCloudScreen(
                 Text("暂无文件", color = CinemaTheme.TextMuted, fontSize = 13.sp)
             }
         } else {
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(bottom = 104.dp)) {
+            LazyColumn(
+                state = vm.getCloudListState(activeProvider, currentDirId),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(bottom = 104.dp),
+            ) {
                 items(files) { file ->
                     Row(
                         modifier = Modifier
@@ -3704,7 +3773,7 @@ private fun MobileSettingsScreen(
             .fillMaxSize()
             .statusBarsPadding()
             .navigationBarsPadding()
-            .verticalScroll(rememberScrollState())
+            .verticalScroll(vm.settingsScrollState)
             .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(18.dp),
     ) {

@@ -1,8 +1,9 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Folder } from 'lucide-react';
 import { formatPosterUrl } from '../transport/proxyClient';
 import type { SiteStyle, VodItem } from '../types/tvbox';
 import { cleanSiteDisplayName } from '../utils/displayClean';
+import { PosterFallbackArtwork } from './PosterFallbackArtwork';
 
 interface PosterCardProps {
   item: VodItem;
@@ -24,6 +25,9 @@ export const PosterCard: React.FC<PosterCardProps> = ({
   onHover,
 }) => {
   const [imgFailed, setImgFailed] = useState(false);
+  useEffect(() => {
+    setImgFailed(false);
+  }, [item.vod_pic]);
   const style = item.style || siteStyle;
   const isRect = style?.type === 'rect';
   const isFolder = item.vod_tag === 'folder' || item.vod_id.startsWith('ndpan::');
@@ -49,9 +53,13 @@ export const PosterCard: React.FC<PosterCardProps> = ({
             onError={() => setImgFailed(true)}
           />
         ) : (
-          <div className="tv-poster-placeholder">
-            <span>{item.vod_name.slice(0, 2)}</span>
-          </div>
+          <PosterFallbackArtwork
+            siteKey={item.siteKey}
+            siteName={item.siteName}
+            vodId={item.vod_id}
+            vodName={item.vod_name}
+            vodRemarks={item.vod_remarks}
+          />
         )}
 
         {isFolder && (

@@ -132,6 +132,8 @@ import com.auv.core.FollowedSeriesItem
 import com.auv.core.LoggedInSyncDrive
 import com.auv.core.NetdiskSyncStatus
 import com.auv.core.PairingCodeSession
+import com.auv.core.PosterFallbackKind
+import com.auv.core.PosterFallbackResolver
 import com.auv.core.QrCodeBitmap
 import com.auv.core.SearchSiteCandidatePlanner
 import com.auv.core.SiteWithHealth
@@ -1852,14 +1854,11 @@ private fun TvHomeStage(
     val heroSlides = remember(activeCat, displayItems) {
         if (activeCat == null) displayItems.take(5) else emptyList()
     }
-    var carouselIdx by remember { mutableIntStateOf(0) }
+    var carouselIdx by remember { mutableIntStateOf(vm.homeHeroCarouselIdx) }
+    LaunchedEffect(carouselIdx) { vm.homeHeroCarouselIdx = carouselIdx }
 
     BackHandler(enabled = activeCat != null) {
         vm.selectCategory(null)
-    }
-
-    LaunchedEffect(activeSiteKey, activeCat, heroSlides.firstOrNull()?.vodId) {
-        carouselIdx = 0
     }
 
     // Auto-rotate featured Hero slides every 6 seconds when viewing top recommend
@@ -1881,9 +1880,14 @@ private fun TvHomeStage(
     val context = LocalContext.current
 
     val heroPosterUrl = heroItem?.vodPic?.let { vm.repo.buildPosterProxyUrl(it) }.orEmpty()
+    val heroFallbackKind = remember(heroItem?.siteKey, heroItem?.vodId, heroItem?.siteName, heroItem?.vodRemarks, sub) {
+        if (heroItem != null) PosterFallbackResolver.resolveForVod(heroItem, vm.findSiteByKey(heroItem.siteKey))
+        else PosterFallbackKind.AUV_APP
+    }
     var showSiteDialog by remember { mutableStateOf(false) }
 
     LazyColumn(
+        state = vm.getHomeListState(activeSiteKey, activeCat),
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(top = 8.dp, bottom = 52.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -2107,20 +2111,16 @@ private fun TvHomeStage(
                                     .clip(heroBackdropShape)
                                     .background(TvPosterCanvasBg),
                             ) {
-                                AsyncImage(
-                                    model = ImageRequest.Builder(context)
-                                        .data(heroPosterUrl)
-                                        .allowHardware(false)
-                                        .listener(
-                                            onSuccess = { _, result ->
-                                                val bmp = result.drawable.toBitmap()
-                                                val sampled = AmbientPalette.extractAmbientColorInt(bmp, heroItem.vodId)
-                                                onAmbientSampled(Color(sampled))
-                                            },
-                                        )
-                                        .build(),
+                                TvPosterImage(
+                                    posterUrl = heroPosterUrl,
                                     contentDescription = null,
+                                    fallbackKind = heroFallbackKind,
                                     contentScale = ContentScale.Crop,
+                                    allowHardware = false,
+                                    onSuccessBitmap = { bmp ->
+                                        val sampled = AmbientPalette.extractAmbientColorInt(bmp, heroItem.vodId)
+                                        onAmbientSampled(Color(sampled))
+                                    },
                                     modifier = Modifier.fillMaxSize(),
                                 )
                                 Box(
@@ -2152,9 +2152,10 @@ private fun TvHomeStage(
                                     .clip(heroThumbShape)
                                     .background(TvPosterCanvasBg),
                             ) {
-                                AsyncImage(
-                                    model = heroPosterUrl,
+                                TvPosterImage(
+                                    posterUrl = heroPosterUrl,
                                     contentDescription = heroItem.vodName,
+                                    fallbackKind = heroFallbackKind,
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier.fillMaxSize(),
                                 )
@@ -2188,6 +2189,7 @@ private fun TvHomeStage(
                     }
                     Spacer(Modifier.height(4.dp))
                     LazyRow(
+                        state = vm.homeContinueRowState,
                         contentPadding = PaddingValues(horizontal = 44.dp, vertical = 12.dp),
                         horizontalArrangement = Arrangement.spacedBy(16.dp),
                     ) {
@@ -2201,9 +2203,10 @@ private fun TvHomeStage(
                                 idleBg = TvPosterCanvasBg,
                                 modifier = Modifier.width(220.dp).height(124.dp),
                             ) {
-                                AsyncImage(
-                                    model = vm.repo.buildPosterProxyUrl(h.vodPic),
+                                TvPosterImage(
+                                    posterUrl = vm.repo.buildPosterProxyUrl(h.vodPic),
                                     contentDescription = h.vodName,
+                                    fallbackKind = PosterFallbackResolver.resolveForHistory(h, vm.findSiteByKey(h.siteKey)),
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier.fillMaxSize(),
                                 )
@@ -2250,6 +2253,7 @@ private fun TvHomeStage(
                     }
                     Spacer(Modifier.height(4.dp))
                     LazyRow(
+                        state = vm.homeFollowRowState,
                         contentPadding = PaddingValues(horizontal = 44.dp, vertical = 14.dp),
                         horizontalArrangement = Arrangement.spacedBy(16.dp),
                     ) {
@@ -2263,9 +2267,10 @@ private fun TvHomeStage(
                                     idleBg = TvPosterCanvasBg,
                                     modifier = Modifier.fillMaxWidth().aspectRatio(2f / 3f),
                                 ) {
-                                    AsyncImage(
-                                        model = vm.repo.buildPosterProxyUrl(f.poster),
+                                    TvPosterImage(
+                                        posterUrl = vm.repo.buildPosterProxyUrl(f.poster),
                                         contentDescription = f.title,
+                                        fallbackKind = PosterFallbackResolver.resolveForFollow(f, vm.findSiteByKey(f.lastBestSiteKey.orEmpty())),
                                         contentScale = ContentScale.Crop,
                                         modifier = Modifier.fillMaxSize(),
                                     )
@@ -2316,6 +2321,7 @@ private fun TvHomeStage(
         if (displayItems.isNotEmpty()) {
             item(key = "spotlight_row") {
                 LazyRow(
+                    state = vm.homeSpotlightRowState,
                     contentPadding = PaddingValues(horizontal = 44.dp, vertical = 12.dp),
                     horizontalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
@@ -2332,9 +2338,10 @@ private fun TvHomeStage(
                                 .width(204.dp)
                                 .height(118.dp),
                         ) { focused ->
-                            AsyncImage(
-                                model = vm.repo.buildPosterProxyUrl(item.vodPic),
+                            TvPosterImage(
+                                posterUrl = vm.repo.buildPosterProxyUrl(item.vodPic),
                                 contentDescription = item.vodName,
+                                fallbackKind = PosterFallbackResolver.resolveForVod(item, vm.findSiteByKey(item.siteKey)),
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.fillMaxSize(),
                             )
@@ -2382,6 +2389,7 @@ private fun TvHomeStage(
         if (payload.categories.isNotEmpty()) {
             item(key = "categories_row") {
                 LazyRow(
+                    state = vm.homeCategoriesRowState,
                     contentPadding = PaddingValues(horizontal = 44.dp, vertical = 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
@@ -2409,6 +2417,7 @@ private fun TvHomeStage(
                     TvPosterTile(
                         item = vod,
                         posterUrl = vm.repo.buildPosterProxyUrl(vod.vodPic),
+                        fallbackKind = PosterFallbackResolver.resolveForVod(vod, vm.findSiteByKey(vod.siteKey)),
                         onFocus = { vm.setFocusedPreview(vod) },
                         onClick = { vm.openVodItem(vod) },
                         modifier = Modifier.weight(1f),
@@ -2556,6 +2565,7 @@ private fun TvCategoryPill(
 private fun TvPosterTile(
     item: VodItem,
     posterUrl: String,
+    fallbackKind: PosterFallbackKind = PosterFallbackResolver.resolveForVod(item),
     onFocus: () -> Unit,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
@@ -2582,9 +2592,10 @@ private fun TvPosterTile(
                 .fillMaxWidth()
                 .aspectRatio(2f / 3f),
         ) {
-            AsyncImage(
-                model = posterUrl,
+            TvPosterImage(
+                posterUrl = posterUrl,
                 contentDescription = item.vodName,
+                fallbackKind = fallbackKind,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
             )
@@ -2978,8 +2989,11 @@ private fun TvDetailStage(vm: TvViewModel, titleHint: String, onBack: () -> Unit
     val lineProbing by vm.lineProbing.collectAsState()
     val follows by vm.follows.collectAsState()
 
-    var lineIdx by remember(detail?.vodId) { mutableIntStateOf(0) }
-    var userManuallyPickedLine by remember(detail?.vodId) { mutableStateOf(false) }
+    val detailKey = remember(detail?.siteKey, detail?.vodId) {
+        "${detail?.siteKey.orEmpty()}::${detail?.vodId.orEmpty()}"
+    }
+    var lineIdx by remember(detailKey) { mutableIntStateOf(vm.getDetailSelectedLine(detailKey).first) }
+    var userManuallyPickedLine by remember(detailKey) { mutableStateOf(vm.getDetailSelectedLine(detailKey).second) }
 
     BackHandler { onBack() }
 
@@ -2992,9 +3006,13 @@ private fun TvDetailStage(vm: TvViewModel, titleHint: String, onBack: () -> Unit
             .maxByOrNull { it.value.speedKbps }
         if (bestAlive != null && bestAlive.key != lineIdx) {
             lineIdx = bestAlive.key
+            vm.setDetailSelectedLine(detailKey, bestAlive.key, false)
         } else if (lineProbes[lineIdx]?.alive == false) {
             val firstNotDead = det.playLines.indices.firstOrNull { lineProbes[it]?.alive != false }
-            if (firstNotDead != null) lineIdx = firstNotDead
+            if (firstNotDead != null) {
+                lineIdx = firstNotDead
+                vm.setDetailSelectedLine(detailKey, firstNotDead, false)
+            }
         }
     }
 
@@ -3017,6 +3035,9 @@ private fun TvDetailStage(vm: TvViewModel, titleHint: String, onBack: () -> Unit
         } else {
             val det: VodDetail = detail!!
             val posterUrl = vm.repo.buildPosterProxyUrl(det.vodPic)
+            val detailFallbackKind = remember(det.siteKey, det.vodId, det.siteName, det.playLines) {
+                PosterFallbackResolver.resolveForDetail(det, vm.findSiteByKey(det.siteKey))
+            }
             val ambient = Color(AmbientPalette.fallbackColorInt("${det.vodId}:${det.vodName}"))
             val safeLineIdx = lineIdx.coerceIn(0, (det.playLines.size - 1).coerceAtLeast(0))
             val normTitle = remember(det.vodName) { vm.repo.normalizeTitle(det.vodName) }
@@ -3025,12 +3046,14 @@ private fun TvDetailStage(vm: TvViewModel, titleHint: String, onBack: () -> Unit
             }
 
             // Blurred poster backdrop blended into deep obsidian-navy canvas
-            AsyncImage(
-                model = posterUrl,
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize().blur(42.dp).alpha(0.32f),
-            )
+            if (PosterFallbackResolver.hasUsablePosterUrl(posterUrl)) {
+                AsyncImage(
+                    model = posterUrl,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize().blur(42.dp).alpha(0.32f),
+                )
+            }
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -3058,9 +3081,10 @@ private fun TvDetailStage(vm: TvViewModel, titleHint: String, onBack: () -> Unit
                             .clip(detailPosterShape)
                             .background(TvPosterCanvasBg),
                     ) {
-                        AsyncImage(
-                            model = posterUrl,
+                        TvPosterImage(
+                            posterUrl = posterUrl,
                             contentDescription = det.vodName,
+                            fallbackKind = detailFallbackKind,
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize(),
                         )
@@ -3215,6 +3239,7 @@ private fun TvDetailStage(vm: TvViewModel, titleHint: String, onBack: () -> Unit
                             TvCategoryPill(label, idx == safeLineIdx) {
                                 userManuallyPickedLine = true
                                 lineIdx = idx
+                                vm.setDetailSelectedLine(detailKey, idx, true)
                             }
                         }
                     }
@@ -3225,6 +3250,7 @@ private fun TvDetailStage(vm: TvViewModel, titleHint: String, onBack: () -> Unit
                 val eps = det.playLines.getOrNull(safeLineIdx)?.episodes.orEmpty()
                 val epRows = eps.chunked(6)
                 LazyColumn(
+                    state = vm.getDetailEpisodeListState("$detailKey::$safeLineIdx"),
                     contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.weight(1f),
@@ -3408,6 +3434,7 @@ private fun TvSearchStage(vm: TvViewModel) {
 
             if (siteOptions.isNotEmpty()) {
                 LazyRow(
+                    state = vm.searchFilterRowState,
                     contentPadding = PaddingValues(horizontal = 44.dp, vertical = 6.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
@@ -3432,6 +3459,7 @@ private fun TvSearchStage(vm: TvViewModel) {
 
             val rows = filteredResults.chunked(5)
             LazyColumn(
+                state = vm.getSearchListState(effectiveFilter),
                 contentPadding = PaddingValues(horizontal = 44.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
                 modifier = Modifier.weight(1f).fillMaxWidth(),
@@ -3445,6 +3473,7 @@ private fun TvSearchStage(vm: TvViewModel) {
                             TvPosterTile(
                                 item = item,
                                 posterUrl = vm.repo.buildPosterProxyUrl(item.vodPic),
+                                fallbackKind = PosterFallbackResolver.resolveForVod(item, vm.findSiteByKey(item.siteKey)),
                                 showSiteBadge = true,
                                 onFocus = {},
                                 onClick = { vm.openVodItem(item) },
@@ -3549,6 +3578,7 @@ private fun TvAggregatePanStage(
                 }
             } else if (driveIdx < 0) {
                 LazyRow(
+                    state = vm.aggDriveRowState,
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
                     horizontalArrangement = Arrangement.spacedBy(18.dp),
                 ) {
@@ -3574,6 +3604,7 @@ private fun TvAggregatePanStage(
             } else {
                 val drive = groups.getOrNull(driveIdx)
                 LazyColumn(
+                    state = vm.getAggItemsListState(driveIdx),
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
@@ -3630,6 +3661,7 @@ private fun TvHistoryStage(vm: TvViewModel) {
             }
         } else {
             LazyColumn(
+                state = vm.historyListState,
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
@@ -3641,9 +3673,10 @@ private fun TvHistoryStage(vm: TvViewModel) {
                         modifier = Modifier.fillMaxWidth(),
                     ) { focused ->
                         Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                            AsyncImage(
-                                model = vm.repo.buildPosterProxyUrl(item.vodPic),
+                            TvPosterImage(
+                                posterUrl = vm.repo.buildPosterProxyUrl(item.vodPic),
                                 contentDescription = item.vodName,
+                                fallbackKind = PosterFallbackResolver.resolveForHistory(item, vm.findSiteByKey(item.siteKey)),
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.width(56.dp).height(78.dp).clip(RoundedCornerShape(8.dp)),
                             )
@@ -3695,7 +3728,8 @@ private fun TvCloudStage(
     val files by vm.cloudFiles.collectAsState()
     val loading by vm.cloudLoading.collectAsState()
     val dirStack by vm.cloudDirStack.collectAsState()
-    var activeProvider by remember { mutableStateOf("quark") }
+    val activeProvider by vm.cloudActiveProvider.collectAsState()
+    val currentDirId = dirStack.lastOrNull()?.first ?: "0"
 
     BackHandler(enabled = dirStack.size > 1) {
         vm.popCloudDir()
@@ -3716,7 +3750,7 @@ private fun TvCloudStage(
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
             providers.forEach { (key, label, authed) ->
                 TvCategoryPill(if (authed) "$label ✓" else label, activeProvider == key) {
-                    activeProvider = key
+                    vm.selectCloudProvider(key)
                     if (authed) vm.loadCloudDir(key, "0")
                 }
             }
@@ -3766,6 +3800,7 @@ private fun TvCloudStage(
             }
         } else {
             LazyColumn(
+                state = vm.getCloudListState(activeProvider, currentDirId),
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
@@ -3867,6 +3902,7 @@ private fun TvSettingsStage(
     ) {
         // Left Column: LAN QR Push first, then「我的设备」below (+ Tips button)
         LazyColumn(
+            state = vm.settingsLeftListState,
             modifier = Modifier.weight(1.12f).fillMaxHeight(),
             contentPadding = PaddingValues(top = 2.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -3942,6 +3978,7 @@ private fun TvSettingsStage(
 
         // Right Column: Source Status, Speed Patrol, Follow Patrol & System Controls
         LazyColumn(
+            state = vm.settingsRightListState,
             modifier = Modifier.weight(0.88f).fillMaxHeight(),
             contentPadding = PaddingValues(top = 2.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),

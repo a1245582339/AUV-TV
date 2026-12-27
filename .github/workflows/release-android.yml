@@ -122,8 +122,9 @@ jobs:
         with:
           gradle-home-cache-cleanup: true
 
-      - name: Decode optional Android release keystore
+      - name: Decode permanent Android release keystore
         env:
+          DRY_RUN: ${{ steps.resolve.outputs.dry_run }}
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         shell: bash
         run: |
@@ -131,7 +132,14 @@ jobs:
           if [[ -n "${ANDROID_KEYSTORE_BASE64:-}" ]]; then
             KS_PATH="${RUNNER_TEMP}/auv-release.jks"
             printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${KS_PATH}"
+            chmod 600 "${KS_PATH}"
             echo "ANDROID_KEYSTORE_PATH=${KS_PATH}" >> "$GITHUB_ENV"
+          elif [[ "${DRY_RUN}" == "true" ]]; then
+            echo "ALLOW_DEBUG_RELEASE_SIGNING=true" >> "$GITHUB_ENV"
+            echo "::warning::dry_run=true without ANDROID_KEYSTORE_BASE64; using ephemeral debug keystore."
+          else
+            echo "::error::Missing ANDROID_KEYSTORE_BASE64 secret! Refusing to sign release APKs with an ephemeral runner debug keystore."
+            exit 1
           fi
 
       - name: Run Android core unit tests & assemble 3 release APKs
@@ -169,6 +177,26 @@ jobs:
           cp -f android/app-mobile/build/outputs/apk/release/app-mobile-release.apk "${OUT_DIR}/${MOBILE_APK}"
           cp -f android/app-tv/build/outputs/apk/release/app-tv-arm64-v8a-release.apk "${OUT_DIR}/${TV64_APK}"
           cp -f android/app-tv/build/outputs/apk/release/app-tv-armeabi-v7a-release.apk "${OUT_DIR}/${TV32_APK}"
+
+          APKSIGNER="$(find "${ANDROID_HOME}/build-tools" -name apksigner | sort -V | tail -n 1)"
+          if [[ -n "${APKSIGNER}" ]]; then
+            FIRST_SHA256=""
+            for apk in "${OUT_DIR}/${MOBILE_APK}" "${OUT_DIR}/${TV64_APK}" "${OUT_DIR}/${TV32_APK}"; do
+              CERT_INFO="$("${APKSIGNER}" verify --print-certs "${apk}")"
+              SHA256="$(echo "${CERT_INFO}" | grep -m1 'certificate SHA-256 digest:' | awk '{print $NF}')"
+              echo "Verified APK signature: $(basename "${apk}") -> SHA-256=${SHA256}"
+              if [[ -z "${SHA256}" ]]; then
+                echo "::error::Could not verify APK signing certificate for ${apk}"
+                exit 1
+              fi
+              if [[ -z "${FIRST_SHA256}" ]]; then
+                FIRST_SHA256="${SHA256}"
+              elif [[ "${SHA256}" != "${FIRST_SHA256}" ]]; then
+                echo "::error::APK signing certificate mismatch across build outputs!"
+                exit 1
+              fi
+            done
+          fi
 
           OUT_DIR="$OUT_DIR" MOBILE_APK="$MOBILE_APK" TV64_APK="$TV64_APK" TV32_APK="$TV32_APK" python3 - <<'PY'
           import datetime

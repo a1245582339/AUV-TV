@@ -2,8 +2,10 @@ package com.auv.tv
 
 import android.app.Application
 import android.os.Build
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.auv.core.TvBoxSite
 import com.auv.core.AggregatePanDriveGroup
 import com.auv.core.ApkUpdater
 import com.auv.core.AuvRepository
@@ -117,6 +119,85 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _focusedPreviewItem = MutableStateFlow<VodItem?>(null)
     val focusedPreviewItem: StateFlow<VodItem?> = _focusedPreviewItem.asStateFlow()
+
+    // --- Persistent Scroll States (preserved across tab switches, overlays & config changes) ---
+    private val homeListStates = LinkedHashMap<String, LazyListState>()
+    val homeContinueRowState = LazyListState()
+    val homeFollowRowState = LazyListState()
+    val homeSpotlightRowState = LazyListState()
+    val homeCategoriesRowState = LazyListState()
+    var homeHeroCarouselIdx: Int = 0
+
+    private val searchListStates = LinkedHashMap<String, LazyListState>()
+    val searchFilterRowState = LazyListState()
+    val historyListState = LazyListState()
+    private val _cloudActiveProvider = MutableStateFlow("quark")
+    val cloudActiveProvider: StateFlow<String> = _cloudActiveProvider.asStateFlow()
+    private val cloudListStates = LinkedHashMap<String, LazyListState>()
+    val settingsLeftListState = LazyListState()
+    val settingsRightListState = LazyListState()
+    val aggDriveRowState = LazyListState()
+    private val aggItemsListStates = LinkedHashMap<Int, LazyListState>()
+    private val detailEpisodeListStates = LinkedHashMap<String, LazyListState>()
+    private val detailSelectedLines = LinkedHashMap<String, Pair<Int, Boolean>>()
+
+    fun getHomeListState(siteKey: String, categoryId: String?): LazyListState {
+        val key = "$siteKey::${categoryId ?: "__recommend__"}"
+        return homeListStates.getOrPut(key) {
+            if (homeListStates.size >= 24) {
+                homeListStates.entries.firstOrNull()?.let { homeListStates.remove(it.key) }
+            }
+            LazyListState()
+        }
+    }
+
+    fun getSearchListState(filterKey: String): LazyListState {
+        val key = filterKey.ifBlank { SearchSiteCandidatePlanner.ALL_SITES_KEY }
+        return searchListStates.getOrPut(key) { LazyListState() }
+    }
+
+    fun selectCloudProvider(provider: String) {
+        _cloudActiveProvider.value = provider
+    }
+
+    fun getCloudListState(provider: String, dirId: String): LazyListState {
+        val key = "$provider::$dirId"
+        return cloudListStates.getOrPut(key) {
+            if (cloudListStates.size >= 32) {
+                cloudListStates.entries.firstOrNull()?.let { cloudListStates.remove(it.key) }
+            }
+            LazyListState()
+        }
+    }
+
+    fun getAggItemsListState(driveIdx: Int): LazyListState {
+        return aggItemsListStates.getOrPut(driveIdx) { LazyListState() }
+    }
+
+    fun getDetailEpisodeListState(detailKey: String): LazyListState {
+        return detailEpisodeListStates.getOrPut(detailKey) {
+            if (detailEpisodeListStates.size >= 16) {
+                detailEpisodeListStates.entries.firstOrNull()?.let { detailEpisodeListStates.remove(it.key) }
+            }
+            LazyListState()
+        }
+    }
+
+    fun getDetailSelectedLine(detailKey: String): Pair<Int, Boolean> {
+        return detailSelectedLines[detailKey] ?: (0 to false)
+    }
+
+    fun setDetailSelectedLine(detailKey: String, lineIdx: Int, manual: Boolean) {
+        if (detailSelectedLines.size >= 24 && !detailSelectedLines.containsKey(detailKey)) {
+            detailSelectedLines.entries.firstOrNull()?.let { detailSelectedLines.remove(it.key) }
+        }
+        detailSelectedLines[detailKey] = lineIdx to manual
+    }
+
+    fun findSiteByKey(siteKey: String): TvBoxSite? {
+        if (siteKey.isBlank()) return null
+        return _subscription.value?.sites?.firstOrNull { it.key == siteKey }
+    }
 
     // Site Health Patrol & Detail 256KB Line Speed Probing
     private val _healthySites = MutableStateFlow(repo.getHealthySites(includeDead = false))
@@ -458,6 +539,8 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     fun clearSearch() {
         searchJob?.cancel()
         searchJob = null
+        searchListStates.clear()
+        searchFilterRowState.requestScrollToItem(0)
         _searchQuery.value = ""
         _searchResults.value = emptyList()
         _searchSiteFilter.value = SearchSiteCandidatePlanner.ALL_SITES_KEY
@@ -480,6 +563,10 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun selectSite(siteKey: String) {
+        if (_activeSiteKey.value != siteKey) {
+            homeHeroCarouselIdx = 0
+            homeCategoriesRowState.requestScrollToItem(0)
+        }
         _activeSiteKey.value = siteKey
         repo.store.activeSiteKey = siteKey
         _activeCategoryId.value = null
@@ -858,6 +945,8 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         searchJob?.cancel()
+        searchListStates.clear()
+        searchFilterRowState.requestScrollToItem(0)
         _searchResults.value = emptyList()
         _searchSiteFilter.value = SearchSiteCandidatePlanner.ALL_SITES_KEY
         _searchProgress.value = 0 to 0
@@ -984,6 +1073,8 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
 
     fun openAggregatePan(siteKey: String, siteName: String, keyword: String) {
         _aggSelectedDriveIdx.value = -1
+        aggItemsListStates.clear()
+        aggDriveRowState.requestScrollToItem(0)
         if (_overlay.value is TvOverlay.AggregatePan) {
             _overlay.value = TvOverlay.AggregatePan(siteKey, siteName, keyword)
         } else {
@@ -1710,6 +1801,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun loadCloudDir(provider: String, dirId: String = "0", folderName: String? = null) {
+        _cloudActiveProvider.value = provider
         if (provider != activeCloudDirProvider || dirId == "0" || dirId == "/" || dirId == "root") {
             activeCloudDirProvider = provider
             _cloudDirStack.value = listOf(dirId to "全部文件")

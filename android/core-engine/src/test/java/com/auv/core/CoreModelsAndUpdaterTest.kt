@@ -747,4 +747,45 @@ class CoreModelsAndUpdaterTest {
             ),
         )
     }
+
+    @Test
+    fun posterFallbackResolverDistinguishesNetdiskBrandsFromStandardVod() {
+        assertFalse(PosterFallbackResolver.hasUsablePosterUrl(""))
+        assertFalse(PosterFallbackResolver.hasUsablePosterUrl("null"))
+        assertFalse(PosterFallbackResolver.hasUsablePosterUrl("undefined"))
+        assertTrue(PosterFallbackResolver.hasUsablePosterUrl("https://img.example.com/a.jpg"))
+
+        assertEquals(
+            PosterFallbackKind.QUARK,
+            PosterFallbackResolver.resolve(siteName = "👽玩偶哥哥┃4K", vodRemarks = "夸克原画"),
+        )
+        assertEquals(
+            PosterFallbackKind.UC,
+            PosterFallbackResolver.resolve(siteName = "UC网盘资源"),
+        )
+        assertEquals(
+            PosterFallbackKind.BAIDU,
+            PosterFallbackResolver.resolve(siteName = "百度网盘合集"),
+        )
+        assertEquals(
+            PosterFallbackKind.ALI,
+            PosterFallbackResolver.resolve(siteName = "小纸条"),
+        )
+        assertEquals(
+            PosterFallbackKind.PAN123,
+            PosterFallbackResolver.resolve(siteName = "123云盘"),
+        )
+        assertEquals(
+            PosterFallbackKind.GENERIC_NETDISK,
+            PosterFallbackResolver.resolve(siteName = "💡聚剧┃四盘"),
+        )
+        assertEquals(
+            PosterFallbackKind.GENERIC_NETDISK,
+            PosterFallbackResolver.resolve(siteName = "资源站", siteCapability = "netdisk"),
+        )
+        assertEquals(
+            PosterFallbackKind.AUV_APP,
+            PosterFallbackResolver.resolve(siteName = "📔厂长┃不卡", vodName = "庆余年"),
+        )
+    }
 }

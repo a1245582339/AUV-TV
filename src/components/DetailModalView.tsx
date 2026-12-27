@@ -23,6 +23,7 @@ import type {
 } from '../types/tvbox';
 import { cleanSiteDisplayName } from '../utils/displayClean';
 import { countRealEpisodesFromEpisodes, isBonusOrPreviewEpisodeName } from '../utils/mediaTitle';
+import { PosterFallbackArtwork } from './PosterFallbackArtwork';
 
 export interface PendingPlayAfterLogin {
   lineIndex: number;
@@ -127,10 +128,15 @@ export const DetailModalView: React.FC<DetailModalViewProps> = ({
   const [, setCredsRevision] = useState(0);
   const [isFollowed, setIsFollowed] = useState(false);
   const [probeMap, setProbeMap] = useState<Map<number, StreamProbeResult>>(new Map());
+  const [detailPosterFailed, setDetailPosterFailed] = useState(false);
 
   const initializedDetailKeyRef = useRef<string>('');
   const userManuallyPickedLineRef = useRef<boolean>(false);
   const crossMatchKeyRef = useRef<string>('');
+
+  useEffect(() => {
+    setDetailPosterFailed(false);
+  }, [detail?.vod_id, detail?.vod_pic]);
 
   useEffect(() => {
     const onCredsUpdated = () => setCredsRevision((v) => v + 1);
@@ -433,12 +439,22 @@ export const DetailModalView: React.FC<DetailModalViewProps> = ({
 
         <div className="tv-detail-hero">
           <div className="tv-detail-poster">
-            {posterSrc ? (
-              <img src={posterSrc} alt={detail.vod_name} referrerPolicy="no-referrer" />
+            {posterSrc && !detailPosterFailed ? (
+              <img
+                src={posterSrc}
+                alt={detail.vod_name}
+                referrerPolicy="no-referrer"
+                onError={() => setDetailPosterFailed(true)}
+              />
             ) : (
-              <div className="tv-poster-placeholder">
-                <span>{detail.vod_name.slice(0, 2)}</span>
-              </div>
+              <PosterFallbackArtwork
+                siteKey={detail.siteKey}
+                siteName={detail.siteName}
+                vodId={detail.vod_id}
+                vodName={detail.vod_name}
+                vodRemarks={detail.vod_remarks}
+                extraHints={detail.playLines.map((l) => l.name)}
+              />
             )}
           </div>
 

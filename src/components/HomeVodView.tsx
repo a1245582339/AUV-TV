@@ -27,6 +27,7 @@ import type {
 import { cleanSiteDisplayName } from '../utils/displayClean';
 import { AppDownloadGateCard } from './AppDownloadGateModal';
 import { PosterCard } from './PosterCard';
+import { PosterFallbackArtwork } from './PosterFallbackArtwork';
 
 interface HomeVodViewProps {
   site: TvBoxSite | null;
@@ -106,6 +107,8 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
   const [panSearchInput, setPanSearchInput] = useState('');
   const [activeSlideIdx, setActiveSlideIdx] = useState(0);
   const [heroPaused, setHeroPaused] = useState(false);
+  const [failedRelayIds, setFailedRelayIds] = useState<Record<string, boolean>>({});
+  const [heroArtFailed, setHeroArtFailed] = useState(false);
   const touchStartXRef = useRef<number | null>(null);
   const isAggPan = isAggregatePanSite(site);
 
@@ -147,6 +150,9 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
   );
 
   const heroPosterSrc = heroItem?.vod_pic ? formatPosterUrl(heroItem.vod_pic) : '';
+  useEffect(() => {
+    setHeroArtFailed(false);
+  }, [heroPosterSrc]);
   const showHero = activeCategoryId === '__recommend__' && !isAggPan && heroItem !== null;
   const spotlightItems = heroSlides;
   const showPersonalShelves =
@@ -334,11 +340,26 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
               </div>
             </div>
 
-            {heroPosterSrc && (
-              <div className="tv-cinema-hero-art" onClick={() => onSelectVod(heroItem)}>
-                <img src={heroPosterSrc} alt={heroItem.vod_name} referrerPolicy="no-referrer" />
-              </div>
-            )}
+            <div className="tv-cinema-hero-art" onClick={() => onSelectVod(heroItem)}>
+              {heroPosterSrc && !heroArtFailed ? (
+                <img
+                  src={heroPosterSrc}
+                  alt={heroItem.vod_name}
+                  referrerPolicy="no-referrer"
+                  onError={() => setHeroArtFailed(true)}
+                />
+              ) : (
+                <PosterFallbackArtwork
+                  siteKey={heroItem.siteKey}
+                  siteName={heroItem.siteName || site?.name}
+                  siteCapability={site?.capability}
+                  siteApi={site?.api}
+                  vodId={heroItem.vod_id}
+                  vodName={heroItem.vod_name}
+                  vodRemarks={heroItem.vod_remarks}
+                />
+              )}
+            </div>
           </div>
 
           {heroSlides.length > 1 && (
@@ -441,12 +462,25 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
                       }}
                     >
                       <div className="tv-relay-thumb">
-                        {pic ? (
-                          <img src={pic} alt={h.vod_name} loading="lazy" referrerPolicy="no-referrer" />
+                        {pic && !failedRelayIds[h.id] ? (
+                          <img
+                            src={pic}
+                            alt={h.vod_name}
+                            loading="lazy"
+                            referrerPolicy="no-referrer"
+                            onError={() =>
+                              setFailedRelayIds((prev) => ({ ...prev, [h.id]: true }))
+                            }
+                          />
                         ) : (
-                          <div className="tv-poster-placeholder">
-                            <span>{h.vod_name.slice(0, 2)}</span>
-                          </div>
+                          <PosterFallbackArtwork
+                            siteKey={h.siteKey}
+                            siteName={h.siteName}
+                            vodId={h.vod_id}
+                            vodName={h.vod_name}
+                            extraHints={[h.lineName || '']}
+                            compact
+                          />
                         )}
                         <div className="tv-relay-scrim" />
                         {siteLabel && <span className="tv-relay-chip">{siteLabel}</span>}

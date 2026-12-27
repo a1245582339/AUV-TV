@@ -38,12 +38,28 @@ android {
 
     signingConfigs {
         create("release") {
-            val ksPath = System.getenv("ANDROID_KEYSTORE_PATH")
-            if (!ksPath.isNullOrBlank() && file(ksPath).exists()) {
+            val envKsPath = System.getenv("ANDROID_KEYSTORE_PATH")?.trim().orEmpty()
+            val localEnvFile = file("${System.getProperty("user.home")}/.config/auv-android/keystore.env")
+            val localProps = if (envKsPath.isEmpty() && localEnvFile.exists()) {
+                localEnvFile.readLines()
+                    .mapNotNull { line ->
+                        val idx = line.indexOf('=')
+                        if (idx > 0 && !line.trimStart().startsWith("#")) {
+                            line.substring(0, idx).trim() to line.substring(idx + 1).trim()
+                        } else null
+                    }
+                    .toMap()
+            } else emptyMap()
+
+            val ksPath = envKsPath.ifEmpty { localProps["ANDROID_KEYSTORE_PATH"].orEmpty() }
+            if (ksPath.isNotBlank() && file(ksPath).exists()) {
                 storeFile = file(ksPath)
-                storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: ""
-                keyAlias = System.getenv("ANDROID_KEY_ALIAS") ?: "auv"
-                keyPassword = System.getenv("ANDROID_KEY_PASSWORD") ?: ""
+                storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                    ?: localProps["ANDROID_KEYSTORE_PASSWORD"].orEmpty()
+                keyAlias = System.getenv("ANDROID_KEY_ALIAS")
+                    ?: localProps["ANDROID_KEY_ALIAS"].orEmpty().ifBlank { "auv" }
+                keyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+                    ?: localProps["ANDROID_KEY_PASSWORD"].orEmpty()
             }
         }
     }
@@ -52,7 +68,17 @@ android {
         release {
             isMinifyEnabled = false
             val relSign = signingConfigs.getByName("release")
-            signingConfig = if (relSign.storeFile != null) relSign else signingConfigs.getByName("debug")
+            if (relSign.storeFile != null) {
+                signingConfig = relSign
+            } else if (System.getenv("CI").equals("true", ignoreCase = true) &&
+                !System.getenv("ALLOW_DEBUG_RELEASE_SIGNING").equals("true", ignoreCase = true)
+            ) {
+                throw org.gradle.api.GradleException(
+                    "Release signing keystore is required in CI (set ANDROID_KEYSTORE_BASE64 secret)."
+                )
+            } else {
+                signingConfig = signingConfigs.getByName("debug")
+            }
         }
     }
 

@@ -1,8 +1,12 @@
 package com.auv.mobile
 
 import android.app.Application
+import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.auv.core.TvBoxSite
 import com.auv.core.AggregatePanDriveGroup
 import com.auv.core.ApkUpdater
 import com.auv.core.AuvRepository
@@ -114,6 +118,96 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _homeError = MutableStateFlow<String?>(null)
     val homeError: StateFlow<String?> = _homeError.asStateFlow()
+
+    // --- Persistent Scroll States (preserved across tab switches, overlays & config changes) ---
+    private val homeListStates = LinkedHashMap<String, LazyListState>()
+    val homeCategoryPillsState = LazyListState()
+    val homeContinueRowState = LazyListState()
+    val homeFollowRowState = LazyListState()
+    var homeHeroPageIndex: Int = 0
+
+    private val searchGridStates = LinkedHashMap<String, LazyGridState>()
+    val searchFilterRowState = LazyListState()
+    val historyListState = LazyListState()
+    private val liveChannelListStates = LinkedHashMap<String, LazyListState>()
+    val liveSourceRowState = LazyListState()
+    val liveGroupRowState = LazyListState()
+    private val _cloudActiveProvider = MutableStateFlow("quark")
+    val cloudActiveProvider: StateFlow<String> = _cloudActiveProvider.asStateFlow()
+    private val cloudListStates = LinkedHashMap<String, LazyListState>()
+    val settingsScrollState = ScrollState(0)
+    val aggDriveListState = LazyListState()
+    private val aggItemsListStates = LinkedHashMap<Int, LazyListState>()
+    private val detailEpisodeGridStates = LinkedHashMap<String, LazyGridState>()
+    private val detailSelectedLines = LinkedHashMap<String, Pair<Int, Boolean>>()
+
+    fun getHomeListState(siteKey: String, categoryId: String?): LazyListState {
+        val key = "$siteKey::${categoryId ?: "__recommend__"}"
+        return homeListStates.getOrPut(key) {
+            if (homeListStates.size >= 24) {
+                homeListStates.entries.firstOrNull()?.let { homeListStates.remove(it.key) }
+            }
+            LazyListState()
+        }
+    }
+
+    fun getSearchGridState(filterKey: String): LazyGridState {
+        val key = filterKey.ifBlank { SearchSiteCandidatePlanner.ALL_SITES_KEY }
+        return searchGridStates.getOrPut(key) { LazyGridState() }
+    }
+
+    fun getLiveChannelListState(sourceIdx: Int, groupIdx: Int): LazyListState {
+        val key = "$sourceIdx::$groupIdx"
+        return liveChannelListStates.getOrPut(key) {
+            if (liveChannelListStates.size >= 32) {
+                liveChannelListStates.entries.firstOrNull()?.let { liveChannelListStates.remove(it.key) }
+            }
+            LazyListState()
+        }
+    }
+
+    fun selectCloudProvider(provider: String) {
+        _cloudActiveProvider.value = provider
+    }
+
+    fun getCloudListState(provider: String, dirId: String): LazyListState {
+        val key = "$provider::$dirId"
+        return cloudListStates.getOrPut(key) {
+            if (cloudListStates.size >= 32) {
+                cloudListStates.entries.firstOrNull()?.let { cloudListStates.remove(it.key) }
+            }
+            LazyListState()
+        }
+    }
+
+    fun getAggItemsListState(driveIdx: Int): LazyListState {
+        return aggItemsListStates.getOrPut(driveIdx) { LazyListState() }
+    }
+
+    fun getDetailEpisodeGridState(detailKey: String): LazyGridState {
+        return detailEpisodeGridStates.getOrPut(detailKey) {
+            if (detailEpisodeGridStates.size >= 16) {
+                detailEpisodeGridStates.entries.firstOrNull()?.let { detailEpisodeGridStates.remove(it.key) }
+            }
+            LazyGridState()
+        }
+    }
+
+    fun getDetailSelectedLine(detailKey: String): Pair<Int, Boolean> {
+        return detailSelectedLines[detailKey] ?: (0 to false)
+    }
+
+    fun setDetailSelectedLine(detailKey: String, lineIdx: Int, manual: Boolean) {
+        if (detailSelectedLines.size >= 24 && !detailSelectedLines.containsKey(detailKey)) {
+            detailSelectedLines.entries.firstOrNull()?.let { detailSelectedLines.remove(it.key) }
+        }
+        detailSelectedLines[detailKey] = lineIdx to manual
+    }
+
+    fun findSiteByKey(siteKey: String): TvBoxSite? {
+        if (siteKey.isBlank()) return null
+        return _subscription.value?.sites?.firstOrNull { it.key == siteKey }
+    }
 
     // Site Health Patrol & Detail 256KB Line Speed Probing
     private val _healthySites = MutableStateFlow(repo.getHealthySites(includeDead = false))
@@ -457,6 +551,8 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     fun clearSearch() {
         searchJob?.cancel()
         searchJob = null
+        searchGridStates.clear()
+        searchFilterRowState.requestScrollToItem(0)
         _searchQuery.value = ""
         _searchResults.value = emptyList()
         _searchSiteFilter.value = SearchSiteCandidatePlanner.ALL_SITES_KEY
@@ -475,6 +571,10 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun selectSite(siteKey: String) {
+        if (_activeSiteKey.value != siteKey) {
+            homeHeroPageIndex = 0
+            homeCategoryPillsState.requestScrollToItem(0)
+        }
         _activeSiteKey.value = siteKey
         repo.store.activeSiteKey = siteKey
         _activeCategoryId.value = null
@@ -872,6 +972,8 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         searchJob?.cancel()
+        searchGridStates.clear()
+        searchFilterRowState.requestScrollToItem(0)
         _searchResults.value = emptyList()
         _searchSiteFilter.value = SearchSiteCandidatePlanner.ALL_SITES_KEY
         _searchProgress.value = 0 to 0
@@ -923,6 +1025,8 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
 
     fun openAggregatePan(siteKey: String, siteName: String, keyword: String) {
         _aggSelectedDriveIdx.value = -1
+        aggItemsListStates.clear()
+        aggDriveListState.requestScrollToItem(0)
         if (_overlayRoute.value is MobileOverlayRoute.AggregatePan) {
             _overlayRoute.value = MobileOverlayRoute.AggregatePan(siteKey, siteName, keyword)
         } else {
@@ -1701,6 +1805,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun loadCloudDir(provider: String, dirId: String = "0", folderName: String? = null) {
+        _cloudActiveProvider.value = provider
         if (provider != activeCloudDirProvider || dirId == "0" || dirId == "/" || dirId == "root") {
             activeCloudDirProvider = provider
             _cloudDirStack.value = listOf(dirId to "全部文件")
