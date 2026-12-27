@@ -28,6 +28,9 @@ jobs:
   build-android:
     runs-on: ubuntu-latest
     name: Build Native Android Mobile (arm64) + Android TV (arm64 & armv7)
+    outputs:
+      tag_name: ${{ steps.resolve.outputs.tag_name }}
+      dry_run: ${{ steps.resolve.outputs.dry_run }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -291,3 +294,12 @@ jobs:
           done
           echo "::error::Failed to upload Android APKs"
           exit 1
+
+  sync-quark:
+    name: Sync Android APKs to Quark Netdisk
+    needs: build-android
+    if: needs.build-android.outputs.dry_run != 'true'
+    uses: ./.github/workflows/sync-quark-release.yml
+    with:
+      tag_name: ${{ needs.build-android.outputs.tag_name }}
+    secrets: inherit

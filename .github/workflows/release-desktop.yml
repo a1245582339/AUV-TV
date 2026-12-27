@@ -1048,3 +1048,12 @@ jobs:
 
           echo "::error::Failed to upload latest.json after 3 attempts"
           exit 1
+
+  sync-quark:
+    name: Sync Desktop Installers to Quark Netdisk
+    needs: [prepare-release, publish-tauri, publish-updater-manifest]
+    if: always() && needs.publish-tauri.result == 'success' && (needs.publish-updater-manifest.result == 'success' || needs.publish-updater-manifest.result == 'skipped')
+    uses: ./.github/workflows/sync-quark-release.yml
+    with:
+      tag_name: ${{ needs.prepare-release.outputs.tag_name }}
+    secrets: inherit

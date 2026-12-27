@@ -1,12 +1,17 @@
 name: Sync Release Assets to Quark Netdisk
 
 on:
-  workflow_run:
-    workflows:
-      - 'Release Desktop Client (Tauri v2)'
-      - 'Release Android Clients (Mobile + Android TV)'
-    types:
-      - completed
+  workflow_call:
+    inputs:
+      tag_name:
+        description: 'Release tag to sync (e.g. android-v1.5.6, macos-v1.5.6, v1.5.5)'
+        required: true
+        type: string
+      force_reupload:
+        description: 'Re-upload files even if a same-size file already exists in Quark'
+        type: boolean
+        required: false
+        default: false
   workflow_dispatch:
     inputs:
       tag_name:
@@ -24,15 +29,12 @@ permissions:
 
 concurrency:
   group: sync-quark-release
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   sync-quark:
     name: Upload User Installers to Quark Netdisk
     runs-on: ubuntu-latest
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      github.event.workflow_run.conclusion == 'success'
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
