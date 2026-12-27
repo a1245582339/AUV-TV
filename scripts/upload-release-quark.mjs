@@ -27,9 +27,16 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
+import net from 'node:net';
 import path from 'node:path';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
+
+// Disable Node 20/22 Happy Eyeballs 250ms per-address SYN timeout, which prematurely kills
+// trans-Pacific US-runner -> China-OSS TCP handshakes when RTT exceeds 250ms.
+if (typeof net.setDefaultAutoSelectFamily === 'function') {
+  net.setDefaultAutoSelectFamily(false);
+}
 
 export const QUARK_API_BASE = 'https://drive-pc.quark.cn/1/clouddrive/';
 export const QUARK_API_FALLBACK_BASE = 'https://drive.quark.cn/1/clouddrive/';
