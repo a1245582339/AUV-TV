@@ -42,7 +42,7 @@ export const DEFAULT_RELEASE_DIR = '/地道影视下载';
 const DEFAULT_PART_SIZE = 4 * 1024 * 1024; // 4 MiB fallback if metadata.part_size is omitted
 const MIN_PART_SIZE = 1024 * 1024; // 1 MiB
 const MAX_PART_SIZE = 32 * 1024 * 1024; // 32 MiB
-const MAX_CONCURRENT_FILES = 3;
+const MAX_CONCURRENT_FILES = 2;
 
 const USER_FACING_EXTS = ['.apk', '.dmg', '.exe', '.msi', '.appimage', '.deb'];
 const RELEASE_TAG_REGEX =
@@ -414,7 +414,7 @@ export function createQuarkClient(rawCookie, { fetchImpl = fetch } = {}) {
             method,
             headers,
             body: body !== undefined ? JSON.stringify(body) : undefined,
-            signal: AbortSignal.timeout(30_000),
+            signal: AbortSignal.timeout(45_000),
           });
           const setCookies = getSetCookiesFromResponse(res);
           if (setCookies.length > 0) {
@@ -612,7 +612,11 @@ export function createQuarkClient(rawCookie, { fetchImpl = fetch } = {}) {
 
           let etagQuoted = '';
           let lastErr;
-          for (let attempt = 1; attempt <= 4; attempt += 1) {
+          const partTimeoutMs = Math.max(
+            180_000,
+            Math.ceil((partBytes.length / (1024 * 1024)) * 30_000)
+          );
+          for (let attempt = 1; attempt <= 5; attempt += 1) {
             try {
               const putDate = new Date().toUTCString();
               const putAuthMeta =
@@ -645,7 +649,7 @@ export function createQuarkClient(rawCookie, { fetchImpl = fetch } = {}) {
                   'x-oss-user-agent': OSS_SDK_UA,
                 },
                 body: partBytes,
-                signal: AbortSignal.timeout(60_000),
+                signal: AbortSignal.timeout(partTimeoutMs),
               });
               if (putRes.ok) {
                 etagQuoted = formatOssQuotedEtag(putRes.headers.get('etag'), partMd5Hex);
@@ -657,10 +661,13 @@ export function createQuarkClient(rawCookie, { fetchImpl = fetch } = {}) {
                 `OSS PUT failed for ${fileName} part ${partNumber}/${totalParts} (HTTP ${putRes.status})${errText ? `: ${errText.slice(0, 240)}` : ''}`
               );
             } catch (err) {
-              lastErr = err;
+              lastErr = new Error(
+                `OSS PUT error for ${fileName} part ${partNumber}/${totalParts} (attempt ${attempt}/5): ${err?.message || err}`
+              );
             }
-            if (attempt < 4) {
-              await new Promise((r) => setTimeout(r, 1500 * attempt));
+            if (attempt < 5) {
+              console.warn(`[quark-upload] retrying: ${lastErr?.message || lastErr}`);
+              await new Promise((r) => setTimeout(r, 2500 * attempt));
             }
           }
           if (lastErr) {
