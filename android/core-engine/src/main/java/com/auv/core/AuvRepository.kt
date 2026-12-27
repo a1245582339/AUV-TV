@@ -11,6 +11,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
@@ -62,6 +65,44 @@ class AuvRepository(
 
     @Volatile
     private var activePairingCode: String? = null
+
+    private val _syncFailureEvents = MutableSharedFlow<SyncFailureNotice>(extraBufferCapacity = 8)
+    val syncFailureEvents: SharedFlow<SyncFailureNotice> = _syncFailureEvents.asSharedFlow()
+
+    private val syncErrorLock = Any()
+    private var lastSyncErrorKey: String = ""
+    private var lastSyncErrorAtMs: Long = 0L
+
+    private fun resetSyncErrorThrottle() {
+        synchronized(syncErrorLock) {
+            lastSyncErrorKey = ""
+            lastSyncErrorAtMs = 0L
+        }
+    }
+
+    fun reportSyncFailure(
+        t: Throwable,
+        provider: String? = getSyncStatus().syncDriveProvider,
+        force: Boolean = false,
+    ): SyncFailureNotice {
+        val notice = NetdiskSyncErrorFormatter.classify(t, provider)
+        val now = System.currentTimeMillis()
+        val dedupKey = "${notice.provider}:${notice.kind.name}"
+        val shouldEmit = synchronized(syncErrorLock) {
+            val allowed = force ||
+                dedupKey != lastSyncErrorKey ||
+                (now - lastSyncErrorAtMs) >= SYNC_ERROR_TOAST_THROTTLE_MS
+            if (allowed) {
+                lastSyncErrorKey = dedupKey
+                lastSyncErrorAtMs = now
+            }
+            allowed
+        }
+        if (shouldEmit) {
+            _syncFailureEvents.tryEmit(notice)
+        }
+        return notice
+    }
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -1239,11 +1280,13 @@ class AuvRepository(
             val res = json.decodeFromString<NetdiskSyncResult>(raw)
             if (res.removed) {
                 store.clearSyncGroupMetadata(clearDriveSelection = false)
+                resetSyncErrorThrottle()
                 return@withLock SyncApplySummary(removedFromGroup = true)
             }
             if (res.pushed || effectiveForcePush) {
                 store.syncDirty = false
             }
+            resetSyncErrorThrottle()
             applyMergedSyncState(
                 merged = res.mergedState,
                 version = res.version,
@@ -1291,7 +1334,13 @@ class AuvRepository(
                 }
                 return@withContext null
             }
-            syncNow(forcePush = force || store.syncDirty)
+            try {
+                syncNow(forcePush = force || store.syncDirty)
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                reportSyncFailure(t, status.syncDriveProvider, force = false)
+                throw t
+            }
         }
 
     suspend fun syncPushQuietly(): Boolean = withContext(Dispatchers.IO) {
@@ -1303,6 +1352,7 @@ class AuvRepository(
         }.onFailure {
             if (it !is CancellationException) {
                 store.syncDirty = true
+                reportSyncFailure(it, status.syncDriveProvider, force = false)
             }
         }.getOrDefault(false)
     }
@@ -1482,6 +1532,7 @@ class AuvRepository(
         private const val NETDISK_PAIR_TIMEOUT_MS = 25_000L
         private const val NETDISK_POLL_TIMEOUT_MS = 12_000L
         private const val NETDISK_SYNC_TIMEOUT_MS = 25_000L
+        private const val SYNC_ERROR_TOAST_THROTTLE_MS = 60_000L
         private val CLOUD_PROVIDER_KEYS = setOf("quark", "uc", "baidu", "ali", "pan123", "bili")
 
         internal fun formatReadableDeviceName(

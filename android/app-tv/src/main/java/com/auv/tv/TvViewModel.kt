@@ -9,6 +9,7 @@ import com.auv.core.TvBoxSite
 import com.auv.core.AggregatePanDriveGroup
 import com.auv.core.ApkUpdater
 import com.auv.core.AuvRepository
+import com.auv.core.NetdiskSyncErrorFormatter
 import com.auv.core.AvailableApkUpdate
 import com.auv.core.ClaimPairingOutcome
 import com.auv.core.CloudCredentials
@@ -76,6 +77,7 @@ data class TvResolveState(
     val stream: ResolvedStream? = null,
     val error: String? = null,
     val authProvider: String? = null,
+    val resolveSeq: Long = 0L,
 )
 
 data class PendingTvSourceChange(
@@ -387,6 +389,11 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     private var claimPairJob: Job? = null
 
     init {
+        viewModelScope.launch {
+            repo.syncFailureEvents.collect { notice ->
+                showBanner(notice.message)
+            }
+        }
         viewModelScope.launch {
             repo.ensureProxyStarted()
             refreshHealthySiteFlows()
@@ -814,11 +821,16 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
         showBanner("已恢复隐藏站点")
     }
 
-    private fun friendlyError(t: Throwable, fallback: String): String = when (t) {
-        is NativeCoreException.AuthRequired -> t.reason
-        is NativeCoreException.ShareDead -> t.reason
-        is NativeCoreException.Failure -> t.reason
-        else -> t.message?.removePrefix("reason=")?.ifBlank { fallback } ?: fallback
+    private fun friendlyError(t: Throwable, fallback: String): String {
+        if (NetdiskSyncErrorFormatter.isQuotaError(t)) {
+            return NetdiskSyncErrorFormatter.classify(t, repo.getSyncStatus().syncDriveProvider).message
+        }
+        return when (t) {
+            is NativeCoreException.AuthRequired -> t.reason
+            is NativeCoreException.ShareDead -> t.reason
+            is NativeCoreException.Failure -> t.reason
+            else -> t.message?.removePrefix("reason=")?.ifBlank { fallback } ?: fallback
+        }
     }
 
     private fun cancelLiveLoad() {
@@ -1142,26 +1154,59 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private var tvResolveJob: Job? = null
+    private var tvResolveSeq: Long = 0L
+    private var lastTvResolveArgs: Triple<VodDetail, Int, Int>? = null
+
     fun resolveEpisode(detail: VodDetail, lineIndex: Int, episodeIndex: Int) {
         val line = detail.playLines.getOrNull(lineIndex) ?: return
         val ep = line.episodes.getOrNull(episodeIndex) ?: return
         val effectiveSiteKey = line.siteKey.ifBlank { detail.siteKey }
         val preferRaw = !line.name.contains("普画") && !ep.url.contains(":hls:")
-        viewModelScope.launch {
-            _resolveState.value = TvResolveState(loading = true)
+        lastTvResolveArgs = Triple(detail, lineIndex, episodeIndex)
+        tvResolveJob?.cancel()
+        val seq = ++tvResolveSeq
+        tvResolveJob = viewModelScope.launch {
+            _resolveState.value = TvResolveState(loading = true, resolveSeq = seq)
             try {
                 val stream = repo.resolvePlayableStream(ep.url, effectiveSiteKey, preferRaw)
-                _resolveState.value = TvResolveState(loading = false, stream = stream)
+                _resolveState.value = TvResolveState(loading = false, stream = stream, resolveSeq = seq)
             } catch (e: NativeCoreException.AuthRequired) {
-                _resolveState.value = TvResolveState(loading = false, error = e.reason, authProvider = e.provider)
+                _resolveState.value = TvResolveState(
+                    loading = false,
+                    error = e.reason,
+                    authProvider = e.provider,
+                    resolveSeq = seq,
+                )
             } catch (e: NativeCoreException.ShareDead) {
-                _resolveState.value = TvResolveState(loading = false, error = e.reason)
+                _resolveState.value = TvResolveState(loading = false, error = e.reason, resolveSeq = seq)
             } catch (e: NativeCoreException.Failure) {
-                _resolveState.value = TvResolveState(loading = false, error = e.reason)
+                _resolveState.value = TvResolveState(loading = false, error = e.reason, resolveSeq = seq)
             } catch (t: Throwable) {
-                _resolveState.value = TvResolveState(loading = false, error = t.message ?: "播放流解析失败")
+                if (t is CancellationException) throw t
+                _resolveState.value = TvResolveState(
+                    loading = false,
+                    error = t.message ?: "播放流解析失败",
+                    resolveSeq = seq,
+                )
             }
         }
+    }
+
+    private fun retryPlayerAfterCloudLogin(loggedInProvider: String?) {
+        val playerOv = _overlay.value as? TvOverlay.Player ?: return
+        val currentResolve = _resolveState.value
+        val neededProvider = currentResolve.authProvider?.trim()?.lowercase()
+        val gotProvider = loggedInProvider?.trim()?.lowercase()
+        if (currentResolve.stream != null && currentResolve.error == null && neededProvider == null) {
+            return
+        }
+        if (!neededProvider.isNullOrBlank() && !gotProvider.isNullOrBlank() && neededProvider != gotProvider) {
+            return
+        }
+        val (detail, lineIdx, epIdx) = lastTvResolveArgs
+            ?: Triple(playerOv.detail, playerOv.lineIndex, playerOv.episodeIndex)
+        resolveEpisode(detail, lineIdx, epIdx)
     }
 
     fun recordPlaybackProgress(
@@ -1540,7 +1585,12 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
                 .onFailure {
-                    if (!silent) showBanner(friendlyError(it, "网盘同步暂时繁忙，稍后自动重试"))
+                    val provider = repo.getSyncStatus().syncDriveProvider
+                    if (silent) {
+                        repo.reportSyncFailure(it, provider, force = false)
+                    } else {
+                        showBanner(NetdiskSyncErrorFormatter.classify(it, provider).message)
+                    }
                 }
             if (!silent) _syncBusy.value = false
         }
@@ -1662,6 +1712,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
                     .any { !it.isNullOrBlank() }
             ) {
                 updated.add("网盘凭证")
+                retryPlayerAfterCloudLogin(null)
             }
             val summary = if (updated.isEmpty()) "配置已更新" else "已收到手机推送：${updated.joinToString(" + ")}"
             _lanPushStatus.value = summary
@@ -1713,6 +1764,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
                                     } else {
                                         showBanner(poll.message.ifBlank { "登录成功" })
                                     }
+                                    retryPlayerAfterCloudLogin(sessionProv)
                                     return@launch
                                 }
                                 "expired" -> {
@@ -1787,6 +1839,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
                     showBanner(
                         if (autoSelectAsSyncDrive) "已登录「123 云盘」并设为同步网盘" else "123 云盘登录成功",
                     )
+                    retryPlayerAfterCloudLogin(SyncDriveProvider.PAN123.key)
                     onSuccess()
                 }
                 .onFailure {

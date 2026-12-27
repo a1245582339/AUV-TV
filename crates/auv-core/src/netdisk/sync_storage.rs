@@ -17,7 +17,94 @@ use url::Url;
 pub const SYNC_DIR_NAME: &str = "地道影视同步";
 pub const SYNC_STATE_FILE_NAME: &str = "auv_sync_state.json";
 pub const SYNC_PAIR_FILE_NAME: &str = "auv_sync_pair.json";
+pub const SYNC_README_FILE_NAME: &str = "请勿删除-地道影视同步说明.txt";
+pub const SYNC_README_CONTENT: &str = "\
+地道影视 · AUV 多端同步说明
+=============================
+
+【这个文件夹和里面的文件是做什么的？】
+本文件夹由「地道影视 · AUV」的「多端同步（我的设备）」功能自动创建，用于在你自己的个人网盘里保存以下同步数据：
+- auv_sync_state.json：已关联设备列表、观看历史、追更记录以及订阅源配置；
+- auv_sync_pair.json：关联新设备时临时生成的 6 位数字匹配码（5 分钟内有效）。
+
+借助这些文件，你可以在手机、电视、电脑和网页端之间自动同步观看进度与追更列表。
+
+【删除或修改会有什么后果？】
+1. 删除 auv_sync_state.json 或整个「地道影视同步」文件夹：
+   - 所有已关联设备之间的多端同步将中断，云端保存的观看历史、追更和订阅源配置会被清空；
+   - 已绑定设备后续同步时可能无法读取历史记录或需要重新关联。
+2. 手动修改同步文件内容导致格式损坏：
+   - 会导致云端历史记录无法解析、同步失效。
+3. 仅删除本说明文档：
+   - 不会影响已有同步数据，但下次写入同步记录时应用会自动重新补回本说明。
+
+【温馨提示】
+- 请保持网盘有足够的可用空间；如果网盘空间已满，观看历史与多端同步将无法继续写入。
+- 如果以后彻底不再使用多端同步，请先在应用「设置 → 我的设备」中断开关联，再手动删除整个文件夹，不会影响网盘里的其他个人文件。
+";
 pub const SYNC_NETDISK_TIMEOUT_MS: u64 = 10_000;
+
+fn sync_file_mime_type(file_name: &str) -> &'static str {
+    if file_name.to_ascii_lowercase().ends_with(".txt") {
+        "text/plain; charset=utf-8"
+    } else {
+        "application/json"
+    }
+}
+
+pub fn is_quota_error_signal(
+    http_status: u16,
+    code: Option<i64>,
+    code_str: Option<&str>,
+    msg: &str,
+) -> bool {
+    if http_status == 507 {
+        return true;
+    }
+    if let Some(c) = code {
+        if matches!(c, 32003 | 41008 | 41016 | 23018 | 31004 | -10 | 31112 | 31075 | 5113) {
+            return true;
+        }
+    }
+    if let Some(cs) = code_str {
+        let lower = cs.to_ascii_lowercase();
+        if lower.contains("quotaexhausted")
+            || lower.contains("capacitynotenough")
+            || lower.contains("spacenotenough")
+            || lower.contains("insufficientstorage")
+        {
+            return true;
+        }
+    }
+    let lower_msg = msg.to_ascii_lowercase();
+    msg.contains("空间不足")
+        || msg.contains("容量不足")
+        || msg.contains("空间已满")
+        || msg.contains("容量已满")
+        || msg.contains("剩余空间")
+        || msg.contains("超出容量")
+        || msg.contains("超出空间")
+        || msg.contains("存储空间")
+        || lower_msg.contains("[quota_exceeded")
+        || lower_msg.contains("quota")
+        || lower_msg.contains("insufficient storage")
+        || lower_msg.contains("no space left")
+        || lower_msg.contains("not enough space")
+        || lower_msg.contains("capacity")
+        || lower_msg.contains("disk full")
+}
+
+fn quota_exceeded_error(provider: CloudProvider, display_name: &str) -> AuvError {
+    AuvError::Network(format!(
+        "[QUOTA_EXCEEDED:{}] {}空间不足，观看历史同步已不可用，请清理网盘空间后重试",
+        provider.as_str(),
+        display_name
+    ))
+}
+
+fn is_quota_auv_error(err: &AuvError) -> bool {
+    is_quota_error_signal(0, None, None, &err.to_string())
+}
 
 const OSS_USER_AGENT: &str =
     "aliyun-sdk-js/6.6.1 Chrome 98.0.4758.80 on Windows 10 64-bit";
@@ -65,8 +152,10 @@ pub async fn read_sync_file(
     }
 }
 
-/// Unified async writer for sync JSON files stored under `/地道影视同步/<file_name>`
+/// Unified async writer for sync files stored under `/地道影视同步/<file_name>`
 /// across all 5 supported personal cloud drives (`Quark | Uc | Ali | Baidu | Pan123`).
+/// Whenever writing a sync record (other than the README itself), ensures the sync folder
+/// contains `请勿删除-地道影视同步说明.txt` (creating it once if missing, skipping if already present).
 pub async fn write_sync_file(
     rt: &NetdiskRuntime,
     provider: CloudProvider,
@@ -74,15 +163,130 @@ pub async fn write_sync_file(
     content: &str,
 ) -> AuvResult<()> {
     let clean_name = validate_sync_file_name(file_name)?;
+    let mut quark_had_readme: Option<bool> = None;
     match provider {
-        CloudProvider::Quark => write_quark_like(rt, QUARK_CFG, clean_name, content).await,
-        CloudProvider::Uc => write_quark_like(rt, UC_CFG, clean_name, content).await,
-        CloudProvider::Ali => write_ali(rt, clean_name, content).await,
-        CloudProvider::Baidu => write_baidu(rt, clean_name, content).await,
-        CloudProvider::Pan123 => write_pan123(rt, clean_name, content).await,
-        CloudProvider::Bili => Err(AuvError::Other(
-            "该平台不支持网盘文件同步，请选择夸克 / UC / 阿里云盘 / 百度网盘 / 123云盘".into(),
-        )),
+        CloudProvider::Quark => {
+            quark_had_readme = Some(
+                write_quark_like(rt, QUARK_CFG, clean_name, content, None).await?,
+            );
+        }
+        CloudProvider::Uc => {
+            quark_had_readme = Some(
+                write_quark_like(rt, UC_CFG, clean_name, content, None).await?,
+            );
+        }
+        CloudProvider::Ali => write_ali(rt, clean_name, content).await?,
+        CloudProvider::Baidu => write_baidu(rt, clean_name, content).await?,
+        CloudProvider::Pan123 => write_pan123(rt, clean_name, content).await?,
+        CloudProvider::Bili => {
+            return Err(AuvError::Other(
+                "该平台不支持网盘文件同步，请选择夸克 / UC / 阿里云盘 / 百度网盘 / 123云盘"
+                    .into(),
+            ));
+        }
+    }
+
+    if clean_name != SYNC_README_FILE_NAME {
+        ensure_sync_readme_if_missing(rt, provider, quark_had_readme).await?;
+    }
+    Ok(())
+}
+
+fn readme_cache_key(rt: &NetdiskRuntime, provider: CloudProvider) -> String {
+    let creds = rt.credentials();
+    let raw = match provider {
+        CloudProvider::Quark => creds.quark_cookie,
+        CloudProvider::Uc => creds.uc_cookie,
+        CloudProvider::Ali => creds.ali_refresh_token,
+        CloudProvider::Baidu => creds.baidu_cookie,
+        CloudProvider::Pan123 => creds.pan123_token,
+        CloudProvider::Bili => String::new(),
+    };
+    let prefix: String = raw.chars().take(32).collect();
+    format!("sync_readme:{}:{}", provider.as_str(), prefix)
+}
+
+async fn ensure_sync_readme_if_missing(
+    rt: &NetdiskRuntime,
+    provider: CloudProvider,
+    quark_had_readme: Option<bool>,
+) -> AuvResult<()> {
+    let cache_key = readme_cache_key(rt, provider);
+    if let Ok(g) = rt.temp_dir_cache.lock() {
+        if g.contains_key(&cache_key) {
+            return Ok(());
+        }
+    }
+
+    let result: AuvResult<()> = async {
+        let already_exists = match provider {
+            CloudProvider::Quark => {
+                if let Some(has) = quark_had_readme {
+                    has
+                } else {
+                    quark_like_file_exists(rt, QUARK_CFG, SYNC_README_FILE_NAME).await?
+                }
+            }
+            CloudProvider::Uc => {
+                if let Some(has) = quark_had_readme {
+                    has
+                } else {
+                    quark_like_file_exists(rt, UC_CFG, SYNC_README_FILE_NAME).await?
+                }
+            }
+            CloudProvider::Ali => ali_file_exists(rt, SYNC_README_FILE_NAME).await?,
+            CloudProvider::Baidu => baidu_file_exists(rt, SYNC_README_FILE_NAME).await?,
+            CloudProvider::Pan123 => pan123_file_exists(rt, SYNC_README_FILE_NAME).await?,
+            CloudProvider::Bili => true,
+        };
+
+        if !already_exists {
+            match provider {
+                CloudProvider::Quark => {
+                    let _ = write_quark_like(
+                        rt,
+                        QUARK_CFG,
+                        SYNC_README_FILE_NAME,
+                        SYNC_README_CONTENT,
+                        Some(Vec::new()),
+                    )
+                    .await?;
+                }
+                CloudProvider::Uc => {
+                    let _ = write_quark_like(
+                        rt,
+                        UC_CFG,
+                        SYNC_README_FILE_NAME,
+                        SYNC_README_CONTENT,
+                        Some(Vec::new()),
+                    )
+                    .await?;
+                }
+                CloudProvider::Ali => {
+                    write_ali(rt, SYNC_README_FILE_NAME, SYNC_README_CONTENT).await?;
+                }
+                CloudProvider::Baidu => {
+                    write_baidu(rt, SYNC_README_FILE_NAME, SYNC_README_CONTENT).await?;
+                }
+                CloudProvider::Pan123 => {
+                    write_pan123(rt, SYNC_README_FILE_NAME, SYNC_README_CONTENT).await?;
+                }
+                CloudProvider::Bili => {}
+            }
+        }
+
+        if let Ok(mut g) = rt.temp_dir_cache.lock() {
+            g.insert(cache_key, "1".to_string());
+        }
+        Ok(())
+    }
+    .await;
+
+    match result {
+        Ok(()) => Ok(()),
+        Err(err) if is_quota_auv_error(&err) => Err(err),
+        // Non-quota helper README errors should not fail an already-committed sync write
+        Err(_) => Ok(()),
     }
 }
 
@@ -408,6 +612,14 @@ async fn quark_like_list_dir(
     *cookie = rt.sync_rotated_cookie(cfg.provider, cookie, &res.set_cookies);
     let val: Value = res.json().unwrap_or(Value::Null);
     check_quark_like_auth(cfg, res.status, &val)?;
+    if is_quota_error_signal(
+        res.status,
+        val.get("code").and_then(|v| v.as_i64()),
+        None,
+        val.get("message").and_then(|v| v.as_str()).unwrap_or(""),
+    ) {
+        return Err(quota_exceeded_error(cfg.provider, cfg.display_name));
+    }
     if !res.is_ok() {
         return Err(AuvError::Network(format!(
             "{}列出目录失败 (HTTP {})",
@@ -472,6 +684,14 @@ async fn quark_like_find_or_create_sync_dir(
     *cookie = rt.sync_rotated_cookie(cfg.provider, cookie, &res.set_cookies);
     let val: Value = res.json().unwrap_or(Value::Null);
     check_quark_like_auth(cfg, res.status, &val)?;
+    if is_quota_error_signal(
+        res.status,
+        val.get("code").and_then(|v| v.as_i64()),
+        None,
+        val.get("message").and_then(|v| v.as_str()).unwrap_or(""),
+    ) {
+        return Err(quota_exceeded_error(cfg.provider, cfg.display_name));
+    }
 
     if let Some(fid) = val.pointer("/data/fid").and_then(|v| v.as_str()) {
         if !fid.is_empty() {
@@ -632,6 +852,14 @@ async fn quark_like_upload_auth(
     *cookie = rt.sync_rotated_cookie(cfg.provider, cookie, &res.set_cookies);
     let val: Value = res.json().unwrap_or(Value::Null);
     check_quark_like_auth(cfg, res.status, &val)?;
+    if is_quota_error_signal(
+        res.status,
+        val.get("code").and_then(|v| v.as_i64()),
+        None,
+        val.get("message").and_then(|v| v.as_str()).unwrap_or(""),
+    ) {
+        return Err(quota_exceeded_error(cfg.provider, cfg.display_name));
+    }
     val.pointer("/data/auth_key")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
@@ -693,12 +921,27 @@ async fn quark_like_rename_fid(
     let _ = rt.transport.send(req).await;
 }
 
+async fn quark_like_file_exists(
+    rt: &NetdiskRuntime,
+    cfg: QuarkLikeConfig,
+    file_name: &str,
+) -> AuvResult<bool> {
+    let mut cookie = ensure_quark_like_cookie(rt, cfg).await?;
+    let Some(dir_fid) = quark_like_find_or_create_sync_dir(rt, cfg, &mut cookie, false).await?
+    else {
+        return Ok(false);
+    };
+    let entries = quark_like_list_dir(rt, cfg, &dir_fid, &mut cookie).await?;
+    Ok(entries.iter().any(|e| !e.is_dir() && e.file_name == file_name))
+}
+
 async fn write_quark_like(
     rt: &NetdiskRuntime,
     cfg: QuarkLikeConfig,
     file_name: &str,
     content: &str,
-) -> AuvResult<()> {
+    prelisted_entries: Option<Vec<QuarkLikeEntry>>,
+) -> AuvResult<bool> {
     let mut cookie = ensure_quark_like_cookie(rt, cfg).await?;
     let dir_fid = quark_like_find_or_create_sync_dir(rt, cfg, &mut cookie, true)
         .await?
@@ -707,7 +950,13 @@ async fn write_quark_like(
         })?;
 
     // Snapshot existing same-name file IDs so we clean them up ONLY after the new upload finishes
-    let existing = quark_like_list_dir(rt, cfg, &dir_fid, &mut cookie).await?;
+    let existing = match prelisted_entries {
+        Some(list) => list,
+        None => quark_like_list_dir(rt, cfg, &dir_fid, &mut cookie).await?,
+    };
+    let had_readme = existing
+        .iter()
+        .any(|e| !e.is_dir() && e.file_name == SYNC_README_FILE_NAME);
     let old_fids: Vec<String> = existing
         .into_iter()
         .filter(|e| !e.is_dir() && e.file_name == file_name)
@@ -719,7 +968,7 @@ async fn write_quark_like(
     let file_md5 = md5_hex(bytes);
     let file_sha1 = sha1_hex(bytes);
     let now_ms = now_unix_ms();
-    let mime_type = "application/json";
+    let mime_type = sync_file_mime_type(file_name);
 
     // Step 1: file/upload/pre
     let mut pre_req = HttpRequest::post_json(
@@ -747,6 +996,17 @@ async fn write_quark_like(
     cookie = rt.sync_rotated_cookie(cfg.provider, &cookie, &pre_res.set_cookies);
     let pre_val: Value = pre_res.json().unwrap_or(Value::Null);
     check_quark_like_auth(cfg, pre_res.status, &pre_val)?;
+    if is_quota_error_signal(
+        pre_res.status,
+        pre_val.get("code").and_then(|v| v.as_i64()),
+        None,
+        pre_val
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
+    ) {
+        return Err(quota_exceeded_error(cfg.provider, cfg.display_name));
+    }
     if !pre_res.is_ok()
         || pre_val
             .get("code")
@@ -1014,6 +1274,17 @@ async fn write_quark_like(
             cookie = rt.sync_rotated_cookie(cfg.provider, &cookie, &fin_res.set_cookies);
             let fin_val: Value = fin_res.json().unwrap_or(Value::Null);
             check_quark_like_auth(cfg, fin_res.status, &fin_val)?;
+            if is_quota_error_signal(
+                fin_res.status,
+                fin_val.get("code").and_then(|v| v.as_i64()),
+                None,
+                fin_val
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(""),
+            ) {
+                return Err(quota_exceeded_error(cfg.provider, cfg.display_name));
+            }
             if !fin_res.is_ok()
                 || fin_val
                     .get("code")
@@ -1055,7 +1326,7 @@ async fn write_quark_like(
         quark_like_rename_fid(rt, cfg, &cookie, &new_fid, file_name).await;
     }
 
-    Ok(())
+    Ok(had_readme)
 }
 
 // ============================================================================
@@ -1168,11 +1439,22 @@ async fn ali_post_json(
             "阿里云盘登录已失效，请重新扫码登录",
         ));
     }
+    if is_quota_error_signal(
+        res.status,
+        None,
+        val.get("code").and_then(|v| v.as_str()),
+        val.get("message").and_then(|v| v.as_str()).unwrap_or(""),
+    ) {
+        return Err(quota_exceeded_error(CloudProvider::Ali, "阿里云盘"));
+    }
     if !res.is_ok() {
         return Err(AuvError::Network(format!(
             "阿里云盘请求失败 (HTTP {}): {}",
             res.status,
-            val.get("message").and_then(|v| v.as_str()).unwrap_or("")
+            val.get("message")
+                .and_then(|v| v.as_str())
+                .or_else(|| val.get("code").and_then(|v| v.as_str()))
+                .unwrap_or("")
         )));
     }
     Ok(val)
@@ -1331,6 +1613,38 @@ async fn read_ali(rt: &NetdiskRuntime, file_name: &str) -> AuvResult<Option<Stri
     Ok(Some(res.text()))
 }
 
+async fn ali_file_exists(rt: &NetdiskRuntime, file_name: &str) -> AuvResult<bool> {
+    let session = get_ali_session(rt).await?;
+    let drive_id = ali_sync_drive_id(&session);
+    let Some(dir_id) = ali_find_or_create_sync_dir(rt, &session, false).await? else {
+        return Ok(false);
+    };
+    let list_val = ali_post_json(
+        rt,
+        &session.access_token,
+        "/adrive/v2/file/list",
+        json!({
+            "drive_id": drive_id,
+            "parent_file_id": dir_id,
+            "limit": 100,
+            "order_by": "updated_at",
+            "order_direction": "DESC",
+        }),
+    )
+    .await?;
+    let found = list_val
+        .get("items")
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items.iter().any(|item| {
+                item.get("type").and_then(|v| v.as_str()) == Some("file")
+                    && item.get("name").and_then(|v| v.as_str()) == Some(file_name)
+            })
+        })
+        .unwrap_or(false);
+    Ok(found)
+}
+
 async fn write_ali(rt: &NetdiskRuntime, file_name: &str, content: &str) -> AuvResult<()> {
     let session = get_ali_session(rt).await?;
     let drive_id = ali_sync_drive_id(&session);
@@ -1466,7 +1780,53 @@ async fn baidu_ensure_sync_dir(rt: &NetdiskRuntime, cookie: &str) -> AuvResult<(
             "百度网盘登录已失效，请重新扫码登录",
         ));
     }
+    if is_quota_error_signal(
+        res.status,
+        val.get("errno").and_then(|v| v.as_i64()),
+        None,
+        val.get("errmsg").and_then(|v| v.as_str()).unwrap_or(""),
+    ) {
+        return Err(quota_exceeded_error(CloudProvider::Baidu, "百度网盘"));
+    }
     Ok(())
+}
+
+async fn baidu_file_exists(rt: &NetdiskRuntime, file_name: &str) -> AuvResult<bool> {
+    let cookie = rt.credentials().baidu_cookie;
+    if cookie.trim().is_empty() {
+        return Ok(false);
+    }
+    let dir_path = format!("/{}", SYNC_DIR_NAME);
+    let mut u = Url::parse("https://pan.baidu.com/api/list").unwrap();
+    u.query_pairs_mut()
+        .append_pair("dir", &dir_path)
+        .append_pair("web", "1")
+        .append_pair("channel", "chunlei")
+        .append_pair("app_id", "250528")
+        .append_pair("clienttype", "0")
+        .append_pair("num", "100")
+        .append_pair("page", "1");
+    let mut req = HttpRequest::get(u.to_string());
+    req.ua = Some(BROWSER_HTML_UA.to_string());
+    req.referer = Some("https://pan.baidu.com/disk/main".to_string());
+    req.cookie = Some(cookie);
+    req.timeout_ms = Some(SYNC_NETDISK_TIMEOUT_MS);
+    let res = rt.transport.send(req).await?;
+    if !res.is_ok() {
+        return Ok(false);
+    }
+    let val: Value = res.json().unwrap_or(Value::Null);
+    let found = val
+        .get("list")
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items.iter().any(|item| {
+                item.get("isdir").and_then(|v| v.as_i64()).unwrap_or(0) == 0
+                    && item.get("server_filename").and_then(|v| v.as_str()) == Some(file_name)
+            })
+        })
+        .unwrap_or(false);
+    Ok(found)
 }
 
 fn is_baidu_pcs_not_found(status: u16, body_text: &str) -> bool {
@@ -1624,8 +1984,10 @@ async fn write_baidu(rt: &NetdiskRuntime, file_name: &str, content: &str) -> Auv
     let mut multipart = Vec::with_capacity(content.len() + 256);
     multipart.extend_from_slice(
         format!(
-            "--{}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{}\"\r\nContent-Type: application/json\r\n\r\n",
-            boundary, file_name
+            "--{}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{}\"\r\nContent-Type: {}\r\n\r\n",
+            boundary,
+            file_name,
+            sync_file_mime_type(file_name)
         )
         .as_bytes(),
     );
@@ -1650,22 +2012,35 @@ async fn write_baidu(rt: &NetdiskRuntime, file_name: &str, content: &str) -> Auv
             "百度网盘登录已失效，请重新扫码登录",
         ));
     }
+    if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+        let code = val
+            .get("error_code")
+            .and_then(|v| v.as_i64())
+            .or_else(|| val.get("errno").and_then(|v| v.as_i64()));
+        let msg = val
+            .get("error_msg")
+            .and_then(|v| v.as_str())
+            .or_else(|| val.get("errmsg").and_then(|v| v.as_str()))
+            .unwrap_or(&txt);
+        if is_quota_error_signal(res.status, code, None, msg) {
+            return Err(quota_exceeded_error(CloudProvider::Baidu, "百度网盘"));
+        }
+        if let Some(ec) = code {
+            if ec != 0 {
+                return Err(AuvError::Network(format!(
+                    "百度网盘上传返回错误 ({}): {}",
+                    ec, msg
+                )));
+            }
+        }
+    } else if is_quota_error_signal(res.status, None, None, &txt) {
+        return Err(quota_exceeded_error(CloudProvider::Baidu, "百度网盘"));
+    }
     if !res.is_ok() {
         return Err(AuvError::Network(format!(
             "百度网盘上传同步文件失败 (HTTP {}): {}",
             res.status, txt
         )));
-    }
-    if let Ok(val) = serde_json::from_str::<Value>(&txt) {
-        if let Some(ec) = val.get("error_code").and_then(|v| v.as_i64()) {
-            if ec != 0 {
-                return Err(AuvError::Network(format!(
-                    "百度网盘上传返回错误 ({}): {}",
-                    ec,
-                    val.get("error_msg").and_then(|v| v.as_str()).unwrap_or("")
-                )));
-            }
-        }
     }
     Ok(())
 }
@@ -1710,6 +2085,10 @@ fn check_pan123_response(http_status: u16, val: &Value, op: &str) -> AuvResult<(
             "123 云盘登录已失效，请重新登录",
         ));
     }
+    let msg = val.get("message").and_then(|v| v.as_str()).unwrap_or("");
+    if is_quota_error_signal(http_status, code, None, msg) {
+        return Err(quota_exceeded_error(CloudProvider::Pan123, "123 云盘"));
+    }
     if !((200..300).contains(&http_status)) {
         return Err(AuvError::Network(format!(
             "123 云盘{}失败 (HTTP {})",
@@ -1720,9 +2099,7 @@ fn check_pan123_response(http_status: u16, val: &Value, op: &str) -> AuvResult<(
         if c != 0 {
             return Err(AuvError::Network(format!(
                 "123 云盘{}失败 (code {}): {}",
-                op,
-                c,
-                val.get("message").and_then(|v| v.as_str()).unwrap_or("")
+                op, c, msg
             )));
         }
     }
@@ -1913,6 +2290,19 @@ async fn read_pan123(rt: &NetdiskRuntime, file_name: &str) -> AuvResult<Option<S
         )));
     }
     Ok(Some(file_res.text()))
+}
+
+async fn pan123_file_exists(rt: &NetdiskRuntime, file_name: &str) -> AuvResult<bool> {
+    let auth_header = pan123_auth_header(&rt.credentials().pan123_token)?;
+    let Some(dir_id) = pan123_find_or_create_sync_dir(rt, &auth_header, false).await? else {
+        return Ok(false);
+    };
+    let items = pan123_list_dir(rt, &auth_header, dir_id).await?;
+    Ok(items.iter().any(|it| {
+        it.get("Type").and_then(|v| v.as_i64()).unwrap_or(0) == 0
+            && it.get("Trashed").and_then(|v| v.as_i64()).unwrap_or(0) == 0
+            && it.get("FileName").and_then(|v| v.as_str()) == Some(file_name)
+    }))
 }
 
 async fn write_pan123(rt: &NetdiskRuntime, file_name: &str, content: &str) -> AuvResult<()> {
@@ -2130,6 +2520,8 @@ mod tests {
             let del_c = deleted_fids.clone();
             let put_c = saw_oss_put.clone();
             let xml_c = saw_complete_xml.clone();
+            let pending_name = Arc::new(Mutex::new(String::new()));
+            let pname_c = pending_name.clone();
             let pending_content = Arc::new(Mutex::new(String::new()));
             let pend_c = pending_content.clone();
 
@@ -2181,7 +2573,9 @@ mod tests {
                     return json_resp(200, json!({ "code": 0, "data": { "list": list } }));
                 }
                 if req.url.contains("file/upload/pre") {
-                    assert_eq!(body_val["file_name"], SYNC_STATE_FILE_NAME);
+                    let fname = body_val["file_name"].as_str().unwrap().to_string();
+                    assert!(fname == SYNC_STATE_FILE_NAME || fname == SYNC_README_FILE_NAME);
+                    *pname_c.lock().unwrap() = fname.clone();
                     return json_resp(
                         200,
                         json!({
@@ -2190,7 +2584,7 @@ mod tests {
                                 "finish": false,
                                 "task_id": "t_1",
                                 "upload_id": "u_1",
-                                "obj_key": "obj/auv_sync_state.json",
+                                "obj_key": format!("obj/{}", fname),
                                 "bucket": "bkt-sync",
                                 "upload_url": "oss-cn-shanghai.aliyuncs.com",
                                 "auth_info": "ai_1",
@@ -2235,15 +2629,15 @@ mod tests {
                     }
                 }
                 if req.url.contains("file/upload/finish") {
+                    let fname = pname_c.lock().unwrap().clone();
                     let content = pend_c.lock().unwrap().clone();
-                    st_c.lock().unwrap().insert(
-                        "new_fid_2".to_string(),
-                        (SYNC_STATE_FILE_NAME.to_string(), content),
-                    );
-                    return json_resp(
-                        200,
-                        json!({ "code": 0, "data": { "fid": "new_fid_2" } }),
-                    );
+                    let fid = if fname == SYNC_STATE_FILE_NAME {
+                        "new_fid_2".to_string()
+                    } else {
+                        "readme_fid_1".to_string()
+                    };
+                    st_c.lock().unwrap().insert(fid.clone(), (fname, content));
+                    return json_resp(200, json!({ "code": 0, "data": { "fid": fid } }));
                 }
                 if req.url.contains("file/delete") {
                     for fid in body_val["filelist"].as_array().unwrap() {
@@ -2292,6 +2686,10 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(read_back.as_deref(), Some(payload));
+            let readme_back = read_sync_file(&rt, provider, SYNC_README_FILE_NAME)
+                .await
+                .unwrap();
+            assert_eq!(readme_back.as_deref(), Some(SYNC_README_CONTENT));
         }
     }
 
@@ -2479,13 +2877,33 @@ mod tests {
                     && req.url.contains("method=upload")
                 {
                     assert!(req.url.contains("ondup=overwrite"));
+                    let parsed_u = Url::parse(&req.url).unwrap();
+                    let path_val = parsed_u
+                        .query_pairs()
+                        .find(|(k, _)| k == "path")
+                        .map(|(_, v)| v.to_string())
+                        .unwrap_or_default();
+                    let fname = path_val
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(SYNC_STATE_FILE_NAME)
+                        .to_string();
                     let raw = String::from_utf8(req.body.unwrap_or_default()).unwrap();
                     let json_start = raw.find("\r\n\r\n").unwrap() + 4;
                     let json_end = raw.rfind("\r\n--").unwrap();
                     st_c.lock()
                         .unwrap()
-                        .insert(SYNC_STATE_FILE_NAME.to_string(), raw[json_start..json_end].to_string());
-                    return json_resp(200, json!({ "path": "/地道影视同步/auv_sync_state.json" }));
+                        .insert(fname, raw[json_start..json_end].to_string());
+                    return json_resp(200, json!({ "path": path_val }));
+                }
+                if req.url.contains("pan.baidu.com/api/list") {
+                    let list: Vec<Value> = st_c
+                        .lock()
+                        .unwrap()
+                        .keys()
+                        .map(|name| json!({ "server_filename": name, "isdir": 0 }))
+                        .collect();
+                    return json_resp(200, json!({ "errno": 0, "list": list }));
                 }
                 if req.url.contains("d.pcs.baidu.com/rest/2.0/pcs/file")
                     && req.url.contains("method=download")
@@ -2609,7 +3027,10 @@ mod tests {
                 }
                 if req.url.contains("/b/api/file/upload_request") {
                     assert_eq!(body_val["duplicate"], 2);
-                    steps_c.lock().unwrap().push("upload_request".into());
+                    let fname = body_val["fileName"].as_str().unwrap_or(SYNC_STATE_FILE_NAME);
+                    if fname == SYNC_STATE_FILE_NAME {
+                        steps_c.lock().unwrap().push("upload_request".into());
+                    }
                     return json_resp(
                         200,
                         json!({
@@ -2617,7 +3038,7 @@ mod tests {
                             "data": {
                                 "Reuse": false,
                                 "Bucket": "pan123-bkt",
-                                "Key": "k_sync",
+                                "Key": fname,
                                 "UploadId": "u_123",
                                 "FileId": 999,
                                 "StorageNode": "node_a"
@@ -2626,32 +3047,42 @@ mod tests {
                     );
                 }
                 if req.url.contains("/b/api/file/s3_repare_upload_parts_batch") {
-                    steps_c.lock().unwrap().push("prepare_parts".into());
+                    let key = body_val["key"].as_str().unwrap_or(SYNC_STATE_FILE_NAME);
+                    if key == SYNC_STATE_FILE_NAME {
+                        steps_c.lock().unwrap().push("prepare_parts".into());
+                    }
                     return json_resp(
                         200,
                         json!({
                             "code": 0,
                             "data": {
-                                "presignedUrls": { "1": "https://s3-123.mock/part1" }
+                                "presignedUrls": { "1": format!("https://s3-123.mock/{}", key) }
                             }
                         }),
                     );
                 }
-                if req.url == "https://s3-123.mock/part1" && req.method == "PUT" {
-                    steps_c.lock().unwrap().push("put_part".into());
+                if req.url.starts_with("https://s3-123.mock/") && req.method == "PUT" {
+                    let key = req.url.trim_start_matches("https://s3-123.mock/").to_string();
+                    if key == SYNC_STATE_FILE_NAME {
+                        steps_c.lock().unwrap().push("put_part".into());
+                    }
                     let s = String::from_utf8(req.body.unwrap_or_default()).unwrap();
-                    st_c.lock().unwrap().insert(SYNC_STATE_FILE_NAME.to_string(), s);
+                    st_c.lock().unwrap().insert(key, s);
                     return HttpResponse {
                         status: 200,
                         ..Default::default()
                     };
                 }
                 if req.url.contains("/b/api/file/s3_complete_multipart_upload") {
-                    steps_c.lock().unwrap().push("s3_complete".into());
+                    if body_val["key"].as_str() == Some(SYNC_STATE_FILE_NAME) {
+                        steps_c.lock().unwrap().push("s3_complete".into());
+                    }
                     return json_resp(200, json!({ "code": 0 }));
                 }
                 if req.url.contains("/b/api/file/upload_complete") {
-                    steps_c.lock().unwrap().push("upload_complete".into());
+                    if steps_c.lock().unwrap().last().map(|s| s.as_str()) == Some("s3_complete") {
+                        steps_c.lock().unwrap().push("upload_complete".into());
+                    }
                     return json_resp(200, json!({ "code": 0 }));
                 }
                 if req.url.contains("/b/api/file/download_info") {
@@ -2757,5 +3188,99 @@ mod tests {
         assert!(read_sync_file(&rt, CloudProvider::Bili, SYNC_STATE_FILE_NAME)
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn test_readme_skipped_when_already_present_and_quota_error_tagged() {
+        let uploaded_names = Arc::new(Mutex::new(Vec::<String>::new()));
+        let up_c = uploaded_names.clone();
+        // Existing folder ALREADY has SYNC_README_FILE_NAME -> must NOT re-upload README
+        let rt_existing = make_runtime(
+            CloudCredentials {
+                quark_cookie: "__pus=ok; __puus=ok".into(),
+                ..Default::default()
+            },
+            move |req| {
+                let body_val: Value = req
+                    .body
+                    .as_deref()
+                    .and_then(|b| serde_json::from_slice(b).ok())
+                    .unwrap_or(Value::Null);
+                if req.url.contains("auth/pc/flush") {
+                    return json_resp(200, json!({ "code": 0 }));
+                }
+                if req.url.contains("file/sort") {
+                    if req.url.contains("pdir_fid=0") {
+                        return json_resp(
+                            200,
+                            json!({ "code": 0, "data": { "list": [{ "fid": "d1", "file_name": SYNC_DIR_NAME, "dir": true }] } }),
+                        );
+                    }
+                    return json_resp(
+                        200,
+                        json!({ "code": 0, "data": { "list": [{ "fid": "rm_1", "file_name": SYNC_README_FILE_NAME, "dir": false }] } }),
+                    );
+                }
+                if req.url.contains("file/upload/pre") {
+                    up_c.lock()
+                        .unwrap()
+                        .push(body_val["file_name"].as_str().unwrap().to_string());
+                    return json_resp(
+                        200,
+                        json!({ "code": 0, "data": { "finish": true, "fid": "state_fid" } }),
+                    );
+                }
+                json_resp(200, json!({ "code": 0 }))
+            },
+        );
+        write_sync_file(
+            &rt_existing,
+            CloudProvider::Quark,
+            SYNC_STATE_FILE_NAME,
+            r#"{"schemaVersion":2}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(*uploaded_names.lock().unwrap(), vec![SYNC_STATE_FILE_NAME.to_string()]);
+
+        // Quota full on Quark -> returns tagged [QUOTA_EXCEEDED:quark] error
+        let rt_quota = make_runtime(
+            CloudCredentials {
+                quark_cookie: "__pus=ok; __puus=ok".into(),
+                ..Default::default()
+            },
+            move |req| {
+                if req.url.contains("auth/pc/flush") {
+                    return json_resp(200, json!({ "code": 0 }));
+                }
+                if req.url.contains("file/sort") {
+                    if req.url.contains("pdir_fid=0") {
+                        return json_resp(
+                            200,
+                            json!({ "code": 0, "data": { "list": [{ "fid": "d1", "file_name": SYNC_DIR_NAME, "dir": true }] } }),
+                        );
+                    }
+                    return json_resp(200, json!({ "code": 0, "data": { "list": [] } }));
+                }
+                if req.url.contains("file/upload/pre") {
+                    return json_resp(
+                        400,
+                        json!({ "code": 32003, "message": "网盘空间不足" }),
+                    );
+                }
+                json_resp(200, json!({ "code": 0 }))
+            },
+        );
+        let err = write_sync_file(
+            &rt_quota,
+            CloudProvider::Quark,
+            SYNC_STATE_FILE_NAME,
+            r#"{"schemaVersion":2}"#,
+        )
+        .await
+        .unwrap_err();
+        let err_str = err.to_string();
+        assert!(err_str.contains("[QUOTA_EXCEEDED:quark]"), "got: {}", err_str);
+        assert!(err_str.contains("夸克网盘空间不足"), "got: {}", err_str);
     }
 }

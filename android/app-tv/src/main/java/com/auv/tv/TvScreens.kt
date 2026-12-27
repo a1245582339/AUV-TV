@@ -251,6 +251,14 @@ fun TvRootScreen(vm: TvViewModel) {
                     initialLineIndex = ov.lineIndex,
                     initialEpisodeIndex = ov.episodeIndex,
                     startPositionMs = ov.startPositionMs,
+                    onRequestDriveLogin = { rawKey ->
+                        val syncProv = SyncDriveProvider.fromKey(rawKey)
+                        if (syncProv != null && syncProv.usesAccountPassword) {
+                            openDriveLogin(syncProv, false)
+                        } else {
+                            vm.startCloudQr(rawKey)
+                        }
+                    },
                     onBack = { vm.dismissOverlay() },
                 )
             }

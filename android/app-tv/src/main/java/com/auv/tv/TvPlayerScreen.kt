@@ -76,6 +76,7 @@ fun TvPlayerScreen(
     initialLineIndex: Int,
     initialEpisodeIndex: Int,
     startPositionMs: Long,
+    onRequestDriveLogin: (String) -> Unit = { vm.startCloudQr(it) },
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -161,35 +162,6 @@ fun TvPlayerScreen(
         }
     }
 
-    fun switchToNextHealthyLine(reasonHint: String): Boolean {
-        if (activeDetail.playLines.size <= 1) return false
-        if (lineIndex !in failedLines) failedLines.add(lineIndex)
-        val candidates = activeDetail.playLines.indices
-            .filter {
-                it !in failedLines &&
-                    !AuvMediaPlayer.shouldShowLineUnavailable(lineProbes[it])
-            }
-            .sortedByDescending {
-                val p = lineProbes[it]
-                if (p != null && p.alive) p.speedKbps else 1L
-            }
-        val nextIdx = candidates.firstOrNull() ?: return false
-        val nextLine = activeDetail.playLines[nextIdx]
-        val savedPos = player.state.value.positionMs.takeIf { it > 2_000L } ?: pendingResumeMs
-        val matchedEpIdx = MediaTitleNormalizer.findMatchingEpisodeIndex(
-            nextLine.episodes,
-            episodeIndex,
-            currentEp?.name.orEmpty(),
-        )
-        pendingResumeMs = savedPos
-        lineIndex = nextIdx
-        episodeIndex = matchedEpIdx
-        player.stop()
-        vm.resolveEpisode(activeDetail, nextIdx, matchedEpIdx)
-        failoverHint = "$reasonHint，已自动切至 ${nextLine.name}"
-        return true
-    }
-
     DisposableEffect(Unit) {
         onDispose {
             val st = player.state.value
@@ -212,18 +184,15 @@ fun TvPlayerScreen(
         }
     }
 
-    LaunchedEffect(resolve.stream?.streamUrl) {
+    LaunchedEffect(resolve.resolveSeq, resolve.stream?.streamUrl) {
         val url = resolve.stream?.streamUrl ?: return@LaunchedEffect
         val resumeMs = pendingResumeMs
         pendingResumeMs = 0L
         player.open(url, resumeMs)
     }
 
-    // 1s progress poll + 8s zero-progress stall / error failover watchdog
+    // 1s progress poll & throughput telemetry (strictly honors user-selected line; NEVER auto-switches lines)
     LaunchedEffect(activeDetail.playLines.size, lineIndex, episodeIndex) {
-        var stalledTicks = 0
-        var lastPosMs = -1L
-        var lastBufMs = -1L
         while (true) {
             delay(1000)
             player.pollProgress()
@@ -236,34 +205,6 @@ fun TvPlayerScreen(
             if ((st.isPlaying || st.videoWidth > 0) && stats.bps > 0uL) {
                 vm.markLinePlaybackHealthy(lineIndex, stats.bps.toLong())
             }
-
-            val hasNonAuthError = !resolve.loading &&
-                resolve.authProvider == null &&
-                (resolve.error != null || st.errorMessage != null)
-            if (hasNonAuthError) {
-                if (switchToNextHealthyLine("当前线路不可用")) {
-                    stalledTicks = 0
-                    continue
-                }
-            }
-
-            if (st.isBuffering && !resolve.loading) {
-                if (st.positionMs == lastPosMs && st.bufferedMs <= lastBufMs) {
-                    stalledTicks += 1
-                    if (stalledTicks >= 8) {
-                        if (switchToNextHealthyLine("当前线路缓冲卡顿")) {
-                            stalledTicks = 0
-                            continue
-                        }
-                    }
-                } else {
-                    stalledTicks = 0
-                }
-            } else {
-                stalledTicks = 0
-            }
-            lastPosMs = st.positionMs
-            lastBufMs = st.bufferedMs
         }
     }
 
@@ -393,12 +334,12 @@ fun TvPlayerScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                         if (resolve.authProvider != null) {
                             TvFocusCard(
-                                onClick = { vm.startCloudQr(resolve.authProvider!!) },
+                                onClick = { onRequestDriveLogin(resolve.authProvider!!) },
                                 style = TvFocusStyle.PrimaryCta,
                                 cornerRadius = 999.dp,
                             ) {
                                 Text(
-                                    "扫码登录网盘",
+                                    "登录网盘",
                                     color = TvCinema.OnPrimaryCta,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 15.sp,
@@ -425,15 +366,7 @@ fun TvPlayerScreen(
                         }
                         if (activeDetail.playLines.size > 1) {
                             TvFocusCard(
-                                onClick = {
-                                    if (!switchToNextHealthyLine("切换备用线路")) {
-                                        val next = (lineIndex + 1) % activeDetail.playLines.size
-                                        pendingResumeMs = player.state.value.positionMs
-                                        lineIndex = next
-                                        episodeIndex = episodeIndex.coerceAtMost((activeDetail.playLines[next].episodes.size - 1).coerceAtLeast(0))
-                                        vm.resolveEpisode(activeDetail, lineIndex, episodeIndex)
-                                    }
-                                },
+                                onClick = { drawer = TvPlayerDrawer.LINES },
                                 cornerRadius = 999.dp,
                             ) { focused ->
                                 Text(

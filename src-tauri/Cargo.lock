@@ -252,7 +252,7 @@ dependencies = [
 
 [[package]]
 name = "auv-tv"
-version = "1.5.5"
+version = "1.5.7"
 dependencies = [
  "auv-proxy",
  "axum",

@@ -115,6 +115,7 @@ fun MobilePlayerScreen(
     initialLineIndex: Int,
     initialEpisodeIndex: Int,
     startPositionMs: Long,
+    onRequestDriveLogin: (String) -> Unit = { vm.startCloudQr(it) },
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -206,35 +207,6 @@ fun MobilePlayerScreen(
         }
     }
 
-    fun switchToNextHealthyLine(reasonHint: String): Boolean {
-        if (activeDetail.playLines.size <= 1) return false
-        if (lineIndex !in failedLines) failedLines.add(lineIndex)
-        val candidates = activeDetail.playLines.indices
-            .filter {
-                it !in failedLines &&
-                    !AuvMediaPlayer.shouldShowLineUnavailable(lineProbes[it])
-            }
-            .sortedByDescending {
-                val p = lineProbes[it]
-                if (p != null && p.alive) p.speedKbps else 1L
-            }
-        val nextIdx = candidates.firstOrNull() ?: return false
-        val nextLine = activeDetail.playLines[nextIdx]
-        val savedPos = player.state.value.positionMs.takeIf { it > 2_000L } ?: pendingResumeMs
-        val matchedEpIdx = MediaTitleNormalizer.findMatchingEpisodeIndex(
-            nextLine.episodes,
-            episodeIndex,
-            currentEp?.name.orEmpty(),
-        )
-        pendingResumeMs = savedPos
-        lineIndex = nextIdx
-        episodeIndex = matchedEpIdx
-        player.stop()
-        vm.resolveCurrentEpisode(activeDetail, nextIdx, matchedEpIdx)
-        gestureHint = "$reasonHint，已切换至 ${nextLine.name}"
-        return true
-    }
-
     LaunchedEffect(isFullscreen) {
         if (activity != null) {
             activity.requestedOrientation = if (isFullscreen) {
@@ -277,18 +249,15 @@ fun MobilePlayerScreen(
         }
     }
 
-    LaunchedEffect(resolveState.stream?.streamUrl) {
+    LaunchedEffect(resolveState.resolveSeq, resolveState.stream?.streamUrl) {
         val url = resolveState.stream?.streamUrl ?: return@LaunchedEffect
         val resumeMs = pendingResumeMs
         pendingResumeMs = 0L
         player.open(url, resumeMs)
     }
 
-    // Progress polling & 8-second zero-progress stall / error failover watchdog
+    // Progress polling & throughput telemetry (strictly honors user-selected line; NEVER auto-switches lines)
     LaunchedEffect(activeDetail.playLines.size, lineIndex, episodeIndex) {
-        var stalledTicks = 0
-        var lastPosMs = -1L
-        var lastBufMs = -1L
         while (true) {
             delay(1000)
             player.pollProgress()
@@ -301,34 +270,6 @@ fun MobilePlayerScreen(
             if ((st.isPlaying || st.videoWidth > 0) && stats.bps > 0uL) {
                 vm.markLinePlaybackHealthy(lineIndex, stats.bps.toLong())
             }
-
-            val hasNonAuthError = !resolveState.loading &&
-                resolveState.authProvider == null &&
-                (resolveState.error != null || st.errorMessage != null)
-            if (hasNonAuthError) {
-                if (switchToNextHealthyLine("当前线路异常")) {
-                    stalledTicks = 0
-                    continue
-                }
-            }
-
-            if (st.isBuffering && !resolveState.loading) {
-                if (st.positionMs == lastPosMs && st.bufferedMs <= lastBufMs) {
-                    stalledTicks += 1
-                    if (stalledTicks >= 8) {
-                        if (switchToNextHealthyLine("当前线路缓冲卡顿")) {
-                            stalledTicks = 0
-                            continue
-                        }
-                    }
-                } else {
-                    stalledTicks = 0
-                }
-            } else {
-                stalledTicks = 0
-            }
-            lastPosMs = st.positionMs
-            lastBufMs = st.bufferedMs
         }
     }
 
@@ -479,7 +420,7 @@ fun MobilePlayerScreen(
                             Spacer(Modifier.height(14.dp))
                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 if (resolveState.authProvider != null) {
-                                    WhitePrimaryPill("登录网盘") { vm.startCloudQr(resolveState.authProvider!!) }
+                                    WhitePrimaryPill("登录网盘") { onRequestDriveLogin(resolveState.authProvider!!) }
                                 } else {
                                     WhitePrimaryPill("重试") {
                                         pendingResumeMs = player.state.value.positionMs
@@ -488,15 +429,7 @@ fun MobilePlayerScreen(
                                 }
                                 if (activeDetail.playLines.size > 1) {
                                     FrostedGlassPill("切换线路") {
-                                        if (!switchToNextHealthyLine("手动切换线路")) {
-                                            val nextLine = (lineIndex + 1) % activeDetail.playLines.size
-                                            pendingResumeMs = player.state.value.positionMs
-                                            lineIndex = nextLine
-                                            episodeIndex = episodeIndex.coerceAtMost(
-                                                (activeDetail.playLines[nextLine].episodes.size - 1).coerceAtLeast(0),
-                                            )
-                                            vm.resolveCurrentEpisode(activeDetail, lineIndex, episodeIndex)
-                                        }
+                                        activeSheet = PlayerSheet.LINES
                                     }
                                 }
                                 FrostedGlassPill("返回", onClick = onBack)

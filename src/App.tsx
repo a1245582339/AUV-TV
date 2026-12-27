@@ -79,10 +79,12 @@ import {
 } from './storage/localStore';
 import {
   type AppliedSyncDiff,
+  type ClassifiedNetdiskSyncError,
   disconnectSync,
   hasLinkedOtherDevices,
   installE2eeSyncLifecycle,
   normalizeSyncSourceUrl,
+  SYNC_ERROR_EVENT,
 } from './sync/e2eeSync';
 import {
   clearAllPageCaches,
@@ -258,6 +260,8 @@ export const App: React.FC = () => {
   const [appGateContext, setAppGateContext] = useState<{ open: boolean; label?: string }>({
     open: false,
   });
+  const [syncErrorToast, setSyncErrorToast] = useState<ClassifiedNetdiskSyncError | null>(null);
+  const syncErrorToastTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     let appVersion = '';
@@ -503,14 +507,33 @@ export const App: React.FC = () => {
       }
     };
 
+    const onSyncError = (ev: Event) => {
+      const detail = (ev as CustomEvent<ClassifiedNetdiskSyncError>).detail;
+      if (!detail?.message) return;
+      setSyncErrorToast(detail);
+      if (syncErrorToastTimerRef.current !== null) {
+        window.clearTimeout(syncErrorToastTimerRef.current);
+      }
+      syncErrorToastTimerRef.current = window.setTimeout(() => {
+        setSyncErrorToast(null);
+        syncErrorToastTimerRef.current = null;
+      }, 5000);
+    };
+
     window.addEventListener('tvbox-history-updated', refreshHistory);
     window.addEventListener('tvbox-follows-updated', refreshFollows);
     window.addEventListener('tvbox-sync-state-applied', onSyncApplied);
+    window.addEventListener(SYNC_ERROR_EVENT, onSyncError);
     return () => {
       uninstall();
+      if (syncErrorToastTimerRef.current !== null) {
+        window.clearTimeout(syncErrorToastTimerRef.current);
+        syncErrorToastTimerRef.current = null;
+      }
       window.removeEventListener('tvbox-history-updated', refreshHistory);
       window.removeEventListener('tvbox-follows-updated', refreshFollows);
       window.removeEventListener('tvbox-sync-state-applied', onSyncApplied);
+      window.removeEventListener(SYNC_ERROR_EVENT, onSyncError);
     };
   }, [applySubscription]);
 
@@ -2057,6 +2080,25 @@ export const App: React.FC = () => {
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {syncErrorToast && (
+        <div
+          className={`tv-global-toast is-${syncErrorToast.kind}`}
+          role="alert"
+          aria-live="assertive"
+          data-testid="sync-error-toast"
+          onClick={() => {
+            if (syncErrorToastTimerRef.current !== null) {
+              window.clearTimeout(syncErrorToastTimerRef.current);
+              syncErrorToastTimerRef.current = null;
+            }
+            setSyncErrorToast(null);
+          }}
+        >
+          <span className="tv-global-toast-dot" aria-hidden="true" />
+          <span className="tv-global-toast-text">{syncErrorToast.message}</span>
         </div>
       )}
     </div>

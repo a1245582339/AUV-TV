@@ -296,6 +296,14 @@ fun MobileRootScreen(vm: MobileViewModel) {
                     initialLineIndex = route.lineIndex,
                     initialEpisodeIndex = route.episodeIndex,
                     startPositionMs = route.startPositionMs,
+                    onRequestDriveLogin = { rawKey ->
+                        val syncProv = SyncDriveProvider.fromKey(rawKey)
+                        if (syncProv != null && syncProv.usesAccountPassword) {
+                            openDriveLogin(syncProv, false)
+                        } else {
+                            vm.startCloudQr(rawKey)
+                        }
+                    },
                     onBack = { vm.dismissOverlay() },
                 )
             }

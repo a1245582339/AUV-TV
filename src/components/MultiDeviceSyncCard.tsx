@@ -19,8 +19,10 @@ import { useBackdropClose } from '../hooks/useBackdropClose';
 import { getCloudCredentials } from '../storage/localStore';
 import {
   claimPairingCode,
+  classifyNetdiskSyncError,
   confirmOverwriteWithRemoteSync,
   createPairingCode,
+  emitSyncFailureNotice,
   generateSixDigitPairingCode,
   getLoggedInSyncDrives,
   getNetdiskSyncConfig,
@@ -235,7 +237,13 @@ export const MultiDeviceSyncCard: React.FC<MultiDeviceSyncCardProps> = ({
       refreshSnapshot();
       showToast(`已取消与「${device.name}」的关联`);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : '取消关联失败，请稍后重试');
+      const prov = getNetdiskSyncConfig().syncDriveProvider;
+      const msg = prov
+        ? classifyNetdiskSyncError(err, prov).message
+        : err instanceof Error
+          ? err.message
+          : '取消关联失败，请稍后重试';
+      showToast(msg);
     } finally {
       setRemovingDeviceId(null);
     }
@@ -673,7 +681,14 @@ export const ShowPairingCodeModal: React.FC<ShowPairingCodeModalProps> = ({
       ) {
         return;
       }
-      setCreateError(err instanceof Error ? err.message : '获取匹配码失败，请稍后重试');
+      const rawMsg = err instanceof Error ? err.message : '';
+      const activeProv = provider ?? getNetdiskSyncConfig().syncDriveProvider;
+      if (activeProv && /\[QUOTA_EXCEEDED|\[AUTH_REQUIRED|空间不足|容量不足/i.test(rawMsg)) {
+        const classified = emitSyncFailureNotice(err, activeProv, { force: true });
+        setCreateError(classified.message);
+      } else {
+        setCreateError(rawMsg || '获取匹配码失败，请稍后重试');
+      }
     } finally {
       if (createAbortRef.current === controller) {
         createAbortRef.current = null;
@@ -1000,7 +1015,14 @@ export const EnterPairingCodeModal: React.FC<EnterPairingCodeModalProps> = ({
           return;
         }
         autoClaimTriggeredRef.current = '';
-        setClaimError(err instanceof Error ? err.message : '关联失败，请核对 6 位匹配码');
+        const rawMsg = err instanceof Error ? err.message : '';
+        const activeProv = provider ?? getNetdiskSyncConfig().syncDriveProvider;
+        if (activeProv && /\[QUOTA_EXCEEDED|\[AUTH_REQUIRED|空间不足|容量不足/i.test(rawMsg)) {
+          const classified = emitSyncFailureNotice(err, activeProv, { force: true });
+          setClaimError(classified.message);
+        } else {
+          setClaimError(rawMsg || '关联失败，请核对 6 位匹配码');
+        }
       } finally {
         if (claimAbortRef.current === controller) {
           claimAbortRef.current = null;

@@ -788,4 +788,50 @@ class CoreModelsAndUpdaterTest {
             PosterFallbackResolver.resolve(siteName = "📔厂长┃不卡", vodName = "庆余年"),
         )
     }
+
+    @Test
+    fun netdiskSyncErrorFormatterClassifiesQuotaAuthCorruptedAndUnavailable() {
+        val quotaNotice = NetdiskSyncErrorFormatter.classify(
+            RuntimeException("[QUOTA_EXCEEDED:quark] 夸克网盘空间不足"),
+            provider = "quark",
+        )
+        assertEquals(NetdiskSyncErrorKind.QUOTA_EXCEEDED, quotaNotice.kind)
+        assertTrue(quotaNotice.message.contains("夸克网盘空间不足"))
+        assertTrue(quotaNotice.message.contains("观看历史同步已不可用"))
+
+        val aliQuota = NetdiskSyncErrorFormatter.classify(
+            RuntimeException("阿里云盘请求失败 (HTTP 400): QuotaExhausted.Drive"),
+            provider = "ali",
+        )
+        assertEquals(NetdiskSyncErrorKind.QUOTA_EXCEEDED, aliQuota.kind)
+        assertTrue(aliQuota.message.contains("阿里云盘空间不足"))
+
+        val baiduQuota = NetdiskSyncErrorFormatter.classify(
+            RuntimeException("百度网盘上传返回错误 (31112): exceed quota"),
+            provider = "baidu",
+        )
+        assertEquals(NetdiskSyncErrorKind.QUOTA_EXCEEDED, baiduQuota.kind)
+        assertTrue(baiduQuota.message.contains("百度网盘空间不足"))
+
+        val authNotice = NetdiskSyncErrorFormatter.classify(
+            RuntimeException("[AUTH_REQUIRED:uc] UC 网盘登录已失效"),
+            provider = "uc",
+        )
+        assertEquals(NetdiskSyncErrorKind.AUTH_EXPIRED, authNotice.kind)
+        assertTrue(authNotice.message.contains("UC 网盘登录已失效"))
+
+        val corruptNotice = NetdiskSyncErrorFormatter.classify(
+            RuntimeException("数据解析失败: 网盘同步状态文件解析失败"),
+            provider = "pan123",
+        )
+        assertEquals(NetdiskSyncErrorKind.CORRUPTED, corruptNotice.kind)
+        assertTrue(corruptNotice.message.contains("123 云盘中的同步记录已损坏"))
+
+        val netNotice = NetdiskSyncErrorFormatter.classify(
+            RuntimeException("连接网盘超时，请稍后重试"),
+            provider = "quark",
+        )
+        assertEquals(NetdiskSyncErrorKind.UNAVAILABLE, netNotice.kind)
+        assertTrue(netNotice.message.contains("夸克网盘连接异常"))
+    }
 }

@@ -27,8 +27,7 @@ import {
   stripCloudAuthTag,
 } from '../engine/adapters/netdiskAdapter';
 import { CLOUD_PROVIDER_META } from '../engine/cloudQrAuth';
-import { markStreamHostFailed, resolveEpisodePlayback } from '../engine/spiderRouter';
-import { getCachedStreamProbe } from '../engine/streamProbe';
+import { resolveEpisodePlayback } from '../engine/spiderRouter';
 import {
   getPlayerSettings,
   hasCloudCredential,
@@ -321,64 +320,8 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
     [getVodSourceKind]
   );
 
-  const tryAutoOnlineLineFailover = useCallback((): boolean => {
-    if (isCurrentNetdiskLine || detail.playLines.length <= 1) {
-      return false;
-    }
-    if (currentLine?.upstreamHost || currentEpisode?.url) {
-      markStreamHostFailed(currentLine?.upstreamHost || currentEpisode?.url || '');
-    }
-    triedOnlineLinesRef.current.add(safeLineIdx);
-
-    // Prefer probed alive lines ordered by measured throughput, skipping probed dead lines
-    const candidates: Array<{ idx: number; score: number }> = [];
-    for (let idx = 0; idx < detail.playLines.length; idx++) {
-      const ln = detail.playLines[idx];
-      if (
-        idx === safeLineIdx ||
-        ln.cloudProvider ||
-        ln.episodes.length === 0 ||
-        triedOnlineLinesRef.current.has(idx)
-      ) {
-        continue;
-      }
-      const probe =
-        getCachedStreamProbe(ln.episodes[Math.min(safeEpIdx, ln.episodes.length - 1)]?.url) ||
-        getCachedStreamProbe(ln.episodes[0]?.url);
-      if (probe?.state === 'dead') {
-        continue;
-      }
-      const score = probe?.state === 'alive' && probe.alive ? 10_000 + probe.speedKbps : 1;
-      candidates.push({ idx, score });
-    }
-
-    if (candidates.length === 0) return false;
-    candidates.sort((a, b) => b.score - a.score || a.idx - b.idx);
-    const nextIdx = candidates[0].idx;
-
-    const nextLine = detail.playLines[nextIdx];
-    const matchedEp = findBestMatchingEpisodeIndex(
-      currentEpisode?.name,
-      nextLine.episodes,
-      safeEpIdx
-    );
-    const livePos = videoRef.current?.currentTime || currentTime || 0;
-    if (livePos > 3) pendingSeekSecRef.current = Math.floor(livePos);
-    setLineIdx(nextIdx);
-    setEpIdx(matchedEp);
-    onRouteSelectionChange?.(nextIdx, matchedEp);
-    return true;
-  }, [
-    currentEpisode?.name,
-    currentEpisode?.url,
-    currentLine?.upstreamHost,
-    currentTime,
-    detail.playLines,
-    isCurrentNetdiskLine,
-    onRouteSelectionChange,
-    safeEpIdx,
-    safeLineIdx,
-  ]);
+  // Strictly honor the user's selected resource/line: never auto-switch away on error or stall.
+  const tryAutoOnlineLineFailover = useCallback((): boolean => false, []);
 
   useEffect(() => {
     const updateClock = () => {

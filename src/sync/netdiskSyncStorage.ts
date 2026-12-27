@@ -25,8 +25,137 @@ export const SYNC_FOLDER_NAME = '地道影视同步';
 export const SYNC_FOLDER_PATH = `/${SYNC_FOLDER_NAME}`;
 export const SYNC_STATE_FILE_NAME = 'auv_sync_state.json';
 export const SYNC_PAIR_FILE_NAME = 'auv_sync_pair.json';
+export const SYNC_README_FILE_NAME = '请勿删除-地道影视同步说明.txt';
+export const SYNC_README_CONTENT = [
+  '地道影视 · AUV 多端同步说明',
+  '=============================',
+  '',
+  '【这个文件夹和里面的文件是做什么的？】',
+  '本文件夹由「地道影视 · AUV」的「多端同步（我的设备）」功能自动创建，用于在你自己的个人网盘里保存以下同步数据：',
+  `- ${SYNC_STATE_FILE_NAME}：已关联设备列表、观看历史、追更记录以及订阅源配置；`,
+  `- ${SYNC_PAIR_FILE_NAME}：关联新设备时临时生成的 6 位数字匹配码（5 分钟内有效）。`,
+  '',
+  '借助这些文件，你可以在手机、电视、电脑和网页端之间自动同步观看进度与追更列表。',
+  '',
+  '【删除或修改会有什么后果？】',
+  `1. 删除 ${SYNC_STATE_FILE_NAME} 或整个「${SYNC_FOLDER_NAME}」文件夹：`,
+  '   - 所有已关联设备之间的多端同步将中断，云端保存的观看历史、追更和订阅源配置会被清空；',
+  '   - 已绑定设备后续同步时可能无法读取历史记录或需要重新关联。',
+  '2. 手动修改同步文件内容导致格式损坏：',
+  '   - 会导致云端历史记录无法解析、同步失效。',
+  '3. 仅删除本说明文档：',
+  '   - 不会影响已有同步数据，但下次写入同步记录时应用会自动重新补回本说明。',
+  '',
+  '【温馨提示】',
+  '- 请保持网盘有足够的可用空间；如果网盘空间已满，观看历史与多端同步将无法继续写入。',
+  '- 如果以后彻底不再使用多端同步，请先在应用「设置 → 我的设备」中断开关联，再手动删除整个文件夹，不会影响网盘里的其他个人文件。',
+  '',
+].join('\n');
 export const NETDISK_SYNC_TIMEOUT_MS = 10_000;
 export const NETDISK_SYNC_TIMEOUT_ERROR = '连接网盘超时，请稍后重试';
+
+export type NetdiskSyncErrorKind =
+  | 'quota_exceeded'
+  | 'auth_expired'
+  | 'corrupted'
+  | 'unavailable';
+
+export interface ClassifiedNetdiskSyncError {
+  kind: NetdiskSyncErrorKind;
+  provider: SyncDriveProvider;
+  message: string;
+  rawMessage: string;
+}
+
+const QUOTA_ERROR_KEYWORDS_RE =
+  /\[QUOTA_EXCEEDED|空间不足|容量不足|空间已满|容量已满|剩余空间|超出容量|超出空间|存储空间|quota\s*exhausted|capacity\s*not\s*enough|space\s*not\s*enough|not\s*enough\s*space|insufficient\s*storage|no\s*space\s*left|exceed.*quota|disk\s*full/i;
+
+const QUARK_QUOTA_CODES = new Set([32003, 41008, 41016, 23018, 31004]);
+const BAIDU_QUOTA_CODES = new Set([-10, 31112, 31075]);
+const PAN123_QUOTA_CODES = new Set([5113]);
+
+export function isNetdiskQuotaErrorMessage(
+  raw: string,
+  code?: number | string | null,
+  httpStatus?: number
+): boolean {
+  if (httpStatus === 507) return true;
+  if (typeof code === 'number') {
+    if (
+      QUARK_QUOTA_CODES.has(code) ||
+      BAIDU_QUOTA_CODES.has(code) ||
+      PAN123_QUOTA_CODES.has(code)
+    ) {
+      return true;
+    }
+  }
+  if (typeof code === 'string' && /QuotaExhausted|CapacityNotEnough|SpaceNotEnough/i.test(code)) {
+    return true;
+  }
+  return QUOTA_ERROR_KEYWORDS_RE.test(raw || '');
+}
+
+export function classifyNetdiskSyncError(
+  err: unknown,
+  provider: SyncDriveProvider
+): ClassifiedNetdiskSyncError {
+  const label = getSyncDriveLabel(provider);
+  const rawMessage =
+    err instanceof Error ? err.message : typeof err === 'string' ? err : String(err || '');
+  const cleanRaw = rawMessage.replace(/^\[[A-Z0-9_:-]+\]\s*/i, '').trim();
+
+  if (
+    /\[QUOTA_EXCEEDED/i.test(rawMessage) ||
+    isNetdiskQuotaErrorMessage(rawMessage)
+  ) {
+    return {
+      kind: 'quota_exceeded',
+      provider,
+      message: `${label}空间不足，观看历史同步已不可用，请清理网盘空间后重试`,
+      rawMessage,
+    };
+  }
+
+  if (
+    /\[AUTH_REQUIRED/i.test(rawMessage) ||
+    /登录已过期|登录已失效|请先登录|401|AccessTokenInvalid|AccessTokenExpired/i.test(rawMessage)
+  ) {
+    return {
+      kind: 'auth_expired',
+      provider,
+      message: `${label}登录已失效，观看历史同步暂不可用，请在设置中重新登录`,
+      rawMessage,
+    };
+  }
+
+  if (/\[SYNC_CORRUPTED|解析失败|格式损坏|JSON/i.test(rawMessage)) {
+    return {
+      kind: 'corrupted',
+      provider,
+      message: `${label}中的同步记录已损坏，历史同步暂不可用`,
+      rawMessage,
+    };
+  }
+
+  if (/超时|timeout|network|failed to fetch|load failed|ECONN/i.test(rawMessage)) {
+    return {
+      kind: 'unavailable',
+      provider,
+      message: `${label}连接异常，观看历史暂未同步到云端`,
+      rawMessage,
+    };
+  }
+
+  const brief = cleanRaw.length > 32 ? `${cleanRaw.slice(0, 32)}…` : cleanRaw;
+  return {
+    kind: 'unavailable',
+    provider,
+    message: brief
+      ? `${label}同步暂不可用（${brief}），观看历史暂未同步`
+      : `${label}同步暂不可用，观看历史暂未同步`,
+    rawMessage,
+  };
+}
 
 const QUARK_PC_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.56 Chrome/100.0.4896.160 Electron/18.3.5.12-a038f7b798 Safari/537.36 Channel/pckk_other_ch';
@@ -535,12 +664,22 @@ interface CachedAliAuth {
 
 const sharedFolderCache = new Map<string, CachedFolderEntry>();
 const sharedFolderInFlight = new Map<string, Promise<string | null>>();
+const sharedReadmeEnsuredCache = new Map<string, number>();
+const sharedReadmeInFlight = new Map<string, Promise<void>>();
 let sharedAliAuthCache: CachedAliAuth | null = null;
 
 export function clearNetdiskSyncStorageCaches(): void {
   sharedFolderCache.clear();
   sharedFolderInFlight.clear();
+  sharedReadmeEnsuredCache.clear();
+  sharedReadmeInFlight.clear();
   sharedAliAuthCache = null;
+}
+
+function resolveSyncFileMimeType(fileName: string): string {
+  return fileName.toLowerCase().endsWith('.txt')
+    ? 'text/plain; charset=utf-8'
+    : 'application/json';
 }
 
 export function createDefaultNetdiskSyncStorageAdapter(
@@ -627,7 +766,12 @@ export function createDefaultNetdiskSyncStorageAdapter(
     if (isQuarkLikeAuthError(res.status, json)) {
       throw new Error(`[AUTH_REQUIRED:${profile.provider}] ${profile.label}登录已过期，请重新登录`);
     }
-    if (!res.ok) {
+    if (isNetdiskQuotaErrorMessage(json.message || '', json.code, res.status)) {
+      throw new Error(
+        `[QUOTA_EXCEEDED:${profile.provider}] ${profile.label}空间不足，请清理网盘空间后重试`
+      );
+    }
+    if (!res.ok || (typeof json.code === 'number' && json.code !== 0)) {
       throw new Error(json.message || `${profile.label}接口请求失败 (HTTP ${res.status})`);
     }
     return json;
@@ -820,8 +964,9 @@ export function createDefaultNetdiskSyncStorageAdapter(
     provider: 'quark' | 'uc',
     fileName: string,
     content: string,
-    ioOptions?: NetdiskSyncIoOptions
-  ): Promise<void> => {
+    ioOptions?: NetdiskSyncIoOptions,
+    preListedItems?: QuarkListItem[]
+  ): Promise<{ existingItems: QuarkListItem[] }> => {
     const profile = QUARK_LIKE_PROFILES[provider];
     const proxyFetchFn = getProxyFetch(ioOptions);
     const cookieRef = { value: await resolveQuarkLikeCookie(provider) };
@@ -830,7 +975,8 @@ export function createDefaultNetdiskSyncStorageAdapter(
       throw new Error(`${profile.label}同步目录不可用`);
     }
 
-    const existingItems = await listQuarkLikeDir(profile, cookieRef, folderFid, ioOptions);
+    const existingItems =
+      preListedItems ?? (await listQuarkLikeDir(profile, cookieRef, folderFid, ioOptions));
     const oldFids = existingItems
       .filter((item) => item.file_name === fileName && item.dir !== true)
       .map((item) => item.fid);
@@ -839,7 +985,7 @@ export function createDefaultNetdiskSyncStorageAdapter(
     const fileMd5Hex = md5Hex(bytes);
     const fileSha1Hex = sha1Hex(bytes);
     const nowMs = nowFn();
-    const mimeType = 'application/json';
+    const mimeType = resolveSyncFileMimeType(fileName);
 
     const preJson = await quarkApiJson<{
       status?: number;
@@ -1117,6 +1263,8 @@ export function createDefaultNetdiskSyncStorageAdapter(
         ioOptions
       ).catch(() => {});
     }
+
+    return { existingItems };
   };
 
   // ---- Aliyun Drive Helpers ----
@@ -1225,8 +1373,11 @@ export function createDefaultNetdiskSyncStorageAdapter(
     if (res.status === 401) {
       throw new Error('[AUTH_REQUIRED:ali] 阿里云盘登录已过期，请重新登录');
     }
+    if (isNetdiskQuotaErrorMessage(json.message || '', json.code, res.status)) {
+      throw new Error('[QUOTA_EXCEEDED:ali] 阿里云盘空间不足，请清理网盘空间后重试');
+    }
     if (!res.ok) {
-      throw new Error(json.message || `阿里云盘接口请求失败 (HTTP ${res.status})`);
+      throw new Error(json.message || json.code || `阿里云盘接口请求失败 (HTTP ${res.status})`);
     }
     return { json, driveId: auth.driveId };
   };
@@ -1471,9 +1622,12 @@ export function createDefaultNetdiskSyncStorageAdapter(
       },
       ioOptions
     );
-    const json = (await res.json().catch(() => ({}))) as { errno?: number };
+    const json = (await res.json().catch(() => ({}))) as { errno?: number; errmsg?: string };
     if (res.status === 401 || json.errno === -6) {
       throw new Error('[AUTH_REQUIRED:baidu] 百度网盘登录已过期，请重新登录');
+    }
+    if (isNetdiskQuotaErrorMessage(json.errmsg || '', json.errno, res.status)) {
+      throw new Error('[QUOTA_EXCEEDED:baidu] 百度网盘空间不足，请清理网盘空间后重试');
     }
     sharedFolderCache.set(cacheKey, {
       folderId: SYNC_FOLDER_PATH,
@@ -1610,7 +1764,12 @@ export function createDefaultNetdiskSyncStorageAdapter(
 
     const bytes = new TextEncoder().encode(content);
     const remotePath = `${SYNC_FOLDER_PATH}/${fileName}`;
-    const multipart = buildMultipartSingleFileBody('file', fileName, bytes, 'application/json');
+    const multipart = buildMultipartSingleFileBody(
+      'file',
+      fileName,
+      bytes,
+      resolveSyncFileMimeType(fileName)
+    );
 
     const uploadUrl =
       `https://c.pcs.baidu.com/rest/2.0/pcs/file?method=upload&app_id=250528&path=${encodeURIComponent(remotePath)}&ondup=overwrite`;
@@ -1632,17 +1791,26 @@ export function createDefaultNetdiskSyncStorageAdapter(
     if (directRes.status === 401) {
       throw new Error('[AUTH_REQUIRED:baidu] 百度网盘登录已过期，请重新登录');
     }
-    if (directRes.ok) {
-      const json = (await directRes.json().catch(() => ({}))) as {
-        error_code?: number;
-        errno?: number;
-      };
-      if (json.error_code === 31023 || json.errno === -6) {
-        throw new Error('[AUTH_REQUIRED:baidu] 百度网盘登录已过期，请重新登录');
-      }
-      if (!json.error_code && (!json.errno || json.errno === 0)) {
-        return;
-      }
+    const directJson = (await directRes.json().catch(() => ({}))) as {
+      error_code?: number;
+      error_msg?: string;
+      errno?: number;
+      errmsg?: string;
+    };
+    if (directJson.error_code === 31023 || directJson.errno === -6) {
+      throw new Error('[AUTH_REQUIRED:baidu] 百度网盘登录已过期，请重新登录');
+    }
+    if (
+      isNetdiskQuotaErrorMessage(
+        directJson.error_msg || directJson.errmsg || '',
+        directJson.error_code ?? directJson.errno,
+        directRes.status
+      )
+    ) {
+      throw new Error('[QUOTA_EXCEEDED:baidu] 百度网盘空间不足，请清理网盘空间后重试');
+    }
+    if (directRes.ok && !directJson.error_code && (!directJson.errno || directJson.errno === 0)) {
+      return;
     }
 
     // Fallback: precreate -> superfile2 -> create
@@ -1671,10 +1839,14 @@ export function createDefaultNetdiskSyncStorageAdapter(
     );
     const preJson = (await preRes.json().catch(() => ({}))) as {
       errno?: number;
+      errmsg?: string;
       uploadid?: string;
     };
     if (preJson.errno === -6) {
       throw new Error('[AUTH_REQUIRED:baidu] 百度网盘登录已过期，请重新登录');
+    }
+    if (isNetdiskQuotaErrorMessage(preJson.errmsg || '', preJson.errno, preRes.status)) {
+      throw new Error('[QUOTA_EXCEEDED:baidu] 百度网盘空间不足，请清理网盘空间后重试');
     }
     if (!preRes.ok || !preJson.uploadid) {
       throw new Error(`百度网盘预创建同步文件失败 (errno=${preJson.errno ?? preRes.status})`);
@@ -1697,6 +1869,10 @@ export function createDefaultNetdiskSyncStorageAdapter(
       ioOptions
     );
     if (!superRes.ok) {
+      const superText = await superRes.text().catch(() => '');
+      if (isNetdiskQuotaErrorMessage(superText, undefined, superRes.status)) {
+        throw new Error('[QUOTA_EXCEEDED:baidu] 百度网盘空间不足，请清理网盘空间后重试');
+      }
       throw new Error(`百度网盘分片上传同步文件失败 (HTTP ${superRes.status})`);
     }
 
@@ -1722,7 +1898,13 @@ export function createDefaultNetdiskSyncStorageAdapter(
       },
       ioOptions
     );
-    const commitJson = (await commitRes.json().catch(() => ({}))) as { errno?: number };
+    const commitJson = (await commitRes.json().catch(() => ({}))) as {
+      errno?: number;
+      errmsg?: string;
+    };
+    if (isNetdiskQuotaErrorMessage(commitJson.errmsg || '', commitJson.errno, commitRes.status)) {
+      throw new Error('[QUOTA_EXCEEDED:baidu] 百度网盘空间不足，请清理网盘空间后重试');
+    }
     if (!commitRes.ok || (commitJson.errno && commitJson.errno !== 0)) {
       throw new Error(`百度网盘提交同步文件失败 (errno=${commitJson.errno ?? commitRes.status})`);
     }
@@ -1766,6 +1948,9 @@ export function createDefaultNetdiskSyncStorageAdapter(
     const json = (await res.json().catch(() => ({}))) as T;
     if (res.status === 401 || json.code === 401) {
       throw new Error('[AUTH_REQUIRED:pan123] 123 云盘登录已过期，请重新登录');
+    }
+    if (isNetdiskQuotaErrorMessage(json.message || '', json.code, res.status)) {
+      throw new Error('[QUOTA_EXCEEDED:pan123] 123 云盘空间不足，请清理网盘空间后重试');
     }
     if (!res.ok || (typeof json.code === 'number' && json.code !== 0)) {
       throw new Error(json.message || `123 云盘接口请求失败 (HTTP ${res.status})`);
@@ -2043,6 +2228,156 @@ export function createDefaultNetdiskSyncStorageAdapter(
     );
   };
 
+  const checkBaiduFileExists = async (
+    fileName: string,
+    ioOptions?: NetdiskSyncIoOptions
+  ): Promise<boolean> => {
+    const cookie = resolveBaiduCookie();
+    const proxyFetchFn = getProxyFetch(ioOptions);
+    const listUrl =
+      `https://pan.baidu.com/api/list?dir=${encodeURIComponent(SYNC_FOLDER_PATH)}&web=1&channel=chunlei&app_id=250528&clienttype=0&num=100&page=1`;
+    const listRes = await timedProxyFetch(
+      proxyFetchFn,
+      listUrl,
+      {
+        method: 'GET',
+        ua: BROWSER_UA,
+        origin: 'https://pan.baidu.com',
+        referer: 'https://pan.baidu.com/disk/main',
+        cookie,
+      },
+      ioOptions
+    );
+    if (!listRes.ok) return false;
+    const listJson = (await listRes.json().catch(() => ({}))) as {
+      errno?: number;
+      list?: Array<{ server_filename: string; isdir?: number }>;
+    };
+    if (listJson.errno && listJson.errno !== 0) return false;
+    return (listJson.list || []).some(
+      (item) => Number(item.isdir || 0) === 0 && item.server_filename === fileName
+    );
+  };
+
+  const ensureSyncReadmeIfMissing = async (
+    provider: SyncDriveProvider,
+    ioOptions?: NetdiskSyncIoOptions,
+    quarkPreListed?: QuarkListItem[]
+  ): Promise<void> => {
+    const cacheKey = `${provider}::readme`;
+    const cachedUntil = sharedReadmeEnsuredCache.get(cacheKey);
+    if (cachedUntil && cachedUntil > nowFn()) {
+      return;
+    }
+
+    const existingTask = sharedReadmeInFlight.get(cacheKey);
+    if (existingTask) {
+      await existingTask;
+      return;
+    }
+
+    const task = (async () => {
+      try {
+        let alreadyExists = false;
+        if (provider === 'quark' || provider === 'uc') {
+          if (quarkPreListed) {
+            alreadyExists = quarkPreListed.some(
+              (item) => item.dir !== true && item.file_name === SYNC_README_FILE_NAME
+            );
+          } else {
+            const profile = QUARK_LIKE_PROFILES[provider];
+            const cookieRef = { value: await resolveQuarkLikeCookie(provider) };
+            const folderFid = await ensureQuarkLikeSyncFolder(profile, cookieRef, false, ioOptions);
+            if (folderFid) {
+              const items = await listQuarkLikeDir(profile, cookieRef, folderFid, ioOptions);
+              alreadyExists = items.some(
+                (item) => item.dir !== true && item.file_name === SYNC_README_FILE_NAME
+              );
+            }
+          }
+        } else if (provider === 'ali') {
+          const folderId = await ensureAliSyncFolder(false, ioOptions);
+          if (folderId) {
+            const { json: listJson } = await aliApiJson<{
+              items?: AliFileEntry[];
+              code?: string;
+              message?: string;
+            }>(
+              'https://api.alipan.com/adrive/v2/file/list',
+              (driveId) => ({
+                drive_id: driveId,
+                parent_file_id: folderId,
+                limit: 100,
+                order_by: 'updated_at',
+                order_direction: 'DESC',
+              }),
+              ioOptions
+            );
+            alreadyExists = (listJson.items || []).some(
+              (item) => item.type === 'file' && item.name === SYNC_README_FILE_NAME
+            );
+          }
+        } else if (provider === 'baidu') {
+          alreadyExists = await checkBaiduFileExists(SYNC_README_FILE_NAME, ioOptions);
+        } else if (provider === 'pan123') {
+          const folderId = await ensurePan123SyncFolder(false, ioOptions);
+          if (folderId) {
+            const files = await listPan123Dir(folderId, ioOptions);
+            alreadyExists = files.some(
+              (item) => item.Type === 0 && item.FileName === SYNC_README_FILE_NAME
+            );
+          }
+        }
+
+        if (alreadyExists) {
+          sharedReadmeEnsuredCache.set(cacheKey, nowFn() + FOLDER_CACHE_TTL_MS);
+          return;
+        }
+
+        switch (provider) {
+          case 'quark':
+          case 'uc':
+            await writeQuarkLikeJsonFile(
+              provider,
+              SYNC_README_FILE_NAME,
+              SYNC_README_CONTENT,
+              ioOptions,
+              quarkPreListed
+            );
+            break;
+          case 'ali':
+            await writeAliJsonFile(SYNC_README_FILE_NAME, SYNC_README_CONTENT, ioOptions);
+            break;
+          case 'baidu':
+            await writeBaiduJsonFile(SYNC_README_FILE_NAME, SYNC_README_CONTENT, ioOptions);
+            break;
+          case 'pan123':
+            await writePan123JsonFile(SYNC_README_FILE_NAME, SYNC_README_CONTENT, ioOptions);
+            break;
+        }
+
+        sharedReadmeEnsuredCache.set(cacheKey, nowFn() + FOLDER_CACHE_TTL_MS);
+      } catch (err) {
+        if (isSyncAbortError(err)) throw err;
+        // Propagate quota errors so the user gets alerted that their netdisk is full;
+        // swallow non-critical README write hiccups so an already-saved sync record isn't lost.
+        if (
+          err instanceof Error &&
+          (/\[QUOTA_EXCEEDED/i.test(err.message) || isNetdiskQuotaErrorMessage(err.message))
+        ) {
+          throw err;
+        }
+      }
+    })();
+
+    sharedReadmeInFlight.set(cacheKey, task);
+    try {
+      await task;
+    } finally {
+      sharedReadmeInFlight.delete(cacheKey);
+    }
+  };
+
   return {
     async readJsonFile(provider, fileName, ioOptions) {
       switch (provider) {
@@ -2060,18 +2395,29 @@ export function createDefaultNetdiskSyncStorageAdapter(
       }
     },
     async writeJsonFile(provider, fileName, content, ioOptions) {
+      let quarkPreListed: QuarkListItem[] | undefined;
       switch (provider) {
         case 'quark':
-        case 'uc':
-          return writeQuarkLikeJsonFile(provider, fileName, content, ioOptions);
+        case 'uc': {
+          const res = await writeQuarkLikeJsonFile(provider, fileName, content, ioOptions);
+          quarkPreListed = res.existingItems;
+          break;
+        }
         case 'ali':
-          return writeAliJsonFile(fileName, content, ioOptions);
+          await writeAliJsonFile(fileName, content, ioOptions);
+          break;
         case 'baidu':
-          return writeBaiduJsonFile(fileName, content, ioOptions);
+          await writeBaiduJsonFile(fileName, content, ioOptions);
+          break;
         case 'pan123':
-          return writePan123JsonFile(fileName, content, ioOptions);
+          await writePan123JsonFile(fileName, content, ioOptions);
+          break;
         default:
           throw new Error(`不支持的同步网盘类型: ${String(provider)}`);
+      }
+
+      if (fileName !== SYNC_README_FILE_NAME) {
+        await ensureSyncReadmeIfMissing(provider, ioOptions, quarkPreListed);
       }
     },
   };

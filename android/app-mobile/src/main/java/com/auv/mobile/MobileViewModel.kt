@@ -10,6 +10,7 @@ import com.auv.core.TvBoxSite
 import com.auv.core.AggregatePanDriveGroup
 import com.auv.core.ApkUpdater
 import com.auv.core.AuvRepository
+import com.auv.core.NetdiskSyncErrorFormatter
 import com.auv.core.AvailableApkUpdate
 import com.auv.core.ClaimPairingOutcome
 import com.auv.core.CloudCredentials
@@ -76,6 +77,7 @@ data class PlayerResolveState(
     val stream: ResolvedStream? = null,
     val error: String? = null,
     val authProvider: String? = null,
+    val resolveSeq: Long = 0L,
 )
 
 data class PendingMobileSourceChange(
@@ -398,6 +400,11 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     private var claimPairJob: Job? = null
 
     init {
+        viewModelScope.launch {
+            repo.syncFailureEvents.collect { notice ->
+                showToast(notice.message)
+            }
+        }
         viewModelScope.launch {
             repo.ensureProxyStarted()
             refreshHealthySiteFlows()
@@ -832,11 +839,16 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         showToast("已恢复隐藏站点")
     }
 
-    private fun friendlyError(t: Throwable, fallback: String): String = when (t) {
-        is NativeCoreException.AuthRequired -> t.reason
-        is NativeCoreException.ShareDead -> t.reason
-        is NativeCoreException.Failure -> t.reason
-        else -> t.message?.removePrefix("reason=")?.ifBlank { fallback } ?: fallback
+    private fun friendlyError(t: Throwable, fallback: String): String {
+        if (NetdiskSyncErrorFormatter.isQuotaError(t)) {
+            return NetdiskSyncErrorFormatter.classify(t, repo.getSyncStatus().syncDriveProvider).message
+        }
+        return when (t) {
+            is NativeCoreException.AuthRequired -> t.reason
+            is NativeCoreException.ShareDead -> t.reason
+            is NativeCoreException.Failure -> t.reason
+            else -> t.message?.removePrefix("reason=")?.ifBlank { fallback } ?: fallback
+        }
     }
 
     private fun cancelLiveLoad() {
@@ -1183,39 +1195,67 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private var playerResolveJob: Job? = null
+    private var playerResolveSeq: Long = 0L
+    private var lastPlayerResolveArgs: Triple<VodDetail, Int, Int>? = null
+
     fun resolveCurrentEpisode(detail: VodDetail, lineIndex: Int, episodeIndex: Int) {
         val line = detail.playLines.getOrNull(lineIndex) ?: return
         val ep = line.episodes.getOrNull(episodeIndex) ?: return
         val effectiveSiteKey = line.siteKey.ifBlank { detail.siteKey }
         val preferRaw = !line.name.contains("普画") && !ep.url.contains(":hls:")
-        viewModelScope.launch {
-            _playerResolve.value = PlayerResolveState(loading = true)
+        lastPlayerResolveArgs = Triple(detail, lineIndex, episodeIndex)
+        playerResolveJob?.cancel()
+        val seq = ++playerResolveSeq
+        playerResolveJob = viewModelScope.launch {
+            _playerResolve.value = PlayerResolveState(loading = true, resolveSeq = seq)
             try {
                 val stream = repo.resolvePlayableStream(ep.url, effectiveSiteKey, preferRaw)
-                _playerResolve.value = PlayerResolveState(loading = false, stream = stream)
+                _playerResolve.value = PlayerResolveState(loading = false, stream = stream, resolveSeq = seq)
             } catch (e: NativeCoreException.AuthRequired) {
                 _playerResolve.value = PlayerResolveState(
                     loading = false,
                     error = e.reason,
                     authProvider = e.provider,
+                    resolveSeq = seq,
                 )
             } catch (e: NativeCoreException.ShareDead) {
                 _playerResolve.value = PlayerResolveState(
                     loading = false,
                     error = e.reason,
+                    resolveSeq = seq,
                 )
             } catch (e: NativeCoreException.Failure) {
                 _playerResolve.value = PlayerResolveState(
                     loading = false,
                     error = e.reason,
+                    resolveSeq = seq,
                 )
             } catch (t: Throwable) {
+                if (t is CancellationException) throw t
                 _playerResolve.value = PlayerResolveState(
                     loading = false,
                     error = t.message ?: "解析播放流失败",
+                    resolveSeq = seq,
                 )
             }
         }
+    }
+
+    private fun retryPlayerAfterCloudLogin(loggedInProvider: String?) {
+        val playerRoute = _overlayRoute.value as? MobileOverlayRoute.Player ?: return
+        val currentResolve = _playerResolve.value
+        val neededProvider = currentResolve.authProvider?.trim()?.lowercase()
+        val gotProvider = loggedInProvider?.trim()?.lowercase()
+        if (currentResolve.stream != null && currentResolve.error == null && neededProvider == null) {
+            return
+        }
+        if (!neededProvider.isNullOrBlank() && !gotProvider.isNullOrBlank() && neededProvider != gotProvider) {
+            return
+        }
+        val (detail, lineIdx, epIdx) = lastPlayerResolveArgs
+            ?: Triple(playerRoute.detail, playerRoute.lineIndex, playerRoute.episodeIndex)
+        resolveCurrentEpisode(detail, lineIdx, epIdx)
     }
 
     fun recordPlaybackProgress(
@@ -1593,7 +1633,12 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
                 .onFailure {
-                    if (!silent) showToast(friendlyError(it, "网盘同步暂时繁忙，稍后自动重试"))
+                    val provider = repo.getSyncStatus().syncDriveProvider
+                    if (silent) {
+                        repo.reportSyncFailure(it, provider, force = false)
+                    } else {
+                        showToast(NetdiskSyncErrorFormatter.classify(it, provider).message)
+                    }
                 }
             if (!silent) _syncBusy.value = false
         }
@@ -1728,6 +1773,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                         } else {
                             showToast(res.message.ifBlank { "登录成功" })
                         }
+                        retryPlayerAfterCloudLogin(sessionProv)
                         return@launch
                     }
                     "expired" -> {
@@ -1785,6 +1831,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                     showToast(
                         if (autoSelectAsSyncDrive) "已登录「123 云盘」并设为同步网盘" else "123 云盘登录成功",
                     )
+                    retryPlayerAfterCloudLogin(SyncDriveProvider.PAN123.key)
                     onSuccess()
                 }
                 .onFailure {
@@ -1802,6 +1849,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         repo.saveCredentials(creds)
         refreshSyncFlows()
         showToast("网盘凭证已保存")
+        retryPlayerAfterCloudLogin(null)
     }
 
     fun loadCloudDir(provider: String, dirId: String = "0", folderName: String? = null) {

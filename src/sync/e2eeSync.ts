@@ -27,6 +27,8 @@ import { isTauriRuntime } from '../transport/proxyClient';
 import type { WatchHistoryItem } from '../types/tvbox';
 import { normalizeMediaTitle } from '../utils/mediaTitle';
 import {
+  classifyNetdiskSyncError,
+  type ClassifiedNetdiskSyncError,
   createSyncAbortError,
   getActiveNetdiskSyncStorageAdapter,
   getLoggedInSyncDrives,
@@ -36,17 +38,21 @@ import {
   isSyncDriveLoggedIn,
   NETDISK_SYNC_TIMEOUT_ERROR,
   NETDISK_SYNC_TIMEOUT_MS,
+  type NetdiskSyncErrorKind,
   type NetdiskSyncFileAdapter,
   type NetdiskSyncIoOptions,
   SYNC_DRIVE_PROVIDERS,
   SYNC_FOLDER_NAME,
   SYNC_FOLDER_PATH,
   SYNC_PAIR_FILE_NAME,
+  SYNC_README_CONTENT,
+  SYNC_README_FILE_NAME,
   SYNC_STATE_FILE_NAME,
   type SyncDriveProvider,
 } from './netdiskSyncStorage';
 
 export {
+  classifyNetdiskSyncError,
   getLoggedInSyncDrives,
   getSyncDriveLabel,
   getSyncDriveNickname,
@@ -55,7 +61,11 @@ export {
   SYNC_FOLDER_NAME,
   SYNC_FOLDER_PATH,
   SYNC_PAIR_FILE_NAME,
+  SYNC_README_CONTENT,
+  SYNC_README_FILE_NAME,
   SYNC_STATE_FILE_NAME,
+  type ClassifiedNetdiskSyncError,
+  type NetdiskSyncErrorKind,
   type NetdiskSyncFileAdapter,
   type SyncDriveProvider,
 };
@@ -333,6 +343,40 @@ function mergeDeviceLists(
 // ---------------------------------------------------------------------------
 // Local Sync Config & Runtime Meta Persistence
 // ---------------------------------------------------------------------------
+
+export const SYNC_ERROR_EVENT = 'tvbox-sync-error';
+export const SYNC_ERROR_TOAST_THROTTLE_MS = 60_000;
+
+let lastEmittedSyncErrorKey = '';
+let lastEmittedSyncErrorAt = 0;
+
+export function resetSyncErrorToastThrottle(): void {
+  lastEmittedSyncErrorKey = '';
+  lastEmittedSyncErrorAt = 0;
+}
+
+export function emitSyncFailureNotice(
+  err: unknown,
+  provider: SyncDriveProvider,
+  options: { force?: boolean; now?: number } = {}
+): ClassifiedNetdiskSyncError {
+  const classified = classifyNetdiskSyncError(err, provider);
+  const now = options.now ?? Date.now();
+  const dedupKey = `${provider}:${classified.kind}`;
+  const shouldEmit =
+    Boolean(options.force) ||
+    dedupKey !== lastEmittedSyncErrorKey ||
+    now - lastEmittedSyncErrorAt >= SYNC_ERROR_TOAST_THROTTLE_MS;
+
+  if (shouldEmit) {
+    lastEmittedSyncErrorKey = dedupKey;
+    lastEmittedSyncErrorAt = now;
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent(SYNC_ERROR_EVENT, { detail: classified }));
+    }
+  }
+  return classified;
+}
 
 function dispatchSyncStatusChanged(): void {
   if (typeof window !== 'undefined') {
@@ -1085,9 +1129,17 @@ async function readRemoteStateJson(
   const rawText = await adapter.readJsonFile(provider, SYNC_STATE_FILE_NAME, options);
   if (!rawText || !rawText.trim()) return null;
   try {
-    return normalizeRemoteSyncState(JSON.parse(rawText));
-  } catch {
-    return null;
+    const parsed = JSON.parse(rawText);
+    const normalized = normalizeRemoteSyncState(parsed);
+    if (!normalized) {
+      throw new Error('[SYNC_CORRUPTED] 网盘同步状态文件格式异常');
+    }
+    return normalized;
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('[SYNC_CORRUPTED]')) {
+      throw err;
+    }
+    throw new Error('[SYNC_CORRUPTED] 网盘同步状态文件解析失败');
   }
 }
 
@@ -1646,15 +1698,30 @@ export async function syncNow(
   options: NetdiskSyncCallOptions & {
     forceFullPull?: boolean;
     pushIfDirtyOrChanged?: boolean;
+    forceErrorToast?: boolean;
   } = {}
-): Promise<{ ok: boolean; removed?: boolean; diff?: AppliedSyncDiff; devices?: SyncedDeviceInfo[] }> {
+): Promise<{
+  ok: boolean;
+  removed?: boolean;
+  diff?: AppliedSyncDiff;
+  devices?: SyncedDeviceInfo[];
+  error?: string;
+  errorKind?: NetdiskSyncErrorKind;
+}> {
   if (options.signal?.aborted) return { ok: false };
 
   const cfg = getNetdiskSyncConfig();
   const provider = options.provider ?? cfg.syncDriveProvider;
   const groupId = cfg.groupId;
   if (!provider || !groupId) return { ok: false };
-  if (!options.adapter && !isSyncDriveLoggedIn(provider)) return { ok: false };
+  if (!options.adapter && !isSyncDriveLoggedIn(provider)) {
+    const classified = emitSyncFailureNotice(
+      new Error(`[AUTH_REQUIRED:${provider}] 请重新登录`),
+      provider,
+      { force: options.forceErrorToast }
+    );
+    return { ok: false, error: classified.message, errorKind: classified.kind };
+  }
 
   const meta = getSyncRuntimeMeta();
   const now = Date.now();
@@ -1681,6 +1748,7 @@ export async function syncNow(
         lastSyncedAt: now,
         dirty: false,
       });
+      resetSyncErrorToastThrottle();
       return { ok: true, devices: localState.devices };
     }
 
@@ -1692,6 +1760,7 @@ export async function syncNow(
 
     if (groupMismatch || removedFromGroup) {
       disconnectLocalSync();
+      resetSyncErrorToastThrottle();
       return { ok: true, removed: true, devices: [] };
     }
 
@@ -1752,6 +1821,7 @@ export async function syncNow(
       lastSyncedAt: now,
       dirty: false,
     });
+    resetSyncErrorToastThrottle();
 
     return { ok: true, diff, devices: remoteDevicesWithSelf };
   } catch (err) {
@@ -1761,7 +1831,10 @@ export async function syncNow(
     if (meta.dirty) {
       updateSyncRuntimeMeta({ dirty: true });
     }
-    return { ok: false };
+    const classified = emitSyncFailureNotice(err, provider, {
+      force: options.forceErrorToast,
+    });
+    return { ok: false, error: classified.message, errorKind: classified.kind };
   }
 }
 

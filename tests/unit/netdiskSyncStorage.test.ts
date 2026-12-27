@@ -7,18 +7,30 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { onRequest as cfProxyOnRequest, PROXY_CORS_HEADERS } from '../../functions/api/proxy';
 import { handleProxyRequest } from '../../server/proxyCore';
 import {
+  classifyNetdiskSyncError,
   clearNetdiskSyncStorageCaches,
   createDefaultNetdiskSyncStorageAdapter,
   md5Hex,
   NETDISK_SYNC_TIMEOUT_ERROR,
   NETDISK_SYNC_TIMEOUT_MS,
+  setNetdiskSyncStorageAdapterForTest,
   sha1Hex,
   SYNC_FOLDER_NAME,
   SYNC_FOLDER_PATH,
   SYNC_PAIR_FILE_NAME,
+  SYNC_README_CONTENT,
+  SYNC_README_FILE_NAME,
   SYNC_STATE_FILE_NAME,
   isSyncAbortError,
 } from '../../src/sync/netdiskSyncStorage';
+import {
+  createPairingCode,
+  resetSyncErrorToastThrottle,
+  SYNC_ERROR_EVENT,
+  syncNow,
+  type ClassifiedNetdiskSyncError,
+} from '../../src/sync/e2eeSync';
+import { saveCloudCredentials } from '../../src/storage/localStore';
 import { proxyFetch, type ProxyFetchOptions } from '../../src/transport/proxyClient';
 import type { CloudDriveCredentials } from '../../src/types/tvbox';
 
@@ -220,8 +232,9 @@ describe('Netdisk Sync Storage — Hashes, Proxy PUT/ETag, All 5 Drives & Zero C
 
       const calls: Array<{ method: string; url: string; body?: unknown; headers?: Record<string, string> }> = [];
       let folderCreated = false;
-      let storedContent = '';
-      let currentFid = 'old_fid_1';
+      const storedFiles = new Map<string, { fid: string; content: string }>();
+      let pendingFileName = SYNC_STATE_FILE_NAME;
+      let pendingContent = '';
       let rapidMode = false;
       const deletedFids: string[] = [];
 
@@ -253,9 +266,12 @@ describe('Netdisk Sync Storage — Hashes, Proxy PUT/ETag, All 5 Drives & Zero C
               JSON.stringify({
                 code: 0,
                 data: {
-                  list: storedContent
-                    ? [{ fid: currentFid, file_name: SYNC_STATE_FILE_NAME, dir: false, updated_at: 2000 }]
-                    : [],
+                  list: Array.from(storedFiles.entries()).map(([name, entry]) => ({
+                    fid: entry.fid,
+                    file_name: name,
+                    dir: false,
+                    updated_at: 2000,
+                  })),
                 },
               }),
               { status: 200 }
@@ -270,14 +286,16 @@ describe('Netdisk Sync Storage — Hashes, Proxy PUT/ETag, All 5 Drives & Zero C
           }
 
           if (u.pathname.endsWith('/file/upload/pre')) {
+            const preBody = JSON.parse(String(opts.body || '{}')) as { file_name?: string };
+            pendingFileName = preBody.file_name || SYNC_STATE_FILE_NAME;
             return new Response(
               JSON.stringify({
                 code: 0,
                 data: {
-                  task_id: 'task_1',
+                  task_id: `task_${pendingFileName}`,
                   finish: false,
                   upload_id: 'up_123',
-                  obj_key: 'obj/state.json',
+                  obj_key: `obj/${pendingFileName}`,
                   upload_url: 'https://pds-oss.example.com',
                   bucket: 'sync-bucket',
                   callback: { callbackUrl: 'https://cb.example.com' },
@@ -290,9 +308,10 @@ describe('Netdisk Sync Storage — Hashes, Proxy PUT/ETag, All 5 Drives & Zero C
 
           if (u.pathname.endsWith('/file/update/hash')) {
             if (rapidMode) {
-              currentFid = 'rapid_fid_3';
+              const rapidFid = `rapid_fid_${pendingFileName}`;
+              storedFiles.set(pendingFileName, { fid: rapidFid, content: pendingContent });
               return new Response(
-                JSON.stringify({ code: 0, data: { finish: true, fid: currentFid } }),
+                JSON.stringify({ code: 0, data: { finish: true, fid: rapidFid } }),
                 { status: 200 }
               );
             }
@@ -309,11 +328,13 @@ describe('Netdisk Sync Storage — Hashes, Proxy PUT/ETag, All 5 Drives & Zero C
           }
 
           if (u.pathname.endsWith('/file/upload/finish')) {
-            currentFid = 'new_fid_2';
+            const newFid =
+              pendingFileName === SYNC_STATE_FILE_NAME ? 'new_fid_2' : `fid_${pendingFileName}`;
+            storedFiles.set(pendingFileName, { fid: newFid, content: pendingContent });
             return new Response(
               JSON.stringify({
                 code: 0,
-                data: { fid: currentFid, file_name: SYNC_STATE_FILE_NAME },
+                data: { fid: newFid, file_name: pendingFileName },
               }),
               { status: 200 }
             );
@@ -326,10 +347,12 @@ describe('Netdisk Sync Storage — Hashes, Proxy PUT/ETag, All 5 Drives & Zero C
           }
 
           if (u.pathname.endsWith('/file/download')) {
+            const parsed = JSON.parse(String(opts.body || '{}')) as { fids?: string[] };
+            const fid = parsed.fids?.[0] || 'new_fid_2';
             return new Response(
               JSON.stringify({
                 code: 0,
-                data: [{ download_url: 'https://dl-cdn.example.com/state.json' }],
+                data: [{ download_url: `https://dl-cdn.example.com/${encodeURIComponent(fid)}` }],
               }),
               { status: 200 }
             );
@@ -338,7 +361,7 @@ describe('Netdisk Sync Storage — Hashes, Proxy PUT/ETag, All 5 Drives & Zero C
 
         if (u.hostname === 'sync-bucket.pds-oss.example.com') {
           if (method === 'PUT') {
-            storedContent = new TextDecoder().decode(opts.body as Uint8Array);
+            pendingContent = new TextDecoder().decode(opts.body as Uint8Array);
             return new Response('', { status: 200, headers: { ETag: '"OSS_ETAG_1"' } });
           }
           if (method === 'POST') {
@@ -351,8 +374,10 @@ describe('Netdisk Sync Storage — Hashes, Proxy PUT/ETag, All 5 Drives & Zero C
           }
         }
 
-        if (targetUrl === 'https://dl-cdn.example.com/state.json') {
-          return new Response(storedContent, { status: 200 });
+        if (targetUrl.startsWith('https://dl-cdn.example.com/')) {
+          const fid = decodeURIComponent(targetUrl.slice('https://dl-cdn.example.com/'.length));
+          const hit = Array.from(storedFiles.values()).find((e) => e.fid === fid);
+          return new Response(hit?.content || '', { status: 200 });
         }
 
         return new Response('Not Found', { status: 404 });
@@ -369,14 +394,15 @@ describe('Netdisk Sync Storage — Hashes, Proxy PUT/ETag, All 5 Drives & Zero C
       // Read when folder does not exist -> null
       expect(await adapter.readJsonFile(provider, SYNC_STATE_FILE_NAME)).toBeNull();
 
-      // Seed existing file before first write to verify old fid deletion happens AFTER upload
+      // First write creates state JSON AND auto-generates the Chinese README doc inside /地道影视同步
       folderCreated = false;
       const payload1 = JSON.stringify({ schemaVersion: 2, version: 1, provider });
       await adapter.writeJsonFile(provider, SYNC_STATE_FILE_NAME, payload1);
-      expect(storedContent).toBe(payload1);
+      expect(storedFiles.get(SYNC_STATE_FILE_NAME)?.content).toBe(payload1);
+      expect(storedFiles.get(SYNC_README_FILE_NAME)?.content).toBe(SYNC_README_CONTENT);
       expect(await adapter.readJsonFile(provider, SYNC_STATE_FILE_NAME)).toBe(payload1);
 
-      // Write again -> deletes previous fid ('new_fid_2') after rapid upload returns 'rapid_fid_3'
+      // Write again -> deletes previous fid ('new_fid_2') after rapid upload, skips OSS, and does NOT re-upload README
       rapidMode = true;
       calls.length = 0;
       const payload2 = JSON.stringify({ schemaVersion: 2, version: 2, provider });
@@ -384,6 +410,16 @@ describe('Netdisk Sync Storage — Hashes, Proxy PUT/ETag, All 5 Drives & Zero C
       // Rapid hash upload skips OSS PUT & CompleteMultipartUpload POST!
       expect(calls.some((c) => c.url.includes('pds-oss.example.com'))).toBe(false);
       expect(deletedFids).toContain('new_fid_2');
+      // Even after clearing caches, README already exists in folder so it is NOT uploaded again!
+      clearNetdiskSyncStorageCaches();
+      calls.length = 0;
+      await adapter.writeJsonFile(provider, SYNC_STATE_FILE_NAME, payload2);
+      const readmeUploads = calls.filter(
+        (c) =>
+          c.url.includes('/file/upload/pre') &&
+          String(c.body || '').includes(SYNC_README_FILE_NAME)
+      );
+      expect(readmeUploads).toHaveLength(0);
     }
   });
 
@@ -391,7 +427,7 @@ describe('Netdisk Sync Storage — Hashes, Proxy PUT/ETag, All 5 Drives & Zero C
     const creds = makeFullCreds();
     let rotatedToken = '';
     let folderExists = false;
-    let storedJson = '';
+    const storedFiles = new Map<string, string>();
 
     const mockProxyFetch = vi.fn(async (targetUrl: string, opts: ProxyFetchOptions = {}) => {
       if (targetUrl === 'https://auth.aliyundrive.com/v2/account/token') {
@@ -418,15 +454,18 @@ describe('Netdisk Sync Storage — Hashes, Proxy PUT/ETag, All 5 Drives & Zero C
         }
         return new Response(
           JSON.stringify({
-            items: storedJson
-              ? [{ file_id: 'ali_file_1', name: SYNC_STATE_FILE_NAME, type: 'file' }]
-              : [],
+            items: Array.from(storedFiles.keys()).map((name) => ({
+              file_id: `ali_fid_${name}`,
+              name,
+              type: 'file',
+            })),
           }),
           { status: 200 }
         );
       }
       if (targetUrl === 'https://api.alipan.com/adrive/v2/file/createWithFolders') {
         const body = JSON.parse(String(opts.body || '{}')) as {
+          name?: string;
           type?: string;
           check_name_mode?: string;
         };
@@ -435,30 +474,38 @@ describe('Netdisk Sync Storage — Hashes, Proxy PUT/ETag, All 5 Drives & Zero C
           return new Response(JSON.stringify({ file_id: 'ali_dir_1' }), { status: 200 });
         }
         expect(body.check_name_mode).toBe('overwrite');
+        const fname = body.name || SYNC_STATE_FILE_NAME;
         return new Response(
           JSON.stringify({
-            file_id: 'ali_file_1',
+            file_id: `ali_fid_${fname}`,
             upload_id: 'ali_up_1',
             rapid_upload: false,
-            part_info_list: [{ part_number: 1, upload_url: 'https://ali-oss.example.com/put1' }],
+            part_info_list: [
+              { part_number: 1, upload_url: `https://ali-oss.example.com/${encodeURIComponent(fname)}` },
+            ],
           }),
           { status: 200 }
         );
       }
-      if (targetUrl === 'https://ali-oss.example.com/put1' && opts.method === 'PUT') {
-        storedJson = new TextDecoder().decode(opts.body as Uint8Array);
+      if (targetUrl.startsWith('https://ali-oss.example.com/') && opts.method === 'PUT') {
+        const fname = decodeURIComponent(targetUrl.slice('https://ali-oss.example.com/'.length));
+        storedFiles.set(fname, new TextDecoder().decode(opts.body as Uint8Array));
         return new Response('', { status: 200 });
       }
       if (targetUrl === 'https://api.alipan.com/v2/file/complete') {
         return new Response(JSON.stringify({ file_id: 'ali_file_1' }), { status: 200 });
       }
       if (targetUrl === 'https://api.alipan.com/v2/file/get_download_url') {
-        return new Response(JSON.stringify({ url: 'https://ali-dl.example.com/file1' }), {
-          status: 200,
-        });
+        const body = JSON.parse(String(opts.body || '{}')) as { file_id?: string };
+        const fname = (body.file_id || '').replace(/^ali_fid_/, '');
+        return new Response(
+          JSON.stringify({ url: `https://ali-dl.example.com/${encodeURIComponent(fname)}` }),
+          { status: 200 }
+        );
       }
-      if (targetUrl === 'https://ali-dl.example.com/file1') {
-        return new Response(storedJson, { status: 200 });
+      if (targetUrl.startsWith('https://ali-dl.example.com/')) {
+        const fname = decodeURIComponent(targetUrl.slice('https://ali-dl.example.com/'.length));
+        return new Response(storedFiles.get(fname) || '', { status: 200 });
       }
       return new Response('Not Found', { status: 404 });
     });
@@ -478,12 +525,13 @@ describe('Netdisk Sync Storage — Hashes, Proxy PUT/ETag, All 5 Drives & Zero C
     const expected = JSON.stringify({ schemaVersion: 2, groupId: 'g-ali' });
     await adapter.writeJsonFile('ali', SYNC_STATE_FILE_NAME, expected);
     expect(rotatedToken).toBe('ali_refresh_v2');
+    expect(storedFiles.get(SYNC_README_FILE_NAME)).toBe(SYNC_README_CONTENT);
     expect(await adapter.readJsonFile('ali', SYNC_STATE_FILE_NAME)).toBe(expected);
   });
 
   it('Baidu Netdisk: writes via PCS multipart overwrite, falls back to precreate/superfile2/create, and reads with dlink fallback', async () => {
     const creds = makeFullCreds();
-    let stored = '';
+    const storedFiles = new Map<string, string>();
     let failDirectUpload = false;
     let failDirectDownload = false;
     const hitSteps: string[] = [];
@@ -494,18 +542,20 @@ describe('Netdisk Sync Storage — Hashes, Proxy PUT/ETag, All 5 Drives & Zero C
         return new Response(JSON.stringify({ errno: 0 }), { status: 200 });
       }
       if (targetUrl.startsWith('https://c.pcs.baidu.com/rest/2.0/pcs/file')) {
-        hitSteps.push('pcs_upload');
+        const u = new URL(targetUrl);
+        const pathParam = u.searchParams.get('path') || '';
+        const fname = pathParam.split('/').pop() || SYNC_PAIR_FILE_NAME;
+        if (fname === SYNC_PAIR_FILE_NAME) {
+          hitSteps.push('pcs_upload');
+        }
         expect(targetUrl).toContain('ondup=overwrite');
-        expect(decodeURIComponent(targetUrl)).toContain(`${SYNC_FOLDER_PATH}/${SYNC_PAIR_FILE_NAME}`);
-        if (failDirectUpload) {
+        if (failDirectUpload && fname === SYNC_PAIR_FILE_NAME) {
           return new Response(JSON.stringify({ error_code: 31045 }), { status: 500 });
         }
         const rawText = new TextDecoder().decode(opts.body as Uint8Array);
         const match = rawText.match(/\r\n\r\n([\s\S]*?)\r\n-+AuvNetdiskSync/);
-        stored = match?.[1] || '';
-        return new Response(JSON.stringify({ path: `${SYNC_FOLDER_PATH}/${SYNC_PAIR_FILE_NAME}` }), {
-          status: 200,
-        });
+        storedFiles.set(fname, match?.[1] || '');
+        return new Response(JSON.stringify({ path: pathParam }), { status: 200 });
       }
       if (targetUrl.startsWith('https://pan.baidu.com/api/precreate')) {
         hitSteps.push('precreate');
@@ -513,22 +563,31 @@ describe('Netdisk Sync Storage — Hashes, Proxy PUT/ETag, All 5 Drives & Zero C
       }
       if (targetUrl.startsWith('https://c.pcs.baidu.com/rest/2.0/pcs/superfile2')) {
         hitSteps.push('superfile2');
+        const u = new URL(targetUrl);
+        const fname = (u.searchParams.get('path') || '').split('/').pop() || SYNC_PAIR_FILE_NAME;
         const rawText = new TextDecoder().decode(opts.body as Uint8Array);
         const match = rawText.match(/\r\n\r\n([\s\S]*?)\r\n-+AuvNetdiskSync/);
-        stored = match?.[1] || '';
+        storedFiles.set(fname, match?.[1] || '');
         return new Response(JSON.stringify({ md5: 'ok' }), { status: 200 });
       }
       if (targetUrl.startsWith('https://d.pcs.baidu.com/rest/2.0/pcs/file')) {
-        if (!stored) return new Response(JSON.stringify({ error_code: 31066 }), { status: 404 });
+        const u = new URL(targetUrl);
+        const fname = (u.searchParams.get('path') || '').split('/').pop() || SYNC_PAIR_FILE_NAME;
+        const val = storedFiles.get(fname);
+        if (!val) return new Response(JSON.stringify({ error_code: 31066 }), { status: 404 });
         if (failDirectDownload) return new Response('Forbidden', { status: 403 });
-        return new Response(stored, { status: 200 });
+        return new Response(val, { status: 200 });
       }
       if (targetUrl.startsWith('https://pan.baidu.com/api/list')) {
         hitSteps.push('list');
         return new Response(
           JSON.stringify({
             errno: 0,
-            list: [{ fs_id: 123456, server_filename: SYNC_PAIR_FILE_NAME, isdir: 0 }],
+            list: Array.from(storedFiles.keys()).map((name, i) => ({
+              fs_id: 123456 + i,
+              server_filename: name,
+              isdir: 0,
+            })),
           }),
           { status: 200 }
         );
@@ -542,7 +601,7 @@ describe('Netdisk Sync Storage — Hashes, Proxy PUT/ETag, All 5 Drives & Zero C
       }
       if (targetUrl === 'https://d.pcs.baidu.com/dlink/123456') {
         hitSteps.push('dlink');
-        return new Response(stored, { status: 200 });
+        return new Response(storedFiles.get(SYNC_PAIR_FILE_NAME) || '', { status: 200 });
       }
       return new Response('Not Found', { status: 404 });
     });
@@ -556,6 +615,7 @@ describe('Netdisk Sync Storage — Hashes, Proxy PUT/ETag, All 5 Drives & Zero C
 
     const p1 = JSON.stringify({ code: '087309', groupId: 'g-baidu' });
     await adapter.writeJsonFile('baidu', SYNC_PAIR_FILE_NAME, p1);
+    expect(storedFiles.get(SYNC_README_FILE_NAME)).toBe(SYNC_README_CONTENT);
     expect(await adapter.readJsonFile('baidu', SYNC_PAIR_FILE_NAME)).toBe(p1);
 
     // Trigger upload fallback (precreate -> superfile2 -> create) & download fallback (list -> filemetas -> dlink)
@@ -574,7 +634,7 @@ describe('Netdisk Sync Storage — Hashes, Proxy PUT/ETag, All 5 Drives & Zero C
   it('123Pan: authenticates with Bearer token, creates folder, uploads via s3 presigned PUT + complete, and downloads with params unwrap', async () => {
     const creds = makeFullCreds();
     let folderCreated = false;
-    let stored = '';
+    const storedFiles = new Map<string, string>();
     let reuseUpload = false;
 
     const mockProxyFetch = vi.fn(async (targetUrl: string, opts: ProxyFetchOptions = {}) => {
@@ -597,18 +657,14 @@ describe('Netdisk Sync Storage — Hashes, Proxy PUT/ETag, All 5 Drives & Zero C
           JSON.stringify({
             code: 0,
             data: {
-              InfoList: stored
-                ? [
-                    {
-                      FileId: 8801,
-                      FileName: SYNC_STATE_FILE_NAME,
-                      Type: 0,
-                      Size: stored.length,
-                      Etag: 'etag123',
-                      S3KeyFlag: 's3flag',
-                    },
-                  ]
-                : [],
+              InfoList: Array.from(storedFiles.entries()).map(([name, content], idx) => ({
+                FileId: 8801 + idx,
+                FileName: name,
+                Type: 0,
+                Size: content.length,
+                Etag: 'etag123',
+                S3KeyFlag: 's3flag',
+              })),
             },
           }),
           { status: 200 }
@@ -616,7 +672,11 @@ describe('Netdisk Sync Storage — Hashes, Proxy PUT/ETag, All 5 Drives & Zero C
       }
 
       if (targetUrl === 'https://www.123pan.com/b/api/file/upload_request') {
-        const body = JSON.parse(String(opts.body || '{}')) as { type?: number; duplicate?: number };
+        const body = JSON.parse(String(opts.body || '{}')) as {
+          fileName?: string;
+          type?: number;
+          duplicate?: number;
+        };
         if (body.type === 1) {
           folderCreated = true;
           return new Response(JSON.stringify({ code: 0, data: { Info: { FileId: 8800 } } }), {
@@ -624,6 +684,7 @@ describe('Netdisk Sync Storage — Hashes, Proxy PUT/ETag, All 5 Drives & Zero C
           });
         }
         expect(body.duplicate).toBe(2);
+        const fname = body.fileName || SYNC_STATE_FILE_NAME;
         if (reuseUpload) {
           return new Response(JSON.stringify({ code: 0, data: { Reuse: true, FileId: 8802 } }), {
             status: 200,
@@ -635,7 +696,7 @@ describe('Netdisk Sync Storage — Hashes, Proxy PUT/ETag, All 5 Drives & Zero C
             data: {
               Reuse: false,
               Bucket: 'b123',
-              Key: 'k123',
+              Key: fname,
               UploadId: 'u123',
               StorageNode: 'node1',
               FileId: 8801,
@@ -646,17 +707,24 @@ describe('Netdisk Sync Storage — Hashes, Proxy PUT/ETag, All 5 Drives & Zero C
       }
 
       if (targetUrl === 'https://www.123pan.com/b/api/file/s3_repare_upload_parts_batch') {
+        const body = JSON.parse(String(opts.body || '{}')) as { key?: string };
+        const fname = body.key || SYNC_STATE_FILE_NAME;
         return new Response(
           JSON.stringify({
             code: 0,
-            data: { presignedUrls: { '1': 'https://s3.123pan.example.com/part1' } },
+            data: {
+              presignedUrls: {
+                '1': `https://s3.123pan.example.com/${encodeURIComponent(fname)}`,
+              },
+            },
           }),
           { status: 200 }
         );
       }
 
-      if (targetUrl === 'https://s3.123pan.example.com/part1' && opts.method === 'PUT') {
-        stored = new TextDecoder().decode(opts.body as Uint8Array);
+      if (targetUrl.startsWith('https://s3.123pan.example.com/') && opts.method === 'PUT') {
+        const fname = decodeURIComponent(targetUrl.slice('https://s3.123pan.example.com/'.length));
+        storedFiles.set(fname, new TextDecoder().decode(opts.body as Uint8Array));
         return new Response('', { status: 200 });
       }
 
@@ -668,7 +736,9 @@ describe('Netdisk Sync Storage — Hashes, Proxy PUT/ETag, All 5 Drives & Zero C
       }
 
       if (targetUrl === 'https://www.123pan.com/b/api/file/download_info') {
-        const realTarget = 'https://cdn.123pan.example.com/real-download.json';
+        const body = JSON.parse(String(opts.body || '{}')) as { fileName?: string };
+        const fname = body.fileName || SYNC_STATE_FILE_NAME;
+        const realTarget = `https://cdn.123pan.example.com/${encodeURIComponent(fname)}`;
         const b64 = Buffer.from(realTarget, 'utf8').toString('base64');
         return new Response(
           JSON.stringify({
@@ -681,8 +751,9 @@ describe('Netdisk Sync Storage — Hashes, Proxy PUT/ETag, All 5 Drives & Zero C
         );
       }
 
-      if (targetUrl === 'https://cdn.123pan.example.com/real-download.json') {
-        return new Response(stored, { status: 200 });
+      if (targetUrl.startsWith('https://cdn.123pan.example.com/')) {
+        const fname = decodeURIComponent(targetUrl.slice('https://cdn.123pan.example.com/'.length));
+        return new Response(storedFiles.get(fname) || '', { status: 200 });
       }
 
       return new Response('Not Found', { status: 404 });
@@ -696,11 +767,93 @@ describe('Netdisk Sync Storage — Hashes, Proxy PUT/ETag, All 5 Drives & Zero C
     expect(await adapter.readJsonFile('pan123', SYNC_STATE_FILE_NAME)).toBeNull();
     const payload = JSON.stringify({ schemaVersion: 2, groupId: 'g-123' });
     await adapter.writeJsonFile('pan123', SYNC_STATE_FILE_NAME, payload);
+    expect(storedFiles.get(SYNC_README_FILE_NAME)).toBe(SYNC_README_CONTENT);
     expect(await adapter.readJsonFile('pan123', SYNC_STATE_FILE_NAME)).toBe(payload);
 
     // Reuse fast path skips s3 PUT
     reuseUpload = true;
     await adapter.writeJsonFile('pan123', SYNC_STATE_FILE_NAME, payload);
+  });
+
+  it('detects netdisk storage quota full across drives and emits throttled sync-error toast event', async () => {
+    resetSyncErrorToastThrottle();
+    const q1 = classifyNetdiskSyncError(new Error('[QUOTA_EXCEEDED:quark] 夸克网盘空间不足'), 'quark');
+    expect(q1.kind).toBe('quota_exceeded');
+    expect(q1.message).toContain('夸克网盘空间不足');
+    expect(q1.message).toContain('观看历史同步已不可用');
+
+    const q2 = classifyNetdiskSyncError(new Error('QuotaExhausted.Drive: space not enough'), 'ali');
+    expect(q2.kind).toBe('quota_exceeded');
+    expect(q2.message).toContain('阿里云盘空间不足');
+
+    const a1 = classifyNetdiskSyncError(new Error('[AUTH_REQUIRED:baidu] 百度网盘登录已过期'), 'baidu');
+    expect(a1.kind).toBe('auth_expired');
+    expect(a1.message).toContain('百度网盘登录已失效');
+
+    const c1 = classifyNetdiskSyncError(new Error('[SYNC_CORRUPTED] 网盘同步状态文件解析失败'), 'uc');
+    expect(c1.kind).toBe('corrupted');
+    expect(c1.message).toContain('已损坏');
+
+    // Verify Baidu errno=-10 surfaces [QUOTA_EXCEEDED:baidu]
+    const creds = makeFullCreds();
+    const quotaBaiduAdapter = createDefaultNetdiskSyncStorageAdapter({
+      getCredentials: () => creds,
+      proxyFetchImpl: vi.fn(async (url: string) => {
+        if (url.includes('pan.baidu.com/api/create')) {
+          return new Response(JSON.stringify({ errno: -10, errmsg: '容量不足' }), { status: 200 });
+        }
+        return new Response('{}', { status: 200 });
+      }),
+    });
+    await expect(
+      quotaBaiduAdapter.writeJsonFile('baidu', SYNC_STATE_FILE_NAME, '{"schemaVersion":2}')
+    ).rejects.toThrow(/QUOTA_EXCEEDED:baidu/);
+
+    // Verify syncNow emits global tvbox-sync-error toast event on quota failure and deduplicates rapid repeats
+    const seenEvents: ClassifiedNetdiskSyncError[] = [];
+    const listener = (ev: Event) => {
+      seenEvents.push((ev as CustomEvent<ClassifiedNetdiskSyncError>).detail);
+    };
+    window.addEventListener(SYNC_ERROR_EVENT, listener);
+
+    const backing = new Map<string, string>();
+    let failWritesWithQuota = false;
+    setNetdiskSyncStorageAdapterForTest({
+      async readJsonFile(p, f) {
+        return backing.get(`${p}:${f}`) ?? null;
+      },
+      async writeJsonFile(p, f, c) {
+        if (failWritesWithQuota) {
+          throw new Error('[QUOTA_EXCEEDED:quark] 夸克网盘空间不足');
+        }
+        backing.set(`${p}:${f}`, c);
+      },
+    });
+
+    try {
+      saveCloudCredentials({ quarkCookie: '__pus=ok; __puus=ok' });
+      await createPairingCode({ provider: 'quark' });
+      failWritesWithQuota = true;
+
+      const r1 = await syncNow({ provider: 'quark', pushIfDirtyOrChanged: true });
+      expect(r1.ok).toBe(false);
+      expect(r1.errorKind).toBe('quota_exceeded');
+      expect(seenEvents).toHaveLength(1);
+      expect(seenEvents[0].message).toContain('夸克网盘空间不足');
+
+      // Immediate second background sync failure of same kind is throttled (no spam)
+      const r2 = await syncNow({ provider: 'quark', pushIfDirtyOrChanged: true });
+      expect(r2.ok).toBe(false);
+      expect(seenEvents).toHaveLength(1);
+
+      // Manual forceErrorToast bypasses throttle
+      await syncNow({ provider: 'quark', pushIfDirtyOrChanged: true, forceErrorToast: true });
+      expect(seenEvents).toHaveLength(2);
+    } finally {
+      window.removeEventListener(SYNC_ERROR_EVENT, listener);
+      setNetdiskSyncStorageAdapterForTest(null);
+      resetSyncErrorToastThrottle();
+    }
   });
 
   it('enforces 10-second timeout and external AbortSignal cancellation on netdisk sync operations', async () => {

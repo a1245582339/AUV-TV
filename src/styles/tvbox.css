@@ -2055,6 +2055,70 @@ html.tv-native-mpv-active .tv-app-shell > .tv-mobile-bottom-nav {
   font-size: 12px;
 }
 
+.tv-global-toast {
+  position: fixed;
+  top: calc(74px + env(safe-area-inset-top, 0px));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 9999;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(520px, calc(100vw - 32px));
+  padding: 11px 18px;
+  border-radius: 14px;
+  background: rgba(18, 22, 34, 0.88);
+  backdrop-filter: blur(22px) saturate(165%);
+  -webkit-backdrop-filter: blur(22px) saturate(165%);
+  border: 1px solid rgba(249, 115, 22, 0.48);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.46);
+  color: #f8fafc;
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1.45;
+  cursor: pointer;
+  animation: tvGlobalToastIn 0.22s ease-out;
+}
+
+.tv-global-toast.is-quota_exceeded {
+  border-color: rgba(251, 146, 60, 0.65);
+  background: rgba(30, 18, 16, 0.92);
+}
+
+.tv-global-toast.is-auth_expired {
+  border-color: rgba(244, 63, 94, 0.58);
+  background: rgba(30, 16, 22, 0.92);
+}
+
+.tv-global-toast-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: #fb923c;
+  box-shadow: 0 0 10px rgba(251, 146, 60, 0.75);
+}
+
+.tv-global-toast.is-auth_expired .tv-global-toast-dot {
+  background: #fb7185;
+  box-shadow: 0 0 10px rgba(251, 113, 133, 0.75);
+}
+
+.tv-global-toast-text {
+  word-break: break-word;
+}
+
+@keyframes tvGlobalToastIn {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -10px);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+}
+
 .tv-form-grid {
   display: flex;
   flex-direction: column;
