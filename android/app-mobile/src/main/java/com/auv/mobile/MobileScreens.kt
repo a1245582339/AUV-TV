@@ -46,6 +46,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.itemsIndexed as gridItemsIndexed
@@ -73,9 +74,11 @@ import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Fullscreen
+import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.LiveTv
@@ -119,6 +122,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -166,6 +170,7 @@ import com.auv.core.AmbientPalette
 import com.auv.core.ApkDownloadProgress
 import com.auv.core.ApkUpdater
 import com.auv.core.AuvMediaPlayer
+import com.auv.core.CategoryCatalog
 import com.auv.core.FollowedSeriesItem
 import com.auv.core.LoggedInSyncDrive
 import com.auv.core.NetdiskSyncStatus
@@ -192,6 +197,7 @@ import java.util.Locale
 
 private val DOCK_TABS = listOf(
     MobileTab.HOME,
+    MobileTab.CATEGORY,
     MobileTab.LIVE,
     MobileTab.SEARCH,
     MobileTab.CLOUD,
@@ -328,6 +334,7 @@ fun MobileRootScreen(vm: MobileViewModel) {
                     Box(modifier = mod) {
                         when (activeTab) {
                             MobileTab.HOME -> MobileHomeScreen(vm)
+                            MobileTab.CATEGORY -> MobileCategoryScreen(vm)
                             MobileTab.LIVE -> MobileLiveScreen(vm)
                             MobileTab.SEARCH -> MobileSearchScreen(vm)
                             MobileTab.HISTORY -> MobileHistoryScreen(
@@ -1519,6 +1526,7 @@ private fun MobilePan123LoginDialog(
 
 private fun tabIcon(tab: MobileTab): ImageVector = when (tab) {
     MobileTab.HOME -> Icons.Rounded.Home
+    MobileTab.CATEGORY -> Icons.Rounded.GridView
     MobileTab.LIVE -> Icons.Rounded.LiveTv
     MobileTab.SEARCH -> Icons.Rounded.Search
     MobileTab.HISTORY -> Icons.Rounded.History
@@ -1551,7 +1559,7 @@ private fun PhoneBottomDock(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .padding(start = 10.dp, end = 10.dp, top = 10.dp, bottom = 8.dp),
+                .padding(start = 6.dp, end = 6.dp, top = 9.dp, bottom = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceEvenly,
         ) {
@@ -1567,7 +1575,7 @@ private fun PhoneBottomDock(
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(width = 52.dp, height = 30.dp)
+                            .size(width = 44.dp, height = 28.dp)
                             .clip(CircleShape)
                             .then(
                                 if (selected) {
@@ -1584,15 +1592,15 @@ private fun PhoneBottomDock(
                             imageVector = tabIcon(tab),
                             contentDescription = tab.label,
                             tint = if (selected) CinemaTheme.AccentCyan else DockInactiveTint,
-                            modifier = Modifier.size(21.dp),
+                            modifier = Modifier.size(20.dp),
                         )
                     }
-                    Spacer(Modifier.height(4.dp))
+                    Spacer(Modifier.height(3.dp))
                     Text(
                         text = tab.label,
                         color = if (selected) CinemaTheme.AccentCyan else DockInactiveTint,
-                        fontSize = 10.5.sp,
-                        lineHeight = 13.sp,
+                        fontSize = 10.sp,
+                        lineHeight = 12.sp,
                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                         maxLines = 1,
                     )
@@ -1655,6 +1663,583 @@ private fun TabletSideDock(activeTab: MobileTab, onSelect: (MobileTab) -> Unit) 
             }
         }
         Box(modifier = Modifier.width(0.75.dp).fillMaxHeight().background(CinemaTheme.DockDivider))
+    }
+}
+
+// =========================================================================
+// CATEGORY HUB SCREEN — Subscription Video Categories + Site Switcher + Paginated Grid
+// =========================================================================
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun MobileCategoryScreen(vm: MobileViewModel) {
+    val sub by vm.subscription.collectAsState()
+    val healthySites by vm.healthySites.collectAsState()
+    val allSitesHealth by vm.allSitesHealth.collectAsState()
+    val siteProbing by vm.siteProbing.collectAsState()
+    val activeSiteKey by vm.categorySiteKey.collectAsState()
+    val categories by vm.categoryList.collectAsState()
+    val selectedCatId by vm.categorySelectedId.collectAsState()
+    val items by vm.categoryGridItems.collectAsState()
+    val loading by vm.categoryLoading.collectAsState()
+    val loadingMore by vm.categoryLoadingMore.collectAsState()
+    val hasMore by vm.categoryHasMore.collectAsState()
+    val error by vm.categoryError.collectAsState()
+
+    var showSiteSheet by remember { mutableStateOf(false) }
+    var expandAllCategories by remember { mutableStateOf(false) }
+
+    val allConfiguredSites = remember(sub) {
+        sub?.sites?.filter { it.capability != "config" && it.capability != "notice" }.orEmpty()
+    }
+    val siteOptions = remember(healthySites, allConfiguredSites) {
+        CategoryCatalog.buildSiteOptions(healthySites, allConfiguredSites)
+    }
+    val filteredDeadCount = (allSitesHealth.size - healthySites.size).coerceAtLeast(0)
+
+    LaunchedEffect(sub?.sourceUrl, healthySites.size) {
+        vm.ensureCategoryLoaded(forceRefresh = false)
+    }
+
+    LaunchedEffect(activeSiteKey) {
+        expandAllCategories = false
+    }
+
+    BackHandler(enabled = expandAllCategories) {
+        expandAllCategories = false
+    }
+
+    val effectiveSiteKey = activeSiteKey.ifBlank {
+        siteOptions.firstOrNull()?.siteKey ?: CategoryCatalog.DOUBAN_SITE_KEY
+    }
+    val activeSiteOpt = remember(siteOptions, effectiveSiteKey) {
+        siteOptions.firstOrNull { it.siteKey == effectiveSiteKey }
+    }
+    val activeSiteName = activeSiteOpt?.displayName ?: "豆瓣热播"
+    val activeCatName = remember(categories, selectedCatId) {
+        categories.firstOrNull { it.typeId == selectedCatId }?.typeName ?: "分类片库"
+    }
+
+    val cfg = LocalConfiguration.current
+    val columns = if (cfg.screenWidthDp >= 720) 5 else if (cfg.screenWidthDp >= 540) 4 else 3
+    val gridState = vm.getCategoryGridState(effectiveSiteKey, selectedCatId)
+
+    LaunchedEffect(gridState, items.size, hasMore, loading, loadingMore) {
+        snapshotFlow {
+            val layout = gridState.layoutInfo
+            val total = layout.totalItemsCount
+            val lastVisible = layout.visibleItemsInfo.lastOrNull()?.index ?: 0
+            total > 0 && lastVisible >= total - 6
+        }.collect { nearEnd ->
+            if (nearEnd && hasMore && !loading && !loadingMore) {
+                vm.loadMoreCategoryItems()
+            }
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .statusBarsPadding(),
+    ) {
+        // Frosted Top Header
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.weight(1f),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.GridView,
+                    contentDescription = null,
+                    tint = CinemaTheme.AccentCyan,
+                    modifier = Modifier.size(21.dp),
+                )
+                Text(
+                    text = "分类",
+                    color = CinemaTheme.TextPrimary,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                )
+                if (categories.isNotEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(CinemaTheme.GlassFill)
+                            .border(0.75.dp, CinemaTheme.GlassBorder, RoundedCornerShape(999.dp))
+                            .padding(horizontal = 8.dp, vertical = 2.dp),
+                    ) {
+                        Text(
+                            text = "${categories.size}类",
+                            color = CinemaTheme.TextMuted,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (sub == null) {
+                    FrostedGlassPill("配置源") { vm.selectTab(MobileTab.SETTINGS) }
+                } else {
+                    Row(
+                        modifier = Modifier
+                            .frostedGlass(RoundedCornerShape(999.dp), elevated = true)
+                            .clickable { showSiteSheet = true }
+                            .padding(horizontal = 11.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(CinemaTheme.Success),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = activeSiteName,
+                            color = CinemaTheme.TextPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.widthIn(max = 110.dp),
+                        )
+                        Icon(
+                            Icons.Rounded.KeyboardArrowDown,
+                            contentDescription = "切换片源",
+                            tint = CinemaTheme.TextSecondary,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .frostedGlass(CircleShape, elevated = true)
+                        .clickable { vm.refreshCategoryHub() },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        Icons.Rounded.Refresh,
+                        contentDescription = "刷新分类",
+                        tint = CinemaTheme.TextPrimary,
+                        modifier = Modifier.size(17.dp),
+                    )
+                }
+            }
+        }
+
+        // Subscription Site Quick-Switch Strip (when multiple healthy sites exist)
+        if (siteOptions.size > 1) {
+            LazyRow(
+                state = vm.categorySiteRowState,
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(siteOptions.take(20), key = { "cat_site_${it.siteKey}" }) { opt ->
+                    val isSel = opt.siteKey == effectiveSiteKey
+                    val pillShape = RoundedCornerShape(999.dp)
+                    Row(
+                        modifier = Modifier
+                            .clip(pillShape)
+                            .then(
+                                if (isSel) {
+                                    Modifier
+                                        .background(CinemaTheme.AccentCyanSoft)
+                                        .border(1.dp, CinemaTheme.AccentCyanBorder, pillShape)
+                                } else {
+                                    Modifier.frostedGlass(pillShape)
+                                },
+                            )
+                            .clickable {
+                                val optSite = opt.site
+                                if (opt.isAggregatePan && optSite != null) {
+                                    vm.openAggregatePan(optSite.key, optSite.name, "")
+                                } else {
+                                    vm.selectCategorySite(opt.siteKey)
+                                }
+                            }
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Text(
+                            text = opt.displayName,
+                            color = if (isSel) CinemaTheme.AccentCyan else CinemaTheme.TextSecondary,
+                            fontSize = 12.sp,
+                            fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
+                            maxLines = 1,
+                        )
+                        if (opt.isAggregatePan || opt.isNetdisk) {
+                            Text(
+                                text = if (opt.isAggregatePan) "聚合盘" else "网盘",
+                                color = if (isSel) CinemaTheme.IceCrystal else CinemaTheme.TextMuted,
+                                fontSize = 10.sp,
+                            )
+                        }
+                    }
+                }
+                if (siteOptions.size > 20) {
+                    item(key = "cat_site_more") {
+                        Box(
+                            modifier = Modifier
+                                .frostedGlass(RoundedCornerShape(999.dp))
+                                .clickable { showSiteSheet = true }
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            Text(
+                                text = "更多 (${siteOptions.size - 20}+)",
+                                color = CinemaTheme.AccentCyan,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+        }
+
+        // Subscription Video Category Pills + Expandable All-Categories Drawer
+        if (categories.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                LazyRow(
+                    state = vm.categoryPillRowState,
+                    contentPadding = PaddingValues(start = 16.dp, end = if (categories.size > 5) 8.dp else 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    items(categories, key = { "cat_tab_${it.typeId}" }) { cat ->
+                        CinemaFilterPill(
+                            label = cat.typeName,
+                            selected = selectedCatId == cat.typeId,
+                            onClick = {
+                                expandAllCategories = false
+                                vm.selectCategoryTab(cat.typeId)
+                            },
+                        )
+                    }
+                }
+                if (categories.size > 5) {
+                    Box(
+                        modifier = Modifier
+                            .padding(end = 16.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .then(
+                                if (expandAllCategories) {
+                                    Modifier
+                                        .background(CinemaTheme.AccentCyanSoft)
+                                        .border(1.dp, CinemaTheme.AccentCyanBorder, RoundedCornerShape(999.dp))
+                                } else {
+                                    Modifier.frostedGlass(RoundedCornerShape(999.dp))
+                                },
+                            )
+                            .clickable { expandAllCategories = !expandAllCategories }
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = if (expandAllCategories) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+                            contentDescription = if (expandAllCategories) "收起分类" else "展开全部分类",
+                            tint = if (expandAllCategories) CinemaTheme.AccentCyan else CinemaTheme.TextPrimary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+            }
+
+            AnimatedVisibility(visible = expandAllCategories) {
+                val catCols = if (cfg.screenWidthDp >= 540) 5 else 4
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp)
+                        .frostedModalSurface(RoundedCornerShape(18.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "$activeSiteName · 全部分类 (${categories.size})",
+                            color = CinemaTheme.TextSecondary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = "收起",
+                            color = CinemaTheme.AccentCyan,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.clickable { expandAllCategories = false },
+                        )
+                    }
+                    categories.chunked(catCols).forEach { rowCats ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            rowCats.forEach { cat ->
+                                val isSel = selectedCatId == cat.typeId
+                                val shape = RoundedCornerShape(11.dp)
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(shape)
+                                        .then(
+                                            if (isSel) {
+                                                Modifier
+                                                    .background(CinemaTheme.AccentCyanSoft)
+                                                    .border(1.dp, CinemaTheme.AccentCyanBorder, shape)
+                                            } else {
+                                                Modifier.frostedGlass(shape)
+                                            },
+                                        )
+                                        .clickable {
+                                            expandAllCategories = false
+                                            vm.selectCategoryTab(cat.typeId)
+                                        }
+                                        .padding(horizontal = 6.dp, vertical = 8.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = cat.typeName,
+                                        color = if (isSel) CinemaTheme.AccentCyan else CinemaTheme.TextPrimary,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                            repeat(catCols - rowCats.size) {
+                                Spacer(Modifier.weight(1f))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Section Meta Bar
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = activeCatName,
+                color = CinemaTheme.TextPrimary,
+                fontSize = 15.5.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (items.isNotEmpty()) {
+                Text(
+                    text = "已加载 ${items.size} 部",
+                    color = CinemaTheme.TextMuted,
+                    fontSize = 12.sp,
+                )
+            }
+        }
+
+        // Categorized Poster Wall
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            when {
+                loading && items.isEmpty() -> {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(color = CinemaTheme.AccentCyan, strokeWidth = 2.5.dp)
+                    }
+                }
+                error != null && items.isEmpty() -> {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier.padding(28.dp),
+                        ) {
+                            Text(
+                                text = error!!,
+                                color = CinemaTheme.TextSecondary,
+                                fontSize = 14.sp,
+                                textAlign = TextAlign.Center,
+                            )
+                            Spacer(Modifier.height(14.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                WhitePrimaryPill("重新加载") { vm.refreshCategoryHub() }
+                                if (siteOptions.size > 1) {
+                                    FrostedGlassPill("切换站点") { showSiteSheet = true }
+                                }
+                            }
+                        }
+                    }
+                }
+                items.isEmpty() -> {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier.padding(28.dp),
+                        ) {
+                            Text(
+                                text = "当前分类暂无内容",
+                                color = CinemaTheme.TextSecondary,
+                                fontSize = 14.sp,
+                            )
+                            Spacer(Modifier.height(12.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                FrostedGlassPill("刷新重试") { vm.refreshCategoryHub() }
+                                if (siteOptions.size > 1) {
+                                    WhitePrimaryPill("切换站点") { showSiteSheet = true }
+                                }
+                            }
+                        }
+                    }
+                }
+                else -> {
+                    LazyVerticalGrid(
+                        state = gridState,
+                        columns = GridCells.Fixed(columns),
+                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 106.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                        modifier = Modifier.fillMaxSize(),
+                    ) {
+                        gridItemsIndexed(items, key = { idx, item -> "cat_vod_${item.siteKey}_${item.vodId}_$idx" }) { _, vod ->
+                            CinemaPosterCard(
+                                item = vod,
+                                posterUrl = vm.repo.buildPosterProxyUrl(vod.vodPic),
+                                fallbackKind = PosterFallbackResolver.resolveForVod(vod, vm.findSiteByKey(vod.siteKey)),
+                                onClick = { vm.openVodItem(vod) },
+                            )
+                        }
+
+                        if (loadingMore || hasMore) {
+                            item(span = { GridItemSpan(maxLineSpan) }, key = "cat_footer") {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 14.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    if (loadingMore) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            CircularProgressIndicator(
+                                                color = CinemaTheme.AccentCyan,
+                                                strokeWidth = 2.dp,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                            Text("正在加载更多...", color = CinemaTheme.TextMuted, fontSize = 12.5.sp)
+                                        }
+                                    } else {
+                                        FrostedGlassPill("加载更多") { vm.loadMoreCategoryItems() }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showSiteSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showSiteSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = CinemaTheme.SurfacePanel,
+            dragHandle = {
+                Box(
+                    modifier = Modifier
+                        .padding(vertical = 12.dp)
+                        .width(38.dp)
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(CinemaTheme.DockDivider),
+                )
+            },
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 18.dp, vertical = 6.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column {
+                        Text("选择分类片源", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                        if (filteredDeadCount > 0) {
+                            Text("已隐藏 $filteredDeadCount 个不可用站点", color = CinemaTheme.TextMuted, fontSize = 11.5.sp)
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (sub != null) {
+                            FrostedGlassPill(if (siteProbing) "测速中..." else "重新测速") {
+                                if (!siteProbing) vm.triggerSiteHealthPatrol(forceRefresh = true, manual = true)
+                            }
+                        }
+                        WhitePrimaryPill("订阅设置") {
+                            showSiteSheet = false
+                            vm.selectTab(MobileTab.SETTINGS)
+                        }
+                    }
+                }
+                Spacer(Modifier.height(14.dp))
+                LazyColumn(modifier = Modifier.height(340.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(siteOptions, key = { "cat_sheet_${it.siteKey}" }) { opt ->
+                        val site = opt.site
+                        val subtitle = when {
+                            opt.isDouban -> "免配置实时热映电影与高分剧集"
+                            site != null -> site.api
+                            else -> ""
+                        }
+                        val badge = when {
+                            opt.isDouban -> "内置"
+                            site != null && opt.avgLatencyMs > 0L -> "${siteBadgeText(site)} · ${opt.avgLatencyMs}ms"
+                            site != null -> siteBadgeText(site)
+                            else -> "站点"
+                        }
+                        SiteSheetRow(opt.displayName, subtitle, effectiveSiteKey == opt.siteKey, badge) {
+                            showSiteSheet = false
+                            if (opt.isAggregatePan && site != null) {
+                                vm.openAggregatePan(site.key, site.name, "")
+                            } else {
+                                vm.selectCategorySite(opt.siteKey)
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
+            }
+        }
     }
 }
 

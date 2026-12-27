@@ -10,6 +10,7 @@ import {
   Globe,
   History,
   Home,
+  LayoutGrid,
   Search,
   Settings,
   Tv,
@@ -27,7 +28,7 @@ import type { TvBoxSite } from '../types/tvbox';
 import { openExternalUrl } from '../updater/desktopUpdater';
 import { cleanSiteDisplayName } from '../utils/displayClean';
 
-export type TvTab = 'vod' | 'live' | 'search' | 'history' | 'cloud' | 'settings';
+export type TvTab = 'vod' | 'category' | 'live' | 'search' | 'history' | 'cloud' | 'settings';
 
 export const DOCS_SITE_URL = 'https://docs.auvtv.ccwu.cc';
 export const GITHUB_REPO_URL = 'https://github.com/a1245582339/AUV-TV';
@@ -80,6 +81,7 @@ interface TopNavBarProps {
 
 const NAV_ITEMS: Array<{ key: TvTab; label: string; Icon: LucideIcon }> = [
   { key: 'vod', label: '首页', Icon: Home },
+  { key: 'category', label: '分类', Icon: LayoutGrid },
   { key: 'live', label: '直播', Icon: Tv },
   { key: 'search', label: '搜索', Icon: Search },
   { key: 'history', label: '历史', Icon: History },
@@ -130,14 +132,21 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
       return;
     }
     const mql = window.matchMedia(MOBILE_NAV_MEDIA_QUERY);
-    const syncViewport = () => setIsMobileViewport(mql.matches);
+    const syncViewport = () => setIsMobileViewport(mql.matches || window.innerWidth <= 768);
     syncViewport();
+    window.addEventListener('resize', syncViewport);
     if (typeof mql.addEventListener === 'function') {
       mql.addEventListener('change', syncViewport);
-      return () => mql.removeEventListener('change', syncViewport);
+      return () => {
+        window.removeEventListener('resize', syncViewport);
+        mql.removeEventListener('change', syncViewport);
+      };
     }
     mql.addListener(syncViewport);
-    return () => mql.removeListener(syncViewport);
+    return () => {
+      window.removeEventListener('resize', syncViewport);
+      mql.removeListener(syncViewport);
+    };
   }, []);
 
   useEffect(() => {

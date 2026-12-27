@@ -302,12 +302,34 @@ class AuvRepository(
         return store.readSwrCache<HomePayload>(key, AndroidSecretStore.HOME_FRESH_MS)?.data
     }
 
-    suspend fun vodCategory(siteKey: String, typeId: String, page: Int): CategoryPayload =
+    suspend fun vodCategory(
+        siteKey: String,
+        typeId: String,
+        page: Int,
+        forceRefresh: Boolean = false,
+    ): CategoryPayload =
         withContext(Dispatchers.IO) {
+            val normSite = siteKey.ifBlank { "__douban__" }
+            val cacheKey = "cat::$normSite::$typeId"
+            if (page == 1 && !forceRefresh) {
+                store.readSwrCache<CategoryPayload>(cacheKey, AndroidSecretStore.HOME_FRESH_MS)?.let {
+                    if (it.isFresh && it.data.list.isNotEmpty()) return@withContext it.data
+                }
+            }
             val raw = core.vodCategoryJson(siteKey, typeId, page.toUInt())
             persistSiteHealthLedger()
-            json.decodeFromString(raw)
+            val payload = json.decodeFromString<CategoryPayload>(raw)
+            if (page == 1 && payload.list.isNotEmpty()) {
+                store.writeSwrCache(cacheKey, payload)
+            }
+            payload
         }
+
+    fun peekCachedCategory(siteKey: String, typeId: String): CategoryPayload? {
+        val normSite = siteKey.ifBlank { "__douban__" }
+        val cacheKey = "cat::$normSite::$typeId"
+        return store.readSwrCache<CategoryPayload>(cacheKey, AndroidSecretStore.HOME_FRESH_MS)?.data
+    }
 
     suspend fun vodSearch(keyword: String, siteKeys: List<String> = emptyList()): List<VodItem> =
         withContext(Dispatchers.IO) {
