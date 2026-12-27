@@ -740,7 +740,7 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
       !isNetdiskProxyHost(finalResolvedUrl) &&
       !captureCookies &&
       !range &&
-      upstreamRes.status === 200;
+      (upstreamRes.status === 200 || upstreamRes.status === 206);
 
     if (isLive) {
       outHeaders.set('Cache-Control', 'no-store');
@@ -765,6 +765,7 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
       edgeCache &&
         edgeCacheKey &&
         isImmutableVodMedia &&
+        upstreamRes.status === 200 &&
         (!Number.isFinite(contentLengthNum) || contentLengthNum <= 8 * 1024 * 1024)
     );
 
