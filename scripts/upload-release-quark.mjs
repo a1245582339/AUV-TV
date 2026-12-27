@@ -680,6 +680,16 @@ export function createQuarkClient(rawCookie, { fetchImpl = fetch } = {}) {
                 break;
               }
               const errText = await putRes.text().catch(() => '');
+              // Quark sequential OSS returns 409 PartAlreadyExist when the previous timed-out
+              // attempt actually finished on the server; an OSS part's ETag is its uppercase MD5.
+              if (putRes.status === 409 && /PartAlreadyExist/i.test(errText)) {
+                console.warn(
+                  `[quark-upload] ${fileName} part ${partNumber}/${totalParts} already persisted on OSS (409 PartAlreadyExist); continuing with computed MD5 ETag`
+                );
+                etagQuoted = formatOssQuotedEtag('', partMd5Hex);
+                lastErr = undefined;
+                break;
+              }
               lastErr = new Error(
                 `OSS PUT failed for ${fileName} part ${partNumber}/${totalParts} (HTTP ${putRes.status})${errText ? `: ${errText.slice(0, 240)}` : ''}`
               );
