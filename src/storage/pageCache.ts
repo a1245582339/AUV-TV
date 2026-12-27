@@ -439,6 +439,51 @@ export function readSearchCache(
   });
 }
 
+export function touchLastSearchCacheMeta(
+  subUrl: string | undefined,
+  canUseNetdisk: boolean,
+  query: string
+): void {
+  const clean = query.trim();
+  if (!clean || !hasLocalStorage()) return;
+  try {
+    const meta: LastSearchMeta = {
+      scope: normalizeCacheScope(subUrl),
+      canUseNetdisk,
+      query: clean,
+      updatedAt: Date.now(),
+    };
+    localStorage.setItem(LAST_SEARCH_META_KEY, JSON.stringify(meta));
+  } catch {
+    // ignore
+  }
+}
+
+export function readLastSearchMeta(
+  subUrl: string | undefined,
+  canUseNetdisk: boolean
+): { query: string; updatedAt: number } | null {
+  if (!hasLocalStorage()) return null;
+  try {
+    const raw = localStorage.getItem(LAST_SEARCH_META_KEY);
+    if (!raw) return null;
+    const meta = JSON.parse(raw) as LastSearchMeta;
+    if (
+      !meta?.query ||
+      meta.scope !== normalizeCacheScope(subUrl) ||
+      Boolean(meta.canUseNetdisk) !== Boolean(canUseNetdisk)
+    ) {
+      return null;
+    }
+    if (typeof meta.updatedAt === 'number' && Date.now() - meta.updatedAt > PAGE_CACHE_TTL.SEARCH_STALE_MS) {
+      return null;
+    }
+    return { query: meta.query, updatedAt: meta.updatedAt || Date.now() };
+  } catch {
+    return null;
+  }
+}
+
 export function writeSearchCache(
   subUrl: string | undefined,
   canUseNetdisk: boolean,
@@ -452,41 +497,16 @@ export function writeSearchCache(
     siteFilter: payload.siteFilter || '__all__',
   };
   writePageCache<SearchCachePayload>(searchCacheKey(subUrl, canUseNetdisk, clean), compact);
-  if (hasLocalStorage()) {
-    try {
-      const meta: LastSearchMeta = {
-        scope: normalizeCacheScope(subUrl),
-        canUseNetdisk,
-        query: clean,
-        updatedAt: Date.now(),
-      };
-      localStorage.setItem(LAST_SEARCH_META_KEY, JSON.stringify(meta));
-    } catch {
-      // ignore
-    }
-  }
+  touchLastSearchCacheMeta(subUrl, canUseNetdisk, clean);
 }
 
 export function readLastSearchCache(
   subUrl: string | undefined,
   canUseNetdisk: boolean
 ): CacheReadResult<SearchCachePayload> | null {
-  if (!hasLocalStorage()) return null;
-  try {
-    const raw = localStorage.getItem(LAST_SEARCH_META_KEY);
-    if (!raw) return null;
-    const meta = JSON.parse(raw) as LastSearchMeta;
-    if (
-      !meta?.query ||
-      meta.scope !== normalizeCacheScope(subUrl) ||
-      Boolean(meta.canUseNetdisk) !== Boolean(canUseNetdisk)
-    ) {
-      return null;
-    }
-    return readSearchCache(subUrl, canUseNetdisk, meta.query);
-  } catch {
-    return null;
-  }
+  const meta = readLastSearchMeta(subUrl, canUseNetdisk);
+  if (!meta) return null;
+  return readSearchCache(subUrl, canUseNetdisk, meta.query);
 }
 
 export function clearLastSearchCacheMeta(): void {

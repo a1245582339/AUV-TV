@@ -6,7 +6,9 @@ import { addSearchKeyword, clearSearchHistory, getSearchHistory } from '../stora
 import {
   clearLastSearchCacheMeta,
   readLastSearchCache,
+  readLastSearchMeta,
   readSearchCache,
+  touchLastSearchCacheMeta,
   writeSearchCache,
 } from '../storage/pageCache';
 import type { TvBoxSite, VodItem } from '../types/tvbox';
@@ -30,14 +32,31 @@ interface SearchViewProps {
 const QUICK_SUGGESTIONS = ['庆余年', '狂飙', '漫长的季节', '流浪地球', '凡人修仙传', '三体'];
 
 let lastSearchSnapshot: {
+  scope: string;
+  canUseNetdisk: boolean;
   query: string;
   results: VodItem[];
   siteFilter: string;
+  incomplete: boolean;
 } = {
+  scope: '',
+  canUseNetdisk: true,
   query: '',
   results: [],
   siteFilter: '__all__',
+  incomplete: false,
 };
+
+export function resetSearchViewMemorySnapshot(): void {
+  lastSearchSnapshot = {
+    scope: '',
+    canUseNetdisk: true,
+    query: '',
+    results: [],
+    siteFilter: '__all__',
+    incomplete: false,
+  };
+}
 
 export const SearchView: React.FC<SearchViewProps> = ({
   sites,
@@ -53,38 +72,98 @@ export const SearchView: React.FC<SearchViewProps> = ({
   onOpenAppDownloadGate,
 }) => {
   const cleanInitProp = initialQuery.trim();
-  const initialPersistentHit = useMemo(() => {
+  const matchesMemoryScope =
+    Boolean(lastSearchSnapshot.query) &&
+    lastSearchSnapshot.scope === subscriptionScope &&
+    lastSearchSnapshot.canUseNetdisk === canUseNetdisk;
+
+  const bootState = useMemo(() => {
     if (cleanInitProp) {
-      return readSearchCache(subscriptionScope, canUseNetdisk, cleanInitProp);
+      const memHit =
+        matchesMemoryScope && lastSearchSnapshot.query === cleanInitProp
+          ? lastSearchSnapshot
+          : null;
+      const diskHit = readSearchCache(subscriptionScope, canUseNetdisk, cleanInitProp)?.data || null;
+      const picked =
+        memHit && (memHit.results.length > 0 || !diskHit) ? memHit : diskHit || memHit;
+      return {
+        query: cleanInitProp,
+        results: picked?.results || [],
+        siteFilter: picked?.siteFilter || '__all__',
+        shouldResume: false,
+      };
     }
-    return readLastSearchCache(subscriptionScope, canUseNetdisk);
+
+    // Returning to the Search tab without ?q=: prioritize the latest in-session snapshot
+    // (including home/category poster jumps, even if cached or interrupted before results arrived)
+    if (matchesMemoryScope) {
+      const diskForMem =
+        lastSearchSnapshot.results.length === 0
+          ? readSearchCache(subscriptionScope, canUseNetdisk, lastSearchSnapshot.query)?.data || null
+          : null;
+      return {
+        query: lastSearchSnapshot.query,
+        results:
+          lastSearchSnapshot.results.length > 0
+            ? lastSearchSnapshot.results
+            : diskForMem?.results || [],
+        siteFilter: lastSearchSnapshot.siteFilter || diskForMem?.siteFilter || '__all__',
+        shouldResume:
+          lastSearchSnapshot.incomplete &&
+          lastSearchSnapshot.results.length === 0 &&
+          !(diskForMem && diskForMem.results.length > 0),
+      };
+    }
+
+    const diskLast = readLastSearchCache(subscriptionScope, canUseNetdisk)?.data || null;
+    if (diskLast) {
+      return {
+        query: diskLast.query,
+        results: diskLast.results,
+        siteFilter: diskLast.siteFilter || '__all__',
+        shouldResume: false,
+      };
+    }
+
+    const diskMeta = readLastSearchMeta(subscriptionScope, canUseNetdisk);
+    if (diskMeta?.query) {
+      return {
+        query: diskMeta.query,
+        results: [],
+        siteFilter: '__all__',
+        shouldResume: true,
+      };
+    }
+
+    return {
+      query: '',
+      results: [],
+      siteFilter: '__all__',
+      shouldResume: false,
+    };
     // Only evaluate once for initial synchronous state hydration
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const canRestoreMemory =
-    Boolean(lastSearchSnapshot.query) &&
-    (!cleanInitProp || cleanInitProp === lastSearchSnapshot.query);
-
-  const bootSnapshot = initialPersistentHit?.data || (canRestoreMemory ? lastSearchSnapshot : null);
-
-  const [query, setQuery] = useState<string>(() => cleanInitProp || bootSnapshot?.query || '');
+  const [query, setQuery] = useState<string>(() => bootState.query);
   const [searching, setSearching] = useState(false);
-  const [results, setResults] = useState<VodItem[]>(() => bootSnapshot?.results || []);
-  const [siteFilter, setSiteFilter] = useState<string>(() => bootSnapshot?.siteFilter || '__all__');
+  const [results, setResults] = useState<VodItem[]>(() => bootState.results);
+  const [siteFilter, setSiteFilter] = useState<string>(() => bootState.siteFilter);
   const [history, setHistory] = useState<string[]>(getSearchHistory);
   const abortRef = useRef<AbortController | null>(null);
-  const activeSearchKwRef = useRef<string>(bootSnapshot?.query || '');
-  const prevCanUseNetdiskRef = useRef<boolean>(canUseNetdisk);
-  const siteFilterRef = useRef<string>(bootSnapshot?.siteFilter || '__all__');
+  const activeSearchKwRef = useRef<string>(bootState.query);
+  const pendingResumeRef = useRef<boolean>(bootState.shouldResume);
+  const prevScopeRef = useRef<string>(`${subscriptionScope}::${canUseNetdisk ? '1' : '0'}`);
+  const siteFilterRef = useRef<string>(bootState.siteFilter);
   siteFilterRef.current = siteFilter;
 
   useEffect(() => {
-    if (prevCanUseNetdiskRef.current !== canUseNetdisk) {
-      prevCanUseNetdiskRef.current = canUseNetdisk;
-      lastSearchSnapshot = { query: '', results: [], siteFilter: '__all__' };
+    const nextScopeKey = `${subscriptionScope}::${canUseNetdisk ? '1' : '0'}`;
+    if (prevScopeRef.current !== nextScopeKey) {
+      prevScopeRef.current = nextScopeKey;
+      resetSearchViewMemorySnapshot();
     }
-  }, [canUseNetdisk]);
+  }, [subscriptionScope, canUseNetdisk]);
 
   const runSearch = async (
     kw: string,
@@ -97,6 +176,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
     const hasCachedResults = Boolean(cachedHit && cachedHit.data.results.length > 0);
 
     setQuery(clean);
+    touchLastSearchCacheMeta(subscriptionScope, canUseNetdisk, clean);
     if (options.syncUrl !== false) {
       onQueryChange?.(clean);
     }
@@ -107,9 +187,12 @@ export const SearchView: React.FC<SearchViewProps> = ({
       setResults(cachedHit.data.results);
       setSiteFilter(cachedHit.data.siteFilter || '__all__');
       lastSearchSnapshot = {
+        scope: subscriptionScope,
+        canUseNetdisk,
         query: clean,
         results: cachedHit.data.results,
         siteFilter: cachedHit.data.siteFilter || '__all__',
+        incomplete: false,
       };
       // Instant return when fresh and not explicitly forced
       if (cachedHit.isFresh && !options.forceRefresh) {
@@ -134,9 +217,21 @@ export const SearchView: React.FC<SearchViewProps> = ({
       setResults([]);
       setSiteFilter('__all__');
       lastSearchSnapshot = {
+        scope: subscriptionScope,
+        canUseNetdisk,
         query: clean,
         results: [],
         siteFilter: '__all__',
+        incomplete: true,
+      };
+    } else if (cachedHit) {
+      lastSearchSnapshot = {
+        scope: subscriptionScope,
+        canUseNetdisk,
+        query: clean,
+        results: cachedHit.data.results,
+        siteFilter: cachedHit.data.siteFilter || '__all__',
+        incomplete: true,
       };
     }
     setSearching(true);
@@ -155,9 +250,12 @@ export const SearchView: React.FC<SearchViewProps> = ({
           );
           const nextFilter = siteFilterRef.current || '__all__';
           lastSearchSnapshot = {
+            scope: subscriptionScope,
+            canUseNetdisk,
             query: clean,
             results: accumulatedFresh,
             siteFilter: nextFilter,
+            incomplete: true,
           };
           setResults(accumulatedFresh);
           writeSearchCache(subscriptionScope, canUseNetdisk, {
@@ -175,13 +273,51 @@ export const SearchView: React.FC<SearchViewProps> = ({
     } finally {
       if (!ac.signal.aborted) {
         setSearching(false);
+        if (lastSearchSnapshot.query === clean && lastSearchSnapshot.scope === subscriptionScope) {
+          lastSearchSnapshot.incomplete = false;
+        }
       }
     }
   };
 
   useEffect(() => {
     const cleanInit = initialQuery.trim();
-    if (!cleanInit || sites.length === 0) return;
+    if (!cleanInit) {
+      // Returning to /search without ?q=: keep URL & scroll key aligned with restored last search
+      const restoredKw = activeSearchKwRef.current.trim();
+      if (restoredKw) {
+        touchLastSearchCacheMeta(subscriptionScope, canUseNetdisk, restoredKw);
+        if (pendingResumeRef.current && sites.length > 0) {
+          pendingResumeRef.current = false;
+          void runSearch(restoredKw, { syncUrl: true });
+        } else {
+          onQueryChange?.(restoredKw);
+        }
+      }
+      return;
+    }
+
+    pendingResumeRef.current = false;
+    touchLastSearchCacheMeta(subscriptionScope, canUseNetdisk, cleanInit);
+    if (sites.length === 0) {
+      activeSearchKwRef.current = cleanInit;
+      setQuery(cleanInit);
+      lastSearchSnapshot = {
+        scope: subscriptionScope,
+        canUseNetdisk,
+        query: cleanInit,
+        results:
+          lastSearchSnapshot.scope === subscriptionScope &&
+          lastSearchSnapshot.canUseNetdisk === canUseNetdisk &&
+          lastSearchSnapshot.query === cleanInit
+            ? lastSearchSnapshot.results
+            : [],
+        siteFilter: '__all__',
+        incomplete: true,
+      };
+      return;
+    }
+
     const cachedHit = readSearchCache(subscriptionScope, canUseNetdisk, cleanInit);
     if (cachedHit && cachedHit.data.results.length > 0) {
       activeSearchKwRef.current = cleanInit;
@@ -189,9 +325,12 @@ export const SearchView: React.FC<SearchViewProps> = ({
       setResults(cachedHit.data.results);
       setSiteFilter(cachedHit.data.siteFilter || '__all__');
       lastSearchSnapshot = {
+        scope: subscriptionScope,
+        canUseNetdisk,
         query: cleanInit,
         results: cachedHit.data.results,
         siteFilter: cachedHit.data.siteFilter || '__all__',
+        incomplete: false,
       };
       if (cachedHit.isFresh) {
         setSearching(false);
@@ -199,8 +338,11 @@ export const SearchView: React.FC<SearchViewProps> = ({
       }
     }
     if (
+      lastSearchSnapshot.scope === subscriptionScope &&
+      lastSearchSnapshot.canUseNetdisk === canUseNetdisk &&
       cleanInit === lastSearchSnapshot.query &&
       lastSearchSnapshot.results.length > 0 &&
+      !lastSearchSnapshot.incomplete &&
       activeSearchKwRef.current === cleanInit &&
       (!cachedHit || cachedHit.isFresh)
     ) {
@@ -273,15 +415,12 @@ export const SearchView: React.FC<SearchViewProps> = ({
                 onClick={() => {
                   abortRef.current?.abort();
                   activeSearchKwRef.current = '';
+                  pendingResumeRef.current = false;
                   setSearching(false);
                   setQuery('');
                   setResults([]);
                   setSiteFilter('__all__');
-                  lastSearchSnapshot = {
-                    query: '',
-                    results: [],
-                    siteFilter: '__all__',
-                  };
+                  resetSearchViewMemorySnapshot();
                   clearLastSearchCacheMeta();
                   onQueryChange?.('');
                 }}
