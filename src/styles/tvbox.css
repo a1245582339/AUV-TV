@@ -6705,6 +6705,9 @@ body,
   }
   .tv-cinema-spot-card {
     flex: 0 0 168px;
+    width: 168px;
+    min-width: 168px;
+    max-width: 168px;
   }
   .tv-nav-pills {
     border-radius: 0;
@@ -7743,6 +7746,7 @@ body,
 
 .tv-horizontal-shelf {
   display: flex;
+  align-items: flex-start;
   gap: 14px;
   overflow-x: auto;
   padding: 6px 2px 10px;
@@ -7755,6 +7759,9 @@ body,
 
 .tv-relay-shelf-card {
   flex: 0 0 228px;
+  width: 228px;
+  min-width: 228px;
+  max-width: 228px;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -7764,6 +7771,7 @@ body,
   outline: none !important;
   text-align: left;
   border-radius: 14px;
+  overflow: hidden;
   transition: transform 0.18s ease;
 }
 
@@ -7781,6 +7789,8 @@ body,
 .tv-relay-thumb {
   position: relative;
   width: 100%;
+  height: 128px;
+  flex-shrink: 0;
   aspect-ratio: 16 / 9;
   border-radius: 14px;
   overflow: hidden;
@@ -7869,9 +7879,16 @@ body,
   flex-direction: column;
   gap: 2px;
   padding: 0 2px;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .tv-relay-card-title {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
   font-size: 13.5px;
   font-weight: 600;
   color: #ffffff;
@@ -7881,13 +7898,21 @@ body,
 }
 
 .tv-relay-card-sub {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
   font-size: 12px;
   color: var(--tv-text-muted);
   font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .tv-horizontal-poster-shelf {
   display: flex;
+  align-items: flex-start;
   gap: 14px;
   overflow-x: auto;
   padding: 6px 2px 10px;
@@ -7900,6 +7925,9 @@ body,
 
 .tv-shelf-poster-slot {
   flex: 0 0 156px;
+  width: 156px;
+  min-width: 156px;
+  max-width: 156px;
 }
 
 /* Detail Page Speed Probe Badges, Dead Line Filtering & Follow Button */
@@ -8105,10 +8133,20 @@ body,
 
   .tv-relay-shelf-card {
     flex: 0 0 192px;
+    width: 192px;
+    min-width: 192px;
+    max-width: 192px;
+  }
+
+  .tv-relay-thumb {
+    height: 108px;
   }
 
   .tv-shelf-poster-slot {
     flex: 0 0 124px;
+    width: 124px;
+    min-width: 124px;
+    max-width: 124px;
   }
 
   .tv-history-remove-btn {
