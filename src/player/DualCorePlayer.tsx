@@ -865,14 +865,14 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
       cancelled = true;
       cleanupEnginesAndFlushBuffer();
     };
+    // Intentionally keyed on `effectiveEpisodeUrl` (not `safeLineIdx`/`safeEpIdx`) so background
+    // detail hydration during instant Continue Watching never tears down and restarts playback.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     authRetryNonce,
     cleanupEnginesAndFlushBuffer,
     effectiveEpisodeUrl,
     manualRetryNonce,
-    safeLineIdx,
-    safeEpIdx,
     settings.dvToneMap,
     settings.preferredCore,
   ]);

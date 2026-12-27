@@ -485,16 +485,15 @@ async fn request_download_stream(
         &ProxyUrlOptions {
             ua: Some(UC_PC_UA.to_string()),
             referer: Some(UC_DRIVE_REFERER.to_string()),
-            origin: Some(UC_DRIVE_ORIGIN.to_string()),
             cookie: Some(ck.clone()),
             is_media_stream: true,
+            is_cloud_netdisk: true,
             ..Default::default()
         },
     );
     let mut headers = HashMap::new();
     headers.insert("User-Agent".to_string(), UC_PC_UA.to_string());
     headers.insert("Referer".to_string(), UC_DRIVE_REFERER.to_string());
-    headers.insert("Origin".to_string(), UC_DRIVE_ORIGIN.to_string());
     headers.insert("Cookie".to_string(), ck);
     (
         Some(ResolvedStream {
@@ -791,6 +790,7 @@ pub async fn resolve_play_playback(
                         origin: Some(UC_DRIVE_ORIGIN.to_string()),
                         cookie: Some(ck.clone()),
                         is_media_stream: true,
+                        is_cloud_netdisk: true,
                         ..Default::default()
                     },
                 );

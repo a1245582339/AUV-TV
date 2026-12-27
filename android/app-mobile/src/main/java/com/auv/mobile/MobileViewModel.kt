@@ -1511,6 +1511,60 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
 
     fun openHistoryItem(item: WatchHistoryItem) {
         relayResolveJob?.cancel()
+
+        // Tier 0 / Tier 1 (0 ms): Open Player immediately without blocking overlay when cached or saved episodeUrl exists
+        val instantTarget = repo.tryResolveRelayInstant(item)
+        if (instantTarget != null) {
+            _relayResolvingTitle.value = null
+            val detailWithPic = if (instantTarget.detail.vodPic.isBlank() && item.vodPic.isNotBlank()) {
+                instantTarget.detail.copy(vodPic = item.vodPic)
+            } else {
+                instantTarget.detail
+            }
+            startDetailCandidateProbing(detailWithPic)
+            openPlayer(
+                detail = detailWithPic,
+                lineIndex = instantTarget.lineIndex,
+                episodeIndex = instantTarget.episodeIndex,
+                startPositionMs = instantTarget.startPositionMs,
+            )
+            if (instantTarget.needsBackgroundHydration) {
+                relayResolveJob = viewModelScope.launch {
+                    val fullDetail = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
+                        runCatching { repo.vodDetail(item.siteKey, item.vodId) }.getOrNull()
+                    } ?: return@launch
+                    if (fullDetail.playLines.isEmpty()) return@launch
+                    val hydrated = if (fullDetail.vodPic.isBlank() && item.vodPic.isNotBlank()) {
+                        fullDetail.copy(vodPic = item.vodPic)
+                    } else {
+                        fullDetail
+                    }
+                    val curOverlay = _overlayRoute.value as? MobileOverlayRoute.Player ?: return@launch
+                    if (curOverlay.detail.vodId == item.vodId && curOverlay.detail.siteKey == item.siteKey) {
+                        val matchedLine = hydrated.playLines
+                            .indexOfFirst { it.name == item.lineName && it.episodes.isNotEmpty() }
+                            .takeIf { it >= 0 }
+                            ?: item.lineIndex.coerceIn(0, hydrated.playLines.lastIndex)
+                        val matchedEp = com.auv.core.MediaTitleNormalizer.findMatchingEpisodeIndex(
+                            hydrated.playLines[matchedLine].episodes,
+                            item.episodeIndex,
+                            item.episodeName,
+                        )
+                        // Silently populate full episode & line lists without restarting the active stream
+                        _overlayRoute.value = curOverlay.copy(
+                            detail = hydrated,
+                            lineIndex = matchedLine,
+                            episodeIndex = matchedEp,
+                        )
+                        lastPlayerResolveArgs = Triple(hydrated, matchedLine, matchedEp)
+                        startDetailCandidateProbing(hydrated)
+                    }
+                }
+            }
+            return
+        }
+
+        // Tier 2: Cross-device synced item without local cache/URL -> fast bounded network lookup
         relayResolveJob = viewModelScope.launch {
             _relayResolvingTitle.value = item.vodName
             runCatching { repo.resolveRelayPlayback(item) }
@@ -1521,7 +1575,6 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                     } else {
                         target.detail
                     }
-                    // Prime candidate probes in background for smooth stall failover inside player
                     startDetailCandidateProbing(detailWithPic)
                     openPlayer(
                         detail = detailWithPic,

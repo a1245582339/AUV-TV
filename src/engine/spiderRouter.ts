@@ -614,7 +614,32 @@ export interface CrossSourceRelayTarget {
   resumeSec: number;
 }
 
-function matchRelayEpisodeIndex(
+export function matchRelayLineIndex(
+  playLines: VodPlayLine[],
+  targetLineIndex?: number,
+  targetLineName?: string
+): number {
+  if (playLines.length === 0) return 0;
+  const cleanName = (targetLineName || '').trim();
+  if (cleanName) {
+    const exactIdx = playLines.findIndex(
+      (ln) => ln.name.trim() === cleanName && ln.episodes.length > 0
+    );
+    if (exactIdx >= 0) return exactIdx;
+  }
+  if (
+    typeof targetLineIndex === 'number' &&
+    targetLineIndex >= 0 &&
+    targetLineIndex < playLines.length &&
+    playLines[targetLineIndex].episodes.length > 0
+  ) {
+    return targetLineIndex;
+  }
+  const firstNonEmpty = playLines.findIndex((ln) => ln.episodes.length > 0);
+  return firstNonEmpty >= 0 ? firstNonEmpty : 0;
+}
+
+export function matchRelayEpisodeIndex(
   episodes: VodEpisode[],
   targetEpIdx: number,
   targetEpName?: string
@@ -647,6 +672,8 @@ export async function resolveCrossSourceRelayPlayback(params: {
   title: string;
   siteKey: string;
   vodId: string;
+  lineIndex?: number;
+  lineName?: string;
   episodeIndex: number;
   episodeName?: string;
   positionSec: number;
@@ -654,28 +681,58 @@ export async function resolveCrossSourceRelayPlayback(params: {
   sites: TvBoxSite[];
   signal?: AbortSignal;
 }): Promise<CrossSourceRelayTarget | null> {
-  const { title, siteKey, vodId, episodeIndex, episodeName, positionSec, poster, sites, signal } =
-    params;
+  const {
+    title,
+    siteKey,
+    vodId,
+    lineIndex,
+    lineName,
+    episodeIndex,
+    episodeName,
+    positionSec,
+    poster,
+    sites,
+    signal,
+  } = params;
   const resumeSec = Math.max(0, Math.floor(positionSec || 0));
 
-  // 1. Try exact origin site first if it exists locally and is not circuit-broken
-  const exactSite = sites.find(
-    (s) =>
-      s.key === siteKey &&
-      s.capability !== 'config' &&
-      s.capability !== 'notice' &&
-      !isSiteInCooldown(s.key)
-  );
+  // 1. Try exact origin site first if it exists locally (or is a self-contained netdisk share ID) and is not circuit-broken
+  const isSelfContainedNetdiskId =
+    vodId.startsWith('ndshare::') ||
+    vodId.startsWith('ndmulti::') ||
+    vodId.startsWith('ndhtml::');
+  const exactSite =
+    sites.find(
+      (s) =>
+        s.key === siteKey &&
+        s.capability !== 'config' &&
+        s.capability !== 'notice' &&
+        !isSiteInCooldown(s.key)
+    ) ||
+    (isSelfContainedNetdiskId
+      ? ({
+          key: siteKey || 'pansou',
+          name: siteKey || '网盘资源',
+          type: 3,
+          api: 'csp_PanSou',
+          capability: 'netdisk',
+        } as TvBoxSite)
+      : undefined);
   if (exactSite && vodId) {
     try {
       const directDetail = await fetchSiteDetail(
         exactSite,
         vodId,
-        createTimeoutSignal(signal, 4500)
+        createTimeoutSignal(signal, 4000)
       );
       if (directDetail && directDetail.playLines.length > 0) {
-        const line0 = directDetail.playLines[0];
-        if (line0 && line0.episodes.length > 0) {
+        const matchedLineIdx = matchRelayLineIndex(
+          directDetail.playLines,
+          lineIndex,
+          lineName
+        );
+        const chosenLine = directDetail.playLines[matchedLineIdx];
+        if (chosenLine && chosenLine.episodes.length > 0) {
           return {
             detail: {
               ...directDetail,
@@ -683,8 +740,12 @@ export async function resolveCrossSourceRelayPlayback(params: {
               siteKey: exactSite.key,
               siteName: exactSite.name,
             },
-            lineIndex: 0,
-            episodeIndex: matchRelayEpisodeIndex(line0.episodes, episodeIndex, episodeName),
+            lineIndex: matchedLineIdx,
+            episodeIndex: matchRelayEpisodeIndex(
+              chosenLine.episodes,
+              episodeIndex,
+              episodeName
+            ),
             resumeSec,
           };
         }
@@ -694,7 +755,8 @@ export async function resolveCrossSourceRelayPlayback(params: {
     }
   }
 
-  // 2. Cross-source relay: search top healthy VOD sites concurrently by normalized title
+  // 2. Cross-source relay: race top 6 healthy VOD sites concurrently by normalized title
+  //    with a hard 7.5s overall budget so Continue Watching can never hang indefinitely.
   const normTarget = normalizeMediaTitle(title);
   const cleanSearchKw =
     title
@@ -721,17 +783,33 @@ export async function resolveCrossSourceRelayPlayback(params: {
   return new Promise<CrossSourceRelayTarget | null>((resolve) => {
     let settled = false;
     let remaining = candidates.length;
+    const budgetController = new AbortController();
+    const onParentAbort = () => {
+      budgetController.abort();
+      finishOnce(null);
+    };
+    signal?.addEventListener('abort', onParentAbort, { once: true });
+
+    const budgetTimer = setTimeout(() => {
+      budgetController.abort();
+      finishOnce(null);
+    }, 7500);
 
     const finishOnce = (val: CrossSourceRelayTarget | null) => {
       if (settled) return;
       if (val) {
         settled = true;
+        clearTimeout(budgetTimer);
+        signal?.removeEventListener('abort', onParentAbort);
+        budgetController.abort();
         resolve(val);
         return;
       }
       remaining -= 1;
-      if (remaining <= 0) {
+      if (remaining <= 0 || budgetController.signal.aborted) {
         settled = true;
+        clearTimeout(budgetTimer);
+        signal?.removeEventListener('abort', onParentAbort);
         resolve(null);
       }
     };
@@ -739,9 +817,9 @@ export async function resolveCrossSourceRelayPlayback(params: {
     for (const site of candidates) {
       void (async () => {
         try {
-          const siteSig = createTimeoutSignal(signal, 5000);
-          const hits = await searchSingleSite(site, cleanSearchKw, siteSig, signal);
-          if (settled || signal?.aborted || hits.length === 0) {
+          const siteSig = createTimeoutSignal(budgetController.signal, 4000);
+          const hits = await searchSingleSite(site, cleanSearchKw, siteSig, budgetController.signal);
+          if (settled || budgetController.signal.aborted || hits.length === 0) {
             finishOnce(null);
             return;
           }
@@ -755,7 +833,7 @@ export async function resolveCrossSourceRelayPlayback(params: {
           const detail = await fetchSiteDetail(
             site,
             matched.vod_id,
-            createTimeoutSignal(signal, 5000)
+            createTimeoutSignal(budgetController.signal, 4000)
           );
           if (settled || !detail || detail.playLines.length === 0) {
             finishOnce(null);

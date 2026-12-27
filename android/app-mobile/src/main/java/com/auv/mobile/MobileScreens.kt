@@ -400,6 +400,10 @@ fun MobileRootScreen(vm: MobileViewModel) {
                     Text("正在打开...", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                     Spacer(Modifier.height(4.dp))
                     Text("《$title》", color = CinemaTheme.AccentCyan, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Spacer(Modifier.height(14.dp))
+                    TextButton(onClick = { vm.cancelRelayResolve() }) {
+                        Text("取消", color = CinemaTheme.TextSecondary, fontSize = 13.sp)
+                    }
                 }
             }
         }

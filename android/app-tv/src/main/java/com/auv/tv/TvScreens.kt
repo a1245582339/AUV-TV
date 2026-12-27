@@ -375,6 +375,10 @@ fun TvRootScreen(vm: TvViewModel) {
                     Text("正在打开...", color = TvCinema.TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                     Spacer(Modifier.height(6.dp))
                     Text("《$title》", color = TvCinema.AccentCyan, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Spacer(Modifier.height(14.dp))
+                    TextButton(onClick = { vm.cancelRelayResolve() }) {
+                        Text("按返回键取消", color = TvCinema.TextSecondary, fontSize = 13.sp)
+                    }
                 }
             }
         }

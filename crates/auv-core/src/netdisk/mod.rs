@@ -23,8 +23,10 @@ use std::time::{Duration, Instant};
 use url::Url;
 
 pub const QUARK_DRIVE_BASE: &str = "https://drive-pc.quark.cn/1/clouddrive/";
+pub const QUARK_DOWNLOAD_BASE: &str = "https://drive.quark.cn/1/clouddrive/";
 pub const QUARK_ORIGIN: &str = "https://pan.quark.cn";
 pub const QUARK_REFERER: &str = "https://pan.quark.cn/";
+pub const QUARK_CLIENT_UA_2520: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch";
 pub const QUARK_CLIENT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.56 Chrome/100.0.4896.160 Electron/18.3.5.12-a038f7b798 Safari/537.36 Channel/pckk_other_ch";
 pub const QUARK_CLIENT_UA_V3: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/3.20.0 Chrome/112.0.5615.165 Electron/24.1.3.8 Safari/537.36 Channel/pckk_other_ch";
 

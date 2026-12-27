@@ -151,11 +151,12 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
 
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                if (isTvLowMem) 10_000 else 15_000,
-                if (isTvLowMem) 35_000 else 60_000,
+                if (isTvLowMem) 12_000 else 20_000,
+                if (isTvLowMem) 45_000 else 90_000,
                 1_500,
                 3_000,
             )
+            .setBackBuffer(if (isTvLowMem) 5_000 else 15_000, true)
             .build()
 
         exoPlayer = ExoPlayer.Builder(context.applicationContext, renderersFactory)

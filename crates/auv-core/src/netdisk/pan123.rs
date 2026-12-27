@@ -160,6 +160,7 @@ pub async fn resolve_play_playback(
                             ua: Some(BROWSER_HTML_UA.to_string()),
                             referer: Some(format!("{}/", PAN123_ORIGIN)),
                             is_media_stream: true,
+                            is_cloud_netdisk: true,
                             ..Default::default()
                         },
                     );

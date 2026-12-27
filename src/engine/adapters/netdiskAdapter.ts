@@ -44,6 +44,7 @@ import { doubanCategory, doubanHome } from './doubanAdapter';
 import type { CategoryPagePayload, HomeCategoryPayload } from './maccmsAdapter';
 
 const QUARK_DRIVE_BASE = 'https://drive-pc.quark.cn/1/clouddrive/';
+const QUARK_DOWNLOAD_BASE = 'https://drive.quark.cn/1/clouddrive/';
 const QUARK_ORIGIN = 'https://pan.quark.cn';
 const QUARK_REFERER = 'https://pan.quark.cn/';
 
@@ -68,6 +69,8 @@ const PAN123_ORIGIN = 'https://www.123pan.com';
 
 const DEFAULT_PANSOU_BASES = ['https://so.252035.xyz'];
 
+const QUARK_CLIENT_UA_2520 =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch';
 const QUARK_CLIENT_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.56 Chrome/100.0.4896.160 Electron/18.3.5.12-a038f7b798 Safari/537.36 Channel/pckk_other_ch';
 const QUARK_CLIENT_UA_V3 =
@@ -674,6 +677,7 @@ export function rewriteHlsManifestWithProxy(
       origin: proxyOpts.origin,
       cookie: safeCookie,
       isMediaStream: !isTagUri,
+      isCloudNetdisk: Boolean(proxyOpts.isCloud),
       stripTs: isTagUri ? false : effectiveStripTs,
       hlsPlanId: !isTagUri && planId && typeof seqIdx === 'number' ? planId : undefined,
       hlsSeq: !isTagUri && planId && typeof seqIdx === 'number' ? seqIdx : undefined,
@@ -2605,19 +2609,26 @@ export async function resolveQuarkOwnedFilePlayback(
   let rawAuthRejected = false;
 
   const tryRawDownload = async (): Promise<CloudResolvedStream | null> => {
-    const uaVariants: Array<{ ua: string; ve: string }> = [
-      { ua: QUARK_CLIENT_UA, ve: '2.5.56' },
-      { ua: QUARK_CLIENT_UA_V3, ve: '3.20.0' },
+    // Match OpenList / LinkSwift / quarkdownloaderpro full-speed endpoint + Electron 2.5.20 UA first,
+    // then fall back to drive-pc.quark.cn 2.5.56 / 3.20.0 if 23018 or empty.
+    const uaVariants: Array<{ base: string; ua: string; ve?: string }> = [
+      { base: QUARK_DOWNLOAD_BASE, ua: QUARK_CLIENT_UA_2520 },
+      { base: QUARK_DRIVE_BASE, ua: QUARK_CLIENT_UA, ve: '2.5.56' },
+      { base: QUARK_DRIVE_BASE, ua: QUARK_CLIENT_UA_V3, ve: '3.20.0' },
     ];
     let didForceReFlush = false;
 
     for (let idx = 0; idx < uaVariants.length; idx++) {
-      const { ua, ve } = uaVariants[idx];
-      const dlUrl = new URL('file/download', QUARK_DRIVE_BASE);
+      const { base, ua, ve } = uaVariants[idx];
+      const dlUrl = new URL('file/download', base);
       dlUrl.searchParams.set('pr', 'ucpro');
       dlUrl.searchParams.set('fr', 'pc');
-      dlUrl.searchParams.set('sys', 'win32');
-      dlUrl.searchParams.set('ve', ve);
+      if (ve) {
+        dlUrl.searchParams.set('sys', 'win32');
+        dlUrl.searchParams.set('ve', ve);
+      } else {
+        dlUrl.searchParams.set('uc_param_str', '');
+      }
 
       const dlRes = await proxyFetch(dlUrl.toString(), {
         method: 'POST',
@@ -2647,9 +2658,9 @@ export async function resolveQuarkOwnedFilePlayback(
       const directUrl = dlJson.data?.[0]?.download_url;
       if (directUrl) {
         const compactedCk = compactCloudCookieForUrl(cookie);
+        // Omit `Origin` header on binary CDN GET (matches native Electron downloader / OpenList / Gopeed)
         const liveness = await probeRawStreamPlayable(directUrl, {
           ua,
-          origin: QUARK_ORIGIN,
           referer: QUARK_REFERER,
           cookie: compactedCk,
         });
@@ -2657,7 +2668,6 @@ export async function resolveQuarkOwnedFilePlayback(
           return {
             streamUrl: buildProxiedUrl(directUrl, {
               ua,
-              origin: QUARK_ORIGIN,
               referer: QUARK_REFERER,
               cookie: compactedCk,
               isMediaStream: true,
@@ -3497,7 +3507,6 @@ export async function resolveUcPlayPlayback(protoUrl: string): Promise<CloudReso
     const compactedCk = compactCloudCookieForUrl(mergedStreamCookie);
     const liveness = await probeRawStreamPlayable(downloadUrl, {
       ua: UC_PC_UA,
-      origin: UC_DRIVE_ORIGIN,
       referer: UC_DRIVE_REFERER,
       cookie: compactedCk,
     });
@@ -3506,7 +3515,6 @@ export async function resolveUcPlayPlayback(protoUrl: string): Promise<CloudReso
         stream: {
           streamUrl: buildProxiedUrl(downloadUrl, {
             ua: UC_PC_UA,
-            origin: UC_DRIVE_ORIGIN,
             referer: UC_DRIVE_REFERER,
             cookie: compactedCk,
             isMediaStream: true,
@@ -3975,15 +3983,16 @@ async function resolveBaiduOwnedPathPlayback(
     const dlink = metaJson.info?.[0]?.dlink;
     if (dlink) {
       const compactedCk = compactCloudCookieForUrl(cookie);
+      const baiduDlUa = 'netdisk;P2SP;3.0.0.8';
       const liveness = await probeRawStreamPlayable(dlink, {
-        ua: 'netdisk',
+        ua: baiduDlUa,
         referer,
         cookie: compactedCk,
       });
       if (liveness === 'ok') {
         return {
           streamUrl: buildProxiedUrl(dlink, {
-            ua: 'netdisk',
+            ua: baiduDlUa,
             referer,
             cookie: compactedCk,
             isMediaStream: true,

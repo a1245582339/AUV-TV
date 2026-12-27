@@ -2,7 +2,8 @@ use super::{
     compact_cookie_for_url, extras_dir_re, extract_quark_pwd_id, format_episode_label,
     is_cloud_share_dead, is_cloud_share_token_expired, is_quota_error, is_upstream_auth_failure,
     sort_share_files, url_dec, url_enc, video_ext_re, NetdiskRuntime, CLOUD_TEMP_DIR_NAME,
-    QUARK_CLIENT_UA, QUARK_CLIENT_UA_V3, QUARK_DRIVE_BASE, QUARK_ORIGIN, QUARK_REFERER,
+    QUARK_CLIENT_UA, QUARK_CLIENT_UA_2520, QUARK_CLIENT_UA_V3, QUARK_DOWNLOAD_BASE,
+    QUARK_DRIVE_BASE, QUARK_ORIGIN, QUARK_REFERER,
 };
 use crate::error::{AuvError, AuvResult};
 use crate::http::{merge_cookies, strip_cookie_key, HttpRequest};
@@ -573,9 +574,17 @@ pub async fn resolve_owned_file_playback(
     if prefer_raw {
         let mut last_code = None;
         let mut last_msg = None;
-        for (ua, ve) in [(QUARK_CLIENT_UA, "2.5.56"), (QUARK_CLIENT_UA_V3, "3.20.0")] {
+        for (base, ua, ve_opt) in [
+            (QUARK_DOWNLOAD_BASE, QUARK_CLIENT_UA_2520, None),
+            (QUARK_DRIVE_BASE, QUARK_CLIENT_UA, Some("2.5.56")),
+            (QUARK_DRIVE_BASE, QUARK_CLIENT_UA_V3, Some("3.20.0")),
+        ] {
+            let endpoint = match ve_opt {
+                Some(ve) => format!("{}file/download?pr=ucpro&fr=pc&sys=win32&ve={}", base, ve),
+                None => format!("{}file/download?pr=ucpro&fr=pc&uc_param_str=", base),
+            };
             let mut req = HttpRequest::post_json(
-                format!("{}file/download?pr=ucpro&fr=pc&sys=win32&ve={}", QUARK_DRIVE_BASE, ve),
+                endpoint,
                 json!({ "fids": [fid] }).to_string(),
             );
             req.ua = Some(ua.to_string());
@@ -605,16 +614,15 @@ pub async fn resolve_owned_file_playback(
                         &ProxyUrlOptions {
                             ua: Some(ua.to_string()),
                             referer: Some(QUARK_REFERER.to_string()),
-                            origin: Some(QUARK_ORIGIN.to_string()),
                             cookie: Some(ck.clone()),
                             is_media_stream: true,
+                            is_cloud_netdisk: true,
                             ..Default::default()
                         },
                     );
                     let mut headers = HashMap::new();
                     headers.insert("User-Agent".to_string(), ua.to_string());
                     headers.insert("Referer".to_string(), QUARK_REFERER.to_string());
-                    headers.insert("Origin".to_string(), QUARK_ORIGIN.to_string());
                     headers.insert("Cookie".to_string(), ck);
                     return Ok(ResolvedStream {
                         stream_url: proxied,
@@ -694,6 +702,7 @@ pub async fn resolve_owned_file_playback(
                     origin: Some(QUARK_ORIGIN.to_string()),
                     cookie: Some(ck.clone()),
                     is_media_stream: true,
+                    is_cloud_netdisk: true,
                     ..Default::default()
                 },
             );

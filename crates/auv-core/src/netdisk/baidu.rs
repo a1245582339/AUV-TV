@@ -300,6 +300,7 @@ async fn resolve_owned_path(
                             referer: Some(referer.to_string()),
                             cookie: Some(ck.clone()),
                             is_media_stream: true,
+                            is_cloud_netdisk: true,
                             ..Default::default()
                         },
                     );
@@ -347,6 +348,7 @@ async fn resolve_owned_path(
             referer: Some(referer.to_string()),
             cookie: Some(ck.clone()),
             is_media_stream: true,
+            is_cloud_netdisk: true,
             ..Default::default()
         },
     );

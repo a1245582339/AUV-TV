@@ -55,6 +55,8 @@ import {
   fetchSiteCategory,
   fetchSiteDetail,
   fetchSiteHome,
+  matchRelayEpisodeIndex,
+  matchRelayLineIndex,
   resolveCrossSourceRelayPlayback,
 } from './engine/spiderRouter';
 import { DualCorePlayer } from './player/DualCorePlayer';
@@ -629,21 +631,194 @@ export const App: React.FC = () => {
   const handleRelayHistoryItem = useCallback(
     async (item: WatchHistoryItem) => {
       const sites = subscription?.sites || [];
+      const fromTab: TvTab = route.view === 'history' ? 'history' : 'vod';
+      const resumeSec = Math.max(0, Math.floor(item.positionSec || 0));
+      const compoundKey = item.siteKey && item.vod_id ? `${item.siteKey}::${item.vod_id}` : '';
+
+      // Tier 0 (0 ms): Instant open from in-memory or persisted detail cache (even if stale)
+      const cachedDetail = compoundKey
+        ? directDetailCacheRef.current.get(compoundKey) ||
+          readVodDetailCache(item.siteKey, item.vod_id)?.data ||
+          null
+        : null;
+      if (cachedDetail && cachedDetail.playLines.length > 0) {
+        const matchedLineIdx = matchRelayLineIndex(
+          cachedDetail.playLines,
+          item.lineIndex,
+          item.lineName
+        );
+        const chosenLine = cachedDetail.playLines[matchedLineIdx];
+        if (chosenLine && chosenLine.episodes.length > 0) {
+          const detailWithPic: VodDetail = {
+            ...cachedDetail,
+            vod_pic: cachedDetail.vod_pic || item.vod_pic || '',
+          };
+          const epIdx = matchRelayEpisodeIndex(
+            chosenLine.episodes,
+            item.episodeIndex,
+            item.episodeName
+          );
+          directDetailCacheRef.current.set(compoundKey, detailWithPic);
+          loadedDetailKeyRef.current = compoundKey;
+          setActiveDetail(detailWithPic);
+          setDetailLoading(false);
+          navigate(
+            {
+              view: 'play',
+              siteKey: detailWithPic.siteKey,
+              vodId: detailWithPic.vod_id,
+              titleHint: detailWithPic.vod_name,
+              lineIndex: matchedLineIdx,
+              episodeIndex: epIdx,
+              resumeSec,
+            },
+            { fromTab }
+          );
+          return;
+        }
+      }
+
+      // Tier 1 (0 ms): Instant direct play from saved local `episodeUrl` + silent background detail hydration
+      const savedEpisodeUrl = (item.episodeUrl || '').trim();
+      if (savedEpisodeUrl) {
+        const inferredCloud: 'quark' | 'uc' | 'baidu' | 'ali' | 'pan123' | undefined =
+          savedEpisodeUrl.startsWith('nd:quark:') || savedEpisodeUrl.startsWith('quark')
+            ? 'quark'
+            : savedEpisodeUrl.startsWith('nd:uc:')
+              ? 'uc'
+              : savedEpisodeUrl.startsWith('nd:baidu:')
+                ? 'baidu'
+                : savedEpisodeUrl.startsWith('nd:ali:')
+                  ? 'ali'
+                  : savedEpisodeUrl.startsWith('nd:pan123:')
+                    ? 'pan123'
+                    : undefined;
+        const syntheticDetail: VodDetail = {
+          vod_id: item.vod_id,
+          vod_name: item.vod_name,
+          vod_pic: item.vod_pic || '',
+          siteKey: item.siteKey,
+          siteName: item.siteName,
+          playLines: [
+            {
+              name: item.lineName || '默认线路',
+              siteKey: item.siteKey,
+              siteName: item.siteName,
+              cloudProvider: inferredCloud,
+              episodes: [
+                {
+                  name: item.episodeName || `第${item.episodeIndex + 1}集`,
+                  url: savedEpisodeUrl,
+                  netdiskType: inferredCloud,
+                },
+              ],
+            },
+          ],
+        };
+        if (compoundKey) {
+          directDetailCacheRef.current.set(compoundKey, syntheticDetail);
+          loadedDetailKeyRef.current = compoundKey;
+        }
+        setActiveDetail(syntheticDetail);
+        setDetailLoading(false);
+        navigate(
+          {
+            view: 'play',
+            siteKey: syntheticDetail.siteKey,
+            vodId: syntheticDetail.vod_id,
+            titleHint: syntheticDetail.vod_name,
+            lineIndex: 0,
+            episodeIndex: 0,
+            resumeSec,
+          },
+          { fromTab }
+        );
+
+        // Silently hydrate full episode list & alternate lines in background without interrupting playback
+        const isSelfContainedNetdiskId =
+          item.vod_id.startsWith('ndshare::') ||
+          item.vod_id.startsWith('ndmulti::') ||
+          item.vod_id.startsWith('ndhtml::');
+        const bgSite =
+          sites.find((s) => s.key === item.siteKey && s.capability !== 'config' && s.capability !== 'notice') ||
+          (isSelfContainedNetdiskId
+            ? ({
+                key: item.siteKey || 'pansou',
+                name: item.siteName || item.siteKey || '网盘资源',
+                type: 3,
+                api: 'csp_PanSou',
+                capability: 'netdisk',
+              } as TvBoxSite)
+            : undefined);
+        if (bgSite && item.vod_id) {
+          const bgCtrl = new AbortController();
+          const bgTimer = window.setTimeout(() => bgCtrl.abort(), 10_000);
+          void fetchSiteDetail(bgSite, item.vod_id, bgCtrl.signal)
+            .then((fullDetail) => {
+              window.clearTimeout(bgTimer);
+              if (!fullDetail || fullDetail.playLines.length === 0) return;
+              const hydrated: VodDetail = {
+                ...fullDetail,
+                vod_id: item.vod_id,
+                vod_pic: fullDetail.vod_pic || item.vod_pic || '',
+                siteKey: bgSite.key,
+                siteName: bgSite.name,
+              };
+              const hydratedLineIdx = matchRelayLineIndex(
+                hydrated.playLines,
+                item.lineIndex,
+                item.lineName
+              );
+              const hydratedLine = hydrated.playLines[hydratedLineIdx];
+              const hydratedEpIdx = hydratedLine
+                ? matchRelayEpisodeIndex(hydratedLine.episodes, item.episodeIndex, item.episodeName)
+                : 0;
+              directDetailCacheRef.current.set(compoundKey, hydrated);
+              writeVodDetailCache(bgSite.key, item.vod_id, hydrated);
+              if (loadedDetailKeyRef.current === compoundKey) {
+                setActiveDetail(hydrated);
+                // Keep route line/episode indices synced if the exact episode URL matches (zero player restart)
+                if (hydratedLine?.episodes[hydratedEpIdx]?.url === savedEpisodeUrl) {
+                  navigate(
+                    {
+                      view: 'play',
+                      siteKey: hydrated.siteKey,
+                      vodId: hydrated.vod_id,
+                      titleHint: hydrated.vod_name,
+                      lineIndex: hydratedLineIdx,
+                      episodeIndex: hydratedEpIdx,
+                      resumeSec,
+                    },
+                    { replace: true, fromTab }
+                  );
+                }
+              }
+            })
+            .catch(() => {
+              window.clearTimeout(bgTimer);
+            });
+        }
+        return;
+      }
+
       if (sites.length === 0) {
         openVodConfigModal(`配置点播源后即可继续观看《${item.vod_name}》`);
         return;
       }
 
+      // Tier 2: Cross-device synced item with no local cache or episodeUrl -> fast bounded race
       relayAbortRef.current?.abort();
       const ac = new AbortController();
       relayAbortRef.current = ac;
-      setRelayStatusText(`正在为你定位《${item.vod_name}》${item.episodeName || ''}…`);
+      setRelayStatusText(`正在打开《${item.vod_name}》${item.episodeName || ''}…`);
 
       try {
         const resolved = await resolveCrossSourceRelayPlayback({
           title: item.vod_name,
           siteKey: item.siteKey,
           vodId: item.vod_id,
+          lineIndex: item.lineIndex,
+          lineName: item.lineName,
           episodeIndex: item.episodeIndex,
           episodeName: item.episodeName,
           positionSec: item.positionSec,
@@ -655,13 +830,12 @@ export const App: React.FC = () => {
         setRelayStatusText(null);
 
         if (resolved) {
-          const compoundKey = `${resolved.detail.siteKey}::${resolved.detail.vod_id}`;
-          directDetailCacheRef.current.set(compoundKey, resolved.detail);
+          const resolvedKey = `${resolved.detail.siteKey}::${resolved.detail.vod_id}`;
+          directDetailCacheRef.current.set(resolvedKey, resolved.detail);
           writeVodDetailCache(resolved.detail.siteKey, resolved.detail.vod_id, resolved.detail);
-          loadedDetailKeyRef.current = compoundKey;
+          loadedDetailKeyRef.current = resolvedKey;
           setActiveDetail(resolved.detail);
           setDetailLoading(false);
-          const fromTab: TvTab = route.view === 'history' ? 'history' : 'vod';
           navigate(
             {
               view: 'play',
@@ -682,7 +856,7 @@ export const App: React.FC = () => {
             view: 'search',
             searchQuery: cleanTitleForAggregateSearch(item.vod_name),
           },
-          { fromTab: route.view === 'history' ? 'history' : 'vod' }
+          { fromTab }
         );
       } finally {
         if (!ac.signal.aborted) {
