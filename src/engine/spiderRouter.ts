@@ -4,7 +4,11 @@ import {
   makeWebNetdiskClientOnlyError,
 } from '../auth/webAccess';
 import { getPlayerSettings } from '../storage/localStore';
-import { buildProxiedUrl, proxyFetch } from '../transport/proxyClient';
+import { buildProxiedUrl, isTauriRuntime, proxyFetch } from '../transport/proxyClient';
+import {
+  tryResolveDirectWebHlsManifest,
+  type DirectHlsProxyProfile,
+} from '../player/webHlsAccelerator';
 import type {
   TvBoxSite,
   TvBoxSubscription,
@@ -929,6 +933,8 @@ export interface ResolvedPlaybackTarget {
   removedAdSegments?: number;
   skipProxyRetry?: boolean;
   geoBlockedOnProxy?: boolean;
+  directWebHls?: boolean;
+  proxyProfile?: DirectHlsProxyProfile;
 }
 
 const GEO_BLOCKED_PLAYBACK_ERROR =
@@ -1232,6 +1238,35 @@ export async function resolveEpisodePlayback(
       manifest: currentText,
       removed_segments: 0,
     }));
+
+    // On Web browsers (non-Tauri), probe Direct-First CORS so domestic VOD CDNs stream
+    // directly to the user's browser (0 CF proxy detour & 0 CF Function quota for segments),
+    // automatically falling back to `/api/proxy` when CORS/mixed-content blocks direct fetch.
+    const directResolved = !isTauriRuntime()
+      ? await tryResolveDirectWebHlsManifest(purified.manifest, currentUrl, winningProfile)
+      : null;
+
+    if (directResolved) {
+      const blobUrl =
+        typeof URL.createObjectURL === 'function'
+          ? URL.createObjectURL(
+              new Blob([directResolved.manifestText], {
+                type: 'application/vnd.apple.mpegurl',
+              })
+            )
+          : `data:application/vnd.apple.mpegurl;charset=utf-8,${encodeURIComponent(directResolved.manifestText)}`;
+      return {
+        streamUrl: blobUrl,
+        rawUrl: currentUrl,
+        upstreamHost: finalHost,
+        format: 'hls',
+        manifestText: directResolved.manifestText,
+        removedAdSegments: settings.adFilter ? purified.removed_segments : 0,
+        directWebHls: true,
+        proxyProfile: winningProfile,
+      };
+    }
+
     const proxiedManifest = rewriteHlsManifestWithProxy(purified.manifest, currentUrl, {
       ua: winningProfile.ua,
       origin: winningProfile.origin,
@@ -1255,6 +1290,8 @@ export async function resolveEpisodePlayback(
       format: 'hls',
       manifestText: proxiedManifest,
       removedAdSegments: settings.adFilter ? purified.removed_segments : 0,
+      directWebHls: false,
+      proxyProfile: winningProfile,
     };
   }
 
@@ -1315,6 +1352,8 @@ export async function resolveEpisodePlayback(
           removedAdSegments: settings.adFilter ? purified.removed_segments : 0,
           skipProxyRetry: true,
           geoBlockedOnProxy: true,
+          directWebHls: true,
+          proxyProfile: winningProfile,
         };
       }
 

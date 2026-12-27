@@ -53,6 +53,10 @@ import type {
 import { isMobilePlaybackDevice } from '../utils/deviceEnv';
 import { MkvWebCodecsSession } from './mkvWebCodecsCore';
 import {
+  createWebPrefetchHlsLoader,
+  WebHlsPrefetchPool,
+} from './webHlsAccelerator';
+import {
   checkNativeMpvAvailability,
   formatMpvTrackLabel,
   getDesktopWindowFullscreen,
@@ -171,6 +175,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
+  const webPrefetchPoolRef = useRef<WebHlsPrefetchPool | null>(null);
   const mpegtsRef = useRef<mpegts.Player | null>(null);
   const mkvSessionRef = useRef<MkvWebCodecsSession | null>(null);
   const activeBlobUrlRef = useRef<string | null>(null);
@@ -238,14 +243,21 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
   useEffect(() => {
     const onResize = () => setIsMobilePlayback(isMobilePlaybackDevice());
     const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    const onVisChange = () => {
+      if (!document.hidden) {
+        webPrefetchPoolRef.current?.resume();
+      }
+    };
     window.addEventListener('resize', onResize);
     document.addEventListener('fullscreenchange', onFsChange);
+    document.addEventListener('visibilitychange', onVisChange);
     if (isTauriRuntime()) {
       void getDesktopWindowFullscreen().then((fs) => setIsFullscreen(fs));
     }
     return () => {
       window.removeEventListener('resize', onResize);
       document.removeEventListener('fullscreenchange', onFsChange);
+      document.removeEventListener('visibilitychange', onVisChange);
       if (mobileTapTimerRef.current) {
         window.clearTimeout(mobileTapTimerRef.current);
       }
@@ -383,6 +395,10 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
     if (hlsRef.current) {
       hlsRef.current.destroy();
       hlsRef.current = null;
+    }
+    if (webPrefetchPoolRef.current) {
+      webPrefetchPoolRef.current.destroy();
+      webPrefetchPoolRef.current = null;
     }
     if (mpegtsRef.current) {
       mpegtsRef.current.destroy();
@@ -657,9 +673,47 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
           let retriedWithProxy = false;
           let triedMediaRecovery = false;
           const isPreRewrittenBlob = resolved.streamUrl.startsWith('blob:');
+          const useWebConcurrentPrefetch = !isTauriRuntime();
+
+          const readBufferedAheadSec = (): number => {
+            const v = videoRef.current;
+            if (!v || !v.buffered || v.buffered.length === 0) return 0;
+            const t = v.currentTime || 0;
+            for (let i = 0; i < v.buffered.length; i++) {
+              const start = v.buffered.start(i);
+              const end = v.buffered.end(i);
+              if (t >= start - 0.5 && t <= end + 0.5) {
+                return Math.max(0, end - t);
+              }
+            }
+            return 0;
+          };
+
           const mountHls = (useSegmentProxy: boolean) => {
             if (cancelled || !videoRef.current) return;
             if (hlsRef.current) hlsRef.current.destroy();
+            if (webPrefetchPoolRef.current) {
+              webPrefetchPoolRef.current.destroy();
+              webPrefetchPoolRef.current = null;
+            }
+
+            let customLoader: typeof Hls.DefaultConfig.loader | undefined;
+            if (useWebConcurrentPrefetch) {
+              const pool = new WebHlsPrefetchPool({
+                manifestText: resolved.manifestText,
+                directMode: Boolean(resolved.directWebHls) && !useSegmentProxy,
+                proxyProfile: resolved.proxyProfile,
+                getPlaybackGuard: () => ({
+                  paused: Boolean(videoRef.current?.paused),
+                  hidden: typeof document !== 'undefined' && Boolean(document.hidden),
+                  bufferedAheadSec: readBufferedAheadSec(),
+                }),
+                onThroughputBytes: recordClientStreamBytes,
+              });
+              webPrefetchPoolRef.current = pool;
+              customLoader = createWebPrefetchHlsLoader(pool);
+            }
+
             const hls = new Hls({
               enableWorker: true,
               lowLatencyMode: false,
@@ -677,6 +731,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
               manifestLoadingTimeOut: 15000,
               manifestLoadingMaxRetry: 3,
               levelLoadingMaxRetry: 3,
+              ...(customLoader ? { loader: customLoader } : {}),
               xhrSetup: (xhr, url) => {
                 if (
                   useSegmentProxy &&
@@ -704,6 +759,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
               void videoRef.current?.play().catch(() => {});
             });
             hls.on(Hls.Events.FRAG_LOADED, (_ev, data) => {
+              if (webPrefetchPoolRef.current) return;
               const loaded = data.frag?.stats?.total || 0;
               if (loaded > 0) recordClientStreamBytes(loaded);
             });
@@ -1331,6 +1387,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
           }
           setIsPlaying(true);
           setLoading(false);
+          webPrefetchPoolRef.current?.resume();
         }}
         onPause={(e) => {
           setIsPlaying(false);

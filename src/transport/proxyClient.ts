@@ -159,6 +159,11 @@ export function buildProxiedUrl(
   return `${base}?${params.toString()}`;
 }
 
+export function isLocalStatefulProxyBase(base: string): boolean {
+  if (isTauriRuntime()) return true;
+  return /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\//i.test(base);
+}
+
 export function registerHlsSegmentPrefetchPlan(
   segments: string[],
   opts: {
@@ -171,6 +176,12 @@ export function registerHlsSegmentPrefetchPlan(
   }
 ): string | null {
   if (typeof window === 'undefined' || segments.length < 2) {
+    return null;
+  }
+  // Stateless Cloudflare Pages /api/proxy does not maintain server-side HLS prefetch queues.
+  // Skip POST ?hls_plan & random ?hls_plan=hp_* segment query params on Web so browser/CDN
+  // caching works cleanly and zero wasted Function calls are sent.
+  if (!isLocalStatefulProxyBase(getSyncProxyBase(true))) {
     return null;
   }
   hlsPlanSeqCounter = (hlsPlanSeqCounter + 1) % 100000;
@@ -216,8 +227,14 @@ export async function awaitPendingHlsPrefetchPlan(timeoutMs = 350): Promise<void
 }
 
 export async function fetchProxyThroughputStats(): Promise<ProxyThroughputStats | null> {
+  // Never poll Cloudflare Pages /api/proxy?stats=1 every 800ms on Web: stateless edge
+  // returns 0 and polling would burn ~3,375 Worker invocations per 45-min episode.
+  if (!isLocalStatefulProxyBase(getSyncProxyBase(true))) {
+    return null;
+  }
   try {
     const base = await resolveProxyBase(true);
+    if (!isLocalStatefulProxyBase(base)) return null;
     const endpoint = toAbsoluteProxyUrl(`${base}?stats=1`);
     const res = await fetch(endpoint, { cache: 'no-store' });
     if (!res.ok) return null;

@@ -19,6 +19,7 @@ import {
 interface PagesContext {
   request: Request;
   env?: AuthRuntimeEnv;
+  waitUntil?: (promise: Promise<unknown>) => void;
 }
 
 export const PROXY_CORS_HEADERS: Record<string, string> = {
@@ -501,6 +502,7 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
   const netdiskFlag = request.headers.get('X-TVBox-Netdisk') || reqUrl.searchParams.get('netdisk');
   const stripTs = reqUrl.searchParams.get('strip_ts') === '1';
   const isLive = reqUrl.searchParams.get('live') === '1';
+  const isMedia = reqUrl.searchParams.get('media') === '1';
 
   // Enforce Better Auth netdisk guard on Cloudflare Pages Functions (protects edge Function quota)
   const initiallyNetdisk = isNetdiskProxyRequest(rawTarget, {
@@ -537,6 +539,38 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
   const contentType = request.headers.get('Content-Type');
   const isBodyMethod = (m: string) => m === 'POST' || m === 'PUT';
   const requestBody = isBodyMethod(request.method) ? await request.arrayBuffer() : undefined;
+
+  // Serve immutable VOD HLS segments directly from Cloudflare's local PoP cache when available,
+  // avoiding a repeated cross-Pacific round trip to Chinese origin CDNs.
+  const canUseEdgeMediaCache =
+    request.method === 'GET' &&
+    isMedia &&
+    !isLive &&
+    !initiallyNetdisk &&
+    !customCookie &&
+    !captureCookies &&
+    !range &&
+    !extraHeadersRaw &&
+    /\.(?:ts|m4s|aac|png|jpg|jpeg|bmp|gif)(?:\?|$)/i.test(parsedTarget.pathname);
+
+  let edgeCache: Cache | null = null;
+  let edgeCacheKey: Request | null = null;
+  if (canUseEdgeMediaCache) {
+    try {
+      const cfCaches = (globalThis as unknown as { caches?: { default?: Cache } }).caches;
+      if (cfCaches?.default) {
+        edgeCache = cfCaches.default;
+        edgeCacheKey = new Request(reqUrl.toString(), { method: 'GET' });
+        const cached = await edgeCache.match(edgeCacheKey);
+        if (cached) {
+          return cached;
+        }
+      }
+    } catch {
+      edgeCache = null;
+      edgeCacheKey = null;
+    }
+  }
 
   try {
     const cookieJar = new Map<string, string>();
@@ -698,16 +732,57 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
       if (val) outHeaders.set(key, val);
     }
     const cacheTtl = reqUrl.searchParams.get('cache_ttl');
+    const upstreamCacheControl = (upstreamRes.headers.get('cache-control') || '').toLowerCase();
+    const isImmutableVodMedia =
+      isMedia &&
+      !isLive &&
+      !initiallyNetdisk &&
+      !isNetdiskProxyHost(finalResolvedUrl) &&
+      !captureCookies &&
+      !range &&
+      upstreamRes.status === 200;
+
     if (isLive) {
       outHeaders.set('Cache-Control', 'no-store');
     } else if (cacheTtl && upstreamRes.status === 200 && !range && !captureCookies) {
       outHeaders.set('Cache-Control', `public, max-age=${Number(cacheTtl) || 300}`);
+    } else if (
+      isImmutableVodMedia &&
+      !upstreamCacheControl.includes('no-store') &&
+      !upstreamCacheControl.includes('private')
+    ) {
+      // Allow browser & edge caching so seek-back / rewatch hits local cache (0 CF calls)
+      outHeaders.set('Cache-Control', 'public, max-age=1800, immutable');
     }
     if (cookieJar.size > 0) {
       outHeaders.set('X-TVBox-Set-Cookie', serializeCookieJar(cookieJar));
     }
     outHeaders.set('X-Final-Url', finalResolvedUrl);
     outHeaders.set('X-Upstream-Status', String(upstreamRes.status));
+
+    const contentLengthNum = Number(upstreamRes.headers.get('content-length') || '0');
+    const shouldPopulateEdgeCache = Boolean(
+      edgeCache &&
+        edgeCacheKey &&
+        isImmutableVodMedia &&
+        (!Number.isFinite(contentLengthNum) || contentLengthNum <= 8 * 1024 * 1024)
+    );
+
+    const finalizeResponse = (res: Response): Response => {
+      if (shouldPopulateEdgeCache && edgeCache && edgeCacheKey) {
+        try {
+          const putPromise = edgeCache.put(edgeCacheKey, res.clone());
+          if (typeof context.waitUntil === 'function') {
+            context.waitUntil(putPromise);
+          } else {
+            void putPromise.catch(() => {});
+          }
+        } catch {
+          // ignore edge cache errors
+        }
+      }
+      return res;
+    };
 
     if (stripTs && upstreamRes.body && (upstreamRes.status === 200 || upstreamRes.status === 206)) {
       const reader = upstreamRes.body.getReader();
@@ -719,6 +794,24 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
           next.set(headBuf, 0);
           next.set(value, headBuf.length);
           headBuf = next;
+        }
+        // Fast-path: break on the very first packet when payload is already clean MPEG-TS,
+        // #EXTM3U, or fMP4/MP4 instead of waiting to accumulate 8 KiB!
+        if (
+          (headBuf.length >= 189 && headBuf[0] === 0x47 && headBuf[188] === 0x47) ||
+          (headBuf.length >= 4 &&
+            headBuf[0] === 0x23 &&
+            headBuf[1] === 0x45 &&
+            headBuf[2] === 0x58 &&
+            headBuf[3] === 0x54)
+        ) {
+          break;
+        }
+        if (headBuf.length >= 8) {
+          const box = String.fromCharCode(headBuf[4], headBuf[5], headBuf[6], headBuf[7]);
+          if (box === 'ftyp' || box === 'styp' || box === 'moof' || box === 'sidx' || box === 'moov') {
+            break;
+          }
         }
         if (done) break;
       }
@@ -742,16 +835,20 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
           void reader.cancel();
         },
       });
-      return new Response(stream, {
-        status: upstreamRes.status,
-        headers: outHeaders,
-      });
+      return finalizeResponse(
+        new Response(stream, {
+          status: upstreamRes.status,
+          headers: outHeaders,
+        })
+      );
     }
 
-    return new Response(upstreamRes.body, {
-      status: upstreamRes.status,
-      headers: outHeaders,
-    });
+    return finalizeResponse(
+      new Response(upstreamRes.body, {
+        status: upstreamRes.status,
+        headers: outHeaders,
+      })
+    );
   } catch (err) {
     return new Response(
       JSON.stringify({ error: err instanceof Error ? err.message : 'Upstream fetch failed' }),

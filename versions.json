@@ -4,16 +4,16 @@
     "tag": "v1.5.9"
   },
   "macos": {
-    "version": "1.5.11",
-    "tag": "desktop-v1.5.11"
+    "version": "1.5.12",
+    "tag": "desktop-v1.5.12"
   },
   "windows": {
-    "version": "1.5.11",
-    "tag": "desktop-v1.5.11"
+    "version": "1.5.12",
+    "tag": "desktop-v1.5.12"
   },
   "linux": {
-    "version": "1.5.11",
-    "tag": "desktop-v1.5.11"
+    "version": "1.5.12",
+    "tag": "desktop-v1.5.12"
   },
-  "web": "1.5.11"
+  "web": "1.5.12"
 }
