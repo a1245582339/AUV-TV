@@ -32,6 +32,7 @@ import process from 'node:process';
 import { pathToFileURL } from 'node:url';
 
 export const QUARK_API_BASE = 'https://drive-pc.quark.cn/1/clouddrive/';
+export const QUARK_API_FALLBACK_BASE = 'https://drive.quark.cn/1/clouddrive/';
 export const QUARK_ORIGIN = 'https://pan.quark.cn';
 export const QUARK_REFERER = 'https://pan.quark.cn/';
 export const QUARK_PC_UA =
@@ -293,8 +294,8 @@ export function buildCompleteMultipartXml(parts) {
   return `<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUpload>${inner}</CompleteMultipartUpload>`;
 }
 
-export function buildQuarkUrl(endpointPath, extraQuery = {}) {
-  const u = new URL(endpointPath, QUARK_API_BASE);
+export function buildQuarkUrl(endpointPath, extraQuery = {}, baseUrl = QUARK_API_BASE) {
+  const u = new URL(endpointPath, baseUrl);
   u.searchParams.set('pr', 'ucpro');
   u.searchParams.set('fr', 'pc');
   u.searchParams.set('uc_param_str', '');
@@ -331,19 +332,23 @@ export async function refreshQuarkCookie(rawCookie, fetchImpl = fetch) {
   let cookie = hasMasterKey ? stripCookieKey(original, '__puus') : original;
 
   const tryEndpoint = async (endpoint) => {
-    const res = await fetchImpl(buildQuarkUrl(endpoint), {
-      method: 'GET',
-      headers: {
-        'User-Agent': QUARK_PC_UA,
-        Origin: QUARK_ORIGIN,
-        Referer: QUARK_REFERER,
-        Cookie: cookie,
-      },
-    }).catch(() => null);
-    if (!res) return;
-    const setCookies = getSetCookiesFromResponse(res);
-    if (setCookies.length > 0) {
-      cookie = mergeSetCookies(cookie, setCookies);
+    for (const base of [QUARK_API_BASE, QUARK_API_FALLBACK_BASE]) {
+      const res = await fetchImpl(buildQuarkUrl(endpoint, {}, base), {
+        method: 'GET',
+        headers: {
+          'User-Agent': QUARK_PC_UA,
+          Origin: QUARK_ORIGIN,
+          Referer: QUARK_REFERER,
+          Cookie: cookie,
+        },
+        signal: AbortSignal.timeout(25_000),
+      }).catch(() => null);
+      if (!res) continue;
+      const setCookies = getSetCookiesFromResponse(res);
+      if (setCookies.length > 0) {
+        cookie = mergeSetCookies(cookie, setCookies);
+      }
+      return;
     }
   };
 
@@ -380,22 +385,34 @@ export async function computeFileHashes(filePath) {
 }
 
 export function createQuarkClient(rawCookie, { fetchImpl = fetch } = {}) {
-  const cookieRef = { value: String(rawCookie || '').trim(), refreshed: false };
+  const cookieRef = { value: String(rawCookie || '').trim(), refreshed: false, pending: null };
 
   const ensureCookie = async (force = false) => {
-    if (!cookieRef.refreshed || force) {
-      cookieRef.value = await refreshQuarkCookie(
-        force ? rawCookie : cookieRef.value || rawCookie,
-        fetchImpl
-      );
-      cookieRef.refreshed = true;
+    if (!force && cookieRef.refreshed) {
+      return cookieRef.value;
     }
-    return cookieRef.value;
+    if (!force && cookieRef.pending) {
+      return cookieRef.pending;
+    }
+    const task = refreshQuarkCookie(
+      force ? rawCookie : cookieRef.value || rawCookie,
+      fetchImpl
+    ).then((nextCookie) => {
+      cookieRef.value = nextCookie;
+      cookieRef.refreshed = true;
+      return nextCookie;
+    });
+    cookieRef.pending = task;
+    try {
+      return await task;
+    } finally {
+      if (cookieRef.pending === task) cookieRef.pending = null;
+    }
   };
 
   const apiJson = async (endpointPath, { method = 'GET', query = {}, body } = {}) => {
     await ensureCookie(false);
-    const url = buildQuarkUrl(endpointPath, query);
+    const bases = [QUARK_API_BASE, QUARK_API_FALLBACK_BASE];
 
     const callOnce = async () => {
       const headers = {
@@ -408,7 +425,9 @@ export function createQuarkClient(rawCookie, { fetchImpl = fetch } = {}) {
         headers['Content-Type'] = 'application/json';
       }
       let lastErr;
-      for (let attempt = 1; attempt <= 5; attempt += 1) {
+      for (let attempt = 1; attempt <= 6; attempt += 1) {
+        const base = bases[(attempt - 1) % bases.length];
+        const url = buildQuarkUrl(endpointPath, query, base);
         try {
           const res = await fetchImpl(url, {
             method,
@@ -423,9 +442,13 @@ export function createQuarkClient(rawCookie, { fetchImpl = fetch } = {}) {
           const json = await res.json().catch(() => ({}));
           return { res, json };
         } catch (err) {
-          lastErr = err;
-          if (attempt < 5) {
-            await new Promise((r) => setTimeout(r, 1200 * attempt));
+          const causeDetail = err?.cause?.code || err?.cause?.message || '';
+          lastErr = new Error(
+            `Quark API ${endpointPath} (${new URL(base).host}) attempt ${attempt}/6: ${err?.message || err}${causeDetail ? ` [${causeDetail}]` : ''}`
+          );
+          if (attempt < 6) {
+            console.warn(`[quark-upload] retrying: ${lastErr.message}`);
+            await new Promise((r) => setTimeout(r, 2000 * attempt));
           }
         }
       }

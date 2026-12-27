@@ -47,6 +47,7 @@ jobs:
       - name: Check QUARK_COOKIE secret
         id: check_secret
         env:
+          NODE_OPTIONS: --dns-result-order=ipv4first
           QUARK_COOKIE: ${{ secrets.QUARK_COOKIE }}
         shell: bash
         run: |
@@ -111,6 +112,7 @@ jobs:
       - name: Upload installers to Quark Netdisk
         if: steps.check_secret.outputs.enabled == 'true'
         env:
+          NODE_OPTIONS: --dns-result-order=ipv4first
           QUARK_COOKIE: ${{ secrets.QUARK_COOKIE }}
           QUARK_RELEASE_DIR: ${{ secrets.QUARK_RELEASE_DIR }}
           QUARK_RELEASE_FOLDER_FID: ${{ secrets.QUARK_RELEASE_FOLDER_FID }}
