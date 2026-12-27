@@ -140,6 +140,7 @@ impl AuvEngine {
                 hosts: None,
                 is_media_stream: !is_live,
                 is_live_stream: is_live,
+                is_cloud_netdisk: false,
                 strip_ts: false,
             },
         )

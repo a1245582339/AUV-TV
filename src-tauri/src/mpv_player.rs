@@ -18,7 +18,7 @@ use objc2_app_kit::{
     NSApplication, NSColor, NSScreen, NSView, NSWindow, NSWindowOrderingMode, NSWindowStyleMask,
 };
 #[cfg(target_os = "macos")]
-use objc2_foundation::{NSRect, NSSize, NSString};
+use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 #[cfg(target_os = "macos")]
 use objc2_quartz_core::CAMetalLayer;
 
@@ -82,6 +82,9 @@ pub struct MpvState {
     handle: Mutex<Option<usize>>,
     main_window_ptr: Mutex<usize>,
     attached_video_win_ptr: Mutex<usize>,
+    edr_beacon_layer_ptr: Mutex<usize>,
+    edr_beacon_enabled: AtomicBool,
+    edr_nudge_done: AtomicBool,
     active: AtomicBool,
     surface_aligned: AtomicBool,
     shutting_down: AtomicBool,
@@ -100,6 +103,9 @@ impl Default for MpvState {
             handle: Mutex::new(None),
             main_window_ptr: Mutex::new(0),
             attached_video_win_ptr: Mutex::new(0),
+            edr_beacon_layer_ptr: Mutex::new(0),
+            edr_beacon_enabled: AtomicBool::new(false),
+            edr_nudge_done: AtomicBool::new(false),
             active: AtomicBool::new(false),
             surface_aligned: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
@@ -200,8 +206,91 @@ fn current_backend_label() -> &'static str {
 }
 
 #[cfg(target_os = "macos")]
+#[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGColorSpaceGetName(space: *mut std::ffi::c_void) -> *const std::ffi::c_void;
+    fn CGColorSpaceCreateWithName(name: *const std::ffi::c_void) -> *mut std::ffi::c_void;
+    fn CGColorSpaceRelease(space: *mut std::ffi::c_void);
+    static kCGColorSpaceExtendedLinearSRGB: *const std::ffi::c_void;
+}
+
+/// Flush pending CoreAnimation layer property changes on the macOS main thread so WindowServer
+/// picks up MoltenVK / EDR state changes immediately without requiring a manual window resize.
+#[cfg(target_os = "macos")]
+unsafe fn flush_ca_transaction() {
+    let cls = objc2::class!(CATransaction);
+    let _: () = msg_send![cls, flush];
+}
+
+/// Manage a 1x1 transparent EDR beacon CAMetalLayer inside `main_win.contentView.layer` while
+/// HDR passthrough is active. Because `mpv_win` is a borderless non-key child window beneath
+/// `main_win`, macOS WindowServer will keep display EDR headroom clamped at 1.0 (SDR) unless
+/// the key parent window (`main_win`) also advertises an EDR-capable layer.
+///
+/// The beacon is strictly enabled ONLY while playing HDR with `hdr_passthrough == true`,
+/// immediately torn down when stopping or playing SDR, and always re-applies
+/// `style_solid_dark_titlebar` so the macOS titlebar stays solid dark.
+#[cfg(target_os = "macos")]
+unsafe fn set_main_win_edr_beacon(
+    main_win: &NSWindow,
+    beacon_slot: &Mutex<usize>,
+    enable: bool,
+) {
+    let mut slot = beacon_slot.lock().unwrap();
+    let tx_cls = objc2::class!(CATransaction);
+    let _: () = msg_send![tx_cls, begin];
+    let _: () = msg_send![tx_cls, setDisableActions: Bool::YES];
+
+    if enable {
+        let cs_cls = objc2::class!(NSColorSpace);
+        let ext_srgb: *mut AnyObject = msg_send![cs_cls, extendedSRGBColorSpace];
+        if !ext_srgb.is_null() {
+            let _: () = msg_send![main_win, setColorSpace: ext_srgb];
+        }
+        if *slot == 0 {
+            if let Some(cv) = main_win.contentView() {
+                let _: () = msg_send![&*cv, setWantsLayer: Bool::YES];
+                let parent_layer: *mut AnyObject = msg_send![&*cv, layer];
+                if !parent_layer.is_null() {
+                    let ml: *mut AnyObject = msg_send![CAMetalLayer::class(), new];
+                    if !ml.is_null() {
+                        let tiny = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, 1.0));
+                        let _: () = msg_send![ml, setFrame: tiny];
+                        let _: () = msg_send![ml, setOpaque: Bool::NO];
+                        let nil_cg: *mut std::ffi::c_void = std::ptr::null_mut();
+                        let _: () = msg_send![ml, setBackgroundColor: nil_cg];
+                        // MTLPixelFormatRGBA16Float = 115
+                        let _: () = msg_send![ml, setPixelFormat: 115usize];
+                        let cg_cs = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB);
+                        if !cg_cs.is_null() {
+                            let _: () = msg_send![ml, setColorspace: cg_cs];
+                            CGColorSpaceRelease(cg_cs);
+                        }
+                        let _: () = msg_send![ml, setWantsExtendedDynamicRangeContent: Bool::YES];
+                        let _: () = msg_send![parent_layer, insertSublayer: ml, atIndex: 0u32];
+                        *slot = ml as usize;
+                    }
+                }
+            }
+        } else {
+            let ml = *slot as *mut AnyObject;
+            let _: () = msg_send![ml, setWantsExtendedDynamicRangeContent: Bool::YES];
+        }
+    } else {
+        if *slot != 0 {
+            let ml = *slot as *mut AnyObject;
+            let _: () = msg_send![ml, setWantsExtendedDynamicRangeContent: Bool::NO];
+            let _: () = msg_send![ml, removeFromSuperlayer];
+            let _: () = msg_send![ml, release];
+            *slot = 0;
+        }
+        let nil_obj: *mut AnyObject = std::ptr::null_mut();
+        let _: () = msg_send![main_win, setColorSpace: nil_obj];
+    }
+
+    style_solid_dark_titlebar(main_win);
+    let _: () = msg_send![tx_cls, commit];
+    let _: () = msg_send![tx_cls, flush];
 }
 
 /// Bypass `swift.Window`'s `constrainFrameRect:toScreen:` override in libmpv's CocoaCB.
@@ -393,12 +482,40 @@ unsafe fn find_metal_layer_recursive(layer: *mut AnyObject, depth: usize) -> Opt
 }
 
 #[cfg(target_os = "macos")]
-unsafe fn find_metal_layer_in_view(view: *mut AnyObject, depth: usize) -> Option<String> {
+unsafe fn find_metal_layer_ptr_recursive(
+    layer: *mut AnyObject,
+    depth: usize,
+) -> Option<*mut AnyObject> {
+    if layer.is_null() || depth > 6 {
+        return None;
+    }
+    let is_metal: Bool = msg_send![layer, isKindOfClass: CAMetalLayer::class()];
+    if is_metal.as_bool() {
+        return Some(layer);
+    }
+    let sublayers: *mut AnyObject = msg_send![layer, sublayers];
+    if !sublayers.is_null() {
+        let count: usize = msg_send![sublayers, count];
+        for i in 0..count {
+            let sub: *mut AnyObject = msg_send![sublayers, objectAtIndex: i];
+            if let Some(found) = find_metal_layer_ptr_recursive(sub, depth + 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn find_metal_layer_ptr_in_view(
+    view: *mut AnyObject,
+    depth: usize,
+) -> Option<*mut AnyObject> {
     if view.is_null() || depth > 6 {
         return None;
     }
     let layer: *mut AnyObject = msg_send![view, layer];
-    if let Some(found) = find_metal_layer_recursive(layer, 0) {
+    if let Some(found) = find_metal_layer_ptr_recursive(layer, 0) {
         return Some(found);
     }
     let subviews: *mut AnyObject = msg_send![view, subviews];
@@ -406,12 +523,18 @@ unsafe fn find_metal_layer_in_view(view: *mut AnyObject, depth: usize) -> Option
         let count: usize = msg_send![subviews, count];
         for i in 0..count {
             let sub: *mut AnyObject = msg_send![subviews, objectAtIndex: i];
-            if let Some(found) = find_metal_layer_in_view(sub, depth + 1) {
+            if let Some(found) = find_metal_layer_ptr_in_view(sub, depth + 1) {
                 return Some(found);
             }
         }
     }
     None
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn find_metal_layer_in_view(view: *mut AnyObject, depth: usize) -> Option<String> {
+    let layer = find_metal_layer_ptr_in_view(view, depth)?;
+    find_metal_layer_recursive(layer, 0)
 }
 
 /// Windows minimal Win32 FFI for creating an owned borderless HWND directly behind the transparent Tauri WebView2 window.
@@ -775,10 +898,10 @@ impl MpvState {
         let _ = lib.set_option_string(handle, "input-default-bindings", "no");
         let _ = lib.set_option_string(handle, "input-vo-keyboard", "no");
         let _ = lib.set_option_string(handle, "cache", "yes");
-        let _ = lib.set_option_string(handle, "demuxer-max-bytes", "240MiB");
-        let _ = lib.set_option_string(handle, "demuxer-max-back-bytes", "60MiB");
-        let _ = lib.set_option_string(handle, "demuxer-readahead-secs", "120");
-        let _ = lib.set_option_string(handle, "stream-buffer-size", "4MiB");
+        let _ = lib.set_option_string(handle, "demuxer-max-bytes", "384MiB");
+        let _ = lib.set_option_string(handle, "demuxer-max-back-bytes", "80MiB");
+        let _ = lib.set_option_string(handle, "demuxer-readahead-secs", "180");
+        let _ = lib.set_option_string(handle, "stream-buffer-size", "8MiB");
         let _ = lib.set_option_string(handle, "network-timeout", "30");
         let _ = lib.set_option_string(
             handle,
@@ -932,8 +1055,8 @@ impl MpvState {
                 }
 
                 let mpv_win: &NSWindow = &*(mpv_win_ptr as *const NSWindow);
+                let target_rect = main_win.contentRectForFrameRect(main_win.frame());
                 if visible {
-                    let target_rect = main_win.contentRectForFrameRect(main_win.frame());
                     if !rects_close(mpv_win.frame(), target_rect, 0.5) {
                         mpv_win.setFrame_display(target_rect, true);
                     }
@@ -948,6 +1071,7 @@ impl MpvState {
                         mpv_win.setFrame_display(target_rect, true);
                     }
 
+                    let _: () = msg_send![mpv_win, setAlphaValue: 1.0f64];
                     let parent: *mut AnyObject = msg_send![mpv_win, parentWindow];
                     if parent.is_null() {
                         main_win.addChildWindow_ordered(mpv_win, NSWindowOrderingMode::Below);
@@ -965,17 +1089,41 @@ impl MpvState {
                     }
 
                     let final_vis: Bool = msg_send![mpv_win, isVisible];
-                    let aligned = final_vis.as_bool() && rects_close(mpv_win.frame(), target_rect, 4.0);
+                    let final_alpha: f64 = msg_send![mpv_win, alphaValue];
+                    let aligned = final_vis.as_bool()
+                        && final_alpha >= 0.99
+                        && rects_close(mpv_win.frame(), target_rect, 4.0);
                     st.surface_aligned.store(aligned, Ordering::SeqCst);
+                    // Only reveal transparency once mpv_win is confirmed aligned & visible;
+                    // apply_main_window_background always keeps the macOS titlebar solid dark.
                     apply_main_window_background(main_win, aligned);
+                    if aligned {
+                        if let Some(cv) = mpv_win.contentView() {
+                            let _: () = msg_send![&*cv, setNeedsDisplay: Bool::YES];
+                        }
+                        flush_ca_transaction();
+                    } else {
+                        st.edr_beacon_enabled.store(false, Ordering::SeqCst);
+                        set_main_win_edr_beacon(main_win, &st.edr_beacon_layer_ptr, false);
+                    }
                 } else {
                     st.surface_aligned.store(false, Ordering::SeqCst);
+                    st.edr_beacon_enabled.store(false, Ordering::SeqCst);
+                    set_main_win_edr_beacon(main_win, &st.edr_beacon_layer_ptr, false);
+                    // Immediately restore solid opaque main window & dark titlebar
                     apply_main_window_background(main_win, false);
-                    let parent: *mut AnyObject = msg_send![mpv_win, parentWindow];
-                    if !parent.is_null() {
-                        main_win.removeChildWindow(mpv_win);
+                    // Keep mpv_win attached behind the solid opaque main window with alpha=0.0
+                    // instead of orderOut(None): avoids macOS marking occlusionState=0 and freezing
+                    // MoltenVK's CAMetalLayer on SDR (ITUR_709) when the next HDR video starts.
+                    let _: () = msg_send![mpv_win, setAlphaValue: 0.0f64];
+                    if !rects_close(mpv_win.frame(), target_rect, 2.0) {
+                        mpv_win.setFrame_display(target_rect, false);
                     }
-                    mpv_win.orderOut(None);
+                    let parent: *mut AnyObject = msg_send![mpv_win, parentWindow];
+                    if parent.is_null() {
+                        main_win.addChildWindow_ordered(mpv_win, NSWindowOrderingMode::Below);
+                    }
+                    flush_ca_transaction();
                 }
             });
         }
@@ -1016,6 +1164,7 @@ impl MpvState {
         self.active.store(true, Ordering::SeqCst);
         self.file_loaded.store(false, Ordering::SeqCst);
         self.eof_reached.store(false, Ordering::SeqCst);
+        self.edr_nudge_done.store(false, Ordering::SeqCst);
         *self.last_error.lock().unwrap() = None;
 
         self.apply_hdr_mode_inner(&lib, h, hdr_passthrough)?;
@@ -1093,10 +1242,14 @@ impl MpvState {
         Ok(())
     }
 
-    pub fn set_hdr_passthrough(&self, enabled: bool) -> Result<(), String> {
+    pub fn set_hdr_passthrough(&self, app: &AppHandle, enabled: bool) -> Result<(), String> {
         self.hdr_passthrough.store(enabled, Ordering::SeqCst);
+        self.edr_nudge_done.store(false, Ordering::SeqCst);
         if let (Ok(lib), Some(h)) = (self.ensure_lib(), self.handle_ptr()) {
             self.apply_hdr_mode_inner(&lib, h, enabled)?;
+        }
+        if !enabled {
+            self.sync_macos_edr_beacon(app, false, false);
         }
         Ok(())
     }
@@ -1280,6 +1433,7 @@ impl MpvState {
         let in_primaries = prop("video-params/primaries");
         let in_gamma = prop("video-params/gamma");
         let in_sig_peak = lib.get_property_f64(h, "video-params/sig-peak").unwrap_or(0.0);
+        let in_max_luma = lib.get_property_f64(h, "video-params/max-luma").unwrap_or(0.0);
         let colormatrix = prop("video-params/colormatrix");
         let video_codec = prop("video-codec");
         let current_vo = prop("current-vo");
@@ -1303,8 +1457,26 @@ impl MpvState {
             || video_codec.to_ascii_lowercase().contains("dvh1");
         let is_hdr_source = is_dolby_vision
             || in_gamma.eq_ignore_ascii_case("pq")
+            || in_gamma.eq_ignore_ascii_case("st2084")
             || in_gamma.eq_ignore_ascii_case("hlg")
-            || in_sig_peak > 1.2;
+            || in_sig_peak > 1.2
+            || in_max_luma > 250.0;
+
+        #[cfg(target_os = "macos")]
+        {
+            let want_beacon = active
+                && self.surface_aligned.load(Ordering::SeqCst)
+                && hdr_passthrough
+                && is_hdr_source;
+            let need_nudge = want_beacon
+                && width > 0
+                && !metal_layer_info.contains("EDR=ON")
+                && !self.edr_nudge_done.swap(true, Ordering::SeqCst);
+            let prev_beacon = self.edr_beacon_enabled.load(Ordering::SeqCst);
+            if want_beacon != prev_beacon || need_nudge {
+                self.sync_macos_edr_beacon(app, want_beacon, need_nudge);
+            }
+        }
 
         #[cfg(target_os = "macos")]
         let hdr_active = hdr_passthrough
@@ -1347,6 +1519,49 @@ impl MpvState {
             audio_tracks,
             sub_tracks,
             last_error,
+        }
+    }
+
+    fn sync_macos_edr_beacon(&self, app: &AppHandle, enable: bool, nudge_mpv_layer: bool) {
+        #[cfg(target_os = "macos")]
+        {
+            self.edr_beacon_enabled.store(enable, Ordering::SeqCst);
+            let main_p = *self.main_window_ptr.lock().unwrap();
+            let mpv_p = *self.attached_video_win_ptr.lock().unwrap();
+            if main_p == 0 {
+                return;
+            }
+            let app_clone = app.clone();
+            let _ = app.run_on_main_thread(move || unsafe {
+                let st = app_clone.state::<MpvState>();
+                if st.shutting_down.load(Ordering::SeqCst) {
+                    return;
+                }
+                let main_win: &NSWindow = &*(main_p as *const NSWindow);
+                set_main_win_edr_beacon(main_win, &st.edr_beacon_layer_ptr, enable);
+                if nudge_mpv_layer && mpv_p != 0 {
+                    let mpv_win: &NSWindow = &*(mpv_p as *const NSWindow);
+                    if let Some(cv) = mpv_win.contentView() {
+                        if let Some(ml) =
+                            find_metal_layer_ptr_in_view((&*cv as *const NSView) as *mut AnyObject, 0)
+                        {
+                            let _: () =
+                                msg_send![ml, setWantsExtendedDynamicRangeContent: Bool::NO];
+                            flush_ca_transaction();
+                            let _: () =
+                                msg_send![ml, setWantsExtendedDynamicRangeContent: Bool::YES];
+                            flush_ca_transaction();
+                        }
+                        let _: () = msg_send![&*cv, setNeedsDisplay: Bool::YES];
+                    }
+                    flush_ca_transaction();
+                }
+            });
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (app, enable, nudge_mpv_layer);
         }
     }
 
@@ -1405,13 +1620,28 @@ impl MpvState {
         let main_p = *self.main_window_ptr.lock().unwrap();
         let mpv_p = *self.attached_video_win_ptr.lock().unwrap();
         *self.attached_video_win_ptr.lock().unwrap() = 0;
+        self.edr_beacon_enabled.store(false, Ordering::SeqCst);
 
         #[cfg(target_os = "macos")]
         {
-            if main_p != 0 && mpv_p != 0 {
-                if MainThreadMarker::new().is_some() {
-                    unsafe {
-                        let main_win: &NSWindow = &*(main_p as *const NSWindow);
+            let beacon_ptr = {
+                let mut slot = self.edr_beacon_layer_ptr.lock().unwrap();
+                let p = *slot;
+                *slot = 0;
+                p
+            };
+            let cleanup_macos = move || unsafe {
+                if beacon_ptr != 0 {
+                    let ml = beacon_ptr as *mut AnyObject;
+                    let _: () = msg_send![ml, setWantsExtendedDynamicRangeContent: Bool::NO];
+                    let _: () = msg_send![ml, removeFromSuperlayer];
+                    let _: () = msg_send![ml, release];
+                }
+                if main_p != 0 {
+                    let main_win: &NSWindow = &*(main_p as *const NSWindow);
+                    let nil_obj: *mut AnyObject = std::ptr::null_mut();
+                    let _: () = msg_send![main_win, setColorSpace: nil_obj];
+                    if mpv_p != 0 {
                         let mpv_win: &NSWindow = &*(mpv_p as *const NSWindow);
                         let parent: *mut AnyObject = msg_send![mpv_win, parentWindow];
                         if !parent.is_null() {
@@ -1419,17 +1649,12 @@ impl MpvState {
                         }
                         mpv_win.orderOut(None);
                     }
-                } else {
-                    let _ = app.run_on_main_thread(move || unsafe {
-                        let main_win: &NSWindow = &*(main_p as *const NSWindow);
-                        let mpv_win: &NSWindow = &*(mpv_p as *const NSWindow);
-                        let parent: *mut AnyObject = msg_send![mpv_win, parentWindow];
-                        if !parent.is_null() {
-                            main_win.removeChildWindow(mpv_win);
-                        }
-                        mpv_win.orderOut(None);
-                    });
                 }
+            };
+            if MainThreadMarker::new().is_some() {
+                cleanup_macos();
+            } else {
+                let _ = app.run_on_main_thread(cleanup_macos);
             }
         }
 

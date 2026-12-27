@@ -18,7 +18,7 @@ description: 地道影视 · AUV 官方客户端下载中心：提供原生 Andr
 
 - **[国内高速下载（夸克网盘・永久链接・免提取码）](https://pan.quark.cn/s/bb4fcb8535cc)** — 目录内永远仅保留各平台最新版本安装包，直接挑选对应设备下载
 - **[国内服务端直连下载（安卓手机 64 位 APK）](https://auvtv.bbroot.com/api/release/download/v1.5.9/AUV-v1.5.9-Android-Phone-Tablet-arm64.apk)** · **[安卓电视 64 位 APK](https://auvtv.bbroot.com/api/release/download/v1.5.9/AUV-v1.5.9-AndroidTV-64bit-arm64.apk)** · **[老电视/盒子 32 位 APK](https://auvtv.bbroot.com/api/release/download/v1.5.9/AUV-v1.5.9-AndroidTV-32bit-armv7.apk)**
-- **[国内服务端直连下载（Mac M 芯片）](https://auvtv.bbroot.com/api/release/download/desktop-v1.5.10/AUV-v1.5.10-macOS-AppleSilicon-M1-M4.dmg)** · **[Mac Intel](https://auvtv.bbroot.com/api/release/download/desktop-v1.5.10/AUV-v1.5.10-macOS-Intel.dmg)** · **[Windows 64 位](https://auvtv.bbroot.com/api/release/download/desktop-v1.5.10/AUV-v1.5.10-Windows-64bit-Setup.exe)** · **[Linux AppImage](https://auvtv.bbroot.com/api/release/download/desktop-v1.5.10/AUV-v1.5.10-Linux-64bit.AppImage)**
+- **[国内服务端直连下载（Mac M 芯片）](https://auvtv.bbroot.com/api/release/download/desktop-v1.5.11/AUV-v1.5.11-macOS-AppleSilicon-M1-M4.dmg)** · **[Mac Intel](https://auvtv.bbroot.com/api/release/download/desktop-v1.5.11/AUV-v1.5.11-macOS-Intel.dmg)** · **[Windows 64 位](https://auvtv.bbroot.com/api/release/download/desktop-v1.5.11/AUV-v1.5.11-Windows-64bit-Setup.exe)** · **[Linux AppImage](https://auvtv.bbroot.com/api/release/download/desktop-v1.5.11/AUV-v1.5.11-Linux-64bit.AppImage)**
 - **[前往下载最新版本（GitHub Releases）](https://github.com/a1245582339/AUV-TV/releases)** — 查看各平台独立发布版本与更新日志
 - **[不想装软件？直接打开在线网页版](https://auvtv.bbroot.com)**
 

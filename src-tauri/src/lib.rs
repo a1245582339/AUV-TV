@@ -266,10 +266,11 @@ async fn mpv_set_aspect_mode(state: tauri::State<'_, MpvState>, mode: String) ->
 
 #[tauri::command]
 async fn mpv_set_hdr_passthrough(
+    app: tauri::AppHandle,
     state: tauri::State<'_, MpvState>,
     enabled: bool,
 ) -> Result<(), String> {
-    state.set_hdr_passthrough(enabled)
+    state.set_hdr_passthrough(&app, enabled)
 }
 
 #[tauri::command]

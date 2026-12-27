@@ -34,6 +34,7 @@ export interface ProxyThroughputStats {
 let cachedTauriProxyBase: string | null = null;
 let activeSubscriptionHosts: string[] = [];
 let hlsPlanSeqCounter = 0;
+let pendingHlsPlanRegistration: Promise<void> | null = null;
 
 export function setActiveSubscriptionHosts(hosts: string[]): void {
   activeSubscriptionHosts = hosts.filter(Boolean);
@@ -107,6 +108,7 @@ export function buildProxiedUrl(
     cacheTtl?: number;
     isMediaStream?: boolean;
     isLiveStream?: boolean;
+    isCloudNetdisk?: boolean;
     stripTs?: boolean;
     hlsPlanId?: string;
     hlsSeq?: number;
@@ -141,6 +143,9 @@ export function buildProxiedUrl(
   } else if (opts.isMediaStream) {
     params.set('media', '1');
   }
+  if (opts.isCloudNetdisk) {
+    params.set('cloud', '1');
+  }
   if (opts.stripTs) {
     params.set('strip_ts', '1');
   }
@@ -162,6 +167,7 @@ export function registerHlsSegmentPrefetchPlan(
     origin?: string;
     cookie?: string;
     stripTs?: boolean;
+    isCloud?: boolean;
   }
 ): string | null {
   if (typeof window === 'undefined' || segments.length < 2) {
@@ -171,7 +177,7 @@ export function registerHlsSegmentPrefetchPlan(
   const planId = `hp_${Date.now().toString(36)}_${hlsPlanSeqCounter}`;
   const hosts = activeSubscriptionHosts.length > 0 ? activeSubscriptionHosts.join(',') : undefined;
 
-  void resolveProxyBase(true)
+  const regPromise = resolveProxyBase(true)
     .then((base) => {
       const endpoint = toAbsoluteProxyUrl(`${base}?hls_plan=${encodeURIComponent(planId)}`);
       return fetch(endpoint, {
@@ -185,14 +191,28 @@ export function registerHlsSegmentPrefetchPlan(
           cookie: opts.cookie,
           hosts,
           stripTs: Boolean(opts.stripTs),
+          isCloud: Boolean(opts.isCloud),
         }),
       });
     })
+    .then(() => undefined)
     .catch(() => {
       // Ignore if running against a stateless edge endpoint
     });
+  pendingHlsPlanRegistration = regPromise;
 
   return planId;
+}
+
+export async function awaitPendingHlsPrefetchPlan(timeoutMs = 350): Promise<void> {
+  const pending = pendingHlsPlanRegistration;
+  if (!pending) return;
+  await Promise.race([
+    pending,
+    new Promise<void>((resolve) => {
+      window.setTimeout(resolve, timeoutMs);
+    }),
+  ]);
 }
 
 export async function fetchProxyThroughputStats(): Promise<ProxyThroughputStats | null> {

@@ -618,6 +618,7 @@ export function rewriteHlsManifestWithProxy(
     stripTs?: boolean;
     skipLocalhost?: boolean;
     enablePrefetchPlan?: boolean;
+    isCloud?: boolean;
   }
 ): string {
   const safeCookie = compactCloudCookieForUrl(proxyOpts.cookie);
@@ -653,6 +654,7 @@ export function rewriteHlsManifestWithProxy(
           origin: proxyOpts.origin,
           cookie: safeCookie,
           stripTs: effectiveStripTs,
+          isCloud: proxyOpts.isCloud,
         })
       : null;
 
@@ -2576,6 +2578,7 @@ async function fetchAndRewriteCloudHlsManifest(
   const rewritten = rewriteHlsManifestWithProxy(text, finalUrl, {
     ...proxyOpts,
     enablePrefetchPlan: true,
+    isCloud: true,
   });
   if (typeof URL.createObjectURL === 'function') {
     const blob = new Blob([rewritten], { type: 'application/vnd.apple.mpegurl' });
@@ -2658,6 +2661,7 @@ export async function resolveQuarkOwnedFilePlayback(
               referer: QUARK_REFERER,
               cookie: compactedCk,
               isMediaStream: true,
+              isCloudNetdisk: true,
             }),
             rawUrl: directUrl,
             format: /\.mkv$/i.test(fileNameHint) ? 'mkv' : 'mp4',
@@ -3506,6 +3510,7 @@ export async function resolveUcPlayPlayback(protoUrl: string): Promise<CloudReso
             referer: UC_DRIVE_REFERER,
             cookie: compactedCk,
             isMediaStream: true,
+            isCloudNetdisk: true,
           }),
           rawUrl: downloadUrl,
           format: /\.mkv$/i.test(fileName) ? 'mkv' : 'mp4',
@@ -3930,6 +3935,7 @@ async function resolveBaiduOwnedPathPlayback(
           referer: `${baiduOrigin}/disk/main`,
           cookie,
           enablePrefetchPlan: true,
+          isCloud: true,
         });
         const blobUrl =
           typeof URL.createObjectURL === 'function'
@@ -3981,6 +3987,7 @@ async function resolveBaiduOwnedPathPlayback(
             referer,
             cookie: compactedCk,
             isMediaStream: true,
+            isCloudNetdisk: true,
           }),
           rawUrl: dlink,
           format: /\.mkv$/i.test(fileName) ? 'mkv' : 'mp4',
@@ -4442,6 +4449,7 @@ export async function resolveAliPlayPlayback(protoUrl: string): Promise<CloudRes
         ua: BROWSER_HTML_UA,
         referer: `${ALI_ORIGIN}/`,
         isMediaStream: true,
+        isCloudNetdisk: true,
       }),
       rawUrl: directUrl,
       format: /\.mkv$/i.test(fileName) ? 'mkv' : 'mp4',
@@ -4660,6 +4668,7 @@ export async function resolveAliPlayPlayback(protoUrl: string): Promise<CloudRes
         ua: BROWSER_HTML_UA,
         referer: `${ALI_ORIGIN}/`,
         isMediaStream: true,
+        isCloudNetdisk: true,
       }),
       rawUrl: directUrl,
       format: /\.mkv$/i.test(fileName) ? 'mkv' : 'mp4',
@@ -4790,6 +4799,7 @@ export async function resolvePan123PlayStream(protoUrl: string): Promise<string>
     ua: BROWSER_HTML_UA,
     referer: `${PAN123_ORIGIN}/`,
     isMediaStream: true,
+    isCloudNetdisk: true,
   });
 }
 

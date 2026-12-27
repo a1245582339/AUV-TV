@@ -36,6 +36,7 @@ import {
 } from '../storage/localStore';
 import { scheduleSyncPush } from '../sync/e2eeSync';
 import {
+  awaitPendingHlsPrefetchPlan,
   buildProxiedUrl,
   fetchProxyThroughputStats,
   isTauriRuntime,
@@ -588,6 +589,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
               if (resolved.streamUrl.startsWith('blob:')) {
                 const playlistRes = await fetch(resolved.streamUrl);
                 const m3u8Text = await playlistRes.text();
+                await awaitPendingHlsPrefetchPlan();
                 if (cancelled) return;
                 await openNativeMpvPlaylist(m3u8Text, openOpts);
               } else {

@@ -10,17 +10,17 @@ use futures_util::{stream, StreamExt};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::Deserialize;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     net::SocketAddr,
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     net::TcpListener,
-    sync::{mpsc, oneshot, Semaphore},
+    sync::{mpsc, oneshot, Notify, Semaphore},
 };
 use url::Url;
 
@@ -61,19 +61,19 @@ impl ProxyProfile {
                 std_initial_workers: 2,
                 std_ramp_workers: 6,
                 std_parallel_workers: 12,
-                cloud_initial_workers: 6,
-                cloud_ramp_workers: 16,
-                cloud_parallel_workers: 24,
-                cloud_extra_lookahead: 8,
-                cloud_hedge_delay: Duration::from_millis(2500),
+                cloud_initial_workers: 12,
+                cloud_ramp_workers: 24,
+                cloud_parallel_workers: 32,
+                cloud_extra_lookahead: 16,
+                cloud_hedge_delay: Duration::from_millis(4000),
                 default_hedge_delay: Duration::from_millis(5000),
-                max_range_cache_chunks: 192,
-                hls_prefetch_concurrency: 20,
+                max_range_cache_chunks: 320,
+                hls_prefetch_concurrency: 24,
                 hls_lookahead_std: 8,
-                hls_lookahead_cloud: 24,
-                max_hls_cache_bytes: 96 * 1024 * 1024,
-                pool_max_idle_per_host: 64,
-                cloud_accel_label: "cloud-parallel-24x",
+                hls_lookahead_cloud: 32,
+                max_hls_cache_bytes: 128 * 1024 * 1024,
+                pool_max_idle_per_host: 96,
+                cloud_accel_label: "cloud-parallel-32x",
                 std_accel_label: "bounded-parallel-12x",
             },
             ProxyProfile::Mobile => ProxyProfileConfig {
@@ -136,6 +136,7 @@ pub struct ProxyUrlOptions {
     pub hosts: Option<String>,
     pub is_media_stream: bool,
     pub is_live_stream: bool,
+    pub is_cloud_netdisk: bool,
     pub strip_ts: bool,
 }
 
@@ -182,6 +183,9 @@ pub fn build_proxied_url_with_origin(
         serializer.append_pair("live", "1");
     } else if opts.is_media_stream {
         serializer.append_pair("media", "1");
+    }
+    if opts.is_cloud_netdisk {
+        serializer.append_pair("cloud", "1");
     }
     if opts.strip_ts {
         serializer.append_pair("strip_ts", "1");
@@ -299,7 +303,10 @@ const RANGE_PROBE_BYTES: u64 = 64 * 1024; // 64 KiB instant cold probe
 const RANGE_SMALL_DIRECT_MAX_BYTES: u64 = 1024 * 1024; // <= 1 MiB probes on normal CDNs bypass fanout (EOF moov)
 const RANGE_CLOUD_SMALL_DIRECT_MAX_BYTES: u64 = 256 * 1024; // Cloud netdisks accelerate any range > 256 KiB
 const RANGE_CHUNK_SIZE: u64 = 512 * 1024; // 512 KiB chunks for crisp startup + high parallel overlap
-const RANGE_CHANNEL_CAPACITY: usize = 6; // 3 MiB pipe buffer prevents dispatcher stalls while preserving backpressure
+const RANGE_CHANNEL_CAPACITY_STD: usize = 6; // 3 MiB pipe buffer preserves tight backpressure on normal hosts
+const RANGE_CHANNEL_CAPACITY_CLOUD: usize = 16; // 8 MiB pipe buffer keeps 32x cloud workers saturated into mpv cache
+const STALL_HEDGE_IDLE_MS: u64 = 1800; // Hedge immediately if a worker receives 0 bytes for 1.8s
+const CLOUD_SLOW_CHUNK_THRESHOLD_MS: u64 = 1200; // < ~425 KiB/s on 512 KiB chunk -> rotate off throttled keep-alive
 const UPSTREAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const STREAM_META_TTL: Duration = Duration::from_secs(300);
 
@@ -320,8 +327,14 @@ impl Drop for ActiveWorkerGuard {
     }
 }
 
+struct WindowTaskEntry {
+    handle: tokio::task::JoinHandle<Result<Bytes, String>>,
+    started_at: Instant,
+    last_progress_ms: Arc<AtomicU64>,
+}
+
 struct WindowGuard {
-    tasks: BTreeMap<u64, tokio::task::JoinHandle<Result<Bytes, String>>>,
+    tasks: BTreeMap<u64, WindowTaskEntry>,
 }
 
 impl WindowGuard {
@@ -332,8 +345,8 @@ impl WindowGuard {
     }
 
     fn abort_all(&mut self) {
-        for (_, handle) in std::mem::take(&mut self.tasks) {
-            handle.abort();
+        for (_, entry) in std::mem::take(&mut self.tasks) {
+            entry.handle.abort();
         }
     }
 }
@@ -450,6 +463,7 @@ struct HlsPlan {
     cookie: Option<String>,
     hosts: Option<String>,
     strip_ts: bool,
+    is_cloud: bool,
 }
 
 #[derive(Clone)]
@@ -463,7 +477,7 @@ struct HlsCacheStore {
     plans: VecDeque<(String, HlsPlan)>,
     seg_order: VecDeque<String>,
     segs: HashMap<String, CachedHlsSeg>,
-    in_flight: HashSet<String>,
+    in_flight: HashMap<String, Arc<Notify>>,
     total_bytes: usize,
     max_cache_bytes: usize,
 }
@@ -474,7 +488,7 @@ impl HlsCacheStore {
             plans: VecDeque::new(),
             seg_order: VecDeque::new(),
             segs: HashMap::new(),
-            in_flight: HashSet::new(),
+            in_flight: HashMap::new(),
             total_bytes: 0,
             max_cache_bytes,
         }
@@ -601,6 +615,7 @@ pub struct ProxyQuery {
     pub strip_ts: Option<String>,
     pub media: Option<String>,
     pub live: Option<String>,
+    pub cloud: Option<String>,
     pub stats: Option<String>,
     pub hls_plan: Option<String>,
     pub hls_seq: Option<usize>,
@@ -616,6 +631,8 @@ struct HlsPlanPayload {
     hosts: Option<String>,
     #[serde(rename = "stripTs", default)]
     strip_ts: bool,
+    #[serde(rename = "isCloud", default)]
+    is_cloud: bool,
 }
 
 pub fn strip_disguised_ts_header(chunk: &[u8]) -> (&[u8], bool) {
@@ -778,24 +795,33 @@ struct BinaryReqContext {
     origin: Option<String>,
     cookie: Option<String>,
     hosts: Option<String>,
+    is_cloud: bool,
     extra: BTreeMap<String, String>,
 }
 
 fn is_throttled_cloud_text(val: &str) -> bool {
     let lower = val.to_ascii_lowercase();
     lower.contains("quark.cn")
+        || lower.contains("quark.com")
         || lower.contains("uc.cn")
+        || lower.contains("uczzd.cn")
+        || lower.contains("ucweb.com")
         || lower.contains("baidupcs.com")
         || lower.contains("pcs.baidu.com")
         || lower.contains("pan.baidu.com")
+        || lower.contains("bcebos.com")
         || lower.contains("alipan.com")
         || lower.contains("aliyundrive.com")
+        || lower.contains("aliyundrive.net")
         || lower.contains("alicloudccp.com")
         || lower.contains("123pan.com")
         || lower.contains("123pan.cn")
         || lower.contains("123684.com")
+        || lower.contains("123684.cn")
         || lower.contains("123865.com")
+        || lower.contains("123865.cn")
         || lower.contains("123912.com")
+        || lower.contains("123912.cn")
         || lower.contains("123592.com")
         || lower.contains("cjjd19.com")
 }
@@ -805,7 +831,8 @@ fn is_cloud_netdisk_stream(
     final_url: &str,
     ctx: &BinaryReqContext,
 ) -> bool {
-    is_throttled_cloud_text(orig_url)
+    ctx.is_cloud
+        || is_throttled_cloud_text(orig_url)
         || is_throttled_cloud_text(final_url)
         || ctx.referer.as_deref().map(is_throttled_cloud_text).unwrap_or(false)
         || ctx.origin.as_deref().map(is_throttled_cloud_text).unwrap_or(false)
@@ -918,9 +945,11 @@ fn build_binary_get_request(
     b
 }
 
-async fn read_response_metered(
+async fn read_response_metered_with_progress(
     res: reqwest::Response,
     meter: Arc<ThroughputMeter>,
+    started_at: Instant,
+    last_progress_ms: Option<&Arc<AtomicU64>>,
 ) -> Result<Bytes, String> {
     let _worker_guard = ActiveWorkerGuard::new(meter.clone());
     let mut stream = res.bytes_stream();
@@ -928,8 +957,13 @@ async fn read_response_metered(
     while let Some(item) = stream.next().await {
         match item {
             Ok(chunk) => {
-                meter.record(chunk.len());
-                buf.extend_from_slice(&chunk);
+                if !chunk.is_empty() {
+                    meter.record(chunk.len());
+                    if let Some(p) = last_progress_ms {
+                        p.store(started_at.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
             }
             Err(e) => {
                 return Err(e.to_string());
@@ -937,6 +971,13 @@ async fn read_response_metered(
         }
     }
     Ok(Bytes::from(buf))
+}
+
+async fn read_response_metered(
+    res: reqwest::Response,
+    meter: Arc<ThroughputMeter>,
+) -> Result<Bytes, String> {
+    read_response_metered_with_progress(res, meter, Instant::now(), None).await
 }
 
 async fn fetch_range_chunk_tauri(
@@ -948,6 +989,10 @@ async fn fetch_range_chunk_tauri(
     chunk_idx: u64,
     ctx: BinaryReqContext,
     force_fresh_socket: bool,
+    prefer_orig_url: bool,
+    started_at: Instant,
+    last_progress_ms: Option<Arc<AtomicU64>>,
+    throttled_keepalive: Option<Arc<AtomicBool>>,
 ) -> Result<Bytes, String> {
     let chunk_key = format!("{}::{}", stream_key, chunk_idx);
     if !force_fresh_socket {
@@ -963,22 +1008,40 @@ async fn fetch_range_chunk_tauri(
     let expected = (c_end - c_start + 1) as usize;
     let range_val = format!("bytes={}-{}", c_start, c_end);
 
-    for attempt in 0..3 {
-        let target = if attempt == 0 { &final_url } else { &orig_url };
+    for attempt in 0..4 {
+        let target = if prefer_orig_url {
+            if attempt == 0 {
+                &orig_url
+            } else {
+                &final_url
+            }
+        } else if attempt == 0 {
+            &final_url
+        } else {
+            &orig_url
+        };
         let Ok(norm) = tvbox_core::url_norm::normalize_url(target) else {
             continue;
         };
         let (connect_url, orig_host) = apply_hosts_override(&norm, ctx.hosts.as_deref());
-        // Use fresh non-pooled HTTP/1.1 TCP socket on hedged retries & retry attempts to escape throttled edge nodes
-        let client = if force_fresh_socket || attempt > 0 {
+        // Rotate onto fresh non-pooled HTTP/1.1 TCP sockets when hedging, retrying, or when a
+        // cloud CDN has been observed throttling keep-alive sockets (escaping per-socket limit_rate).
+        let use_fresh = force_fresh_socket
+            || attempt > 0
+            || throttled_keepalive
+                .as_ref()
+                .map(|flag| flag.load(Ordering::Relaxed))
+                .unwrap_or(false);
+        let client = if use_fresh {
             &state.fresh_client
         } else {
             &state.follow_client
         };
         let mut b = build_binary_get_request(client, &connect_url, orig_host, &range_val, &ctx);
-        if force_fresh_socket || attempt > 0 {
+        if use_fresh {
             b = b.header("Connection", "close");
         }
+        let req_started = Instant::now();
         if let Ok(res) = b.send().await {
             let code = res.status().as_u16();
             if matches!(code, 401 | 403 | 404 | 410 | 412) {
@@ -991,12 +1054,37 @@ async fn fetch_range_chunk_tauri(
                 return Err(format!("Upstream HTTP {} for chunk {}", code, chunk_idx));
             }
             if matches!(code, 429 | 502 | 503 | 504) {
-                tokio::time::sleep(Duration::from_millis(200 * (attempt as u64 + 1))).await;
+                let delay_ms = match attempt {
+                    0 => 250,
+                    1 => 500,
+                    _ => 900,
+                };
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                 continue;
             }
             if code == 206 || (code == 200 && c_start == 0 && total_size <= RANGE_CHUNK_SIZE) {
-                if let Ok(raw) = read_response_metered(res, state.meter.clone()).await {
+                if let Some(ref p) = last_progress_ms {
+                    p.store(started_at.elapsed().as_millis() as u64, Ordering::Relaxed);
+                }
+                if let Ok(raw) = read_response_metered_with_progress(
+                    res,
+                    state.meter.clone(),
+                    started_at,
+                    last_progress_ms.as_ref(),
+                )
+                .await
+                {
                     if raw.len() >= expected {
+                        if let Some(ref flag) = throttled_keepalive {
+                            let elapsed_ms = req_started.elapsed().as_millis() as u64;
+                            if expected >= (RANGE_CHUNK_SIZE as usize / 2)
+                                && elapsed_ms >= CLOUD_SLOW_CHUNK_THRESHOLD_MS
+                            {
+                                flag.store(true, Ordering::Relaxed);
+                            } else if elapsed_ms <= 350 {
+                                flag.store(false, Ordering::Relaxed);
+                            }
+                        }
                         let exact = raw.slice(0..expected);
                         if let Ok(mut guard) = state.range_cache.lock() {
                             guard.insert(
@@ -1020,79 +1108,155 @@ async fn fetch_hls_seg_tauri(
     seq: usize,
 ) -> Result<CachedHlsSeg, String> {
     let seg_key = format!("{}::{}", plan.id, seq);
-    if let Ok(guard) = state.hls_store.lock() {
+
+    // Coalesce with any already-running background lookahead fetch for the same segment
+    let waiter = {
+        let mut guard = state.hls_store.lock().map_err(|_| "hls lock poisoned".to_string())?;
         if let Some(hit) = guard.get_seg(&seg_key) {
             return Ok(hit);
         }
+        if let Some(existing_notify) = guard.in_flight.get(&seg_key) {
+            Some(existing_notify.clone())
+        } else {
+            let n = Arc::new(Notify::new());
+            guard.in_flight.insert(seg_key.clone(), n);
+            None
+        }
+    };
+
+    if let Some(notify) = waiter {
+        let _ = tokio::time::timeout(UPSTREAM_REQUEST_TIMEOUT, notify.notified()).await;
+        if let Ok(guard) = state.hls_store.lock() {
+            if let Some(hit) = guard.get_seg(&seg_key) {
+                return Ok(hit);
+            }
+        }
+        // Previous waiter's fetch failed; claim slot and retry directly below
+        let mut guard = state.hls_store.lock().map_err(|_| "hls lock poisoned".to_string())?;
+        if let Some(hit) = guard.get_seg(&seg_key) {
+            return Ok(hit);
+        }
+        guard
+            .in_flight
+            .entry(seg_key.clone())
+            .or_insert_with(|| Arc::new(Notify::new()));
     }
+
+    let notify_arc = state
+        .hls_store
+        .lock()
+        .ok()
+        .and_then(|g| g.in_flight.get(&seg_key).cloned())
+        .unwrap_or_else(|| Arc::new(Notify::new()));
+    let _in_flight_guard = HlsInFlightGuard {
+        store: state.hls_store.clone(),
+        key: seg_key.clone(),
+        notify: notify_arc,
+    };
+
     let Some(raw_url) = plan.segments.get(seq) else {
         return Err("Segment out of range".to_string());
     };
     let norm = tvbox_core::url_norm::normalize_url(raw_url)?;
     let (connect_url, orig_host) = apply_hosts_override(&norm, plan.hosts.as_deref());
 
-    let mut b = state
-        .follow_client
-        .get(&connect_url)
-        .timeout(UPSTREAM_REQUEST_TIMEOUT)
-        .header("User-Agent", &plan.ua)
-        .header("Accept", "*/*")
-        .header("Accept-Encoding", "identity");
-    if let Some(ref rf) = plan.referer {
-        b = b.header("Referer", rf);
-    }
-    if let Some(ref og) = plan.origin {
-        b = b.header("Origin", og);
-    }
-    if let Some(ref ck) = plan.cookie {
-        b = b.header("Cookie", ck);
-    }
-    if let Some(oh) = orig_host {
-        b = b.header("Host", oh);
-    }
-
-    let res = b.send().await.map_err(|e| e.to_string())?;
-    if !res.status().is_success() {
-        return Err(format!("HTTP {}", res.status().as_u16()));
-    }
-    let final_url = res.url().to_string();
-    let mut ct = res
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("video/mp2t")
-        .to_string();
-
-    let full = read_response_metered(res, state.meter.clone()).await?;
-    let out_bytes = if plan.strip_ts {
-        let (sliced, did_strip) = strip_disguised_ts_header(&full);
-        if did_strip {
-            ct = "video/mp2t".to_string();
-            Bytes::copy_from_slice(sliced)
+    let mut last_err = String::from("Failed fetching HLS segment");
+    for attempt in 0..3 {
+        let client = if attempt == 0 {
+            &state.follow_client
         } else {
-            if sliced.first() == Some(&0x47) && ct.to_ascii_lowercase().starts_with("image/") {
-                ct = "video/mp2t".to_string();
-            }
-            full
+            &state.fresh_client
+        };
+        let mut b = client
+            .get(&connect_url)
+            .timeout(UPSTREAM_REQUEST_TIMEOUT)
+            .header("User-Agent", &plan.ua)
+            .header("Accept", "*/*")
+            .header("Accept-Encoding", "identity");
+        if attempt > 0 {
+            b = b.header("Connection", "close");
         }
-    } else {
-        full
-    };
+        if let Some(ref rf) = plan.referer {
+            b = b.header("Referer", rf);
+        }
+        if let Some(ref og) = plan.origin {
+            b = b.header("Origin", og);
+        }
+        if let Some(ref ck) = plan.cookie {
+            b = b.header("Cookie", ck);
+        }
+        if let Some(ref oh) = orig_host {
+            b = b.header("Host", oh.as_str());
+        }
 
-    let entry = CachedHlsSeg {
-        bytes: out_bytes,
-        content_type: ct,
-        final_url,
-    };
-    if let Ok(mut guard) = state.hls_store.lock() {
-        guard.put_seg(seg_key, entry.clone());
+        match b.send().await {
+            Ok(res) => {
+                let code = res.status().as_u16();
+                if matches!(code, 429 | 502 | 503 | 504) && attempt < 2 {
+                    last_err = format!("HTTP {}", code);
+                    tokio::time::sleep(Duration::from_millis(200 * (attempt as u64 + 1))).await;
+                    continue;
+                }
+                if !res.status().is_success() {
+                    return Err(format!("HTTP {}", code));
+                }
+                let final_url = res.url().to_string();
+                let mut ct = res
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("video/mp2t")
+                    .to_string();
+
+                match read_response_metered(res, state.meter.clone()).await {
+                    Ok(full) => {
+                        let out_bytes = if plan.strip_ts {
+                            let (sliced, did_strip) = strip_disguised_ts_header(&full);
+                            if did_strip {
+                                ct = "video/mp2t".to_string();
+                                Bytes::copy_from_slice(sliced)
+                            } else {
+                                if sliced.first() == Some(&0x47)
+                                    && ct.to_ascii_lowercase().starts_with("image/")
+                                {
+                                    ct = "video/mp2t".to_string();
+                                }
+                                full
+                            }
+                        } else {
+                            full
+                        };
+
+                        let entry = CachedHlsSeg {
+                            bytes: out_bytes,
+                            content_type: ct,
+                            final_url,
+                        };
+                        if let Ok(mut guard) = state.hls_store.lock() {
+                            guard.put_seg(seg_key, entry.clone());
+                        }
+                        return Ok(entry);
+                    }
+                    Err(e) => {
+                        last_err = e;
+                    }
+                }
+            }
+            Err(e) => {
+                last_err = e.to_string();
+            }
+        }
+        if attempt < 2 {
+            tokio::time::sleep(Duration::from_millis(150 * (attempt as u64 + 1))).await;
+        }
     }
-    Ok(entry)
+    Err(last_err)
 }
 
 struct HlsInFlightGuard {
     store: Arc<Mutex<HlsCacheStore>>,
     key: String,
+    notify: Arc<Notify>,
 }
 
 impl Drop for HlsInFlightGuard {
@@ -1100,6 +1264,7 @@ impl Drop for HlsInFlightGuard {
         if let Ok(mut g) = self.store.lock() {
             g.in_flight.remove(&self.key);
         }
+        self.notify.notify_waiters();
     }
 }
 
@@ -1115,11 +1280,23 @@ fn spawn_hls_lookahead_tauri(state: Arc<ProxyState>, plan_id: String, cursor: us
     let Some(plan) = plan_opt else {
         return;
     };
-    let is_throttled_cloud = plan
-        .segments
-        .first()
-        .map(|u| u.contains("quark.cn") || u.contains("uc.cn"))
-        .unwrap_or(false);
+    let is_throttled_cloud = plan.is_cloud
+        || plan
+            .segments
+            .first()
+            .map(|u| is_throttled_cloud_text(u))
+            .unwrap_or(false)
+        || plan
+            .referer
+            .as_deref()
+            .map(is_throttled_cloud_text)
+            .unwrap_or(false)
+        || plan
+            .origin
+            .as_deref()
+            .map(is_throttled_cloud_text)
+            .unwrap_or(false)
+        || plan.ua.to_ascii_lowercase().contains("quark-cloud-drive");
     let lookahead = if is_throttled_cloud {
         state.profile.hls_lookahead_cloud
     } else {
@@ -1128,29 +1305,18 @@ fn spawn_hls_lookahead_tauri(state: Arc<ProxyState>, plan_id: String, cursor: us
     let end = std::cmp::min(plan.segments.len(), cursor + lookahead);
     for seq in cursor..end {
         let seg_key = format!("{}::{}", plan.id, seq);
-        let claimed = state
+        let should_spawn = state
             .hls_store
             .lock()
             .ok()
-            .map(|mut g| {
-                if g.get_seg(&seg_key).is_some() || g.in_flight.contains(&seg_key) {
-                    false
-                } else {
-                    g.in_flight.insert(seg_key.clone());
-                    true
-                }
-            })
+            .map(|g| g.get_seg(&seg_key).is_none() && !g.in_flight.contains_key(&seg_key))
             .unwrap_or(false);
-        if !claimed {
+        if !should_spawn {
             continue;
         }
         let st = state.clone();
         let pl = plan.clone();
         tokio::spawn(async move {
-            let _in_flight_guard = HlsInFlightGuard {
-                store: st.hls_store.clone(),
-                key: seg_key,
-            };
             let Ok(_permit) = st.hls_sem.acquire().await else {
                 return;
             };
@@ -1290,15 +1456,30 @@ async fn try_parallel_media_range_tauri(
         let (connect_url, orig_host) =
             apply_hosts_override(normalized_target, ctx.hosts.as_deref());
         let range_val = format!("bytes=0-{}", RANGE_PROBE_BYTES - 1);
-        let b = build_binary_get_request(
-            &state.follow_client,
-            &connect_url,
-            orig_host,
-            &range_val,
-            &ctx,
-        );
+        let mut probe_res_opt = None;
+        for probe_try in 0..2 {
+            let client = if probe_try == 0 {
+                &state.follow_client
+            } else {
+                &state.fresh_client
+            };
+            let mut b = build_binary_get_request(
+                client,
+                &connect_url,
+                orig_host.clone(),
+                &range_val,
+                &ctx,
+            );
+            if probe_try > 0 {
+                b = b.header("Connection", "close");
+            }
+            if let Ok(res) = b.send().await {
+                probe_res_opt = Some(res);
+                break;
+            }
+        }
 
-        let probe_res = b.send().await.ok()?;
+        let probe_res = probe_res_opt?;
         let code = probe_res.status().as_u16();
         if matches!(code, 401 | 403 | 404 | 410 | 412 | 451) {
             let st = StatusCode::from_u16(code).unwrap_or(StatusCode::FORBIDDEN);
@@ -1468,7 +1649,12 @@ async fn try_parallel_media_range_tauri(
             )
         };
     out_headers.insert("x-tvbox-accel", HeaderValue::from_static(accel_label));
-    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(RANGE_CHANNEL_CAPACITY);
+    let channel_cap = if is_cloud {
+        RANGE_CHANNEL_CAPACITY_CLOUD
+    } else {
+        RANGE_CHANNEL_CAPACITY_STD
+    };
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(channel_cap);
     let orig_url = normalized_target.to_string();
     tokio::spawn(async move {
         let mut stream_start = req_start;
@@ -1494,6 +1680,11 @@ async fn try_parallel_media_range_tauri(
         let mut next_dispatch = first_chunk;
         let mut window = WindowGuard::new();
         let worker_sem = Arc::new(Semaphore::new(max_workers));
+        let throttled_keepalive = if is_cloud {
+            Some(Arc::new(AtomicBool::new(false)))
+        } else {
+            None
+        };
 
         for cursor in first_chunk..=last_chunk {
             if tx.is_closed() {
@@ -1532,34 +1723,79 @@ async fn try_parallel_media_range_tauri(
                 let ts = meta.total_size;
                 let c = ctx.clone();
                 let sem = worker_sem.clone();
+                let started_at = Instant::now();
+                let progress_ms = Arc::new(AtomicU64::new(0));
+                let progress_clone = progress_ms.clone();
+                let tk_clone = throttled_keepalive.clone();
                 window.tasks.insert(
                     idx,
-                    tokio::spawn(async move {
-                        let _sem_permit = sem
-                            .acquire_owned()
+                    WindowTaskEntry {
+                        started_at,
+                        last_progress_ms: progress_ms,
+                        handle: tokio::spawn(async move {
+                            let _sem_permit = sem
+                                .acquire_owned()
+                                .await
+                                .map_err(|_| "semaphore closed".to_string())?;
+                            fetch_range_chunk_tauri(
+                                st,
+                                sk,
+                                fu,
+                                ou,
+                                ts,
+                                idx,
+                                c,
+                                false,
+                                false,
+                                started_at,
+                                Some(progress_clone),
+                                tk_clone,
+                            )
                             .await
-                            .map_err(|_| "semaphore closed".to_string())?;
-                        fetch_range_chunk_tauri(st, sk, fu, ou, ts, idx, c, false).await
-                    }),
+                        }),
+                    },
                 );
             }
 
-            let Some(mut handle) = window.tasks.remove(&cursor) else {
+            let Some(mut entry) = window.tasks.remove(&cursor) else {
                 break;
             };
 
             let chunk_bytes = {
-                let hedge_timer = tokio::time::sleep(hedge_delay);
-                tokio::pin!(hedge_timer);
-                let first_outcome = tokio::select! {
-                    biased;
-                    _ = tx.closed() => {
-                        handle.abort();
-                        break;
+                // Wait for cursor chunk while checking for true socket stalls (>=1.8s idle) or
+                // excessive tail latency (>=hedge_delay), avoiding premature hedging of healthy sockets.
+                let mut first_outcome: Option<Result<Result<Bytes, String>, tokio::task::JoinError>> =
+                    None;
+                let mut check_interval = tokio::time::interval(Duration::from_millis(250));
+                check_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let _ = check_interval.tick().await;
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = tx.closed() => {
+                            entry.handle.abort();
+                            break;
+                        }
+                        join_res = &mut entry.handle => {
+                            first_outcome = Some(join_res);
+                            break;
+                        }
+                        _ = check_interval.tick() => {
+                            let elapsed_ms = entry.started_at.elapsed().as_millis() as u64;
+                            let last_ms = entry.last_progress_ms.load(Ordering::Relaxed);
+                            let idle_ms = elapsed_ms.saturating_sub(last_ms);
+                            if elapsed_ms >= hedge_delay.as_millis() as u64
+                                || (is_cloud && elapsed_ms >= STALL_HEDGE_IDLE_MS && idle_ms >= STALL_HEDGE_IDLE_MS)
+                            {
+                                break;
+                            }
+                        }
                     }
-                    join_res = &mut handle => Some(join_res),
-                    _ = &mut hedge_timer => None,
-                };
+                }
+
+                if tx.is_closed() {
+                    break;
+                }
 
                 match first_outcome {
                     Some(Ok(Ok(bytes))) => bytes,
@@ -1571,8 +1807,9 @@ async fn try_parallel_media_range_tauri(
                         break;
                     }
                     None => {
-                        // Head-of-line chunk is taking too long (common on throttled Quark edge sockets).
-                        // Race a hedged duplicate on a fresh non-pooled TCP connection; first winner cancels slower.
+                        // Head-of-line chunk stalled or crawled on a throttled edge node.
+                        // Race a hedged duplicate on a fresh TCP socket via orig_url so 302 can pick a faster edge IP.
+                        let hedge_started = Instant::now();
                         let mut hedge_handle = tokio::spawn(fetch_range_chunk_tauri(
                             state.clone(),
                             stream_key.clone(),
@@ -1582,15 +1819,19 @@ async fn try_parallel_media_range_tauri(
                             cursor,
                             ctx.clone(),
                             true,
+                            true,
+                            hedge_started,
+                            None,
+                            None,
                         ));
                         let raced = tokio::select! {
                             biased;
                             _ = tx.closed() => {
-                                handle.abort();
+                                entry.handle.abort();
                                 hedge_handle.abort();
                                 break;
                             }
-                            res1 = &mut handle => match res1 {
+                            res1 = &mut entry.handle => match res1 {
                                 Ok(Ok(bytes)) => {
                                     hedge_handle.abort();
                                     Ok(Ok(bytes))
@@ -1599,10 +1840,10 @@ async fn try_parallel_media_range_tauri(
                             },
                             res2 = &mut hedge_handle => match res2 {
                                 Ok(Ok(bytes)) => {
-                                    handle.abort();
+                                    entry.handle.abort();
                                     Ok(Ok(bytes))
                                 }
-                                _ => handle.await,
+                                _ => entry.handle.await,
                             },
                         };
                         match raced {
@@ -1686,6 +1927,7 @@ async fn proxy_handler(
                     cookie: payload.cookie,
                     hosts: payload.hosts,
                     strip_ts: payload.strip_ts,
+                    is_cloud: payload.is_cloud,
                 };
                 if let Ok(mut guard) = state.hls_store.lock() {
                     guard.put_plan(plan);
@@ -1723,7 +1965,8 @@ async fn proxy_handler(
     let capture_cookies = header_str("x-tvbox-capture-cookies").as_deref() == Some("1");
     let strip_ts = query.strip_ts.as_deref() == Some("1");
     let is_live = query.live.as_deref() == Some("1");
-    let is_media = !is_live && (query.media.as_deref() == Some("1") || strip_ts);
+    let is_cloud = query.cloud.as_deref() == Some("1");
+    let is_media = !is_live && (query.media.as_deref() == Some("1") || strip_ts || is_cloud);
     let accept_hdr = header_str("accept").unwrap_or_else(|| "*/*".to_string());
     let range_hdr = header_str("range");
     let content_type_hdr = header_str("content-type");
@@ -1733,8 +1976,8 @@ async fn proxy_handler(
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_default();
 
-    // Fast Path A: HLS 6-Worker Prefetch Cache
-    if method == Method::GET && range_hdr.is_none() {
+    // Fast Path A: Multi-Worker HLS Prefetch Cache (supports libmpv/FFmpeg `Range: bytes=0-` and byte-range reads!)
+    if method == Method::GET || method == Method::HEAD {
         if let (Some(ref plan_id), Some(seq)) = (&query.hls_plan, query.hls_seq) {
             let matched_plan = state
                 .hls_store
@@ -1745,24 +1988,57 @@ async fn proxy_handler(
             if let Some(plan) = matched_plan {
                 spawn_hls_lookahead_tauri(state.clone(), plan_id.clone(), seq + 1);
                 if let Ok(seg) = fetch_hls_seg_tauri(state.clone(), plan, seq).await {
+                    let total_len = seg.bytes.len() as u64;
                     let mut h = cors_headers();
                     if let Ok(hv) = HeaderValue::from_str(&seg.content_type) {
                         h.insert("content-type", hv);
                     }
-                    if let Ok(hv) = HeaderValue::from_str(&seg.bytes.len().to_string()) {
-                        h.insert("content-length", hv);
-                    }
+                    h.insert("accept-ranges", HeaderValue::from_static("bytes"));
                     if let Ok(hv) = HeaderValue::from_str(&seg.final_url) {
                         h.insert("x-final-url", hv);
                     }
                     h.insert("x-tvbox-accel", HeaderValue::from_static("hls-prefetch-adaptive"));
-                    return (StatusCode::OK, h, seg.bytes).into_response();
+
+                    if total_len == 0 {
+                        h.insert("content-length", HeaderValue::from_static("0"));
+                        return (StatusCode::OK, h, Bytes::new()).into_response();
+                    }
+
+                    let Some((out_status, req_start, req_end)) =
+                        parse_client_range(range_hdr.as_deref(), total_len)
+                    else {
+                        if let Ok(hv) = HeaderValue::from_str(&format!("bytes */{}", total_len)) {
+                            h.insert("content-range", hv);
+                        }
+                        return (StatusCode::RANGE_NOT_SATISFIABLE, h).into_response();
+                    };
+                    let slice_len = req_end - req_start + 1;
+                    if let Ok(hv) = HeaderValue::from_str(&slice_len.to_string()) {
+                        h.insert("content-length", hv);
+                    }
+                    if out_status == StatusCode::PARTIAL_CONTENT {
+                        if let Ok(hv) = HeaderValue::from_str(&format!(
+                            "bytes {}-{}/{}",
+                            req_start, req_end, total_len
+                        )) {
+                            h.insert("content-range", hv);
+                        }
+                    }
+                    if method == Method::HEAD {
+                        return (out_status, h).into_response();
+                    }
+                    let body_slice = if req_start == 0 && req_end + 1 == total_len {
+                        seg.bytes
+                    } else {
+                        seg.bytes.slice(req_start as usize..(req_end as usize + 1))
+                    };
+                    return (out_status, h, body_slice).into_response();
                 }
             }
         }
     }
 
-    // Fast Path B: 8-Worker Parallel 2 MiB Range Chunk Streamer
+    // Fast Path B: Adaptive Multi-Socket HTTP/1.1 Range Chunk Streamer (up to 32x on Cloud Netdisks)
     if (method == Method::GET || method == Method::HEAD)
         && is_media
         && !strip_ts
@@ -1775,6 +2051,7 @@ async fn proxy_handler(
             origin: custom_origin.clone(),
             cookie: custom_cookie.clone(),
             hosts: hosts_rule.clone(),
+            is_cloud,
             extra: parsed_extra_headers.clone(),
         };
         if let Some(accel_resp) = try_parallel_media_range_tauri(
@@ -2070,6 +2347,7 @@ async fn proxy_handler(
                     hosts: hosts_rule.clone(),
                     is_media_stream: is_media,
                     is_live_stream: is_live,
+                    is_cloud_netdisk: is_cloud,
                     strip_ts: false,
                 };
                 let rewritten = rewrite_m3u8_for_local_proxy(
@@ -2767,7 +3045,7 @@ mod tests {
         assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(
             res.headers().get("x-tvbox-accel").unwrap().to_str().unwrap(),
-            "cloud-parallel-24x"
+            "cloud-parallel-32x"
         );
         let received = res.bytes().await.unwrap();
         let elapsed = t0.elapsed();
@@ -2789,7 +3067,8 @@ mod tests {
 
     #[test]
     fn test_proxy_profiles_and_url_builder() {
-        assert_eq!(ProxyProfile::Desktop.config().cloud_parallel_workers, 24);
+        assert_eq!(ProxyProfile::Desktop.config().cloud_parallel_workers, 32);
+        assert_eq!(ProxyProfile::Desktop.config().cloud_initial_workers, 12);
         assert_eq!(ProxyProfile::Mobile.config().cloud_parallel_workers, 12);
         assert_eq!(ProxyProfile::TvLowMem.config().cloud_parallel_workers, 8);
         assert!(
@@ -2805,13 +3084,137 @@ mod tests {
                 referer: Some("https://pan.quark.cn/".to_string()),
                 cookie: Some("__pus=1".to_string()),
                 is_media_stream: true,
+                is_cloud_netdisk: true,
                 ..Default::default()
             },
         );
         assert!(url.starts_with("http://127.0.0.1:48123/api/proxy?"));
         assert!(url.contains("url=https%3A%2F%2Fdl.quark.cn%2Fmovie.mkv"));
         assert!(url.contains("media=1"));
+        assert!(url.contains("cloud=1"));
         assert!(url.contains("referer=https%3A%2F%2Fpan.quark.cn%2F"));
+    }
+
+    #[tokio::test]
+    async fn test_hls_prefetch_accelerates_mpv_range_bytes_zero_requests() {
+        // Simulates libmpv/FFmpeg sending `Range: bytes=0-` on every HLS segment GET!
+        // Previously Fast Path A required `range_hdr.is_none()`, causing 100% cache miss and
+        // single-connection synchronous stalls on Quark/UC/Baidu/Ali cloud HLS streams.
+        let seg_count = 10usize;
+        let seg_size = 64 * 1024usize;
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let cur_concurrent = Arc::new(AtomicUsize::new(0));
+        let fetch_counts = Arc::new(Mutex::new(HashMap::<usize, usize>::new()));
+
+        let mc = max_concurrent.clone();
+        let cc = cur_concurrent.clone();
+        let fc = fetch_counts.clone();
+        let up_app = Router::new().route(
+            "/seg/:idx",
+            axum::routing::get(move |axum::extract::Path(idx): axum::extract::Path<usize>| {
+                let mc = mc.clone();
+                let cc = cc.clone();
+                let fc = fc.clone();
+                async move {
+                    *fc.lock().unwrap().entry(idx).or_insert(0) += 1;
+                    let active = cc.fetch_add(1, Ordering::SeqCst) + 1;
+                    mc.fetch_max(active, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    cc.fetch_sub(1, Ordering::SeqCst);
+                    let mut body = vec![(idx as u8).wrapping_add(1); seg_size];
+                    body[0] = 0x47;
+                    (StatusCode::OK, [("content-type", "video/mp2t")], body)
+                }
+            }),
+        );
+        let up_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let up_port = up_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(up_listener, up_app).await;
+        });
+
+        let (proxy_app, _) = create_proxy_router().unwrap();
+        let proxy_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(proxy_listener, proxy_app).await;
+        });
+
+        let segments: Vec<String> = (0..seg_count)
+            .map(|i| format!("http://127.0.0.1:{}/seg/{}", up_port, i))
+            .collect();
+        let client = reqwest::Client::new();
+
+        // Register HLS prefetch plan (with isCloud=true)
+        let plan_res = client
+            .post(format!("http://127.0.0.1:{}/api/proxy?hls_plan=mpv_cloud_plan", proxy_port))
+            .json(&serde_json::json!({
+                "segments": segments,
+                "ua": "Mozilla/5.0",
+                "referer": "https://pan.quark.cn/",
+                "isCloud": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(plan_res.status(), StatusCode::NO_CONTENT);
+
+        // Sequentially fetch all 10 segments with `Range: bytes=0-` (exact libmpv behavior!)
+        let t0 = Instant::now();
+        for (i, seg_url) in segments.iter().enumerate() {
+            let req_url = format!(
+                "http://127.0.0.1:{}/api/proxy?url={}&media=1&hls_plan=mpv_cloud_plan&hls_seq={}",
+                proxy_port,
+                url::form_urlencoded::byte_serialize(seg_url.as_bytes()).collect::<String>(),
+                i
+            );
+            let res = client
+                .get(&req_url)
+                .header("Range", "bytes=0-")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
+            assert_eq!(
+                res.headers().get("x-tvbox-accel").and_then(|v| v.to_str().ok()),
+                Some("hls-prefetch-adaptive")
+            );
+            assert_eq!(
+                res.headers().get("content-range").and_then(|v| v.to_str().ok()),
+                Some(format!("bytes 0-{}/{}", seg_size - 1, seg_size).as_str())
+            );
+            let bytes = res.bytes().await.unwrap();
+            assert_eq!(bytes.len(), seg_size);
+            assert_eq!(bytes[0], 0x47);
+            assert_eq!(bytes[1], (i as u8).wrapping_add(1));
+        }
+        let elapsed = t0.elapsed();
+
+        // Sequential single-threaded would take 10 * 120ms = 1200ms; parallel prefetch must finish far faster
+        // and coalesce in-flight requests so each segment is fetched exactly once!
+        assert!(
+            max_concurrent.load(Ordering::SeqCst) >= 6,
+            "Expected >=6 parallel HLS prefetch workers, saw {}",
+            max_concurrent.load(Ordering::SeqCst)
+        );
+        assert!(
+            elapsed < Duration::from_millis(700),
+            "Expected parallel prefetched HLS with Range: bytes=0- to finish in <700ms, took {:?}",
+            elapsed
+        );
+        let counts = fetch_counts.lock().unwrap();
+        for i in 0..seg_count {
+            assert_eq!(
+                counts.get(&i).copied().unwrap_or(0),
+                1,
+                "Expected segment {} to be fetched exactly once via in-flight coalescing",
+                i
+            );
+        }
     }
 
     #[tokio::test]

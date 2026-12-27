@@ -1067,6 +1067,13 @@ export async function resolveEpisodePlayback(
   }
 
   const lower = raw.toLowerCase();
+  const isCloudDirectUrl =
+    /(?:quark\.cn|quark\.com|uc\.cn|uczzd\.cn|baidupcs\.com|pcs\.baidu\.com|pan\.baidu\.com|alipan\.com|aliyundrive\.(?:com|net)|alicloudccp\.com|123pan\.(?:com|cn)|123(?:684|865|912|592)\.(?:com|cn)|cjjd19\.com)/i.test(
+      lower
+    ) ||
+    /(?:quark\.cn|uc\.cn|baidu\.com|alipan\.com|aliyundrive\.com|123pan\.com)/i.test(
+      preferredProfile?.referer || ''
+    );
   if (/\.mkv(\?|#|$)/i.test(lower)) {
     return {
       streamUrl: buildProxiedUrl(raw, {
@@ -1075,6 +1082,7 @@ export async function resolveEpisodePlayback(
         origin: preferredProfile?.origin,
         cookie: preferredProfile?.cookie,
         isMediaStream: true,
+        isCloudNetdisk: isCloudDirectUrl,
       }),
       rawUrl: raw,
       upstreamHost,
@@ -1092,10 +1100,26 @@ export async function resolveEpisodePlayback(
         origin: preferredProfile?.origin,
         cookie: preferredProfile?.cookie,
         isMediaStream: true,
+        isCloudNetdisk: isCloudDirectUrl,
       }),
       rawUrl: raw,
       upstreamHost,
       format: 'mp4',
+    };
+  }
+  if (isCloudDirectUrl && !/\.m3u8(\?|#|$)/i.test(lower)) {
+    return {
+      streamUrl: buildProxiedUrl(raw, {
+        ua: preferredProfile?.ua || BROWSER_HLS_UA,
+        referer: preferredProfile?.referer,
+        origin: preferredProfile?.origin,
+        cookie: preferredProfile?.cookie,
+        isMediaStream: true,
+        isCloudNetdisk: true,
+      }),
+      rawUrl: raw,
+      upstreamHost,
+      format: episode.isMkv ? 'mkv' : 'mp4',
     };
   }
 
