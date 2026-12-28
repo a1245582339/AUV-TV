@@ -896,4 +896,66 @@ class CoreModelsAndUpdaterTest {
         )
         assertEquals(listOf("a", "b"), merged.map { it.vodId })
     }
+
+    @Test
+    fun watchHistorySanitizerEliminatesDuplicateIdsAndFollowKeys() {
+        fun sampleHistory(
+            id: String,
+            vodName: String,
+            updatedAtMs: Long,
+            siteKey: String = "wogg",
+            vodId: String = "ndshare_123",
+            normKey: String = "",
+        ) = WatchHistoryItem(
+            id = id,
+            vodId = vodId,
+            vodName = vodName,
+            vodPic = "",
+            siteKey = siteKey,
+            siteName = "玩偶哥哥",
+            lineIndex = 0,
+            lineName = "夸克原画",
+            episodeIndex = 0,
+            episodeName = "第01集",
+            positionMs = 60_000L,
+            durationMs = 2_400_000L,
+            updatedAtMs = updatedAtMs,
+            normKey = normKey,
+        )
+
+        // Two distinct seasons from the same netdisk share carry the exact same `siteKey::vodId` id,
+        // plus an older duplicate of Season 1 and two blank-id entries.
+        val raw = listOf(
+            sampleHistory(id = "wogg::ndshare_123", vodName = "洛基 第一季", updatedAtMs = 1000L),
+            sampleHistory(id = "wogg::ndshare_123", vodName = "洛基 第二季", updatedAtMs = 3000L),
+            sampleHistory(id = "wogg::ndshare_123", vodName = "洛基 第一季 [4K]", updatedAtMs = 2000L),
+            sampleHistory(id = "", vodName = "???", updatedAtMs = 1500L, siteKey = "", vodId = "", normKey = ""),
+            sampleHistory(id = "", vodName = "!!!", updatedAtMs = 1400L, siteKey = "", vodId = "", normKey = ""),
+        )
+
+        val clean = AndroidSecretStore.sanitizeWatchHistoryItems(raw)
+        // Season 1 duplicate collapsed to newer 2000L; Season 2 + Season 1 + 2 symbol-only items all kept
+        assertEquals(4, clean.size)
+        // Newest-first ordering
+        assertEquals("洛基 第二季", clean[0].vodName)
+        assertEquals("洛基 第一季 [4K]", clean[1].vodName)
+        // Strictly unique, non-blank Compose keys across every single retained item
+        val ids = clean.map { it.id }
+        assertTrue(ids.all { it.isNotBlank() })
+        assertEquals(ids.size, ids.toSet().size)
+        // Distinct seasons sharing siteKey::vodId are both preserved with disambiguated IDs
+        assertEquals("wogg::ndshare_123", clean[0].id)
+        assertTrue(clean[1].id.startsWith("wogg::ndshare_123::"))
+
+        // Followed series deduplication guarantees unique non-blank normKey
+        val rawFollows = listOf(
+            FollowedSeriesItem(normKey = "", title = "庆余年 第二季", latestEpisodeCount = 12, updatedAt = 100L),
+            FollowedSeriesItem(normKey = "庆余年第二季", title = "庆余年 第二季 [4K]", latestEpisodeCount = 18, updatedAt = 200L),
+            FollowedSeriesItem(normKey = "", title = "   ", latestEpisodeCount = 1, updatedAt = 300L),
+        )
+        val cleanFollows = AndroidSecretStore.sanitizeFollowedSeriesItems(rawFollows)
+        assertEquals(1, cleanFollows.size)
+        assertEquals(18, cleanFollows.first().latestEpisodeCount)
+        assertEquals("庆余年第二季", cleanFollows.first().normKey)
+    }
 }

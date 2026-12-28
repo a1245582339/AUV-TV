@@ -201,13 +201,15 @@ class AuvRepository(
             else -> null
         }
         val ua = explicitUa ?: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-        val proxied = core.buildMediaProxyUrl(
-            clean,
-            ua,
-            referer,
-            explicitCookie,
-            false,
-        )
+        val proxied = runCatching {
+            core.buildMediaProxyUrl(
+                clean,
+                ua,
+                referer,
+                explicitCookie,
+                false,
+            )
+        }.getOrDefault(clean)
         // Never route poster images through the 32x video Range accelerator (`&media=1`).
         return proxied
             .replace("&media=1", "")
@@ -1001,42 +1003,53 @@ class AuvRepository(
         groupIdOverride: String? = null,
         devicesOverride: List<SyncedDeviceInfo>? = null,
     ): SyncApplySummary {
-        val localRawByNorm = store.loadAllWatchHistoryRaw().associateBy {
+        val localRaw = store.loadAllWatchHistoryRaw()
+        val localRawByNorm = localRaw.associateBy {
             it.normKey.ifBlank { normalizeTitle(it.vodName) }
         }
-        val mergedHistory = merged.history.map { h ->
-            val norm = h.normKey.ifBlank { normalizeTitle(h.title) }
-            val existing = localRawByNorm[norm]
-            val preservedEpUrl = if (
-                existing != null &&
-                existing.siteKey == h.siteKey &&
-                existing.vodId == h.vodId &&
-                existing.episodeIndex == h.episodeIndex &&
-                existing.episodeUrl.isNotBlank()
-            ) {
-                existing.episodeUrl
-            } else {
-                ""
-            }
-            WatchHistoryItem(
-                id = if (h.siteKey.isNotBlank() && h.vodId.isNotBlank()) "${h.siteKey}::${h.vodId}" else "sync::$norm",
-                vodId = h.vodId,
-                vodName = h.title,
-                vodPic = h.poster.ifBlank { existing?.vodPic.orEmpty() },
-                siteKey = h.siteKey,
-                siteName = h.siteName,
-                lineIndex = h.lineIndex,
-                lineName = h.lineName,
-                episodeIndex = h.episodeIndex,
-                episodeName = h.episodeName,
-                episodeUrl = preservedEpUrl,
-                positionMs = (h.positionSec * 1000.0).toLong().coerceAtLeast(0L),
-                durationMs = (h.durationSec * 1000.0).toLong().coerceAtLeast(0L),
-                updatedAtMs = h.updatedAt,
-                normKey = norm,
-                deleted = h.deleted,
-            )
-        }
+        val localRawBySiteVod = localRaw
+            .filter { it.siteKey.isNotBlank() && it.vodId.isNotBlank() }
+            .associateBy { "${it.siteKey}::${it.vodId}" }
+        val mergedHistory = AndroidSecretStore.sanitizeWatchHistoryItems(
+            merged.history.map { h ->
+                val norm = h.normKey.ifBlank { normalizeTitle(h.title) }
+                val existing = localRawByNorm[norm]
+                    ?: if (h.siteKey.isNotBlank() && h.vodId.isNotBlank()) {
+                        localRawBySiteVod["${h.siteKey}::${h.vodId}"]
+                    } else {
+                        null
+                    }
+                val preservedEpUrl = if (
+                    existing != null &&
+                    existing.siteKey == h.siteKey &&
+                    existing.vodId == h.vodId &&
+                    existing.episodeIndex == h.episodeIndex &&
+                    existing.episodeUrl.isNotBlank()
+                ) {
+                    existing.episodeUrl
+                } else {
+                    ""
+                }
+                WatchHistoryItem(
+                    id = if (h.siteKey.isNotBlank() && h.vodId.isNotBlank()) "${h.siteKey}::${h.vodId}" else "sync::$norm",
+                    vodId = h.vodId,
+                    vodName = h.title,
+                    vodPic = h.poster.ifBlank { existing?.vodPic.orEmpty() },
+                    siteKey = h.siteKey,
+                    siteName = h.siteName,
+                    lineIndex = h.lineIndex,
+                    lineName = h.lineName,
+                    episodeIndex = h.episodeIndex,
+                    episodeName = h.episodeName,
+                    episodeUrl = preservedEpUrl,
+                    positionMs = (h.positionSec * 1000.0).toLong().coerceAtLeast(0L),
+                    durationMs = (h.durationSec * 1000.0).toLong().coerceAtLeast(0L),
+                    updatedAtMs = h.updatedAt,
+                    normKey = norm,
+                    deleted = h.deleted,
+                )
+            },
+        )
         store.saveMergedWatchHistory(mergedHistory)
 
         val mergedFollows = merged.follows.map { f ->

@@ -1905,7 +1905,7 @@ private fun TvCategoryStage(vm: TvViewModel) {
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.weight(1f),
                 ) {
-                    items(siteOptions.take(16), key = { "tv_cat_site_${it.siteKey}" }) { opt ->
+                    itemsIndexed(siteOptions.take(16), key = { idx, opt -> "tv_cat_site_${opt.siteKey}_$idx" }) { _, opt ->
                         val isSelected = opt.siteKey == effectiveSiteKey
                         TvFocusCard(
                             onClick = {
@@ -2059,7 +2059,7 @@ private fun TvCategoryStage(vm: TvViewModel) {
                         contentPadding = PaddingValues(vertical = 4.dp),
                         modifier = Modifier.fillMaxSize(),
                     ) {
-                        items(categories, key = { "tv_rail_cat_${it.typeId}" }) { cat ->
+                        itemsIndexed(categories, key = { idx, cat -> "tv_rail_cat_${cat.typeId}_$idx" }) { _, cat ->
                             val isSel = selectedCatId == cat.typeId
                             TvFocusCard(
                                 onClick = { vm.selectCategoryTab(cat.typeId) },
@@ -2292,7 +2292,7 @@ private fun TvCategoryStage(vm: TvViewModel) {
                     modifier = Modifier.height(340.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    items(siteOptions, key = { "tv_cat_dlg_${it.siteKey}" }) { opt ->
+                    itemsIndexed(siteOptions, key = { idx, opt -> "tv_cat_dlg_${opt.siteKey}_$idx" }) { _, opt ->
                         val active = effectiveSiteKey == opt.siteKey
                         TvFocusCard(
                             onClick = {
@@ -2729,7 +2729,7 @@ private fun TvHomeStage(
                         contentPadding = PaddingValues(horizontal = 44.dp, vertical = 12.dp),
                         horizontalArrangement = Arrangement.spacedBy(16.dp),
                     ) {
-                        items(history.take(10), key = { "tv_hist_${it.id}" }) { h ->
+                        itemsIndexed(history.take(10), key = { idx, h -> "tv_hist_${h.id}_${h.normKey}_$idx" }) { _, h ->
                             val progress = if (h.durationMs > 0L) (h.positionMs.toFloat() / h.durationMs.toFloat()).coerceIn(0.05f, 1f) else 0.2f
                             TvFocusCard(
                                 onClick = { vm.openHistoryItem(h) },
@@ -2793,7 +2793,7 @@ private fun TvHomeStage(
                         contentPadding = PaddingValues(horizontal = 44.dp, vertical = 14.dp),
                         horizontalArrangement = Arrangement.spacedBy(16.dp),
                     ) {
-                        items(follows.take(12), key = { "tv_follow_${it.normKey}" }) { f ->
+                        itemsIndexed(follows.take(12), key = { idx, f -> "tv_follow_${f.normKey}_$idx" }) { _, f ->
                             Column(modifier = Modifier.width(146.dp)) {
                                 TvFocusCard(
                                     onClick = { vm.openFollowedSeries(f) },
@@ -2861,7 +2861,7 @@ private fun TvHomeStage(
                     contentPadding = PaddingValues(horizontal = 44.dp, vertical = 12.dp),
                     horizontalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
-                    items(displayItems.take(10), key = { "wide_${it.siteKey}_${it.vodId}" }) { item ->
+                    itemsIndexed(displayItems.take(10), key = { idx, item -> "wide_${item.siteKey}_${item.vodId}_$idx" }) { _, item ->
                         val score = extractTvScore(item.vodScore, item.vodRemarks)
                         TvFocusCard(
                             onClick = { vm.openVodItem(item) },
@@ -3022,7 +3022,7 @@ private fun TvHomeStage(
                             )
                         }
                     }
-                    items(visibleHealthySites, key = { it.site.key }) { entry ->
+                    itemsIndexed(visibleHealthySites, key = { idx, entry -> "tv_site_${entry.site.key}_$idx" }) { _, entry ->
                         val site = entry.site
                         val active = activeSiteKey == site.key
                         TvFocusCard(
@@ -3982,7 +3982,7 @@ private fun TvSearchStage(vm: TvViewModel) {
                             vm.selectSearchSiteFilter(SearchSiteCandidatePlanner.ALL_SITES_KEY)
                         }
                     }
-                    items(siteOptions, key = { it.siteKey }) { opt ->
+                    itemsIndexed(siteOptions, key = { idx, opt -> "tv_search_site_${opt.siteKey}_$idx" }) { _, opt ->
                         TvCategoryPill(
                             label = "${opt.displayName} · ${opt.count}",
                             selected = effectiveFilter == opt.siteKey,
@@ -4201,7 +4201,7 @@ private fun TvHistoryStage(vm: TvViewModel) {
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                items(history, key = { it.id }) { item ->
+                itemsIndexed(history, key = { idx, item -> "tv_all_hist_${item.id}_${item.normKey}_$idx" }) { _, item ->
                     TvFocusCard(
                         onClick = { vm.openHistoryItem(item) },
                         cornerRadius = 14.dp,

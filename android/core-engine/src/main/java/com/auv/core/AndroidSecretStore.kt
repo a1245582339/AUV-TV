@@ -209,9 +209,9 @@ class AndroidSecretStore(context: Context) : NativeSecretStoreCallback {
 
     fun loadAllWatchHistoryRaw(): List<WatchHistoryItem> {
         val raw = prefs.getString(KEY_WATCH_HISTORY, null) ?: return emptyList()
-        return runCatching { json.decodeFromString<List<WatchHistoryItem>>(raw) }
+        val parsed = runCatching { json.decodeFromString<List<WatchHistoryItem>>(raw) }
             .getOrDefault(emptyList())
-            .sortedByDescending { it.updatedAtMs }
+        return sanitizeWatchHistoryItems(parsed)
     }
 
     fun loadWatchHistory(): List<WatchHistoryItem> =
@@ -233,31 +233,33 @@ class AndroidSecretStore(context: Context) : NativeSecretStoreCallback {
                 (norm.isNotBlank() && (it.normKey.ifBlank { MediaTitleNormalizer.normalizeTitle(it.vodName) }) == norm)
         }
         list.add(0, normalizedItem)
-        val trimmed = list.take(80)
-        prefs.edit().putString(KEY_WATCH_HISTORY, json.encodeToString(trimmed)).apply()
+        val sanitized = sanitizeWatchHistoryItems(list)
+        prefs.edit().putString(KEY_WATCH_HISTORY, json.encodeToString(sanitized)).apply()
     }
 
     fun clearWatchHistory() {
         val now = System.currentTimeMillis()
-        val tombstones = loadAllWatchHistoryRaw().map {
-            val norm = it.normKey.ifBlank { MediaTitleNormalizer.normalizeTitle(it.vodName) }
-            it.copy(normKey = norm, deleted = true, updatedAtMs = now)
-        }.take(80)
+        val tombstones = sanitizeWatchHistoryItems(
+            loadAllWatchHistoryRaw().map {
+                val norm = it.normKey.ifBlank { MediaTitleNormalizer.normalizeTitle(it.vodName) }
+                it.copy(normKey = norm, deleted = true, updatedAtMs = now)
+            },
+        )
         prefs.edit().putString(KEY_WATCH_HISTORY, json.encodeToString(tombstones)).apply()
     }
 
     fun saveMergedWatchHistory(items: List<WatchHistoryItem>) {
-        val trimmed = items.sortedByDescending { it.updatedAtMs }.take(80)
-        prefs.edit().putString(KEY_WATCH_HISTORY, json.encodeToString(trimmed)).apply()
+        val sanitized = sanitizeWatchHistoryItems(items)
+        prefs.edit().putString(KEY_WATCH_HISTORY, json.encodeToString(sanitized)).apply()
     }
 
     // --- Followed Series (with soft-delete tombstones for E2EE sync) ---
 
     fun loadAllFollowsRaw(): List<FollowedSeriesItem> {
         val raw = prefs.getString(KEY_FOLLOW_SERIES, null) ?: return emptyList()
-        return runCatching { json.decodeFromString<List<FollowedSeriesItem>>(raw) }
+        val parsed = runCatching { json.decodeFromString<List<FollowedSeriesItem>>(raw) }
             .getOrDefault(emptyList())
-            .sortedByDescending { it.updatedAt }
+        return sanitizeFollowedSeriesItems(parsed)
     }
 
     fun loadFollows(): List<FollowedSeriesItem> =
@@ -340,8 +342,8 @@ class AndroidSecretStore(context: Context) : NativeSecretStoreCallback {
     }
 
     fun saveMergedFollows(items: List<FollowedSeriesItem>) {
-        val trimmed = items.sortedByDescending { it.updatedAt }.take(50)
-        prefs.edit().putString(KEY_FOLLOW_SERIES, json.encodeToString(trimmed)).apply()
+        val sanitized = sanitizeFollowedSeriesItems(items)
+        prefs.edit().putString(KEY_FOLLOW_SERIES, json.encodeToString(sanitized)).apply()
     }
 
     /**
@@ -406,5 +408,83 @@ class AndroidSecretStore(context: Context) : NativeSecretStoreCallback {
         const val DETAIL_FRESH_MS = 60 * 60 * 1000L
         const val LIVE_FRESH_MS = 30 * 60 * 1000L
         const val FOREGROUND_SYNC_PULL_INTERVAL_MS = 5 * 60 * 1000L
+
+        /**
+         * Sorts watch history newest-first, deduplicates identical normalized titles, and guarantees
+         * every retained item has a non-blank, strictly unique [WatchHistoryItem.id] so Compose
+         * LazyRow/LazyColumn keys can never collide even when two seasons/entries share a netdisk
+         * `siteKey::vodId` or arrive from cross-platform sync.
+         */
+        fun sanitizeWatchHistoryItems(
+            rawItems: List<WatchHistoryItem>,
+            limit: Int = 80,
+        ): List<WatchHistoryItem> {
+            if (rawItems.isEmpty()) return emptyList()
+            val sorted = rawItems.sortedByDescending { it.updatedAtMs }
+            val seenNormKeys = HashSet<String>(sorted.size)
+            val seenIds = HashSet<String>(sorted.size)
+            val result = ArrayList<WatchHistoryItem>(minOf(sorted.size, limit))
+
+            for ((idx, item) in sorted.withIndex()) {
+                val norm = item.normKey.trim().ifBlank { MediaTitleNormalizer.normalizeTitle(item.vodName) }
+                if (norm.isNotBlank() && !seenNormKeys.add(norm)) {
+                    continue
+                }
+                val baseId = item.id.trim().ifBlank {
+                    when {
+                        item.siteKey.isNotBlank() && item.vodId.isNotBlank() -> "${item.siteKey}::${item.vodId}"
+                        norm.isNotBlank() -> "sync::$norm"
+                        else -> "history::$idx"
+                    }
+                }
+                var uniqueId = baseId
+                if (!seenIds.add(uniqueId)) {
+                    val normDisambiguated = if (norm.isNotBlank()) "$baseId::$norm" else ""
+                    if (normDisambiguated.isNotBlank() && seenIds.add(normDisambiguated)) {
+                        uniqueId = normDisambiguated
+                    } else {
+                        var suffix = 2
+                        while (true) {
+                            val candidate = "$baseId#$suffix"
+                            if (seenIds.add(candidate)) {
+                                uniqueId = candidate
+                                break
+                            }
+                            suffix += 1
+                        }
+                    }
+                }
+                result.add(
+                    if (uniqueId == item.id && norm == item.normKey) {
+                        item
+                    } else {
+                        item.copy(id = uniqueId, normKey = norm)
+                    },
+                )
+                if (result.size >= limit) break
+            }
+            return result
+        }
+
+        /**
+         * Sorts followed series newest-first and deduplicates by normalized title key so every
+         * entry carries a non-blank, strictly unique [FollowedSeriesItem.normKey].
+         */
+        fun sanitizeFollowedSeriesItems(
+            rawItems: List<FollowedSeriesItem>,
+            limit: Int = 50,
+        ): List<FollowedSeriesItem> {
+            if (rawItems.isEmpty()) return emptyList()
+            val sorted = rawItems.sortedByDescending { it.updatedAt }
+            val seenNormKeys = HashSet<String>(sorted.size)
+            val result = ArrayList<FollowedSeriesItem>(minOf(sorted.size, limit))
+            for (item in sorted) {
+                val norm = item.normKey.trim().ifBlank { MediaTitleNormalizer.normalizeTitle(item.title) }
+                if (norm.isBlank() || !seenNormKeys.add(norm)) continue
+                result.add(if (norm == item.normKey) item else item.copy(normKey = norm))
+                if (result.size >= limit) break
+            }
+            return result
+        }
     }
 }

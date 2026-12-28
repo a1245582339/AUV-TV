@@ -1846,7 +1846,7 @@ private fun MobileCategoryScreen(vm: MobileViewModel) {
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 2.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                items(siteOptions.take(20), key = { "cat_site_${it.siteKey}" }) { opt ->
+                itemsIndexed(siteOptions.take(20), key = { idx, opt -> "cat_site_${opt.siteKey}_$idx" }) { _, opt ->
                     val isSel = opt.siteKey == effectiveSiteKey
                     val pillShape = RoundedCornerShape(999.dp)
                     Row(
@@ -1924,7 +1924,7 @@ private fun MobileCategoryScreen(vm: MobileViewModel) {
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.weight(1f),
                 ) {
-                    items(categories, key = { "cat_tab_${it.typeId}" }) { cat ->
+                    itemsIndexed(categories, key = { idx, cat -> "cat_tab_${cat.typeId}_$idx" }) { _, cat ->
                         CinemaFilterPill(
                             label = cat.typeName,
                             selected = selectedCatId == cat.typeId,
@@ -2213,7 +2213,7 @@ private fun MobileCategoryScreen(vm: MobileViewModel) {
                 }
                 Spacer(Modifier.height(14.dp))
                 LazyColumn(modifier = Modifier.height(340.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(siteOptions, key = { "cat_sheet_${it.siteKey}" }) { opt ->
+                    itemsIndexed(siteOptions, key = { idx, opt -> "cat_sheet_${opt.siteKey}_$idx" }) { _, opt ->
                         val site = opt.site
                         val subtitle = when {
                             opt.isDouban -> "免配置实时热映电影与高分剧集"
@@ -2778,7 +2778,7 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
                             vm.selectSite("__douban__")
                         }
                     }
-                    items(visibleHealthySites, key = { it.site.key }) { entry ->
+                    itemsIndexed(visibleHealthySites, key = { idx, entry -> "site_${entry.site.key}_$idx" }) { _, entry ->
                         val site = entry.site
                         val healthBadge = if (entry.avgLatencyMs > 0L) {
                             "${siteBadgeText(site)} · ${entry.avgLatencyMs}ms"
@@ -2853,7 +2853,16 @@ private fun ContinueWatchingShelf(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text("继续观看", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-            Text("全部", color = CinemaTheme.AccentCyan, fontSize = 12.sp, fontWeight = FontWeight.Medium, modifier = Modifier.clickable(onClick = onSeeAll))
+            Text(
+                text = "全部",
+                color = CinemaTheme.AccentCyan,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(onClick = onSeeAll)
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
+            )
         }
         Spacer(Modifier.height(8.dp))
         LazyRow(
@@ -2861,7 +2870,7 @@ private fun ContinueWatchingShelf(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            items(items, key = { it.id }) { h ->
+            itemsIndexed(items, key = { idx, h -> "cw_${h.id}_${h.normKey}_$idx" }) { _, h ->
                 val progress = if (h.durationMs > 0L) (h.positionMs.toFloat() / h.durationMs.toFloat()).coerceIn(0.05f, 1f) else 0.2f
                 val interactionSource = remember { MutableInteractionSource() }
                 val isPressed by interactionSource.collectIsPressedAsState()
@@ -2944,7 +2953,7 @@ private fun FollowedSeriesShelf(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            items(items, key = { it.normKey }) { f ->
+            itemsIndexed(items, key = { idx, f -> "follow_${f.normKey}_$idx" }) { _, f ->
                 val interactionSource = remember { MutableInteractionSource() }
                 val isPressed by interactionSource.collectIsPressedAsState()
                 val pressScale by animateFloatAsState(
@@ -3618,7 +3627,7 @@ private fun MobileSearchScreen(vm: MobileViewModel) {
                             vm.selectSearchSiteFilter(SearchSiteCandidatePlanner.ALL_SITES_KEY)
                         }
                     }
-                    items(siteOptions, key = { it.siteKey }) { opt ->
+                    itemsIndexed(siteOptions, key = { idx, opt -> "search_site_${opt.siteKey}_$idx" }) { _, opt ->
                         CinemaFilterPill(
                             label = "${opt.displayName} · ${opt.count}",
                             selected = effectiveFilter == opt.siteKey,
@@ -3637,7 +3646,7 @@ private fun MobileSearchScreen(vm: MobileViewModel) {
                 contentPadding = PaddingValues(bottom = 104.dp),
                 modifier = Modifier.fillMaxSize(),
             ) {
-                items(filteredResults, key = { "${it.siteKey}:${it.vodId}:${it.vodName}" }) { item ->
+                gridItemsIndexed(filteredResults, key = { idx, item -> "search_${item.siteKey}:${item.vodId}:${item.vodName}_$idx" }) { _, item ->
                     CinemaPosterCard(
                         item = item,
                         posterUrl = vm.repo.buildPosterProxyUrl(item.vodPic),
@@ -4118,7 +4127,7 @@ private fun MobileHistoryScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 contentPadding = PaddingValues(bottom = 104.dp),
             ) {
-                items(history, key = { it.id }) { item ->
+                itemsIndexed(history, key = { idx, item -> "hist_${item.id}_${item.normKey}_$idx" }) { _, item ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
