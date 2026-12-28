@@ -228,4 +228,76 @@ describe('Native Multi-Platform Danmaku Engine', () => {
     savePlayerSettings({ ...getPlayerSettings(), danmakuEnabled: true });
     expect(getPlayerSettings().danmakuEnabled).toBe(true);
   });
+
+  it('keeps mobile portrait player controls uncluttered with fullscreen visible and secondary controls in top-right menu', () => {
+    const origInnerWidth = window.innerWidth;
+    const origMaxTouch = navigator.maxTouchPoints;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+    Object.defineProperty(navigator, 'maxTouchPoints', { configurable: true, value: 5 });
+
+    try {
+      const sampleDetail: VodDetail = {
+        vod_id: 'mob-1',
+        vod_name: '明日乐园',
+        vod_pic: '',
+        siteKey: 'rb',
+        siteName: '热播',
+        playLines: [
+          {
+            name: '热播 · 播放',
+            siteKey: 'rb',
+            siteName: '热播',
+            episodes: [
+              { name: '1', url: 'https://example.com/1.m3u8' },
+              { name: '2', url: 'https://example.com/2.m3u8' },
+            ],
+          },
+          {
+            name: '热播 · ff',
+            siteKey: 'rb',
+            siteName: '热播',
+            episodes: [{ name: '1', url: 'https://example.com/ff1.m3u8' }],
+          },
+        ],
+      };
+
+      root = createRoot(host!);
+      act(() => {
+        root!.render(
+          React.createElement(DualCorePlayer, {
+            detail: sampleDetail,
+            initialLineIndex: 0,
+            initialEpisodeIndex: 0,
+            subscription: null,
+            onClose: vi.fn(),
+          })
+        );
+      });
+
+      // Essential portrait controls present: danmaku, fullscreen, and top-right ⋮ menu
+      expect(host!.querySelector('[data-testid="player-danmaku-toggle"]')).toBeTruthy();
+      expect(host!.querySelector('[data-testid="player-fullscreen-btn"]')).toBeTruthy();
+      const topMoreBtn = host!.querySelector('[data-testid="player-top-more-btn"]') as HTMLButtonElement;
+      expect(topMoreBtn).toBeTruthy();
+
+      // Cluttering buttons hidden in non-fullscreen mobile portrait mode
+      expect(host!.querySelector('[data-testid="player-lines-drawer-btn"]')).toBeNull();
+      expect(host!.querySelector('[data-testid="player-speed-btn"]')).toBeNull();
+      expect(host!.querySelector('[data-testid="player-ratio-btn"]')).toBeNull();
+      expect(host!.querySelector('[data-testid="player-more-btn"]')).toBeNull();
+
+      // Clicking top-right ⋮ reveals secondary controls (aspect ratio, speed, line switch)
+      act(() => {
+        topMoreBtn.click();
+      });
+      const drawer = host!.querySelector('[data-testid="player-more-drawer"]');
+      expect(drawer).toBeTruthy();
+      expect(drawer?.textContent).toContain('画面');
+      expect(drawer?.textContent).toContain('倍速');
+      expect(drawer?.textContent).toContain('切换线路');
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: origInnerWidth });
+      Object.defineProperty(navigator, 'maxTouchPoints', { configurable: true, value: origMaxTouch });
+    }
+  });
 });

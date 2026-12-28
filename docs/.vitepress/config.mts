@@ -6,9 +6,9 @@ const nav: DefaultTheme.NavItem[] = [
   { text: '新手指南', link: '/guide/getting-started' },
   { text: '对比评测', link: '/guide/comparison' },
   { text: '常见问题', link: '/guide/faq' },
-  { text: '下载客户端', link: '/download' },
   { text: '赞赏支持', link: '/#sponsor' },
   { text: '打开网页版', link: 'https://auvtv.bbroot.com' },
+  { text: '客户端下载', link: '/download' },
 ];
 
 export default defineConfig({

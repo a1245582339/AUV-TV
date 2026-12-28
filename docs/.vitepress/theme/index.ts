@@ -1,5 +1,6 @@
 import DefaultTheme from 'vitepress/theme';
 import type { Theme } from 'vitepress';
+import DownloadHub from './DownloadHub.vue';
 import SupportSection from './SupportSection.vue';
 import { captureDocsPageview, initDocsPostHog } from './posthogDocs';
 import './custom.css';
@@ -7,6 +8,7 @@ import './custom.css';
 const theme: Theme = {
   extends: DefaultTheme,
   enhanceApp({ app, router }) {
+    app.component('DownloadHub', DownloadHub);
     app.component('SupportSection', SupportSection);
 
     if (typeof window !== 'undefined') {

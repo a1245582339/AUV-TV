@@ -10,6 +10,7 @@ import {
   MessageSquareOff,
   MessageSquareText,
   Minimize2,
+  MoreVertical,
   Pause,
   Play,
   Radio,
@@ -1883,7 +1884,19 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
                 </span>
                 <span>{isFollowed ? '已追更' : '追更'}</span>
               </button>
-              <div className="tv-osd-clock">{nowClock}</div>
+              {isMobilePlayback ? (
+                <button
+                  type="button"
+                  className={`tv-pill-btn tv-player-ctrl-btn tv-icon-only-btn ${activeSubPanel === 'more' ? 'is-active' : ''}`}
+                  data-testid="player-top-more-btn"
+                  onClick={() => setActiveSubPanel(activeSubPanel === 'more' ? 'none' : 'more')}
+                  aria-label="更多"
+                >
+                  <MoreVertical size={17} />
+                </button>
+              ) : (
+                <div className="tv-osd-clock">{nowClock}</div>
+              )}
             </div>
           </div>
 
@@ -1965,7 +1978,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
                   {danmakuEnabled ? <MessageSquareText size={15} /> : <MessageSquareOff size={15} />}
                   <span>弹幕</span>
                 </button>
-                {currentLine && currentLine.episodes.length > 1 && (
+                {currentLine && currentLine.episodes.length > 1 && (!isMobilePlayback || isFullscreen) && (
                   <button
                     type="button"
                     className={`tv-pill-btn tv-player-ctrl-btn ${activeSubPanel === 'episodes' ? 'is-active' : ''}`}
@@ -1980,49 +1993,57 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
                     <span className="tv-hide-xs">选集</span>
                   </button>
                 )}
-                <button
-                  type="button"
-                  data-testid="player-lines-drawer-btn"
-                  className={`tv-pill-btn tv-player-ctrl-btn ${activeSubPanel === 'lines' ? 'is-active' : ''}`}
-                  onClick={() => setActiveSubPanel(activeSubPanel === 'lines' ? 'none' : 'lines')}
-                  aria-label="切换线路"
-                  title="切换线路"
-                >
-                  <Radio size={15} />
-                  <span>{activeLineCleanName || '线路'}</span>
-                </button>
-                <button
-                  type="button"
-                  className="tv-pill-btn tv-player-ctrl-btn"
-                  data-testid="player-speed-btn"
-                  onClick={cycleSpeed}
-                  aria-label="倍速"
-                  title="切换倍速"
-                >
-                  <Gauge size={15} />
-                  <span>{SPEED_OPTIONS[speedIdx]}x</span>
-                </button>
-                <button
-                  type="button"
-                  className="tv-pill-btn tv-player-ctrl-btn"
-                  data-testid="player-ratio-btn"
-                  onClick={cycleRatio}
-                  aria-label="画面比例"
-                  title={`画面比例：${RATIO_OPTIONS[ratioIdx].label}`}
-                >
-                  <RectangleHorizontal size={16} />
-                  <span className="tv-hide-xs">{RATIO_OPTIONS[ratioIdx].label}</span>
-                </button>
-                <button
-                  type="button"
-                  className={`tv-pill-btn tv-player-ctrl-btn tv-icon-only-btn ${activeSubPanel === 'more' ? 'is-active' : ''}`}
-                  data-testid="player-more-btn"
-                  onClick={() => setActiveSubPanel(activeSubPanel === 'more' ? 'none' : 'more')}
-                  aria-label="更多"
-                  title="更多设置与外部播放"
-                >
-                  <SlidersHorizontal size={16} />
-                </button>
+                {(!isMobilePlayback || isFullscreen) && (
+                  <button
+                    type="button"
+                    data-testid="player-lines-drawer-btn"
+                    className={`tv-pill-btn tv-player-ctrl-btn ${activeSubPanel === 'lines' ? 'is-active' : ''}`}
+                    onClick={() => setActiveSubPanel(activeSubPanel === 'lines' ? 'none' : 'lines')}
+                    aria-label="切换线路"
+                    title="切换线路"
+                  >
+                    <Radio size={15} />
+                    <span>{activeLineCleanName || '线路'}</span>
+                  </button>
+                )}
+                {(!isMobilePlayback || isFullscreen) && (
+                  <button
+                    type="button"
+                    className="tv-pill-btn tv-player-ctrl-btn"
+                    data-testid="player-speed-btn"
+                    onClick={cycleSpeed}
+                    aria-label="倍速"
+                    title="切换倍速"
+                  >
+                    <Gauge size={15} />
+                    <span>{SPEED_OPTIONS[speedIdx]}x</span>
+                  </button>
+                )}
+                {!isMobilePlayback && (
+                  <button
+                    type="button"
+                    className="tv-pill-btn tv-player-ctrl-btn"
+                    data-testid="player-ratio-btn"
+                    onClick={cycleRatio}
+                    aria-label="画面比例"
+                    title={`画面比例：${RATIO_OPTIONS[ratioIdx].label}`}
+                  >
+                    <RectangleHorizontal size={16} />
+                    <span className="tv-hide-xs">{RATIO_OPTIONS[ratioIdx].label}</span>
+                  </button>
+                )}
+                {!isMobilePlayback && (
+                  <button
+                    type="button"
+                    className={`tv-pill-btn tv-player-ctrl-btn tv-icon-only-btn ${activeSubPanel === 'more' ? 'is-active' : ''}`}
+                    data-testid="player-more-btn"
+                    onClick={() => setActiveSubPanel(activeSubPanel === 'more' ? 'none' : 'more')}
+                    aria-label="更多"
+                    title="更多设置与外部播放"
+                  >
+                    <SlidersHorizontal size={16} />
+                  </button>
+                )}
                 <button
                   type="button"
                   className="tv-pill-btn tv-player-ctrl-btn tv-icon-only-btn"
@@ -2068,7 +2089,69 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
             )}
 
             {activeSubPanel === 'more' && (
-              <div className="tv-osd-drawer tv-osd-drawer-stack">
+              <div className="tv-osd-drawer tv-osd-drawer-stack" data-testid="player-more-drawer">
+                {isMobilePlayback && (
+                  <div className="tv-osd-drawer-row">
+                    <span className="tv-osd-drawer-label">画面</span>
+                    {RATIO_OPTIONS.map((opt, idx) => (
+                      <button
+                        key={opt.key}
+                        type="button"
+                        className={`tv-pill-btn ${ratioIdx === idx ? 'is-active' : ''}`}
+                        onClick={() => {
+                          setRatioIdx(idx);
+                          if (activeCore === 'native-mpv') void setNativeMpvAspectMode(opt.key);
+                        }}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {isMobilePlayback && !isFullscreen && (
+                  <div className="tv-osd-drawer-row">
+                    <span className="tv-osd-drawer-label">倍速</span>
+                    {SPEED_OPTIONS.map((spd, idx) => (
+                      <button
+                        key={spd}
+                        type="button"
+                        className={`tv-pill-btn ${speedIdx === idx ? 'is-active' : ''}`}
+                        onClick={() => {
+                          setSpeedIdx(idx);
+                          if (activeCore === 'native-mpv') {
+                            void setNativeMpvSpeed(spd);
+                          } else if (videoRef.current) {
+                            videoRef.current.playbackRate = spd;
+                          }
+                        }}
+                      >
+                        {spd}x
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {isMobilePlayback && !isFullscreen && (
+                  <div className="tv-osd-drawer-row">
+                    {currentLine && currentLine.episodes.length > 1 && (
+                      <button
+                        type="button"
+                        className="tv-pill-btn"
+                        onClick={() => setActiveSubPanel('episodes')}
+                      >
+                        选集 ({currentLine.episodes.length})
+                      </button>
+                    )}
+                    {detail.playLines.length > 1 && (
+                      <button
+                        type="button"
+                        className="tv-pill-btn"
+                        onClick={() => setActiveSubPanel('lines')}
+                      >
+                        切换线路 ({activeLineCleanName || '线路'})
+                      </button>
+                    )}
+                  </div>
+                )}
                 <div className="tv-osd-drawer-row">
                   {activeCore === 'native-mpv' && (
                     <button

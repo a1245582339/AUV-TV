@@ -1,0 +1,391 @@
+<script setup lang="ts">
+import { computed, onMounted, ref } from 'vue';
+import versions from '../../../versions.json';
+
+const QUARK_SHARE_URL = 'https://pan.quark.cn/s/bb4fcb8535cc';
+const WEB_APP_URL = 'https://auvtv.bbroot.com';
+const GITHUB_RELEASES_URL = 'https://github.com/a1245582339/AUV-TV/releases';
+
+type DetectedPlatform = 'macos' | 'windows' | 'android' | 'linux' | 'ios' | null;
+
+const detectedPlatform = ref<DetectedPlatform>(null);
+
+onMounted(() => {
+  if (typeof navigator === 'undefined') return;
+  const ua = (navigator.userAgent || '').toLowerCase();
+  const platform = (
+    (navigator as Navigator & { userAgentData?: { platform?: string } }).userAgentData?.platform ||
+    navigator.platform ||
+    ''
+  ).toLowerCase();
+
+  if (/iphone|ipad|ipod/.test(ua) || (platform.includes('mac') && navigator.maxTouchPoints > 1)) {
+    detectedPlatform.value = 'ios';
+  } else if (/android/.test(ua)) {
+    detectedPlatform.value = 'android';
+  } else if (platform.includes('mac') || ua.includes('mac os')) {
+    detectedPlatform.value = 'macos';
+  } else if (platform.includes('win') || ua.includes('windows')) {
+    detectedPlatform.value = 'windows';
+  } else if (platform.includes('linux') || ua.includes('linux')) {
+    detectedPlatform.value = 'linux';
+  }
+});
+
+interface DownloadButton {
+  label: string;
+  sub: string;
+  fileName?: string;
+  href: string;
+  primary?: boolean;
+}
+
+interface PlatformCard {
+  id: 'android' | 'android-tv' | 'macos' | 'windows' | 'linux' | 'web';
+  name: string;
+  tagline: string;
+  version: string;
+  recommendedFor?: DetectedPlatform;
+  buttons: DownloadButton[];
+  note: string;
+}
+
+const androidVer = versions.android.version;
+const macVer = versions.macos.version;
+const winVer = versions.windows.version;
+const linuxVer = versions.linux.version;
+const webVer = versions.web;
+
+const cards: PlatformCard[] = [
+  {
+    id: 'macos',
+    name: 'macOS',
+    tagline: '苹果电脑桌面客户端 · 原生硬件解码',
+    version: `v${macVer}`,
+    recommendedFor: 'macos',
+    buttons: [
+      {
+        label: 'Apple 芯片（M1–M4）',
+        sub: '夸克网盘下载',
+        fileName: `AUV-v${macVer}-macOS-AppleSilicon-M1-M4.dmg`,
+        href: QUARK_SHARE_URL,
+        primary: true,
+      },
+      {
+        label: 'Intel 芯片',
+        sub: '夸克网盘下载',
+        fileName: `AUV-v${macVer}-macOS-Intel.dmg`,
+        href: QUARK_SHARE_URL,
+      },
+    ],
+    note: '支持 macOS 12 及以上版本，支持原生 HDR 与网盘 4K 满速播放',
+  },
+  {
+    id: 'windows',
+    name: 'Windows',
+    tagline: 'Windows 10 / 11 桌面客户端',
+    version: `v${winVer}`,
+    recommendedFor: 'windows',
+    buttons: [
+      {
+        label: 'Windows 64 位（推荐）',
+        sub: '夸克网盘下载',
+        fileName: `AUV-v${winVer}-Windows-64bit-Setup.exe`,
+        href: QUARK_SHARE_URL,
+        primary: true,
+      },
+      {
+        label: 'MSI 标准安装包',
+        sub: '夸克网盘下载',
+        fileName: `AUV-v${winVer}-Windows-64bit-MSI.msi`,
+        href: QUARK_SHARE_URL,
+      },
+    ],
+    note: '内置 libmpv 播放核心，支持多端同步与自动更新',
+  },
+  {
+    id: 'android',
+    name: 'Android 手机 / 平板',
+    tagline: '原生触屏版 · 支持弹幕、手势与追更提醒',
+    version: `v${androidVer}`,
+    recommendedFor: 'android',
+    buttons: [
+      {
+        label: 'Android 64 位 APK',
+        sub: '夸克网盘下载',
+        fileName: `AUV-v${androidVer}-Android-Phone-Tablet-arm64.apk`,
+        href: QUARK_SHARE_URL,
+        primary: true,
+      },
+    ],
+    note: '适配华为 / 小米 / OPPO / vivo / 荣耀 / 三星等主流安卓手机和平板',
+  },
+  {
+    id: 'android-tv',
+    name: 'Android 电视 / 盒子',
+    tagline: '客厅遥控器大屏版 · 适配新款与老机顶盒',
+    version: `v${androidVer}`,
+    buttons: [
+      {
+        label: '64 位新款电视 / 投影',
+        sub: '夸克网盘下载',
+        fileName: `AUV-v${androidVer}-AndroidTV-64bit-arm64.apk`,
+        href: QUARK_SHARE_URL,
+        primary: true,
+      },
+      {
+        label: '32 位老电视 / 盒子',
+        sub: '夸克网盘下载',
+        fileName: `AUV-v${androidVer}-AndroidTV-32bit-armv7.apk`,
+        href: QUARK_SHARE_URL,
+      },
+    ],
+    note: '支持 6 位匹配码免打字同步片源与历史，老款 1G/2G 盒子推荐 32 位版',
+  },
+  {
+    id: 'linux',
+    name: 'Linux',
+    tagline: 'Ubuntu / Debian 与通用桌面发行版',
+    version: `v${linuxVer}`,
+    recommendedFor: 'linux',
+    buttons: [
+      {
+        label: 'AppImage 通用版',
+        sub: '夸克网盘下载',
+        fileName: `AUV-v${linuxVer}-Linux-64bit.AppImage`,
+        href: QUARK_SHARE_URL,
+        primary: true,
+      },
+      {
+        label: 'Ubuntu / Debian (.deb)',
+        sub: '夸克网盘下载',
+        fileName: `AUV-v${linuxVer}-Linux-64bit-Ubuntu-Debian.deb`,
+        href: QUARK_SHARE_URL,
+      },
+    ],
+    note: '64 位 x86_64 架构，支持免安装运行或系统包安装',
+  },
+  {
+    id: 'web',
+    name: '在线网页版 / iOS',
+    tagline: 'iPhone / iPad / 任意浏览器打开即看',
+    version: `v${webVer}`,
+    recommendedFor: 'ios',
+    buttons: [
+      {
+        label: '立即打开在线网页版',
+        sub: 'auvtv.bbroot.com',
+        href: WEB_APP_URL,
+        primary: true,
+      },
+    ],
+    note: '免安装零门槛，支持添加至 iPhone / iPad 主屏幕像 App 一样使用',
+  },
+];
+
+const recommendedAction = computed(() => {
+  switch (detectedPlatform.value) {
+    case 'macos':
+      return { label: '下载 macOS 客户端（夸克网盘）', href: QUARK_SHARE_URL };
+    case 'windows':
+      return { label: '下载 Windows 客户端（夸克网盘）', href: QUARK_SHARE_URL };
+    case 'android':
+      return { label: '下载 Android 客户端（夸克网盘）', href: QUARK_SHARE_URL };
+    case 'linux':
+      return { label: '下载 Linux 客户端（夸克网盘）', href: QUARK_SHARE_URL };
+    case 'ios':
+      return { label: '打开在线网页版', href: WEB_APP_URL };
+    default:
+      return { label: '前往夸克网盘下载（免提取码）', href: QUARK_SHARE_URL };
+  }
+});
+
+const directLinks = [
+  {
+    label: 'Android 手机 64 位 APK',
+    href: `https://auvtv.bbroot.com/api/release/download/${versions.android.tag}/AUV-v${androidVer}-Android-Phone-Tablet-arm64.apk`,
+  },
+  {
+    label: 'Android 电视 64 位 APK',
+    href: `https://auvtv.bbroot.com/api/release/download/${versions.android.tag}/AUV-v${androidVer}-AndroidTV-64bit-arm64.apk`,
+  },
+  {
+    label: '老电视 / 盒子 32 位 APK',
+    href: `https://auvtv.bbroot.com/api/release/download/${versions.android.tag}/AUV-v${androidVer}-AndroidTV-32bit-armv7.apk`,
+  },
+  {
+    label: 'macOS Apple 芯片 (.dmg)',
+    href: `https://auvtv.bbroot.com/api/release/download/${versions.macos.tag}/AUV-v${macVer}-macOS-AppleSilicon-M1-M4.dmg`,
+  },
+  {
+    label: 'macOS Intel (.dmg)',
+    href: `https://auvtv.bbroot.com/api/release/download/${versions.macos.tag}/AUV-v${macVer}-macOS-Intel.dmg`,
+  },
+  {
+    label: 'Windows 64 位 (.exe)',
+    href: `https://auvtv.bbroot.com/api/release/download/${versions.windows.tag}/AUV-v${winVer}-Windows-64bit-Setup.exe`,
+  },
+  {
+    label: 'Linux AppImage',
+    href: `https://auvtv.bbroot.com/api/release/download/${versions.linux.tag}/AUV-v${linuxVer}-Linux-64bit.AppImage`,
+  },
+];
+</script>
+
+<template>
+  <div class="auv-dl-page">
+    <section class="auv-dl-hero">
+      <div class="auv-dl-hero-brand">
+        <img src="/logo.svg?v=2" alt="地道影视 · AUV" class="auv-dl-hero-logo" width="52" height="52" />
+      </div>
+      <h1 class="auv-dl-hero-title">下载地道影视 · AUV</h1>
+      <p class="auv-dl-hero-sub">
+        覆盖手机、客厅电视与电脑全平台，选择你的设备前往夸克网盘免费获取最新版（免提取码）
+      </p>
+      <div class="auv-dl-hero-actions">
+        <a
+          :href="recommendedAction.href"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="auv-dl-hero-primary"
+        >
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+            <polyline points="7 10 12 15 17 10" />
+            <line x1="12" y1="15" x2="12" y2="3" />
+          </svg>
+          <span>{{ recommendedAction.label }}</span>
+        </a>
+        <a :href="WEB_APP_URL" target="_blank" rel="noopener noreferrer" class="auv-dl-hero-secondary">
+          <span>免安装直接看网页版</span>
+        </a>
+      </div>
+    </section>
+
+    <section class="auv-dl-grid" aria-label="选择设备平台下载">
+      <article
+        v-for="card in cards"
+        :key="card.id"
+        :id="card.id"
+        class="auv-dl-card"
+        :class="{ 'is-recommended': detectedPlatform && card.recommendedFor === detectedPlatform }"
+      >
+        <div class="auv-dl-card-head">
+          <div class="auv-dl-platform-icon" :data-platform="card.id" aria-hidden="true">
+            <!-- macOS -->
+            <svg v-if="card.id === 'macos'" viewBox="0 0 24 24" width="26" height="26" fill="currentColor">
+              <path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M15.97 6.33c.64-.78 1.08-1.86.96-2.94-.93.04-2.06.62-2.72 1.4-.58.68-1.1 1.78-.96 2.84 1.04.08 2.09-.52 2.72-1.3" />
+            </svg>
+            <!-- Windows -->
+            <svg v-else-if="card.id === 'windows'" viewBox="0 0 24 24" width="24" height="24" fill="currentColor">
+              <path d="M3 5.55 10.35 4.5v7.05H3V5.55Zm8.45-1.2L21 3v8.55h-9.55V4.35ZM3 12.6h7.35v7.05L3 18.6V12.6Zm8.45 0H21V21l-9.55-1.35V12.6Z" />
+            </svg>
+            <!-- Android Mobile -->
+            <svg v-else-if="card.id === 'android'" viewBox="0 0 24 24" width="26" height="26" fill="currentColor">
+              <path d="M17.6 9.48 19.44 6.3a.49.49 0 0 0-.18-.67.49.49 0 0 0-.67.18L16.72 9.05A11.4 11.4 0 0 0 12 8.07c-1.7 0-3.3.35-4.72.98L5.41 5.81a.49.49 0 0 0-.67-.18.49.49 0 0 0-.18.67L6.4 9.48C3.3 11.25 1.28 14.44 1 18h22c-.28-3.56-2.3-6.75-5.4-8.52ZM7 15.25a1.25 1.25 0 1 1 0-2.5 1.25 1.25 0 0 1 0 2.5Zm10 0a1.25 1.25 0 1 1 0-2.5 1.25 1.25 0 0 1 0 2.5Z" />
+            </svg>
+            <!-- Android TV -->
+            <svg v-else-if="card.id === 'android-tv'" viewBox="0 0 24 24" width="25" height="25" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2" y="4" width="20" height="14" rx="2.5" />
+              <path d="M8 21h8" />
+              <path d="M12 18v3" />
+            </svg>
+            <!-- Linux -->
+            <svg v-else-if="card.id === 'linux'" viewBox="0 0 24 24" width="25" height="25" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="4 17 10 11 4 5" />
+              <line x1="12" y1="19" x2="20" y2="19" />
+            </svg>
+            <!-- Web / iOS -->
+            <svg v-else viewBox="0 0 24 24" width="25" height="25" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="10" />
+              <line x1="2" y1="12" x2="22" y2="12" />
+              <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
+            </svg>
+          </div>
+          <div class="auv-dl-card-meta">
+            <div class="auv-dl-card-title-row">
+              <h2>{{ card.name }}</h2>
+              <span class="auv-dl-ver-pill">{{ card.version }}</span>
+              <span v-if="detectedPlatform && card.recommendedFor === detectedPlatform" class="auv-dl-rec-pill">当前设备</span>
+            </div>
+            <p class="auv-dl-card-tagline">{{ card.tagline }}</p>
+          </div>
+        </div>
+
+        <div class="auv-dl-btn-group">
+          <a
+            v-for="btn in card.buttons"
+            :key="btn.label"
+            :href="btn.href"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="auv-dl-platform-btn"
+            :class="{ 'is-primary': btn.primary }"
+          >
+            <div class="auv-dl-btn-text">
+              <span class="auv-dl-btn-label">{{ btn.label }}</span>
+              <span v-if="btn.fileName" class="auv-dl-btn-file">{{ btn.fileName }}</span>
+            </div>
+            <span class="auv-dl-btn-arrow" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="7 10 12 15 17 10" />
+                <line x1="12" y1="15" x2="12" y2="3" />
+              </svg>
+            </span>
+          </a>
+        </div>
+
+        <p class="auv-dl-card-note">{{ card.note }}</p>
+      </article>
+    </section>
+
+    <section class="auv-dl-extras">
+      <details class="auv-dl-fold">
+        <summary>备用直连与开源仓库（无需夸克网盘）</summary>
+        <div class="auv-dl-fold-body">
+          <div class="auv-dl-direct-grid">
+            <a
+              v-for="item in directLinks"
+              :key="item.label"
+              :href="item.href"
+              class="auv-dl-direct-chip"
+            >
+              {{ item.label }}
+            </a>
+            <a
+              :href="GITHUB_RELEASES_URL"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="auv-dl-direct-chip is-github"
+            >
+              GitHub Releases 全部版本
+            </a>
+          </div>
+        </div>
+      </details>
+
+      <details class="auv-dl-fold">
+        <summary>安装常见问题（Mac / Windows 安全提示、电视 U 盘安装）</summary>
+        <div class="auv-dl-fold-body auv-dl-tips-list">
+          <div class="auv-dl-tip-item">
+            <strong>如何确认 Mac 是 M 芯片还是 Intel？</strong>
+            <p>点击屏幕左上角 🍎 →「关于本机」，看「芯片 / 处理器」一行即可对应选择。</p>
+          </div>
+          <div class="auv-dl-tip-item">
+            <strong>Mac 首次打开提示安全拦截</strong>
+            <p>将图标拖入「应用程序」后，若系统拦截，前往「系统设置 → 隐私与安全性」点击「仍要打开」确认一次即可。</p>
+          </div>
+          <div class="auv-dl-tip-item">
+            <strong>Windows 提示「Windows 已保护你的电脑」</strong>
+            <p>点击弹窗里的「更多信息」，再点右下角「仍要运行」继续安装。</p>
+          </div>
+          <div class="auv-dl-tip-item">
+            <strong>安卓电视 / 盒子安装与同步</strong>
+            <p>U 盘拷贝带 <code>AndroidTV</code> 字样的 APK 安装；老盒子若 64 位版报解析失败请换 32 位版。装好后在「设置 → 我的设备」输入 6 位匹配码即可同步片源与历史。</p>
+          </div>
+        </div>
+      </details>
+    </section>
+  </div>
+</template>

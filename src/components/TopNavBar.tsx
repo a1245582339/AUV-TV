@@ -5,6 +5,7 @@ import {
   Check,
   Coffee,
   Copy,
+  Download,
   ExternalLink,
   Globe,
   History,
@@ -30,6 +31,7 @@ import { cleanSiteDisplayName } from '../utils/displayClean';
 export type TvTab = 'vod' | 'category' | 'live' | 'search' | 'history' | 'settings';
 
 export const DOCS_SITE_URL = 'https://docs.auvtv.ccwu.cc';
+export const CLIENT_DOWNLOAD_URL = `${DOCS_SITE_URL}/download`;
 export const GITHUB_REPO_URL = 'https://github.com/a1245582339/AUV-TV';
 
 export const BACKUP_DOMAINS: Array<{
@@ -274,6 +276,22 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
         {!isMobileViewport && navPillsElement}
 
         <div className="tv-topbar-right">
+          {!isDesktopClient && (
+            <a
+              href={CLIENT_DOWNLOAD_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="tv-topbar-action-btn tv-download-client-btn"
+              data-testid="topbar-download-link"
+              aria-label="客户端下载"
+              title="下载客户端"
+              onClick={() => trackEvent('client_download_clicked', { placement: 'topbar' })}
+            >
+              <Download size={14} strokeWidth={2.1} />
+              <span className="tv-download-btn-label">客户端下载</span>
+            </a>
+          )}
+
           {!isDesktopClient && (
             <button
               type="button"

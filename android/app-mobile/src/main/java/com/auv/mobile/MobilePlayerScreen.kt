@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -44,8 +45,10 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed as rowItemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.SpeakerNotes
@@ -55,6 +58,7 @@ import androidx.compose.material.icons.rounded.Audiotrack
 import androidx.compose.material.icons.rounded.Forward10
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.FullscreenExit
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Replay10
@@ -126,7 +130,7 @@ import com.auv.core.VodDetail
 import com.auv.core.WatchHistoryItem
 import kotlinx.coroutines.delay
 
-private enum class PlayerSheet { NONE, EPISODES, LINES, SPEED, TRACKS }
+private enum class PlayerSheet { NONE, EPISODES, LINES, SPEED, TRACKS, MORE }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @androidx.annotation.OptIn(UnstableApi::class)
@@ -439,12 +443,6 @@ fun MobilePlayerScreen(
         }
     }
 
-    val aspectLabel = when (resizeMode) {
-        AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> "铺满"
-        AspectRatioFrameLayout.RESIZE_MODE_FILL -> "拉伸"
-        else -> "适应"
-    }
-
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -621,14 +619,21 @@ fun MobilePlayerScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .align(Alignment.TopCenter)
-                                .background(Brush.verticalGradient(listOf(Color(0xD4070B14), Color.Transparent)))
-                                .padding(horizontal = 8.dp, vertical = 8.dp),
+                                .background(
+                                    Brush.verticalGradient(
+                                        listOf(Color(0xEB060A12), Color(0x7A060A12), Color.Transparent),
+                                    ),
+                                )
+                                .padding(horizontal = 6.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            IconButton(onClick = { if (isFullscreen) isFullscreen = false else onBack() }) {
-                                Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回", tint = CinemaTheme.TextPrimary)
+                            IconButton(
+                                onClick = { if (isFullscreen) isFullscreen = false else onBack() },
+                                modifier = Modifier.size(38.dp),
+                            ) {
+                                Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回", tint = CinemaTheme.TextPrimary, modifier = Modifier.size(22.dp))
                             }
-                            Column(modifier = Modifier.weight(1f)) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 4.dp)) {
                                 val headerEpLabel = currentEp?.name?.takeIf { it.isNotBlank() }
                                     ?: pendingEpisodeName.takeIf { it.isNotBlank() }
                                 Text(
@@ -651,7 +656,7 @@ fun MobilePlayerScreen(
                                                 .border(0.65.dp, CinemaTheme.WarmBadgeBorder, RoundedCornerShape(5.dp))
                                                 .padding(horizontal = 6.dp, vertical = 1.dp),
                                         ) {
-                                            Text(lbl, color = CinemaTheme.WarmBadgeText, fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
+                                            Text(lbl, color = CinemaTheme.WarmBadgeText, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                                         }
                                     }
                                     if (throughputText.isNotEmpty()) {
@@ -659,19 +664,27 @@ fun MobilePlayerScreen(
                                     }
                                 }
                             }
-                            if (isFullscreen) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                if (isFullscreen) {
                                     CinemaFollowButton(
                                         isFollowed = isFollowed,
                                         compact = true,
                                         onClick = handleToggleFollow,
                                     )
-                                    IconButton(onClick = { activeSheet = PlayerSheet.EPISODES }) {
-                                        Icon(Icons.AutoMirrored.Rounded.ViewList, "选集", tint = CinemaTheme.AccentCyan)
-                                    }
+                                }
+                                IconButton(
+                                    onClick = { activeSheet = PlayerSheet.MORE },
+                                    modifier = Modifier.size(38.dp),
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.MoreVert,
+                                        "更多",
+                                        tint = if (activeSheet == PlayerSheet.MORE) CinemaTheme.AccentCyan else CinemaTheme.TextPrimary,
+                                        modifier = Modifier.size(21.dp),
+                                    )
                                 }
                             }
                         }
@@ -728,8 +741,12 @@ fun MobilePlayerScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .align(Alignment.BottomCenter)
-                                .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xE6070B14))))
-                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                                .background(
+                                    Brush.verticalGradient(
+                                        listOf(Color.Transparent, Color(0x88060A12), Color(0xEE060A12)),
+                                    ),
+                                )
+                                .padding(horizontal = if (isFullscreen) 18.dp else 12.dp, vertical = 6.dp),
                         ) {
                             val dur = playbackState.durationMs
                             val progress = if (dur > 0L) (playbackState.positionMs.toFloat() / dur.toFloat()).coerceIn(0f, 1f) else 0f
@@ -798,13 +815,16 @@ fun MobilePlayerScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    IconButton(onClick = { togglePauseWithSync() }, modifier = Modifier.size(34.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    IconButton(onClick = { togglePauseWithSync() }, modifier = Modifier.size(36.dp)) {
                                         Icon(
                                             if (playbackState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                            null,
+                                            if (playbackState.isPlaying) "暂停" else "播放",
                                             tint = if (playbackState.isPlaying) CinemaTheme.AccentCyan else CinemaTheme.PrimaryCtaStart,
-                                            modifier = Modifier.size(21.dp),
+                                            modifier = Modifier.size(22.dp),
                                         )
                                     }
                                     val hasNext = currentLine != null && episodeIndex + 1 < currentLine.episodes.size
@@ -816,61 +836,71 @@ fun MobilePlayerScreen(
                                                 vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, 0L, 0L, triggerSync = true)
                                                 vm.resolveCurrentEpisode(activeDetail, lineIndex, episodeIndex)
                                             },
-                                            modifier = Modifier.size(34.dp),
+                                            modifier = Modifier.size(36.dp),
                                         ) {
-                                            Icon(Icons.Rounded.SkipNext, "下一集", tint = CinemaTheme.TextPrimary, modifier = Modifier.size(20.dp))
+                                            Icon(Icons.Rounded.SkipNext, "下一集", tint = CinemaTheme.TextPrimary, modifier = Modifier.size(21.dp))
+                                        }
+                                    }
+                                    if (isFullscreen) {
+                                        Spacer(Modifier.width(4.dp))
+                                        CompactPlayerAction(
+                                            if (danmakuEnabled) Icons.AutoMirrored.Rounded.SpeakerNotes else Icons.Rounded.SpeakerNotesOff,
+                                            "弹幕",
+                                            highlighted = danmakuEnabled,
+                                            muted = !danmakuEnabled,
+                                            bordered = true,
+                                        ) {
+                                            vm.toggleDanmakuEnabled()
                                         }
                                     }
                                 }
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    CompactPlayerAction(
-                                        if (danmakuEnabled) Icons.AutoMirrored.Rounded.SpeakerNotes else Icons.Rounded.SpeakerNotesOff,
-                                        "弹幕",
-                                        highlighted = danmakuEnabled,
-                                        muted = !danmakuEnabled,
-                                    ) {
-                                        vm.toggleDanmakuEnabled()
-                                    }
-                                    CompactPlayerAction(
-                                        Icons.Rounded.SwapHoriz,
-                                        currentLine?.name?.take(4) ?: "线路",
-                                        highlighted = activeSheet == PlayerSheet.LINES,
-                                    ) {
-                                        activeSheet = PlayerSheet.LINES
-                                    }
-                                    CompactPlayerAction(
-                                        Icons.Rounded.Speed,
-                                        "${playbackState.speed}x",
-                                        highlighted = playbackState.speed != 1.0f || activeSheet == PlayerSheet.SPEED,
-                                    ) {
-                                        activeSheet = PlayerSheet.SPEED
-                                    }
-                                    CompactPlayerAction(
-                                        Icons.Rounded.AspectRatio,
-                                        aspectLabel,
-                                        highlighted = resizeMode != AspectRatioFrameLayout.RESIZE_MODE_FIT,
-                                    ) {
-                                        resizeMode = when (resizeMode) {
-                                            AspectRatioFrameLayout.RESIZE_MODE_FIT -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                                            AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> AspectRatioFrameLayout.RESIZE_MODE_FILL
-                                            else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
-                                        }
-                                    }
-                                    if (playbackState.audioTracks.size > 1 || playbackState.subtitleTracks.isNotEmpty()) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(if (isFullscreen) 6.dp else 4.dp),
+                                ) {
+                                    if (!isFullscreen) {
                                         CompactPlayerAction(
-                                            Icons.Rounded.Subtitles,
-                                            "音字",
-                                            highlighted = activeSheet == PlayerSheet.TRACKS,
+                                            if (danmakuEnabled) Icons.AutoMirrored.Rounded.SpeakerNotes else Icons.Rounded.SpeakerNotesOff,
+                                            "弹幕",
+                                            highlighted = danmakuEnabled,
+                                            muted = !danmakuEnabled,
+                                            bordered = true,
                                         ) {
-                                            activeSheet = PlayerSheet.TRACKS
+                                            vm.toggleDanmakuEnabled()
+                                        }
+                                    } else {
+                                        if ((currentLine?.episodes?.size ?: 0) > 1) {
+                                            CompactPlayerAction(
+                                                Icons.AutoMirrored.Rounded.ViewList,
+                                                "选集",
+                                                highlighted = activeSheet == PlayerSheet.EPISODES,
+                                            ) {
+                                                activeSheet = PlayerSheet.EPISODES
+                                            }
+                                        }
+                                        if (activeDetail.playLines.size > 1) {
+                                            CompactPlayerAction(
+                                                Icons.Rounded.SwapHoriz,
+                                                "线路",
+                                                highlighted = activeSheet == PlayerSheet.LINES,
+                                            ) {
+                                                activeSheet = PlayerSheet.LINES
+                                            }
+                                        }
+                                        CompactPlayerAction(
+                                            Icons.Rounded.Speed,
+                                            "${playbackState.speed}x",
+                                            highlighted = playbackState.speed != 1.0f || activeSheet == PlayerSheet.SPEED,
+                                        ) {
+                                            activeSheet = PlayerSheet.SPEED
                                         }
                                     }
-                                    IconButton(onClick = { isFullscreen = !isFullscreen }, modifier = Modifier.size(34.dp)) {
+                                    IconButton(onClick = { isFullscreen = !isFullscreen }, modifier = Modifier.size(38.dp)) {
                                         Icon(
                                             if (isFullscreen) Icons.Rounded.FullscreenExit else Icons.Rounded.Fullscreen,
-                                            "全屏",
+                                            if (isFullscreen) "退出全屏" else "全屏",
                                             tint = if (isFullscreen) CinemaTheme.AccentCyan else CinemaTheme.TextPrimary,
-                                            modifier = Modifier.size(20.dp),
+                                            modifier = Modifier.size(22.dp),
                                         )
                                     }
                                 }
@@ -1226,6 +1256,112 @@ fun MobilePlayerScreen(
                             }
                         }
                     }
+                    PlayerSheet.MORE -> {
+                        Text("更多设置", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                        Spacer(Modifier.height(14.dp))
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = if (isFullscreen) 240.dp else 400.dp)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(16.dp),
+                        ) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(Icons.Rounded.AspectRatio, null, tint = CinemaTheme.AccentCyan, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("画面比例", color = CinemaTheme.TextSecondary, fontSize = 13.sp)
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    listOf(
+                                        AspectRatioFrameLayout.RESIZE_MODE_FIT to "适应",
+                                        AspectRatioFrameLayout.RESIZE_MODE_ZOOM to "铺满",
+                                        AspectRatioFrameLayout.RESIZE_MODE_FILL to "拉伸",
+                                    ).forEach { (mode, lbl) ->
+                                        CinemaFilterPill(lbl, resizeMode == mode) {
+                                            resizeMode = mode
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (!isFullscreen) {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(Icons.Rounded.Speed, null, tint = CinemaTheme.AccentCyan, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("播放倍速", color = CinemaTheme.TextSecondary, fontSize = 13.sp)
+                                    }
+                                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        items(listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)) { spd ->
+                                            CinemaFilterPill("${spd}x", playbackState.speed == spd) {
+                                                player.setSpeed(spd)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (playbackState.audioTracks.size > 1) {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(Icons.Rounded.Audiotrack, null, tint = CinemaTheme.AccentCyan, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("音轨", color = CinemaTheme.TextSecondary, fontSize = 13.sp)
+                                    }
+                                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        items(playbackState.audioTracks) { trk ->
+                                            CinemaFilterPill(trk.label, trk.selected) {
+                                                player.selectTrack(C.TRACK_TYPE_AUDIO, trk)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (playbackState.subtitleTracks.isNotEmpty()) {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(Icons.Rounded.Subtitles, null, tint = CinemaTheme.AccentCyan, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("字幕", color = CinemaTheme.TextSecondary, fontSize = 13.sp)
+                                    }
+                                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        items(playbackState.subtitleTracks) { sub ->
+                                            CinemaFilterPill(sub.label, sub.selected) {
+                                                player.selectTrack(C.TRACK_TYPE_TEXT, sub)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (!isFullscreen && activeDetail.playLines.size > 1) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .frostedGlass(RoundedCornerShape(12.dp))
+                                        .clickable { activeSheet = PlayerSheet.LINES }
+                                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(Icons.Rounded.SwapHoriz, null, tint = CinemaTheme.AccentCyan, modifier = Modifier.size(17.dp))
+                                        Spacer(Modifier.width(8.dp))
+                                        Text("切换线路", color = CinemaTheme.TextPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                                    }
+                                    Text(
+                                        currentLine?.name.orEmpty(),
+                                        color = CinemaTheme.TextMuted,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
                     PlayerSheet.NONE -> {}
                 }
             }
@@ -1342,6 +1478,7 @@ private fun CompactPlayerAction(
     label: String,
     highlighted: Boolean = false,
     muted: Boolean = false,
+    bordered: Boolean = false,
     onClick: () -> Unit,
 ) {
     val contentColor = when {
@@ -1349,18 +1486,29 @@ private fun CompactPlayerAction(
         muted -> CinemaTheme.TextMuted
         else -> CinemaTheme.TextPrimary
     }
+    val pillBg = when {
+        highlighted -> CinemaTheme.AccentCyanSoft
+        bordered -> Color(0x4D131D30)
+        else -> Color.Transparent
+    }
+    val pillBorder = when {
+        highlighted && bordered -> CinemaTheme.AccentCyanBorder
+        bordered -> CinemaTheme.GlassBorder
+        else -> Color.Transparent
+    }
     Row(
         modifier = Modifier
             .clip(RoundedCornerShape(999.dp))
+            .background(pillBg)
             .then(
-                if (highlighted) {
-                    Modifier.background(CinemaTheme.AccentCyanSoft)
+                if (bordered) {
+                    Modifier.border(0.75.dp, pillBorder, RoundedCornerShape(999.dp))
                 } else {
                     Modifier
                 },
             )
             .clickable(onClick = onClick)
-            .padding(horizontal = 6.dp, vertical = 5.dp),
+            .padding(horizontal = if (bordered) 9.dp else 7.dp, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(icon, label, tint = contentColor, modifier = Modifier.size(15.dp))
@@ -1368,7 +1516,7 @@ private fun CompactPlayerAction(
         Text(
             label,
             color = contentColor,
-            fontSize = 11.sp,
+            fontSize = 11.5.sp,
             fontWeight = if (highlighted) FontWeight.SemiBold else FontWeight.Normal,
             maxLines = 1,
             softWrap = false,

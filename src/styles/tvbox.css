@@ -4387,6 +4387,20 @@ body,
   color: #22D3EE;
 }
 
+.tv-download-client-btn {
+  text-decoration: none;
+  background: linear-gradient(135deg, rgba(255, 107, 43, 0.24) 0%, rgba(255, 72, 24, 0.18) 100%);
+  border-color: rgba(255, 146, 94, 0.46);
+  color: #FFD7C2;
+  font-weight: 600;
+}
+
+.tv-download-client-btn:hover {
+  background: linear-gradient(135deg, #FF6B2B 0%, #FF4818 100%);
+  border-color: rgba(255, 170, 128, 0.78);
+  color: #FFFFFF;
+}
+
 .tv-topbar-icon-btn {
   display: inline-flex;
   align-items: center;
@@ -4842,14 +4856,16 @@ body,
   }
 
   .tv-topbar-icon-btn,
-  .tv-domains-btn {
+  .tv-domains-btn,
+  .tv-download-client-btn {
     width: 30px;
     height: 30px;
     padding: 0;
     justify-content: center;
   }
 
-  .tv-domains-btn-label {
+  .tv-domains-btn-label,
+  .tv-download-btn-label {
     display: none;
   }
 
@@ -4935,6 +4951,7 @@ body,
 
   .tv-topbar-icon-btn,
   .tv-domains-btn,
+  .tv-download-client-btn,
   .tv-sponsor-btn {
     width: 28px;
     height: 28px;
@@ -4944,6 +4961,7 @@ body,
 
   .tv-topbar-icon-btn svg,
   .tv-domains-btn svg,
+  .tv-download-client-btn svg,
   .tv-sponsor-btn svg {
     width: 14px;
     height: 14px;
