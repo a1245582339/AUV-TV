@@ -64,14 +64,14 @@ impl ProxyProfile {
                 std_initial_workers: 2,
                 std_ramp_workers: 6,
                 std_parallel_workers: 12,
-                cloud_chunk_size: 2 * 1024 * 1024, // 2 MiB sustained Range chunks (4x lower QPS, full TCP cwnd)
+                cloud_chunk_size: 2 * 1024 * 1024, // Up to 2 MiB on fast sockets (adapts down to 256-512 KiB when throttled)
                 cloud_initial_workers: 24,
                 cloud_ramp_workers: 40,
                 cloud_parallel_workers: 48,
                 cloud_max_workers: 64,
                 cloud_extra_lookahead: 16,
-                cloud_hedge_delay: Duration::from_millis(5500),
-                default_hedge_delay: Duration::from_millis(5000),
+                cloud_hedge_delay: Duration::from_millis(2200),
+                default_hedge_delay: Duration::from_millis(4500),
                 max_range_cache_chunks: 128,
                 max_range_cache_bytes: 128 * 1024 * 1024,
                 hls_prefetch_concurrency: 32,
@@ -87,22 +87,22 @@ impl ProxyProfile {
                 std_initial_workers: 2,
                 std_ramp_workers: 4,
                 std_parallel_workers: 8,
-                cloud_chunk_size: 1024 * 1024, // 1 MiB Range chunks for mobile memory/throughput balance
-                cloud_initial_workers: 16,
-                cloud_ramp_workers: 24,
-                cloud_parallel_workers: 28,
-                cloud_max_workers: 36,
-                cloud_extra_lookahead: 8,
-                cloud_hedge_delay: Duration::from_millis(4500),
-                default_hedge_delay: Duration::from_millis(5000),
-                max_range_cache_chunks: 64,
-                max_range_cache_bytes: 48 * 1024 * 1024,
-                hls_prefetch_concurrency: 20,
+                cloud_chunk_size: 1024 * 1024, // Up to 1 MiB on fast sockets (adapts down to 256-512 KiB when throttled)
+                cloud_initial_workers: 24,
+                cloud_ramp_workers: 32,
+                cloud_parallel_workers: 40,
+                cloud_max_workers: 48,
+                cloud_extra_lookahead: 12,
+                cloud_hedge_delay: Duration::from_millis(2200),
+                default_hedge_delay: Duration::from_millis(4500),
+                max_range_cache_chunks: 96,
+                max_range_cache_bytes: 64 * 1024 * 1024,
+                hls_prefetch_concurrency: 24,
                 hls_lookahead_std: 6,
-                hls_lookahead_cloud: 20,
+                hls_lookahead_cloud: 24,
                 max_hls_cache_bytes: 64 * 1024 * 1024,
-                pool_max_idle_per_host: 64,
-                cloud_accel_label: "cloud-stream-adaptive-36x",
+                pool_max_idle_per_host: 96,
+                cloud_accel_label: "cloud-stream-adaptive-48x",
                 std_accel_label: "bounded-parallel-8x",
             },
             ProxyProfile::TvLowMem => ProxyProfileConfig {
@@ -110,22 +110,22 @@ impl ProxyProfile {
                 std_initial_workers: 2,
                 std_ramp_workers: 3,
                 std_parallel_workers: 6,
-                cloud_chunk_size: 512 * 1024, // 512 KiB chunks for low-RAM TV boxes
-                cloud_initial_workers: 8,
-                cloud_ramp_workers: 12,
-                cloud_parallel_workers: 16,
-                cloud_max_workers: 20,
-                cloud_extra_lookahead: 4,
-                cloud_hedge_delay: Duration::from_millis(4500),
-                default_hedge_delay: Duration::from_millis(5000),
+                cloud_chunk_size: 512 * 1024, // Up to 512 KiB chunks for low-RAM TV boxes
+                cloud_initial_workers: 12,
+                cloud_ramp_workers: 16,
+                cloud_parallel_workers: 20,
+                cloud_max_workers: 24,
+                cloud_extra_lookahead: 6,
+                cloud_hedge_delay: Duration::from_millis(2600),
+                default_hedge_delay: Duration::from_millis(4500),
                 max_range_cache_chunks: 48,
                 max_range_cache_bytes: 24 * 1024 * 1024,
-                hls_prefetch_concurrency: 12,
+                hls_prefetch_concurrency: 14,
                 hls_lookahead_std: 4,
-                hls_lookahead_cloud: 12,
+                hls_lookahead_cloud: 14,
                 max_hls_cache_bytes: 32 * 1024 * 1024,
-                pool_max_idle_per_host: 32,
-                cloud_accel_label: "cloud-stream-adaptive-20x",
+                pool_max_idle_per_host: 48,
+                cloud_accel_label: "cloud-stream-adaptive-24x",
                 std_accel_label: "bounded-parallel-6x",
             },
         }
@@ -316,15 +316,18 @@ const RANGE_SMALL_DIRECT_MAX_BYTES: u64 = 1024 * 1024; // <= 1 MiB probes on nor
 const RANGE_CLOUD_SMALL_DIRECT_MAX_BYTES: u64 = 256 * 1024; // Cloud netdisks accelerate any range > 256 KiB
 const RANGE_CHUNK_SIZE: u64 = 512 * 1024; // 512 KiB standard chunk size for non-cloud hosts
 const RANGE_CHANNEL_CAPACITY_STD: usize = 6; // Tight backpressure pipe on normal hosts
-const RANGE_CHANNEL_CAPACITY_CLOUD: usize = 32; // Deep downstream pipe keeps 48-64x cloud workers saturated into mpv/ExoPlayer
-const STALL_IDLE_RESTART_MS: u64 = 3200; // Rotate an individual stalled socket after 3.2s with 0 bytes
-const SLOW_SOCKET_GRACE_MS: u64 = 4000; // Wait 4s before evaluating whether one socket is crawling vs peers
-const SLOW_SOCKET_MIN_BPS: u64 = 32 * 1024; // Never kill a healthy socket above 32 KiB/s unless stalled
-const SLOW_SOCKET_FLEET_FRACTION: f64 = 0.20; // Kill individual socket only if < 20% of peer average AND < 32 KiB/s
-const MAX_SLOW_SOCKET_RESTARTS: usize = 3; // Avoid infinite restart loops when server throttles every socket equally
+const RANGE_CHANNEL_CAPACITY_CLOUD: usize = 96; // Deep downstream pipe (64 KiB coalesced frames -> ~6 MiB) for ExoPlayer/mpv
+const CLOUD_FRAME_COALESCE_BYTES: usize = 64 * 1024; // Coalesce tiny TCP reads into 64 KiB frames after instant first packet
+const STALL_IDLE_RESTART_MS: u64 = 2400; // Rotate an individual stalled socket after 2.4s with 0 bytes
+const HEDGE_IDLE_TRIGGER_MS: u64 = 1500; // Race a hedged socket if head-of-line cursor sees 0 bytes for 1.5s
+const SLOW_SOCKET_GRACE_MS: u64 = 2200; // Wait 2.2s before evaluating whether one socket is crawling vs peers
+const SLOW_SOCKET_MIN_BPS: u64 = 16 * 1024; // Floor below which a single socket is always rotated
+const SLOW_SOCKET_MAX_FLOOR_BPS: u64 = 192 * 1024; // Cap peer-relative floor so fast fleets rotate crawling outliers cleanly
+const SLOW_SOCKET_FLEET_FRACTION: f64 = 0.40; // Rotate individual outlier socket when < 40% of peer average
+const MAX_SLOW_SOCKET_RESTARTS: usize = 4; // Avoid infinite restart loops when server throttles every socket equally
 const AIMD_PER_WORKER_SATURATION_BPS: u64 = 1_536 * 1024; // Boost worker count when per-socket speed < 1.5 MiB/s and 0 429s
-const AIMD_STEP_UP_INTERVAL_MS: u64 = 1800;
-const AIMD_BACKOFF_COOLDOWN_MS: u64 = 10_000;
+const AIMD_STEP_UP_INTERVAL_MS: u64 = 900;
+const AIMD_BACKOFF_COOLDOWN_MS: u64 = 6_000;
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const UPSTREAM_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(15); // Per-read idle timeout (NEVER total body timeout!)
 const STREAM_META_TTL: Duration = Duration::from_secs(300);
@@ -348,6 +351,35 @@ impl Drop for ActiveWorkerGuard {
     }
 }
 
+struct InFlightSlotGuard {
+    in_flight: Arc<AtomicUsize>,
+    done_flag: Arc<std::sync::atomic::AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl InFlightSlotGuard {
+    fn new(
+        in_flight: Arc<AtomicUsize>,
+        done_flag: Arc<std::sync::atomic::AtomicBool>,
+        notify: Arc<Notify>,
+    ) -> Self {
+        in_flight.fetch_add(1, Ordering::Relaxed);
+        Self {
+            in_flight,
+            done_flag,
+            notify,
+        }
+    }
+}
+
+impl Drop for InFlightSlotGuard {
+    fn drop(&mut self) {
+        self.in_flight.fetch_sub(1, Ordering::Relaxed);
+        self.done_flag.store(true, Ordering::Release);
+        self.notify.notify_one();
+    }
+}
+
 enum ChunkStreamMsg {
     Data(Bytes),
     Done,
@@ -357,6 +389,10 @@ enum ChunkStreamMsg {
 struct WindowTaskEntry {
     handle: tokio::task::JoinHandle<()>,
     rx: mpsc::UnboundedReceiver<ChunkStreamMsg>,
+    fetch_start: u64,
+    fetch_end: u64,
+    reserved_bytes: usize,
+    done_flag: Arc<std::sync::atomic::AtomicBool>,
 }
 
 struct WindowGuard {
@@ -488,12 +524,7 @@ impl CloudAimdState {
             return;
         }
         let active = self.global_meter.active_workers.load(Ordering::Relaxed);
-        let total_bps = self.global_meter.current_bps();
-        let per_worker = if active > 0 {
-            total_bps / active as u64
-        } else {
-            0
-        };
+        let per_worker = self.global_meter.per_worker_bps();
         // Only boost above base ceiling if each socket is clearly rate-limited (< 1.5 MiB/s)
         if active >= 4 && per_worker >= AIMD_PER_WORKER_SATURATION_BPS {
             return;
@@ -517,6 +548,7 @@ struct ThroughputMeter {
     bucket_ids: [AtomicU64; 12],
     bucket_bytes: [AtomicU64; 12],
     active_workers: AtomicUsize,
+    socket_bps_ewma: AtomicU64,
     http_429_count: AtomicU64,
     slow_restarts: AtomicU64,
     last_target_workers: AtomicUsize,
@@ -529,6 +561,7 @@ impl ThroughputMeter {
             bucket_ids: std::array::from_fn(|_| AtomicU64::new(0)),
             bucket_bytes: std::array::from_fn(|_| AtomicU64::new(0)),
             active_workers: AtomicUsize::new(0),
+            socket_bps_ewma: AtomicU64::new(0),
             http_429_count: AtomicU64::new(0),
             slow_restarts: AtomicU64::new(0),
             last_target_workers: AtomicUsize::new(0),
@@ -565,8 +598,14 @@ impl ThroughputMeter {
         let slot = (bid % 12) as usize;
         let prev = self.bucket_ids[slot].load(Ordering::Relaxed);
         if prev != bid {
-            self.bucket_ids[slot].store(bid, Ordering::Relaxed);
-            self.bucket_bytes[slot].store(bytes as u64, Ordering::Relaxed);
+            if self.bucket_ids[slot]
+                .compare_exchange(prev, bid, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                self.bucket_bytes[slot].store(bytes as u64, Ordering::Relaxed);
+            } else {
+                self.bucket_bytes[slot].fetch_add(bytes as u64, Ordering::Relaxed);
+            }
         } else {
             self.bucket_bytes[slot].fetch_add(bytes as u64, Ordering::Relaxed);
         }
@@ -584,10 +623,51 @@ impl ThroughputMeter {
         sum
     }
 
+    fn record_socket_speed(&self, sample_bps: u64) {
+        if sample_bps == 0 {
+            return;
+        }
+        let mut cur = self.socket_bps_ewma.load(Ordering::Relaxed);
+        loop {
+            let next = if cur == 0 {
+                sample_bps
+            } else {
+                // Fast-tracking EWMA (75% old, 25% new) so peer speed reflects true per-socket rate
+                (cur.saturating_mul(3).saturating_add(sample_bps)) / 4
+            };
+            match self.socket_bps_ewma.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn per_worker_bps(&self) -> u64 {
+        let ewma = self.socket_bps_ewma.load(Ordering::Relaxed);
+        if ewma > 0 {
+            return ewma;
+        }
+        let active = self.active_workers.load(Ordering::Relaxed);
+        if active == 0 {
+            return 0;
+        }
+        self.current_bps() / active as u64
+    }
+
     /// Compute the peer-relative speed threshold below which an individual socket is considered
-    /// crawling/dead. Returns `None` if peers are also slow so uniformly throttled CDNs are
-    /// never pointlessly restarted.
+    /// crawling/dead. Uses true per-socket EWMA so it rotates 36 KiB/s outliers on 128 KiB/s fleets
+    /// while NEVER falsely restarting healthy uniformly-throttled sockets.
     fn slow_socket_floor(&self, own_bps: u64) -> u64 {
+        let ewma = self.socket_bps_ewma.load(Ordering::Relaxed);
+        if ewma > 0 {
+            let fleet_cap = (ewma as f64 * SLOW_SOCKET_FLEET_FRACTION) as u64;
+            return fleet_cap.clamp(SLOW_SOCKET_MIN_BPS, SLOW_SOCKET_MAX_FLOOR_BPS);
+        }
         let active = self.active_workers.load(Ordering::Relaxed);
         if active < 2 {
             return SLOW_SOCKET_MIN_BPS;
@@ -598,7 +678,7 @@ impl ThroughputMeter {
             return SLOW_SOCKET_MIN_BPS;
         }
         let fleet_cap = (peer_avg as f64 * SLOW_SOCKET_FLEET_FRACTION) as u64;
-        fleet_cap.min(SLOW_SOCKET_MIN_BPS)
+        fleet_cap.clamp(SLOW_SOCKET_MIN_BPS, SLOW_SOCKET_MAX_FLOOR_BPS)
     }
 }
 
@@ -1024,7 +1104,9 @@ fn is_throttled_cloud_text(val: &str) -> bool {
         || lower.contains("123912.com")
         || lower.contains("123912.cn")
         || lower.contains("123592.com")
+        || lower.contains("123957.com")
         || lower.contains("cjjd19.com")
+        || lower.contains("aliyuncs.com")
 }
 
 fn is_cloud_netdisk_stream(
@@ -1032,12 +1114,16 @@ fn is_cloud_netdisk_stream(
     final_url: &str,
     ctx: &BinaryReqContext,
 ) -> bool {
+    let ua_lower = ctx.ua.to_ascii_lowercase();
     ctx.is_cloud
         || is_throttled_cloud_text(orig_url)
         || is_throttled_cloud_text(final_url)
         || ctx.referer.as_deref().map(is_throttled_cloud_text).unwrap_or(false)
         || ctx.origin.as_deref().map(is_throttled_cloud_text).unwrap_or(false)
-        || ctx.ua.to_ascii_lowercase().contains("quark-cloud-drive")
+        || ua_lower.contains("quark-cloud-drive")
+        || ua_lower.contains("uc-cloud-drive")
+        || ua_lower.starts_with("netdisk;")
+        || ua_lower == "pan.baidu.com"
 }
 
 pub fn infer_media_content_type(
@@ -1267,34 +1353,46 @@ async fn read_response_metered(
 }
 
 /// Computes the exact byte range `(start, end)` for step `step_idx` on a cloud stream starting at
-/// `cur_offset`. Uses a smooth staircase (`256 KiB` -> `512 KiB` -> `1 MiB` -> `steady_chunk_size`)
-/// so a per-socket throttled CDN (e.g. 250 KiB/s per socket) delivers 2 MiB in ~1s, 10 MiB in ~2s,
-/// 42 MiB in ~5s, and 100+ MiB/s steady-state with zero head-of-line stalls and 4x fewer HTTP requests.
+/// `cur_offset`. Adapts chunk span dynamically to measured per-socket throughput so each chunk
+/// completes in ~2s regardless of whether the CDN throttles each socket to 64 KiB/s (256 KiB chunks)
+/// or serves 2+ MiB/s VIP speeds (1–2 MiB chunks), eliminating 10–20s chunk-tail stragglers.
 fn next_cloud_range_span(
     cur_offset: u64,
     step_idx: u64,
     req_end: u64,
     steady_chunk_size: u64,
+    per_worker_bps: u64,
 ) -> (u64, u64) {
-    let span = if step_idx < 8 {
+    let span = if step_idx < 6 {
         256 * 1024
-    } else if step_idx < 24 {
-        (512 * 1024).min(steady_chunk_size)
-    } else if step_idx < 56 {
-        (1024 * 1024).min(steady_chunk_size)
+    } else if per_worker_bps > 0 {
+        let adaptive = if per_worker_bps < 176 * 1024 {
+            256 * 1024
+        } else if per_worker_bps < 420 * 1024 {
+            512 * 1024
+        } else if per_worker_bps < 960 * 1024 {
+            1024 * 1024
+        } else {
+            steady_chunk_size
+        };
+        adaptive.min(steady_chunk_size)
+    } else if step_idx < 20 {
+        (256 * 1024).min(steady_chunk_size)
     } else {
-        steady_chunk_size
+        (512 * 1024).min(steady_chunk_size)
     };
     let end = std::cmp::min(req_end, cur_offset.saturating_add(span - 1));
     (cur_offset, end)
 }
 
 /// Streams a single exact byte range `[fetch_start..=fetch_end]` directly into `chunk_tx`
-/// packet-by-packet as TCP packets arrive (eliminating head-of-line delay even for 2 MiB chunks!).
+/// as TCP packets arrive (instant first packet for 0ms TTFB, 64 KiB coalescing afterward to cut
+/// lock/channel overhead 8x).
 ///
 /// Preserves partial bytes across disconnects, HTTP 429 rate limits, idle stalls, and peer-relative
 /// slow-socket restarts by resuming at `Range: bytes={fetch_start + received}-{fetch_end}` so zero
 /// work is ever lost and zero duplicate bytes are emitted.
+#[allow(clippy::too_many_arguments)]
 async fn stream_range_chunk_tauri(
     state: Arc<ProxyState>,
     stream_key: String,
@@ -1306,8 +1404,10 @@ async fn stream_range_chunk_tauri(
     step_idx: u64,
     ctx: BinaryReqContext,
     is_cloud: bool,
+    force_fresh_initial: bool,
     aimd: Option<Arc<CloudAimdState>>,
     chunk_tx: mpsc::UnboundedSender<ChunkStreamMsg>,
+    _slot_guard: Option<InFlightSlotGuard>,
 ) {
     if fetch_start > fetch_end {
         let _ = chunk_tx.send(ChunkStreamMsg::Done);
@@ -1316,25 +1416,29 @@ async fn stream_range_chunk_tauri(
     let expected = (fetch_end - fetch_start + 1) as usize;
     let chunk_key = format!("{}::{}..{}", stream_key, fetch_start, fetch_end);
 
-    // Cache hit fast-path
-    if let Ok(mut guard) = state.range_cache.lock() {
-        if let Some(hit) = guard.get(&chunk_key) {
-            if hit.len() == expected {
-                let _ = chunk_tx.send(ChunkStreamMsg::Data(hit));
-                let _ = chunk_tx.send(ChunkStreamMsg::Done);
-                return;
+    // Cache hit fast-path (skip cache when explicitly hedging a fresh retry)
+    if !force_fresh_initial {
+        if let Ok(mut guard) = state.range_cache.lock() {
+            if let Some(hit) = guard.get(&chunk_key) {
+                if hit.len() == expected {
+                    let _ = chunk_tx.send(ChunkStreamMsg::Data(hit));
+                    let _ = chunk_tx.send(ChunkStreamMsg::Done);
+                    return;
+                }
             }
         }
     }
 
     let mut received: usize = 0;
     let mut cache_accum: Vec<u8> = Vec::with_capacity(expected);
+    let mut pending_frame: Vec<u8> = Vec::with_capacity(CLOUD_FRAME_COALESCE_BYTES);
+    let mut flushed_first_frame = false;
 
     let max_failures: usize = if is_cloud { 8 } else { 4 };
     let mut failures: usize = 0;
     let mut slow_restarts: usize = 0;
-    let mut prefer_orig = false;
-    let mut force_fresh = false;
+    let mut prefer_orig = force_fresh_initial;
+    let mut force_fresh = force_fresh_initial;
     let mut last_err = format!("Failed fetching Range {}-{}", fetch_start, fetch_end);
 
     while received < expected {
@@ -1394,6 +1498,7 @@ async fn stream_range_chunk_tauri(
                     let _worker_guard = ActiveWorkerGuard::new(state.meter.clone());
                     let conn_started = Instant::now();
                     let mut conn_got: usize = 0;
+                    let mut last_speed_sample_ms: u64 = 0;
                     let mut stream = res.bytes_stream();
                     let can_slow_restart = is_cloud && slow_restarts < MAX_SLOW_SOCKET_RESTARTS;
 
@@ -1410,7 +1515,7 @@ async fn stream_range_chunk_tauri(
                             {
                                 Ok(item) => item,
                                 Err(_) => {
-                                    // Socket stalled with 0 bytes for 3.2s -> rotate & resume!
+                                    // Socket stalled with 0 bytes -> rotate & resume!
                                     trigger_slow_restart = true;
                                     last_err = format!(
                                         "Stalled socket on range {}-{}",
@@ -1439,24 +1544,54 @@ async fn stream_range_chunk_tauri(
                                 received += take;
                                 conn_got += take;
                                 cache_accum.extend_from_slice(&slice);
-                                if chunk_tx.send(ChunkStreamMsg::Data(slice)).is_err() {
-                                    return;
+                                if !is_cloud || !flushed_first_frame {
+                                    flushed_first_frame = true;
+                                    if !pending_frame.is_empty() {
+                                        let flush = Bytes::from(std::mem::take(&mut pending_frame));
+                                        if chunk_tx.send(ChunkStreamMsg::Data(flush)).is_err() {
+                                            return;
+                                        }
+                                    }
+                                    if chunk_tx.send(ChunkStreamMsg::Data(slice)).is_err() {
+                                        return;
+                                    }
+                                } else {
+                                    pending_frame.extend_from_slice(&slice);
+                                    if pending_frame.len() >= CLOUD_FRAME_COALESCE_BYTES
+                                        || received >= expected
+                                    {
+                                        let flush = Bytes::from(std::mem::take(&mut pending_frame));
+                                        if chunk_tx.send(ChunkStreamMsg::Data(flush)).is_err() {
+                                            return;
+                                        }
+                                    }
                                 }
                                 if received >= expected {
                                     break;
                                 }
-                                // Peer-relative slow-socket detector: drop ONLY an outlier crawling
-                                // socket, NEVER healthy uniformly-throttled sockets!
-                                if can_slow_restart {
-                                    let elapsed_ms = conn_started.elapsed().as_millis() as u64;
-                                    if elapsed_ms >= SLOW_SOCKET_GRACE_MS {
-                                        let own_bps =
-                                            (conn_got as u64).saturating_mul(1000) / elapsed_ms.max(1);
-                                        let floor = state.meter.slow_socket_floor(own_bps);
-                                        if own_bps < floor {
-                                            trigger_slow_restart = true;
-                                            break;
-                                        }
+                                // Update true per-socket EWMA speed (every ~500ms or on completion)
+                                // and run peer-relative slow-socket detector for outlier rotation.
+                                let elapsed_ms = conn_started.elapsed().as_millis() as u64;
+                                if is_cloud
+                                    && elapsed_ms >= 500
+                                    && elapsed_ms.saturating_sub(last_speed_sample_ms) >= 500
+                                {
+                                    last_speed_sample_ms = elapsed_ms;
+                                    let own_bps =
+                                        (conn_got as u64).saturating_mul(1000) / elapsed_ms.max(1);
+                                    // Avoid polluting EWMA with tiny stalled sockets once fleet baseline exists
+                                    let cur_ewma = state.meter.per_worker_bps();
+                                    if cur_ewma == 0 || own_bps >= (cur_ewma / 2) {
+                                        state.meter.record_socket_speed(own_bps);
+                                    }
+                                }
+                                if can_slow_restart && elapsed_ms >= SLOW_SOCKET_GRACE_MS {
+                                    let own_bps =
+                                        (conn_got as u64).saturating_mul(1000) / elapsed_ms.max(1);
+                                    let floor = state.meter.slow_socket_floor(own_bps);
+                                    if own_bps < floor {
+                                        trigger_slow_restart = true;
+                                        break;
                                     }
                                 }
                             }
@@ -1476,7 +1611,22 @@ async fn stream_range_chunk_tauri(
                         }
                     }
 
+                    if !pending_frame.is_empty() {
+                        let flush = Bytes::from(std::mem::take(&mut pending_frame));
+                        if chunk_tx.send(ChunkStreamMsg::Data(flush)).is_err() {
+                            return;
+                        }
+                    }
+
                     if received >= expected {
+                        if is_cloud && conn_got >= 64 * 1024 {
+                            let elapsed_ms = conn_started.elapsed().as_millis() as u64;
+                            if elapsed_ms >= 150 {
+                                let final_bps =
+                                    (conn_got as u64).saturating_mul(1000) / elapsed_ms.max(1);
+                                state.meter.record_socket_speed(final_bps);
+                            }
+                        }
                         if cache_accum.len() == expected {
                             if let Ok(mut guard) = state.range_cache.lock() {
                                 guard.insert(
@@ -2097,10 +2247,20 @@ async fn try_parallel_media_range_tauri(
         let mut next_offset: u64 = stream_start;
         let mut cursor_step: u64 = 0;
         let mut window = WindowGuard::new();
+        let in_flight_workers = Arc::new(AtomicUsize::new(0));
+        let worker_done_notify = Arc::new(Notify::new());
+        let mut buffered_bytes: usize = 0;
+        let max_cloud_buffer_bytes = std::cmp::max(
+            20 * 1024 * 1024usize,
+            std::cmp::min(
+                cfg.max_range_cache_bytes,
+                (max_workers + cfg.cloud_extra_lookahead) * (chunk_size as usize),
+            ),
+        );
         let aimd = if is_cloud {
             Some(Arc::new(CloudAimdState::new(
                 init_workers,
-                6.min(init_workers),
+                8.min(init_workers),
                 max_workers,
                 state.meter.clone(),
             )))
@@ -2108,122 +2268,379 @@ async fn try_parallel_media_range_tauri(
             None
         };
 
+        let compute_target_workers = |delivered: usize| -> usize {
+            if let Some(ref a) = aimd {
+                if delivered >= 1 || a.elapsed_ms() >= 1000 {
+                    a.set_target_at_least(ramp_workers);
+                }
+                if delivered >= 3 || a.elapsed_ms() >= 2000 {
+                    a.set_target_at_least(base_workers);
+                    a.maybe_probe_up();
+                }
+                a.current_target()
+            } else if delivered == 0 {
+                init_workers
+            } else if delivered == 1 {
+                ramp_workers
+            } else {
+                base_workers
+            }
+        };
+
+        macro_rules! refill_window {
+            ($delivered:expr) => {{
+                let target_workers = compute_target_workers($delivered);
+                let max_window_slots = if is_cloud {
+                    target_workers + cfg.cloud_extra_lookahead
+                } else {
+                    target_workers
+                };
+                while next_offset <= req_end && !tx.is_closed() {
+                    if is_cloud {
+                        let active_now = in_flight_workers.load(Ordering::Relaxed);
+                        if active_now >= target_workers
+                            || window.tasks.len() >= max_window_slots
+                            || buffered_bytes >= max_cloud_buffer_bytes
+                        {
+                            break;
+                        }
+                    } else if window.tasks.len() >= target_workers {
+                        break;
+                    }
+
+                    let step = next_step_idx;
+                    next_step_idx += 1;
+                    let (s, e) = if is_cloud {
+                        let per_w = state.meter.per_worker_bps();
+                        next_cloud_range_span(next_offset, step, req_end, chunk_size, per_w)
+                    } else {
+                        let end = std::cmp::min(req_end, next_offset.saturating_add(chunk_size - 1));
+                        (next_offset, end)
+                    };
+                    next_offset = e.saturating_add(1);
+                    let expected_len = (e - s + 1) as usize;
+                    buffered_bytes = buffered_bytes.saturating_add(expected_len);
+
+                    let (chunk_tx, chunk_rx) = mpsc::unbounded_channel::<ChunkStreamMsg>();
+                    let done_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let slot_guard = InFlightSlotGuard::new(
+                        in_flight_workers.clone(),
+                        done_flag.clone(),
+                        worker_done_notify.clone(),
+                    );
+                    let st = state.clone();
+                    let sk = stream_key.clone();
+                    let fu = meta.final_url.clone();
+                    let ou = orig_url.clone();
+                    let ts = meta.total_size;
+                    let c = ctx.clone();
+                    let aimd_clone = aimd.clone();
+                    let handle = tokio::spawn(async move {
+                        stream_range_chunk_tauri(
+                            st,
+                            sk,
+                            fu,
+                            ou,
+                            ts,
+                            s,
+                            e,
+                            step,
+                            c,
+                            is_cloud,
+                            false,
+                            aimd_clone,
+                            chunk_tx,
+                            Some(slot_guard),
+                        )
+                        .await;
+                    });
+                    window.tasks.insert(
+                        step,
+                        WindowTaskEntry {
+                            handle,
+                            rx: chunk_rx,
+                            fetch_start: s,
+                            fetch_end: e,
+                            reserved_bytes: expected_len,
+                            done_flag,
+                        },
+                    );
+                }
+            }};
+        }
+
         while next_offset <= req_end || !window.tasks.is_empty() {
             if tx.is_closed() {
                 break;
             }
 
-            // Enforce downstream backpressure before dispatching more chunks
-            if tx.reserve().await.is_err() {
+            // On non-cloud hosts keep strict downstream backpressure before dispatching more chunks;
+            // on cloud hosts rely on `max_cloud_buffer_bytes` so slow consumer bursts never starve workers.
+            if !is_cloud && tx.reserve().await.is_err() {
                 break;
             }
 
-            let target_workers = if let Some(ref a) = aimd {
-                if delivered_chunks >= 2 {
-                    a.set_target_at_least(ramp_workers);
-                }
-                if delivered_chunks >= 6 {
-                    a.set_target_at_least(base_workers);
-                    a.maybe_probe_up();
-                }
-                a.current_target()
-            } else if delivered_chunks == 0 {
-                init_workers
-            } else if delivered_chunks == 1 {
-                ramp_workers
-            } else {
-                base_workers
-            };
-
-            while window.tasks.len() < target_workers && next_offset <= req_end {
-                let step = next_step_idx;
-                next_step_idx += 1;
-                let (s, e) = if is_cloud {
-                    next_cloud_range_span(next_offset, step, req_end, chunk_size)
-                } else {
-                    let end = std::cmp::min(req_end, next_offset.saturating_add(chunk_size - 1));
-                    (next_offset, end)
-                };
-                next_offset = e.saturating_add(1);
-                let (chunk_tx, chunk_rx) = mpsc::unbounded_channel::<ChunkStreamMsg>();
-                let st = state.clone();
-                let sk = stream_key.clone();
-                let fu = meta.final_url.clone();
-                let ou = orig_url.clone();
-                let ts = meta.total_size;
-                let c = ctx.clone();
-                let aimd_clone = aimd.clone();
-                let handle = tokio::spawn(async move {
-                    stream_range_chunk_tauri(
-                        st,
-                        sk,
-                        fu,
-                        ou,
-                        ts,
-                        s,
-                        e,
-                        step,
-                        c,
-                        is_cloud,
-                        aimd_clone,
-                        chunk_tx,
-                    )
-                    .await;
-                });
-                window
-                    .tasks
-                    .insert(step, WindowTaskEntry { handle, rx: chunk_rx });
-            }
+            refill_window!(delivered_chunks);
 
             let Some(mut entry) = window.tasks.remove(&cursor_step) else {
                 break;
             };
+            let current_step = cursor_step;
             cursor_step += 1;
 
+            let expected_chunk_bytes = entry.fetch_end - entry.fetch_start + 1;
+            let mut primary_pos: u64 = 0;
+            let mut delivered_pos: u64 = 0;
             let mut chunk_ok = false;
+            let cursor_started = Instant::now();
+            let mut last_delivery_at = Instant::now();
 
-            // Stream packets from the head-of-line chunk directly into `tx` as they arrive!
+            // Optional hedged backup worker racing a slow/stalled head-of-line cloud chunk
+            let mut hedge_handle: Option<tokio::task::JoinHandle<()>> = None;
+            let mut hedge_rx: Option<mpsc::UnboundedReceiver<ChunkStreamMsg>> = None;
+            let mut hedge_pos: u64 = 0;
+            let mut hedge_spawned = false;
+            let mut primary_aborted = false;
+
+            let mut tick_interval = tokio::time::interval(Duration::from_millis(350));
+            tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            // Stream packets from head-of-line chunk while continuously refilling completed cloud slots!
             loop {
-                let msg = tokio::select! {
-                    biased;
-                    _ = tx.closed() => {
-                        entry.handle.abort();
-                        return;
-                    }
-                    item = entry.rx.recv() => item,
-                };
-                match msg {
-                    Some(ChunkStreamMsg::Data(pkt)) => {
-                        let Ok(permit) = tx.reserve().await else {
-                            entry.handle.abort();
-                            return;
+                if delivered_pos >= expected_chunk_bytes {
+                    chunk_ok = true;
+                    break;
+                }
+
+                // Launch a hedged fresh-connection backup ONLY when head-of-line cloud chunk
+                // genuinely stalls (0 bytes) or crawls well below peer per-socket EWMA speed.
+                if is_cloud && !hedge_spawned && !primary_aborted {
+                    let rem = expected_chunk_bytes.saturating_sub(delivered_pos);
+                    if rem >= 32 * 1024 {
+                        let idle_stall = last_delivery_at.elapsed()
+                            >= Duration::from_millis(HEDGE_IDLE_TRIGGER_MS);
+                        let cursor_ms = cursor_started.elapsed().as_millis() as u64;
+                        let peer_bps = state.meter.per_worker_bps();
+                        let ahead_done = window
+                            .tasks
+                            .values()
+                            .filter(|t| t.done_flag.load(Ordering::Acquire))
+                            .count();
+                        let cursor_bps = if cursor_ms >= 1000 {
+                            delivered_pos.saturating_mul(1000) / cursor_ms.max(1)
+                        } else {
+                            u64::MAX
                         };
-                        permit.send(Ok(pkt));
-                    }
-                    Some(ChunkStreamMsg::Done) => {
-                        chunk_ok = true;
-                        break;
-                    }
-                    Some(ChunkStreamMsg::Err(msg)) => {
-                        let _ = tx
-                            .send(Err(std::io::Error::new(
-                                std::io::ErrorKind::UnexpectedEof,
-                                msg,
-                            )))
-                            .await;
-                        break;
-                    }
-                    None => {
-                        let _ = tx
-                            .send(Err(std::io::Error::new(
-                                std::io::ErrorKind::UnexpectedEof,
-                                format!("Chunk step {} worker ended prematurely", cursor_step - 1),
-                            )))
-                            .await;
-                        break;
+                        let lag_stall = cursor_ms >= cfg.cloud_hedge_delay.as_millis() as u64
+                            && ahead_done >= 2
+                            && peer_bps > 0
+                            && cursor_bps < (peer_bps * 55) / 100;
+                        if idle_stall || lag_stall {
+                            hedge_spawned = true;
+                            let hedge_start = entry.fetch_start + delivered_pos;
+                            hedge_pos = delivered_pos;
+                            let (h_tx, h_rx) = mpsc::unbounded_channel::<ChunkStreamMsg>();
+                            let st = state.clone();
+                            let sk = stream_key.clone();
+                            let fu = meta.final_url.clone();
+                            let ou = orig_url.clone();
+                            let ts = meta.total_size;
+                            let c = ctx.clone();
+                            let aimd_clone = aimd.clone();
+                            let h_end = entry.fetch_end;
+                            let handle = tokio::spawn(async move {
+                                stream_range_chunk_tauri(
+                                    st,
+                                    sk,
+                                    fu,
+                                    ou,
+                                    ts,
+                                    hedge_start,
+                                    h_end,
+                                    current_step,
+                                    c,
+                                    true,
+                                    true,
+                                    aimd_clone,
+                                    h_tx,
+                                    None,
+                                )
+                                .await;
+                            });
+                            hedge_handle = Some(handle);
+                            hedge_rx = Some(h_rx);
+                        }
                     }
                 }
+
+                enum CursorEvent {
+                    Closed,
+                    Primary(Option<ChunkStreamMsg>),
+                    Hedge(Option<ChunkStreamMsg>),
+                    Refill,
+                }
+
+                let ev = tokio::select! {
+                    biased;
+                    _ = tx.closed() => CursorEvent::Closed,
+                    item = entry.rx.recv(), if !primary_aborted => CursorEvent::Primary(item),
+                    item = async {
+                        match hedge_rx.as_mut() {
+                            Some(rx_h) => rx_h.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    }, if hedge_rx.is_some() => CursorEvent::Hedge(item),
+                    _ = worker_done_notify.notified(), if is_cloud => CursorEvent::Refill,
+                    _ = tick_interval.tick(), if is_cloud => CursorEvent::Refill,
+                };
+
+                match ev {
+                    CursorEvent::Closed => {
+                        entry.handle.abort();
+                        if let Some(h) = hedge_handle.take() {
+                            h.abort();
+                        }
+                        return;
+                    }
+                    CursorEvent::Refill => {
+                        refill_window!(delivered_chunks);
+                    }
+                    CursorEvent::Primary(msg) => match msg {
+                        Some(ChunkStreamMsg::Data(pkt)) => {
+                            let pkt_start = primary_pos;
+                            let pkt_end = pkt_start + pkt.len() as u64;
+                            primary_pos = pkt_end;
+                            if pkt_end > delivered_pos {
+                                let skip = (delivered_pos - pkt_start) as usize;
+                                let out = if skip == 0 { pkt } else { pkt.slice(skip..) };
+                                delivered_pos = pkt_end;
+                                last_delivery_at = Instant::now();
+                                let Ok(permit) = tx.reserve().await else {
+                                    entry.handle.abort();
+                                    if let Some(h) = hedge_handle.take() {
+                                        h.abort();
+                                    }
+                                    return;
+                                };
+                                permit.send(Ok(out));
+                            }
+                        }
+                        Some(ChunkStreamMsg::Done) => {
+                            if delivered_pos >= expected_chunk_bytes {
+                                chunk_ok = true;
+                                break;
+                            }
+                            primary_aborted = true;
+                            if hedge_rx.is_none() {
+                                chunk_ok = true;
+                                break;
+                            }
+                        }
+                        Some(ChunkStreamMsg::Err(msg)) => {
+                            if hedge_rx.is_some() {
+                                primary_aborted = true;
+                            } else {
+                                let _ = tx
+                                    .send(Err(std::io::Error::new(
+                                        std::io::ErrorKind::UnexpectedEof,
+                                        msg,
+                                    )))
+                                    .await;
+                                break;
+                            }
+                        }
+                        None => {
+                            if delivered_pos >= expected_chunk_bytes {
+                                chunk_ok = true;
+                                break;
+                            }
+                            if hedge_rx.is_some() {
+                                primary_aborted = true;
+                            } else {
+                                let _ = tx
+                                    .send(Err(std::io::Error::new(
+                                        std::io::ErrorKind::UnexpectedEof,
+                                        format!("Chunk step {} worker ended prematurely", current_step),
+                                    )))
+                                    .await;
+                                break;
+                            }
+                        }
+                    },
+                    CursorEvent::Hedge(msg) => match msg {
+                        Some(ChunkStreamMsg::Data(pkt)) => {
+                            let pkt_start = hedge_pos;
+                            let pkt_end = pkt_start + pkt.len() as u64;
+                            hedge_pos = pkt_end;
+                            if pkt_end > delivered_pos {
+                                let skip = (delivered_pos - pkt_start) as usize;
+                                let out = if skip == 0 { pkt } else { pkt.slice(skip..) };
+                                delivered_pos = pkt_end;
+                                last_delivery_at = Instant::now();
+                                // Hedge overtook slow primary: abort slow primary immediately
+                                if !primary_aborted && hedge_pos > primary_pos + 32 * 1024 {
+                                    primary_aborted = true;
+                                    entry.handle.abort();
+                                }
+                                let Ok(permit) = tx.reserve().await else {
+                                    entry.handle.abort();
+                                    if let Some(h) = hedge_handle.take() {
+                                        h.abort();
+                                    }
+                                    return;
+                                };
+                                permit.send(Ok(out));
+                            }
+                        }
+                        Some(ChunkStreamMsg::Done) => {
+                            hedge_rx = None;
+                            if delivered_pos >= expected_chunk_bytes {
+                                chunk_ok = true;
+                                break;
+                            }
+                            if primary_aborted {
+                                break;
+                            }
+                        }
+                        Some(ChunkStreamMsg::Err(msg)) => {
+                            hedge_rx = None;
+                            if primary_aborted {
+                                let _ = tx
+                                    .send(Err(std::io::Error::new(
+                                        std::io::ErrorKind::UnexpectedEof,
+                                        msg,
+                                    )))
+                                    .await;
+                                break;
+                            }
+                        }
+                        None => {
+                            hedge_rx = None;
+                            if delivered_pos >= expected_chunk_bytes {
+                                chunk_ok = true;
+                                break;
+                            }
+                            if primary_aborted {
+                                let _ = tx
+                                    .send(Err(std::io::Error::new(
+                                        std::io::ErrorKind::UnexpectedEof,
+                                        format!("Chunk step {} hedge ended prematurely", current_step),
+                                    )))
+                                    .await;
+                                break;
+                            }
+                        }
+                    },
+                }
             }
+
+            if !primary_aborted {
+                entry.handle.abort();
+            }
+            if let Some(h) = hedge_handle.take() {
+                h.abort();
+            }
+            buffered_bytes = buffered_bytes.saturating_sub(entry.reserved_bytes);
 
             if !chunk_ok {
                 break;
@@ -2666,6 +3083,120 @@ async fn proxy_handler(
         .and_then(|s| s.parse::<u64>().ok());
     let target_lower = raw_target.to_ascii_lowercase();
     let final_lower = final_upstream_url.to_ascii_lowercase();
+    let is_baidu_streaming =
+        target_lower.contains("/api/streaming") || final_lower.contains("/api/streaming");
+
+    // Baidu `/api/streaming` returns HTTP 400 + JSON `{"errno":133,"adToken":"..."}` on the first
+    // hit (or if a previous adToken expired). Transparently perform the second request with
+    // `adToken` so ExoPlayer/mpv receives a valid, rewritten `#EXTM3U` with parallel HLS prefetch.
+    let (up_res, status, final_upstream_url) = if is_baidu_streaming
+        && method == Method::GET
+        && (status == StatusCode::BAD_REQUEST || status == StatusCode::OK)
+        && !upstream_ct_lower.contains("mpegurl")
+        && !upstream_ct_lower.contains("video/")
+    {
+        let body_bytes_first = up_res.bytes().await.unwrap_or_default();
+        let body_text_first = String::from_utf8_lossy(&body_bytes_first);
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body_text_first) {
+            if val.get("errno").and_then(|v| v.as_i64()) == Some(133) {
+                if let Some(ad_token) = val
+                    .get("adToken")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Ok(mut retry_u) = Url::parse(&final_upstream_url) {
+                        let pairs: Vec<(String, String)> = retry_u
+                            .query_pairs()
+                            .filter(|(k, _)| k != "adToken")
+                            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                            .collect();
+                        {
+                            let mut q = retry_u.query_pairs_mut();
+                            q.clear();
+                            for (k, v) in pairs {
+                                q.append_pair(&k, &v);
+                            }
+                            q.append_pair("adToken", ad_token);
+                        }
+                        let mut rb = active_client
+                            .get(retry_u.as_str())
+                            .header("User-Agent", &custom_ua)
+                            .header("Accept", "*/*");
+                        if let Some(ref rf) = custom_referer {
+                            rb = rb.header("Referer", rf);
+                        }
+                        if let Some(ref og) = custom_origin {
+                            rb = rb.header("Origin", og);
+                        }
+                        if !cookie_jar.is_empty() {
+                            rb = rb.header("Cookie", serialize_cookie_jar(&cookie_jar));
+                        }
+                        if let Ok(res2) = rb.send().await {
+                            let st2 = StatusCode::from_u16(res2.status().as_u16())
+                                .unwrap_or(StatusCode::OK);
+                            let fin2 = res2.url().as_str().to_string();
+                            (Some(res2), st2, fin2)
+                        } else {
+                            return (status, out_headers, body_bytes_first).into_response();
+                        }
+                    } else {
+                        return (status, out_headers, body_bytes_first).into_response();
+                    }
+                } else {
+                    return (status, out_headers, body_bytes_first).into_response();
+                }
+            } else {
+                return (status, out_headers, body_bytes_first).into_response();
+            }
+        } else if looks_like_m3u8_prefix(&body_bytes_first) {
+            let raw_playlist = String::from_utf8_lossy(&body_bytes_first);
+            let req_host = headers
+                .get("host")
+                .and_then(|v| v.to_str().ok())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("127.0.0.1");
+            let proxy_origin = format!("http://{}", req_host);
+            let rewrite_opts = ProxyUrlOptions {
+                ua: Some(custom_ua.clone()),
+                referer: custom_referer.clone(),
+                origin: custom_origin.clone(),
+                cookie: if cookie_jar.is_empty() {
+                    None
+                } else {
+                    Some(serialize_cookie_jar(&cookie_jar))
+                },
+                hosts: hosts_rule.clone(),
+                is_media_stream: true,
+                is_live_stream: false,
+                is_cloud_netdisk: true,
+                strip_ts: false,
+            };
+            let rewritten = rewrite_m3u8_for_local_proxy(
+                &raw_playlist,
+                &final_upstream_url,
+                &proxy_origin,
+                &rewrite_opts,
+            );
+            out_headers.remove("content-length");
+            out_headers.insert(
+                "content-type",
+                HeaderValue::from_static("application/vnd.apple.mpegurl; charset=utf-8"),
+            );
+            return (StatusCode::OK, out_headers, rewritten).into_response();
+        } else {
+            return (status, out_headers, body_bytes_first).into_response();
+        }
+    } else {
+        (Some(up_res), status, final_upstream_url)
+    };
+    let up_res = up_res.unwrap();
+    let final_lower = final_upstream_url.to_ascii_lowercase();
+    let upstream_ct_lower = up_res
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
     let could_be_m3u8 = status == StatusCode::OK
         && method == Method::GET
         && (is_live || is_media)
@@ -2674,6 +3205,7 @@ async fn proxy_handler(
             || upstream_ct_lower.contains("m3u8")
             || target_lower.contains(".m3u8")
             || final_lower.contains(".m3u8")
+            || is_baidu_streaming
             || (is_live && content_len_opt.map(|n| n <= 524_288).unwrap_or(true)));
 
     if could_be_m3u8 {
@@ -3965,9 +4497,11 @@ mod tests {
         assert_eq!(ProxyProfile::Desktop.config().cloud_max_workers, 64);
         assert_eq!(ProxyProfile::Desktop.config().cloud_initial_workers, 24);
         assert_eq!(ProxyProfile::Desktop.config().cloud_chunk_size, 2 * 1024 * 1024);
-        assert_eq!(ProxyProfile::Mobile.config().cloud_parallel_workers, 28);
-        assert_eq!(ProxyProfile::Mobile.config().cloud_max_workers, 36);
-        assert_eq!(ProxyProfile::TvLowMem.config().cloud_parallel_workers, 16);
+        assert_eq!(ProxyProfile::Mobile.config().cloud_initial_workers, 24);
+        assert_eq!(ProxyProfile::Mobile.config().cloud_parallel_workers, 40);
+        assert_eq!(ProxyProfile::Mobile.config().cloud_max_workers, 48);
+        assert_eq!(ProxyProfile::TvLowMem.config().cloud_parallel_workers, 20);
+        assert_eq!(ProxyProfile::TvLowMem.config().cloud_max_workers, 24);
         assert!(
             ProxyProfile::TvLowMem.config().max_range_cache_bytes
                 < ProxyProfile::Mobile.config().max_range_cache_bytes
@@ -4316,5 +4850,356 @@ mod tests {
         // IPv6-only IPTV streams are preserved untouched
         let v6_only = sort_addrs_ipv4_first(vec![v6_a, v6_b]);
         assert_eq!(v6_only, vec![v6_a, v6_b]);
+    }
+
+    #[tokio::test]
+    async fn test_mobile_cloud_throttled_with_slow_outliers_saturates_link() {
+        // Realistic Mobile Quark/UC raw stream:
+        // - Most TCP sockets throttled to 128 KiB/s
+        // - ~14% of sockets land on crawling edge nodes at 36 KiB/s (above legacy 32 KiB/s floor)
+        // - 20 MiB MKV file streamed under ProxyProfile::Mobile
+        let total_size = 20 * 1024 * 1024usize;
+        let payload = Arc::new(make_fake_mp4_payload(total_size));
+        let req_seq = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let cur_concurrent = Arc::new(AtomicUsize::new(0));
+
+        let p_clone = payload.clone();
+        let seq_c = req_seq.clone();
+        let max_c = max_concurrent.clone();
+        let cur_c = cur_concurrent.clone();
+
+        let throttled_app = Router::new().route(
+            "/mobile-quark.mkv",
+            any(move |headers: HeaderMap| {
+                let data = p_clone.clone();
+                let seq_c = seq_c.clone();
+                let max_c = max_c.clone();
+                let cur_c = cur_c.clone();
+                async move {
+                    let range_str = headers
+                        .get("range")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let Some((status, start, end)) =
+                        parse_client_range(Some(range_str), data.len() as u64)
+                    else {
+                        return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+                    };
+                    let len = end - start + 1;
+                    let mut out_h = HeaderMap::new();
+                    out_h.insert("content-type", HeaderValue::from_static("video/x-matroska"));
+                    out_h.insert("accept-ranges", HeaderValue::from_static("bytes"));
+                    out_h.insert("content-length", HeaderValue::from_str(&len.to_string()).unwrap());
+                    if status == StatusCode::PARTIAL_CONTENT {
+                        out_h.insert(
+                            "content-range",
+                            HeaderValue::from_str(&format!("bytes {}-{}/{}", start, end, data.len()))
+                                .unwrap(),
+                        );
+                    }
+                    if len <= RANGE_PROBE_BYTES {
+                        return (
+                            status,
+                            out_h,
+                            Bytes::copy_from_slice(&data[start as usize..=end as usize]),
+                        )
+                            .into_response();
+                    }
+                    let id = seq_c.fetch_add(1, Ordering::SeqCst);
+                    let is_outlier = id % 7 == 1;
+                    // Normal socket: 16 KiB / 125ms = 128 KiB/s
+                    // Crawling outlier edge socket: 4.5 KiB / 125ms = 36 KiB/s
+                    let step_bytes: usize = if is_outlier { 4608 } else { 16 * 1024 };
+
+                    struct ActiveCounterGuard(Arc<AtomicUsize>);
+                    impl Drop for ActiveCounterGuard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    }
+                    let active = cur_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_c.fetch_max(active, Ordering::SeqCst);
+                    let slice = Bytes::copy_from_slice(&data[start as usize..=end as usize]);
+                    let guard = ActiveCounterGuard(cur_c.clone());
+                    let body_stream = stream::unfold(
+                        (slice, 0usize, guard),
+                        move |(buf, off, guard)| async move {
+                            if off >= buf.len() {
+                                drop(guard);
+                                return None;
+                            }
+                            let step = std::cmp::min(step_bytes, buf.len() - off);
+                            tokio::time::sleep(Duration::from_millis(125)).await;
+                            let piece = buf.slice(off..off + step);
+                            Some((Ok::<Bytes, std::io::Error>(piece), (buf, off + step, guard)))
+                        },
+                    );
+                    (status, out_h, Body::from_stream(body_stream)).into_response()
+                }
+            }),
+        );
+
+        let up_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let up_port = up_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(up_listener, throttled_app).await;
+        });
+
+        let (proxy_app, _proxy_state) =
+            create_proxy_router_with_profile(ProxyProfile::Mobile).unwrap();
+        let proxy_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(proxy_listener, proxy_app).await;
+        });
+
+        let target = format!("http://127.0.0.1:{}/mobile-quark.mkv", up_port);
+        let proxy_url = build_proxied_url(
+            proxy_port,
+            &target,
+            &ProxyUrlOptions {
+                referer: Some("https://pan.quark.cn/".to_string()),
+                is_media_stream: true,
+                is_cloud_netdisk: true,
+                ..Default::default()
+            },
+        );
+
+        let t0 = Instant::now();
+        let client = reqwest::Client::new();
+        let res = client
+            .get(&proxy_url)
+            .header("Range", "bytes=0-")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
+        let received = res.bytes().await.unwrap();
+        let elapsed = t0.elapsed();
+        let mib_s = (total_size as f64 / (1024.0 * 1024.0)) / elapsed.as_secs_f64();
+        eprintln!(
+            "[bench-mobile-outliers] 128 KiB/s + 14% 36 KiB/s outliers -> 20 MiB in {:?} ({:.2} MiB/s, peak workers={}, total reqs={})",
+            elapsed,
+            mib_s,
+            max_concurrent.load(Ordering::SeqCst),
+            req_seq.load(Ordering::SeqCst)
+        );
+        assert_eq!(received.len(), total_size);
+        assert_eq!(received.as_ref(), payload.as_slice());
+        assert!(
+            mib_s >= 2.0,
+            "Expected Mobile outlier-resilient throughput >= 2.0 MiB/s (was 0.55 MiB/s before fix), got {:.2} MiB/s",
+            mib_s
+        );
+    }
+
+    #[tokio::test]
+    async fn test_mobile_cloud_uniform_harsh_throttle_scales_throughput() {
+        // Uniform harsh non-VIP throttle: 96 KiB/s per socket (1 socket = 170s for 16 MiB!)
+        let total_size = 16 * 1024 * 1024usize;
+        let payload = Arc::new(make_fake_mp4_payload(total_size));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let cur_concurrent = Arc::new(AtomicUsize::new(0));
+
+        let p_clone = payload.clone();
+        let max_c = max_concurrent.clone();
+        let cur_c = cur_concurrent.clone();
+
+        let throttled_app = Router::new().route(
+            "/mobile-uc.mp4",
+            any(move |headers: HeaderMap| {
+                let data = p_clone.clone();
+                let max_c = max_c.clone();
+                let cur_c = cur_c.clone();
+                async move {
+                    let range_str = headers
+                        .get("range")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let Some((status, start, end)) =
+                        parse_client_range(Some(range_str), data.len() as u64)
+                    else {
+                        return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+                    };
+                    let len = end - start + 1;
+                    let mut out_h = HeaderMap::new();
+                    out_h.insert("content-type", HeaderValue::from_static("video/mp4"));
+                    out_h.insert("accept-ranges", HeaderValue::from_static("bytes"));
+                    out_h.insert("content-length", HeaderValue::from_str(&len.to_string()).unwrap());
+                    if status == StatusCode::PARTIAL_CONTENT {
+                        out_h.insert(
+                            "content-range",
+                            HeaderValue::from_str(&format!("bytes {}-{}/{}", start, end, data.len()))
+                                .unwrap(),
+                        );
+                    }
+                    if len <= RANGE_PROBE_BYTES {
+                        return (
+                            status,
+                            out_h,
+                            Bytes::copy_from_slice(&data[start as usize..=end as usize]),
+                        )
+                            .into_response();
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    struct ActiveCounterGuard(Arc<AtomicUsize>);
+                    impl Drop for ActiveCounterGuard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    }
+                    let active = cur_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_c.fetch_max(active, Ordering::SeqCst);
+                    let slice = Bytes::copy_from_slice(&data[start as usize..=end as usize]);
+                    let guard = ActiveCounterGuard(cur_c.clone());
+                    let body_stream = stream::unfold(
+                        (slice, 0usize, guard),
+                        |(buf, off, guard)| async move {
+                            if off >= buf.len() {
+                                drop(guard);
+                                return None;
+                            }
+                            let step = std::cmp::min(12 * 1024, buf.len() - off);
+                            tokio::time::sleep(Duration::from_millis(125)).await;
+                            let piece = buf.slice(off..off + step);
+                            Some((Ok::<Bytes, std::io::Error>(piece), (buf, off + step, guard)))
+                        },
+                    );
+                    (status, out_h, Body::from_stream(body_stream)).into_response()
+                }
+            }),
+        );
+
+        let up_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let up_port = up_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(up_listener, throttled_app).await;
+        });
+
+        let (proxy_app, _proxy_state) =
+            create_proxy_router_with_profile(ProxyProfile::Mobile).unwrap();
+        let proxy_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(proxy_listener, proxy_app).await;
+        });
+
+        let target = format!("http://127.0.0.1:{}/mobile-uc.mp4", up_port);
+        let proxy_url = build_proxied_url(
+            proxy_port,
+            &target,
+            &ProxyUrlOptions {
+                referer: Some("https://drive.uc.cn/".to_string()),
+                is_media_stream: true,
+                is_cloud_netdisk: true,
+                ..Default::default()
+            },
+        );
+
+        let t0 = Instant::now();
+        let client = reqwest::Client::new();
+        let res = client
+            .get(&proxy_url)
+            .header("Range", "bytes=0-")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
+        let received = res.bytes().await.unwrap();
+        let elapsed = t0.elapsed();
+        let mib_s = (total_size as f64 / (1024.0 * 1024.0)) / elapsed.as_secs_f64();
+        eprintln!(
+            "[bench-mobile-uniform] 96 KiB/s uniform -> 16 MiB in {:?} ({:.2} MiB/s, peak workers={})",
+            elapsed,
+            mib_s,
+            max_concurrent.load(Ordering::SeqCst)
+        );
+        assert_eq!(received.len(), total_size);
+        assert_eq!(received.as_ref(), payload.as_slice());
+        assert!(
+            mib_s >= 2.2,
+            "Expected Mobile uniform 96 KiB/s throughput >= 2.2 MiB/s (>23x single-socket), got {:.2} MiB/s",
+            mib_s
+        );
+    }
+
+    #[tokio::test]
+    async fn test_baidu_streaming_errno_133_adtoken_transparent_hls_rewrite() {
+        let up_app = Router::new()
+            .route(
+                "/api/streaming",
+                any(|axum::extract::RawQuery(q): axum::extract::RawQuery| async move {
+                    let qs = q.unwrap_or_default();
+                    if qs.contains("adToken=tok_valid_133") {
+                        let m3u8 = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10.0,\nseg0.ts\n#EXTINF:10.0,\nseg1.ts\n#EXT-X-ENDLIST\n";
+                        let mut h = HeaderMap::new();
+                        h.insert(
+                            "content-type",
+                            HeaderValue::from_static("application/vnd.apple.mpegurl"),
+                        );
+                        (StatusCode::OK, h, m3u8).into_response()
+                    } else {
+                        let mut h = HeaderMap::new();
+                        h.insert("content-type", HeaderValue::from_static("application/json"));
+                        (
+                            StatusCode::BAD_REQUEST,
+                            h,
+                            r#"{"errno":133,"adToken":"tok_valid_133"}"#,
+                        )
+                            .into_response()
+                    }
+                }),
+            )
+            .route("/api/seg0.ts", any(|| async { vec![0x47u8; 188] }))
+            .route("/api/seg1.ts", any(|| async { vec![0x47u8; 188] }));
+
+        let up_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let up_port = up_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(up_listener, up_app).await;
+        });
+
+        let (proxy_app, _state) =
+            create_proxy_router_with_profile(ProxyProfile::Mobile).unwrap();
+        let proxy_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(proxy_listener, proxy_app).await;
+        });
+
+        let target = format!(
+            "http://127.0.0.1:{}/api/streaming?path=%2FTVBox%E7%BC%93%E5%AD%98%2Fa.mp4&type=M3U8_AUTO_1080",
+            up_port
+        );
+        let proxy_url = build_proxied_url(
+            proxy_port,
+            &target,
+            &ProxyUrlOptions {
+                cookie: Some("BDUSS=test_bduss".to_string()),
+                is_media_stream: true,
+                is_cloud_netdisk: true,
+                ..Default::default()
+            },
+        );
+        let client = reqwest::Client::new();
+        let res = client.get(&proxy_url).send().await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = res.text().await.unwrap();
+        assert!(body.contains("#EXTM3U"), "Expected rewritten M3U8, got: {}", body);
+        assert!(body.contains("hls_plan=auto_"), "Expected auto HLS prefetch plan: {}", body);
+        assert!(body.contains("seg0.ts"));
     }
 }

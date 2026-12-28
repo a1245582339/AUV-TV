@@ -1,7 +1,8 @@
 use super::{
-    extras_dir_re, extract_ali_share_id, format_episode_label, is_cloud_share_dead,
+    cleanup, extras_dir_re, extract_ali_share_id, format_episode_label, is_cloud_share_dead,
     is_cloud_share_token_expired, sort_share_files, url_dec, url_enc, video_ext_re, AliSession,
-    NetdiskRuntime, ALI_API_HOSTS, ALI_ORIGIN, BROWSER_HTML_UA, CLOUD_TEMP_DIR_NAME,
+    NetdiskRuntime, ShareListOutcome, TrackedTempFile, ALI_API_HOSTS, ALI_ORIGIN, BROWSER_HTML_UA,
+    CLOUD_TEMP_DIR_NAME,
 };
 use crate::error::{AuvError, AuvResult};
 use crate::http::HttpRequest;
@@ -95,15 +96,123 @@ async fn get_authed_session(rt: &NetdiskRuntime, refresh_token: &str) -> AuvResu
     Ok(session)
 }
 
-pub async fn list_share_episodes(rt: &NetdiskRuntime, share_url: &str) -> AuvResult<Vec<VodEpisode>> {
+pub(crate) async fn get_authed_session_public(
+    rt: &NetdiskRuntime,
+    refresh_token: &str,
+) -> AuvResult<AliSession> {
+    get_authed_session(rt, refresh_token).await
+}
+
+pub(crate) async fn list_drive_dir(
+    rt: &NetdiskRuntime,
+    access_token: &str,
+    drive_id: &str,
+    parent_file_id: &str,
+) -> AuvResult<Vec<(String, String)>> {
+    let mut req = HttpRequest::post_json(
+        format!("{}/adrive/v3/file/list", ALI_API_HOSTS[1]),
+        json!({
+            "drive_id": drive_id,
+            "parent_file_id": parent_file_id,
+            "limit": 100,
+            "order_by": "updated_at",
+            "order_direction": "DESC",
+        })
+        .to_string(),
+    );
+    req.ua = Some(BROWSER_HTML_UA.to_string());
+    req.origin = Some(ALI_ORIGIN.to_string());
+    req.referer = Some(format!("{}/", ALI_ORIGIN));
+    req.extra_headers.insert(
+        "Authorization".to_string(),
+        format!("Bearer {}", access_token),
+    );
+    let res = rt.transport.send(req).await?;
+    if res.status == 401 {
+        return Err(AuvError::auth_required(
+            CloudProvider::Ali,
+            "阿里云盘登录已过期，请重新扫码登录",
+        ));
+    }
+    let val: Value = res.json().unwrap_or(Value::Null);
+    Ok(val
+        .get("items")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|it| {
+                    let fid = it.get("file_id")?.as_str()?.to_string();
+                    let name = it.get("name")?.as_str()?.to_string();
+                    Some((fid, name))
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+pub(crate) async fn find_existing_temp_dir(
+    rt: &NetdiskRuntime,
+    access_token: &str,
+    drive_id: &str,
+) -> AuvResult<Option<String>> {
+    let mut req = HttpRequest::post_json(
+        format!("{}/adrive/v3/file/list", ALI_API_HOSTS[1]),
+        json!({
+            "drive_id": drive_id,
+            "parent_file_id": "root",
+            "limit": 100,
+            "order_by": "updated_at",
+            "order_direction": "DESC",
+        })
+        .to_string(),
+    );
+    req.ua = Some(BROWSER_HTML_UA.to_string());
+    req.origin = Some(ALI_ORIGIN.to_string());
+    req.referer = Some(format!("{}/", ALI_ORIGIN));
+    req.extra_headers.insert(
+        "Authorization".to_string(),
+        format!("Bearer {}", access_token),
+    );
+    let res = rt.transport.send(req).await?;
+    if res.status == 401 {
+        return Err(AuvError::auth_required(
+            CloudProvider::Ali,
+            "阿里云盘登录已过期，请重新扫码登录",
+        ));
+    }
+    let val: Value = res.json().unwrap_or(Value::Null);
+    Ok(val
+        .get("items")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| {
+            arr.iter().find_map(|it| {
+                if it.get("type").and_then(|v| v.as_str()) == Some("folder")
+                    && it.get("name").and_then(|v| v.as_str()) == Some(CLOUD_TEMP_DIR_NAME)
+                {
+                    it.get("file_id").and_then(|v| v.as_str()).map(|s| s.to_string())
+                } else {
+                    None
+                }
+            })
+        }))
+}
+
+pub async fn list_share_episodes_outcome(
+    rt: &NetdiskRuntime,
+    share_url: &str,
+) -> AuvResult<ShareListOutcome> {
     let Some((share_id, share_pwd)) = extract_ali_share_id(share_url) else {
-        return Ok(Vec::new());
+        return Ok(ShareListOutcome::default());
     };
     rt.remember_passcode(CloudProvider::Ali, &share_id, &share_pwd);
     let authed = !rt.credentials().ali_refresh_token.trim().is_empty();
-    let (share_token, host, _) = request_share_token(rt, &share_id, &share_pwd).await;
+    let (share_token, host, dead) = request_share_token(rt, &share_id, &share_pwd).await;
     if share_token.is_empty() {
-        return Ok(Vec::new());
+        return Ok(ShareListOutcome {
+            episodes: Vec::new(),
+            share_dead: dead,
+            auth_required: !dead && !authed,
+        });
     }
     rt.set_fresh_share_session(CloudProvider::Ali, &share_id, &share_token, None);
 
@@ -162,7 +271,7 @@ pub async fn list_share_episodes(rt: &NetdiskRuntime, share_url: &str) -> AuvRes
     let mut list: Vec<(String, String, u64, String)> = collected.into_values().collect();
     sort_share_files(&mut list, |(_, n, _, _)| n.as_str());
     let total = list.len();
-    Ok(list
+    let episodes: Vec<VodEpisode> = list
         .into_iter()
         .enumerate()
         .map(|(idx, (fid, fname, size, flabel))| {
@@ -185,7 +294,17 @@ pub async fn list_share_episodes(rt: &NetdiskRuntime, share_url: &str) -> AuvRes
                 headers: HashMap::new(),
             }
         })
-        .collect())
+        .collect();
+
+    Ok(ShareListOutcome {
+        auth_required: episodes.is_empty() && !authed,
+        episodes,
+        share_dead: false,
+    })
+}
+
+pub async fn list_share_episodes(rt: &NetdiskRuntime, share_url: &str) -> AuvResult<Vec<VodEpisode>> {
+    Ok(list_share_episodes_outcome(rt, share_url).await?.episodes)
 }
 
 pub async fn list_owned_cloud_dir(
@@ -313,6 +432,20 @@ pub async fn resolve_play_playback(
         prefer_raw_hint
     };
 
+    if proto_url.starts_with("nd:ali:share:") {
+        let share_url = url_dec(&proto_url["nd:ali:share:".len()..]);
+        let outcome = list_share_episodes_outcome(rt, &share_url).await?;
+        if outcome.share_dead {
+            return Err(AuvError::ShareDead("该分享链接已失效，请切换其他线路".into()));
+        }
+        if let Some(first) = outcome.episodes.first() {
+            let resolved = Box::pin(resolve_play_playback(rt, &first.url, prefer_raw)).await?;
+            rt.alias_tracked_temp_episode(&first.url, proto_url);
+            return Ok(resolved);
+        }
+        return Err(AuvError::ShareDead("该阿里云盘分享未找到可播视频，请切换其他线路".into()));
+    }
+
     if proto_url.starts_with("nd:ali:direct:") || proto_url.starts_with("nd:ali:directhls:") {
         let body = proto_url
             .strip_prefix("nd:ali:directhls:")
@@ -322,6 +455,59 @@ pub async fn resolve_play_playback(
         let drive_id = parts.first().copied().filter(|s| !s.is_empty()).unwrap_or(&session.resource_drive_id);
         let file_id = parts.get(1).copied().unwrap_or("");
         let file_name = url_dec(parts.get(2).copied().unwrap_or("video.mp4"));
+
+        if prefer_raw {
+            let mut dl_req = HttpRequest::post_json(
+                format!("{}/v2/file/get_download_url", ALI_API_HOSTS[1]),
+                json!({
+                    "drive_id": drive_id,
+                    "file_id": file_id,
+                    "expire_sec": 14400,
+                })
+                .to_string(),
+            );
+            dl_req.ua = Some(BROWSER_HTML_UA.to_string());
+            dl_req.origin = Some(ALI_ORIGIN.to_string());
+            dl_req.referer = Some(format!("{}/", ALI_ORIGIN));
+            dl_req
+                .extra_headers
+                .insert("Authorization".into(), format!("Bearer {}", session.access_token));
+            if let Ok(res) = rt.transport.send(dl_req).await {
+                if res.status == 401 {
+                    return Err(AuvError::auth_required(
+                        CloudProvider::Ali,
+                        "阿里云盘登录已过期，请重新扫码登录",
+                    ));
+                }
+                let val: Value = res.json().unwrap_or(Value::Null);
+                if let Some(dl) = val.get("url").or_else(|| val.get("download_url")).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    let mut headers = HashMap::new();
+                    headers.insert("User-Agent".into(), BROWSER_HTML_UA.into());
+                    headers.insert("Referer".into(), format!("{}/", ALI_ORIGIN));
+                    return Ok(ResolvedStream {
+                        stream_url: rt.proxied_media_url(
+                            dl,
+                            &ProxyUrlOptions {
+                                ua: Some(BROWSER_HTML_UA.to_string()),
+                                referer: Some(format!("{}/", ALI_ORIGIN)),
+                                is_media_stream: true,
+                                is_cloud_netdisk: true,
+                                ..Default::default()
+                            },
+                        ),
+                        raw_url: dl.to_string(),
+                        upstream_host: "阿狸云盘".to_string(),
+                        format: if file_name.to_ascii_lowercase().ends_with(".mkv") {
+                            "mkv".to_string()
+                        } else {
+                            "mp4".to_string()
+                        },
+                        resolution_label: Some("原画".to_string()),
+                        headers,
+                    });
+                }
+            }
+        }
 
         let mut req = HttpRequest::post_json(
             format!("{}/v2/file/get_video_preview_play_info", ALI_API_HOSTS[1]),
@@ -338,6 +524,12 @@ pub async fn resolve_play_playback(
         req.referer = Some(format!("{}/", ALI_ORIGIN));
         req.extra_headers.insert("Authorization".into(), format!("Bearer {}", session.access_token));
         if let Ok(res) = rt.transport.send(req).await {
+            if res.status == 401 {
+                return Err(AuvError::auth_required(
+                    CloudProvider::Ali,
+                    "阿里云盘登录已过期，请重新扫码登录",
+                ));
+            }
             if let Some((u, label)) = pick_best_transcode(&res.json().unwrap_or(Value::Null)) {
                 return Ok(ResolvedStream {
                     stream_url: rt.proxied_media_url(
@@ -525,38 +717,45 @@ pub async fn resolve_play_playback(
         }
     }
 
-    // Fallback copy to own drive TVBox缓存 folder
+    // Fallback copy to own drive TVBox缓存 folder (used when direct share download/preview fails)
     let drive_id = if session.resource_drive_id.is_empty() {
         session.default_drive_id.clone()
     } else {
         session.resource_drive_id.clone()
     };
     if !drive_id.is_empty() {
-        let mut create_req = HttpRequest::post_json(
-            format!("{}/adrive/v2/file/createWithFolders", ALI_API_HOSTS[1]),
-            json!({
-                "drive_id": drive_id,
-                "parent_file_id": "root",
-                "name": CLOUD_TEMP_DIR_NAME,
-                "type": "folder",
-                "check_name_mode": "refuse",
-            })
-            .to_string(),
-        );
-        create_req.ua = Some(BROWSER_HTML_UA.to_string());
-        create_req
-            .extra_headers
-            .insert("Authorization".into(), format!("Bearer {}", session.access_token));
-        let temp_id = rt
-            .transport
-            .send(create_req)
+        let mut temp_id = find_existing_temp_dir(rt, &session.access_token, &drive_id)
             .await
             .ok()
-            .and_then(|r| r.json::<Value>().ok())
-            .and_then(|v| v.get("file_id").and_then(|x| x.as_str()).map(|s| s.to_string()))
-            .unwrap_or_else(|| "root".to_string());
+            .flatten()
+            .unwrap_or_default();
+        if temp_id.is_empty() {
+            let mut create_req = HttpRequest::post_json(
+                format!("{}/adrive/v2/file/createWithFolders", ALI_API_HOSTS[1]),
+                json!({
+                    "drive_id": drive_id,
+                    "parent_file_id": "root",
+                    "name": CLOUD_TEMP_DIR_NAME,
+                    "type": "folder",
+                    "check_name_mode": "refuse",
+                })
+                .to_string(),
+            );
+            create_req.ua = Some(BROWSER_HTML_UA.to_string());
+            create_req
+                .extra_headers
+                .insert("Authorization".into(), format!("Bearer {}", session.access_token));
+            temp_id = rt
+                .transport
+                .send(create_req)
+                .await
+                .ok()
+                .and_then(|r| r.json::<Value>().ok())
+                .and_then(|v| v.get("file_id").and_then(|x| x.as_str()).map(|s| s.to_string()))
+                .unwrap_or_else(|| "root".to_string());
+        }
 
-        if let Some(cp_val) = share_post(
+        let mut cp_opt = share_post(
             rt,
             &format!("{}/adrive/v2/file/copy", ALI_API_HOSTS[1]),
             json!({
@@ -572,15 +771,45 @@ pub async fn resolve_play_playback(
             &mut refreshed_once,
             &mut share_dead,
         )
-        .await
-        {
+        .await;
+        if cp_opt.is_none() && !share_dead && temp_id != "root" {
+            // If copy failed possibly due to quota exhaustion, purge TVBox缓存 and retry once
+            let _ = cleanup::cleanup_provider_temp(rt, CloudProvider::Ali, &[]).await;
+            cp_opt = share_post(
+                rt,
+                &format!("{}/adrive/v2/file/copy", ALI_API_HOSTS[1]),
+                json!({
+                    "file_id": file_id,
+                    "share_id": share_id,
+                    "auto_rename": true,
+                    "to_parent_file_id": temp_id,
+                    "to_drive_id": drive_id,
+                }),
+                &session.access_token,
+                &share_id,
+                &mut share_token,
+                &mut refreshed_once,
+                &mut share_dead,
+            )
+            .await;
+        }
+        if let Some(cp_val) = cp_opt {
             if let Some(saved_id) = cp_val.get("file_id").and_then(|v| v.as_str()) {
-                return Box::pin(resolve_play_playback(
-                    rt,
-                    &format!("nd:ali:directhls:{}:{}:{}", drive_id, saved_id, url_enc(&file_name)),
-                    false,
-                ))
-                .await;
+                if temp_id != "root" {
+                    rt.track_temp_file(TrackedTempFile {
+                        provider: CloudProvider::Ali,
+                        item_id: saved_id.to_string(),
+                        file_name: file_name.clone(),
+                        extra_drive_id: Some(drive_id.clone()),
+                        episode_url: proto_url.to_string(),
+                    });
+                }
+                let direct_proto = if prefer_raw {
+                    format!("nd:ali:direct:{}:{}:{}", drive_id, saved_id, url_enc(&file_name))
+                } else {
+                    format!("nd:ali:directhls:{}:{}:{}", drive_id, saved_id, url_enc(&file_name))
+                };
+                return Box::pin(resolve_play_playback(rt, &direct_proto, prefer_raw)).await;
             }
         }
     }

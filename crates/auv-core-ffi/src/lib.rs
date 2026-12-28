@@ -616,6 +616,41 @@ impl AuvNativeCore {
         let merged = merge_sync_states(&local, &remote, sync_sources);
         to_json(&merged)
     }
+
+    pub fn cloud_cleanup_temp_json(
+        &self,
+        provider: String,
+        keep: Vec<String>,
+    ) -> Result<String, NativeCoreError> {
+        let p = parse_provider(&provider)?;
+        let res = self.runtime.block_on(
+            auv_core::netdisk::cleanup::cleanup_provider_temp(&self.engine.netdisk, p, &keep),
+        )?;
+        to_json(&res)
+    }
+
+    pub fn cloud_purge_all_temp(&self) -> Result<String, NativeCoreError> {
+        let res = self
+            .runtime
+            .block_on(auv_core::netdisk::cleanup::purge_all_temp(
+                &self.engine.netdisk,
+                true,
+            ));
+        to_json(&res)
+    }
+
+    pub fn cloud_release_temp_for_episode_json(
+        &self,
+        episode_url: String,
+    ) -> Result<String, NativeCoreError> {
+        let res = self.runtime.block_on(
+            auv_core::netdisk::cleanup::release_temp_for_episode(
+                &self.engine.netdisk,
+                &episode_url,
+            ),
+        )?;
+        to_json(&res)
+    }
 }
 
 #[cfg(test)]
@@ -732,5 +767,21 @@ mod tests {
             rem_err,
             NativeCoreError::AuthRequired { ref provider, .. } if provider == "uc"
         ));
+
+        // Verify cloud temp cleanup FFI exports work cleanly with empty credentials (skipped, no error)
+        let purge_json = core.cloud_purge_all_temp().expect("cloud_purge_all_temp");
+        assert!(purge_json.contains("\"provider\":\"quark\""));
+        assert!(purge_json.contains("\"provider\":\"baidu\""));
+        assert!(purge_json.contains("\"skipped\":true"));
+
+        let clean_json = core
+            .cloud_cleanup_temp_json("quark".into(), vec![])
+            .expect("cloud_cleanup_temp_json");
+        assert!(clean_json.contains("\"skipped\":true"));
+
+        let release_json = core
+            .cloud_release_temp_for_episode_json("https://example.com/normal.m3u8".into())
+            .expect("cloud_release_temp_for_episode_json");
+        assert_eq!(release_json, "[]");
     }
 }

@@ -62,6 +62,7 @@ class AuvRepository(
     private val syncMutex = Mutex()
     private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activePairAttemptId = AtomicLong(0L)
+    private val startupTempPurgeStarted = AtomicBoolean(false)
     private val devicePlatform: String =
         if (proxyProfile == NativeProxyProfile.TV_LOW_MEM) "tv" else "mobile"
 
@@ -1640,6 +1641,36 @@ class AuvRepository(
         withContext(Dispatchers.IO) {
             val raw = core.cloudListDirJson(provider, dirId)
             json.decodeFromString(raw)
+        }
+
+    /**
+     * Purges leftover files inside `TVBox缓存` (and matching recycle-bin entries) across all
+     * logged-in cloud drives once per process startup (covers kill -9 / force-quit leftovers).
+     * Never blocks UI threads and never touches `/地道影视同步` or any user folder.
+     */
+    fun purgeNetdiskTempOnStartup() {
+        if (!startupTempPurgeStarted.compareAndSet(false, true)) return
+        repoScope.launch {
+            runCatching { core.cloudPurgeAllTemp() }
+        }
+    }
+
+    /**
+     * Releases and deletes the temporary `TVBox缓存` file(s) transferred for [episodeUrl]
+     * (including `nd:*:share:*`, raw share URLs, and DEX spider URLs that resolved to a netdisk
+     * transfer — or all tracked session temp files if [episodeUrl] is null/blank) on player exit
+     * or episode switch. Non-blocking; O(1) zero-I/O no-op in Rust when nothing is tracked.
+     */
+    fun releaseNetdiskTempForEpisode(episodeUrl: String?) {
+        val clean = episodeUrl?.trim().orEmpty()
+        repoScope.launch {
+            runCatching { core.cloudReleaseTempForEpisodeJson(clean) }
+        }
+    }
+
+    suspend fun cleanupNetdiskTemp(provider: String, keepIds: List<String> = emptyList()): String =
+        withContext(Dispatchers.IO) {
+            core.cloudCleanupTempJson(provider, keepIds)
         }
 
     suspend fun startLanConfigPush(
