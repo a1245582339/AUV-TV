@@ -966,7 +966,7 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
             <div className="tv-setting-row" data-testid="settings-auto-update-row">
               <div className="tv-setting-info">
                 <strong>自动检查更新</strong>
-                <span>启动应用时自动检查是否有新版本。</span>
+                <span>每 2 天自动检查是否有新版本。</span>
               </div>
               <button
                 type="button"

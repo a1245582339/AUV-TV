@@ -549,7 +549,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                 checkFollowedSeriesSilently()
             }
 
-            if (repo.store.autoCheckUpdates) {
+            if (ApkUpdater.shouldRunScheduledAutoCheck(repo.store.autoCheckUpdates, repo.store.lastUpdateCheckAtMs)) {
                 delay(3500L)
                 checkAppUpdate(silent = true)
             }
@@ -2643,6 +2643,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 when (val res = ApkUpdater.checkForUpdateDetailed(BuildConfig.VERSION_NAME, "mobile-arm64")) {
                     is UpdateCheckResult.Available -> {
+                        repo.store.lastUpdateCheckAtMs = System.currentTimeMillis()
                         val skipped = silent && repo.store.skippedUpdateVersion == res.update.version
                         AuvAnalytics.track(
                             "app_update_checked",
@@ -2653,6 +2654,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                         }
                     }
                     is UpdateCheckResult.UpToDate -> {
+                        repo.store.lastUpdateCheckAtMs = System.currentTimeMillis()
                         AuvAnalytics.track(
                             "app_update_checked",
                             mapOf("manual" to !silent, "outcome" to "up_to_date"),

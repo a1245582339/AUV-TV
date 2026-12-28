@@ -77,6 +77,10 @@ class AndroidSecretStore(context: Context) : NativeSecretStoreCallback {
         get() = prefs.getString(KEY_SKIPPED_VERSION, "") ?: ""
         set(value) = prefs.edit().putString(KEY_SKIPPED_VERSION, value).apply()
 
+    var lastUpdateCheckAtMs: Long
+        get() = prefs.getLong(KEY_LAST_UPDATE_CHECK_AT, 0L)
+        set(value) = prefs.edit().putLong(KEY_LAST_UPDATE_CHECK_AT, value).apply()
+
     var danmakuEnabled: Boolean
         get() = prefs.getBoolean(KEY_DANMAKU_ENABLED, true)
         set(value) = prefs.edit().putBoolean(KEY_DANMAKU_ENABLED, value).apply()
@@ -408,6 +412,7 @@ class AndroidSecretStore(context: Context) : NativeSecretStoreCallback {
         private const val KEY_ACTIVE_SITE_KEY = "auv_active_site_key"
         private const val KEY_AUTO_CHECK_UPDATES = "auv_auto_check_updates"
         private const val KEY_SKIPPED_VERSION = "auv_skipped_update_version"
+        private const val KEY_LAST_UPDATE_CHECK_AT = "auv_last_update_check_at_ms"
         private const val KEY_DANMAKU_ENABLED = "auv_danmaku_enabled"
         private const val KEY_CACHED_SUB = "auv_cached_subscription_v1"
         private const val KEY_WATCH_HISTORY = "auv_watch_history_v1"

@@ -9,7 +9,7 @@ export const UPDATE_STORAGE_KEYS = {
 } as const;
 
 export const AUTO_UPDATE_STARTUP_DELAY_MS = 5_000;
-export const AUTO_UPDATE_CHECK_INTERVAL_MS = 86_400_000; // 24 hours
+export const AUTO_UPDATE_CHECK_INTERVAL_MS = 172_800_000; // 48 hours (2 days)
 export const DESKTOP_DOWNLOAD_PAGE_URL = 'https://docs.auvtv.ccwu.cc/download';
 
 export type UpdaterPhase =
@@ -769,7 +769,7 @@ export function useDesktopUpdater(
     [isDesktopClient, replaceUpdateHandle]
   );
 
-  // RetroWin-parity startup background auto-check: 5s delay + 24h interval gate
+  // Startup background auto-check: 5s delay + 48h (2-day) interval gate
   useEffect(() => {
     if (!isDesktopClient) return;
     const timer = window.setTimeout(() => {

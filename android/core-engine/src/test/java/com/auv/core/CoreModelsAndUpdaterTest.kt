@@ -1049,4 +1049,24 @@ class CoreModelsAndUpdaterTest {
         assertEquals("https://cdn.example.com/ep02.m3u8", roundTripped.episodeUrl)
         assertEquals("fy_cdn", roundTripped.lineSiteKey)
     }
+
+    @Test
+    fun scheduledAutoUpdateCheckEnforcesTwoDayCooldown() {
+        val now = 1_750_000_000_000L
+        assertEquals(2L * 24 * 60 * 60 * 1000L, ApkUpdater.AUTO_UPDATE_CHECK_INTERVAL_MS)
+
+        // Never checked + auto-check ON -> due
+        assertTrue(ApkUpdater.shouldRunScheduledAutoCheck(autoCheckEnabled = true, lastCheckedAtMs = 0L, nowMs = now))
+        // Checked 1 hour ago -> blocked
+        assertFalse(ApkUpdater.shouldRunScheduledAutoCheck(true, now - 3_600_000L, now))
+        // Checked 24 hours ago -> still blocked (< 48h)
+        assertFalse(ApkUpdater.shouldRunScheduledAutoCheck(true, now - 24L * 3_600_000L, now))
+        // Checked 47h 59m ago -> still blocked
+        assertFalse(ApkUpdater.shouldRunScheduledAutoCheck(true, now - ApkUpdater.AUTO_UPDATE_CHECK_INTERVAL_MS + 60_000L, now))
+        // Checked exactly 48 hours ago -> due
+        assertTrue(ApkUpdater.shouldRunScheduledAutoCheck(true, now - ApkUpdater.AUTO_UPDATE_CHECK_INTERVAL_MS, now))
+        // Auto-check disabled -> never due
+        assertFalse(ApkUpdater.shouldRunScheduledAutoCheck(false, 0L, now))
+        assertFalse(ApkUpdater.shouldRunScheduledAutoCheck(false, now - ApkUpdater.AUTO_UPDATE_CHECK_INTERVAL_MS * 3, now))
+    }
 }

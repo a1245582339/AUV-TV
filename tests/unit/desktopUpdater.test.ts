@@ -103,8 +103,9 @@ describe('Desktop Updater Storage & Schedule Helpers', () => {
     expect(getAutoCheckUpdates()).toBe(true);
   });
 
-  it('gates scheduled auto-check on 24h interval and auto-check toggle', () => {
+  it('gates scheduled auto-check on 48h (2-day) interval and auto-check toggle', () => {
     const baseNow = 1_700_000_000_000;
+    expect(AUTO_UPDATE_CHECK_INTERVAL_MS).toBe(2 * 24 * 60 * 60 * 1000);
     // Never checked + auto-check ON -> due
     expect(shouldRunScheduledAutoCheck(baseNow)).toBe(true);
 
@@ -113,7 +114,11 @@ describe('Desktop Updater Storage & Schedule Helpers', () => {
     expect(getLastUpdateCheckAt()).toBe(baseNow - 3_600_000);
     expect(shouldRunScheduledAutoCheck(baseNow)).toBe(false);
 
-    // Checked 24h ago -> due
+    // Checked 24h ago -> still not due (2-day interval)
+    setLastUpdateCheckAt(baseNow - 24 * 3_600_000);
+    expect(shouldRunScheduledAutoCheck(baseNow)).toBe(false);
+
+    // Checked 48h ago -> due
     setLastUpdateCheckAt(baseNow - AUTO_UPDATE_CHECK_INTERVAL_MS);
     expect(shouldRunScheduledAutoCheck(baseNow)).toBe(true);
 
@@ -175,7 +180,7 @@ describe('useDesktopUpdater Lifecycle & RetroWin Parity', () => {
     return null;
   };
 
-  it('runs silent startup check 5s after launch when >=24h elapsed, and stays silent when up-to-date or error', async () => {
+  it('runs silent startup check 5s after launch when >=48h elapsed, and stays silent when up-to-date or error', async () => {
     vi.useFakeTimers();
     const fixedNow = 1_750_000_000_000;
     const transport = makeMockTransport({
@@ -212,7 +217,7 @@ describe('useDesktopUpdater Lifecycle & RetroWin Parity', () => {
     expect(getLastUpdateCheckAt()).toBe(fixedNow);
   });
 
-  it('respects autoCheckUpdates=false and 24h interval gate on startup', async () => {
+  it('respects autoCheckUpdates=false and 48h interval gate on startup', async () => {
     vi.useFakeTimers();
     const fixedNow = 1_750_000_000_000;
     setAutoCheckUpdatesStorage(false);
@@ -234,13 +239,13 @@ describe('useDesktopUpdater Lifecycle & RetroWin Parity', () => {
     });
     expect(transport.checkForUpdate).not.toHaveBeenCalled();
 
-    // Re-enable toggle, but set last check 2 hours ago -> still gated
+    // Re-enable toggle, but set last check 36 hours ago -> still gated (< 48h)
     act(() => {
       root.unmount();
     });
     root = createRoot(container);
     setAutoCheckUpdatesStorage(true);
-    setLastUpdateCheckAt(fixedNow - 2 * 3_600_000);
+    setLastUpdateCheckAt(fixedNow - 36 * 3_600_000);
 
     await act(async () => {
       root.render(

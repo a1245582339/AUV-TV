@@ -4768,7 +4768,7 @@ private fun MobileSettingsScreen(
                     SettingsIconBadge(Icons.Rounded.SystemUpdate)
                     Spacer(Modifier.width(12.dp))
                     Column {
-                        Text("启动时自动检查更新", color = CinemaTheme.TextPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
+                        Text("自动检查更新", color = CinemaTheme.TextPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
                         Text("当前版本 v${BuildConfig.VERSION_NAME}", color = CinemaTheme.TextMuted, fontSize = 11.5.sp)
                     }
                 }

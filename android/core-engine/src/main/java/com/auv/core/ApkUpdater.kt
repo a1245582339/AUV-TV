@@ -159,6 +159,7 @@ internal class TransferSpeedMeter(
 }
 
 object ApkUpdater {
+    const val AUTO_UPDATE_CHECK_INTERVAL_MS: Long = 2L * 24 * 60 * 60 * 1000L // 48 hours (2 days)
     private const val DEFAULT_GITHUB_REPO = "a1245582339/AUV-TV"
     private const val PROBE_SAMPLE_BYTES = 64 * 1024L
     private const val RANGE_CHUNK_BYTES = 1_536 * 1024L // 1.5 MB dynamic chunks
@@ -166,6 +167,17 @@ object ApkUpdater {
     private const val MAX_CONNS_PER_MIRROR = 3
     private const val MIN_ACCEPTABLE_CHUNK_BPS = 35 * 1024L
     private const val SLOW_CHUNK_GRACE_MS = 4_000L
+
+    fun shouldRunScheduledAutoCheck(
+        autoCheckEnabled: Boolean,
+        lastCheckedAtMs: Long,
+        nowMs: Long = System.currentTimeMillis(),
+        intervalMs: Long = AUTO_UPDATE_CHECK_INTERVAL_MS,
+    ): Boolean {
+        if (!autoCheckEnabled) return false
+        if (lastCheckedAtMs <= 0L) return true
+        return nowMs - lastCheckedAtMs >= intervalMs
+    }
 
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
     private val sharedPool = ConnectionPool(12, 5, TimeUnit.MINUTES)
