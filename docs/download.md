@@ -13,9 +13,9 @@ description: 地道影视 · AUV 官方全平台客户端下载页：选择你�
 
 <!-- SEO & version bump index (hidden visually on interactive page, preserved for build-docs-seo shadow markdown & bump-version.mjs):
 - 夸克网盘（永久链接・免提取码）：https://pan.quark.cn/s/bb4fcb8535cc
-- https://auvtv.bbroot.com/api/release/download/android-v1.5.18/AUV-v1.5.18-Android-Phone-Tablet-arm64.apk
-- https://auvtv.bbroot.com/api/release/download/android-v1.5.18/AUV-v1.5.18-AndroidTV-64bit-arm64.apk
-- https://auvtv.bbroot.com/api/release/download/android-v1.5.18/AUV-v1.5.18-AndroidTV-32bit-armv7.apk
+- https://auvtv.bbroot.com/api/release/download/android-v1.5.19/AUV-v1.5.19-Android-Phone-Tablet-arm64.apk
+- https://auvtv.bbroot.com/api/release/download/android-v1.5.19/AUV-v1.5.19-AndroidTV-64bit-arm64.apk
+- https://auvtv.bbroot.com/api/release/download/android-v1.5.19/AUV-v1.5.19-AndroidTV-32bit-armv7.apk
 - https://auvtv.bbroot.com/api/release/download/desktop-v1.5.20/AUV-v1.5.20-macOS-AppleSilicon-M1-M4.dmg
 - https://auvtv.bbroot.com/api/release/download/desktop-v1.5.20/AUV-v1.5.20-macOS-Intel.dmg
 - https://auvtv.bbroot.com/api/release/download/desktop-v1.5.20/AUV-v1.5.20-Windows-64bit-Setup.exe

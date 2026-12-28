@@ -38,10 +38,12 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -1118,6 +1120,7 @@ private fun MobileShowCodeDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(
             usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
             dismissOnBackPress = true,
             dismissOnClickOutside = true,
         ),
@@ -1131,7 +1134,9 @@ private fun MobileShowCodeDialog(
                     indication = null,
                     onClick = onDismiss,
                 )
-                .padding(horizontal = 24.dp),
+                .systemBarsPadding()
+                .imePadding()
+                .padding(horizontal = 24.dp, vertical = 16.dp),
             contentAlignment = Alignment.Center,
         ) {
             Column(
@@ -1139,6 +1144,7 @@ private fun MobileShowCodeDialog(
                     .fillMaxWidth()
                     .widthIn(max = 380.dp)
                     .frostedModalSurface(RoundedCornerShape(24.dp))
+                    .verticalScroll(rememberScrollState())
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
@@ -1344,6 +1350,7 @@ private fun MobileInputCodeDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(
             usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
             dismissOnBackPress = true,
             dismissOnClickOutside = true,
         ),
@@ -1357,7 +1364,9 @@ private fun MobileInputCodeDialog(
                     indication = null,
                     onClick = onDismiss,
                 )
-                .padding(horizontal = 24.dp),
+                .systemBarsPadding()
+                .imePadding()
+                .padding(horizontal = 24.dp, vertical = 16.dp),
             contentAlignment = Alignment.Center,
         ) {
             Column(
@@ -1365,6 +1374,7 @@ private fun MobileInputCodeDialog(
                     .fillMaxWidth()
                     .widthIn(max = 380.dp)
                     .frostedModalSurface(RoundedCornerShape(24.dp))
+                    .verticalScroll(rememberScrollState())
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
