@@ -958,4 +958,35 @@ class CoreModelsAndUpdaterTest {
         assertEquals(18, cleanFollows.first().latestEpisodeCount)
         assertEquals("庆余年第二季", cleanFollows.first().normKey)
     }
+
+    @Test
+    fun streamingSearchMergeStrictlyAppendsAndNeverPrependsBeforeExistingItems() {
+        // First site responds with a partial match without cover (lower score)
+        val firstBatch = listOf(
+            VodItem(vodId = "1", vodName = "庆余年 幕后花絮", vodPic = "", siteKey = "site_a", siteName = "片源A"),
+            VodItem(vodId = "2", vodName = "庆余年 第二季", vodPic = "https://img.test/s2.jpg", siteKey = "site_a", siteName = "片源A"),
+        )
+        // Second site responds later with exact title match + cover (higher score!)
+        val secondBatch = listOf(
+            VodItem(vodId = "3", vodName = "庆余年 番外", vodPic = "", siteKey = "site_b", siteName = "片源B"),
+            VodItem(vodId = "4", vodName = "庆余年", vodPic = "https://img.test/exact.jpg", siteKey = "site_b", siteName = "片源B"),
+            VodItem(vodId = "5", vodName = "庆余年 幕后花絮", vodPic = "https://img.test/bonus.jpg", siteKey = "site_b", siteName = "片源B"),
+        )
+
+        val merged = SearchSiteCandidatePlanner.mergeAndRankSearchResults(firstBatch, secondBatch, "庆余年")
+        assertEquals(5, merged.size)
+        // Existing items stay strictly locked at indices 0 and 1 (NEVER prepended or moved!)
+        assertEquals("1", merged[0].vodId)
+        assertEquals("2", merged[1].vodId)
+        // Missing cover on existing[0] backfilled in-place without changing its index
+        assertEquals("https://img.test/bonus.jpg", merged[0].vodPic)
+        // Incoming batch is ranked internally (exact match "4" first among incoming) and appended at tail
+        assertEquals("4", merged[2].vodId)
+        assertTrue(setOf("3", "5") == setOf(merged[3].vodId, merged[4].vodId))
+
+        // Site filter chips also preserve first-seen order (site_a before site_b even though site_b has more hits!)
+        val siteOptions = SearchSiteCandidatePlanner.computeSiteHitCounts(merged)
+        assertEquals(listOf("site_a", "site_b"), siteOptions.map { it.siteKey })
+        assertEquals(listOf(2, 3), siteOptions.map { it.count })
+    }
 }

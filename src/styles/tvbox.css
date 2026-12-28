@@ -1093,7 +1093,101 @@ a:focus-visible {
   padding-top: 8px;
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 10px;
+}
+
+/* Cinema Follow Series Button (Detail + Player OSD unified) */
+@keyframes tv-follow-pop {
+  0% {
+    transform: scale(0.84) rotate(-10deg);
+  }
+  55% {
+    transform: scale(1.14) rotate(8deg);
+  }
+  100% {
+    transform: scale(1) rotate(0deg);
+  }
+}
+
+.tv-follow-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  padding: 10px 16px;
+  border-radius: 999px;
+  background: linear-gradient(180deg, rgba(22, 31, 52, 0.86) 0%, rgba(15, 22, 37, 0.82) 100%);
+  border: 1px solid rgba(148, 226, 255, 0.28);
+  color: #f4f7fc;
+  font-size: 13.5px;
+  font-weight: 600;
+  transition:
+    background 0.2s ease,
+    border-color 0.2s ease,
+    box-shadow 0.2s ease,
+    color 0.2s ease,
+    transform 0.16s ease;
+}
+
+.tv-follow-btn:hover {
+  border-color: rgba(255, 146, 94, 0.52);
+  background: linear-gradient(135deg, rgba(255, 107, 43, 0.16) 0%, rgba(22, 31, 52, 0.88) 100%);
+  color: #fff2ea;
+  transform: translateY(-1px);
+}
+
+.tv-follow-btn .tv-follow-icon {
+  display: inline-flex;
+  align-items: center;
+  color: #8be2fa;
+  transition: color 0.2s ease;
+}
+
+.tv-follow-btn:hover .tv-follow-icon {
+  color: #ff9c66;
+}
+
+.tv-follow-btn.is-active {
+  background: linear-gradient(135deg, rgba(255, 107, 43, 0.28) 0%, rgba(255, 159, 67, 0.15) 100%);
+  border-color: rgba(255, 146, 94, 0.66);
+  color: #ffdec9;
+  font-weight: 650;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 206, 178, 0.22),
+    0 6px 18px rgba(255, 107, 43, 0.22);
+}
+
+.tv-follow-btn.is-active:hover {
+  background: linear-gradient(135deg, rgba(255, 107, 43, 0.36) 0%, rgba(255, 159, 67, 0.2) 100%);
+  border-color: rgba(255, 158, 102, 0.82);
+}
+
+.tv-follow-btn.is-active .tv-follow-icon {
+  color: #ff9c66;
+  animation: tv-follow-pop 0.34s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.tv-follow-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #ff8243;
+  box-shadow: 0 0 8px rgba(255, 130, 67, 0.85);
+  flex-shrink: 0;
+}
+
+.tv-follow-btn.is-compact {
+  padding: 6px 12px;
+  font-size: 12.5px;
+  gap: 5px;
+}
+
+.tv-follow-btn.is-compact .tv-follow-dot {
+  width: 5px;
+  height: 5px;
 }
 
 .tv-hero-play-btn {
@@ -1455,6 +1549,13 @@ html.tv-native-mpv-active .tv-app-shell > .tv-mobile-bottom-nav {
   font-size: 18px;
   font-weight: 600;
   color: var(--tv-text);
+}
+
+.tv-osd-top-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  flex-shrink: 0;
 }
 
 .tv-osd-clock {
@@ -3992,7 +4093,14 @@ body,
     white-space: nowrap;
   }
 
-  .tv-osd-clock {
+  .tv-osd-top-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+.tv-osd-clock {
     display: none;
   }
 

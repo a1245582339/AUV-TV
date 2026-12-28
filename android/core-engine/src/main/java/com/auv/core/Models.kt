@@ -914,7 +914,6 @@ object SearchSiteCandidatePlanner {
         }
         return counts.entries
             .map { (k, pair) -> SearchSiteFilterOption(siteKey = k, displayName = pair.first, count = pair.second) }
-            .sortedByDescending { it.count }
     }
 
     fun filterResultsBySite(results: List<VodItem>, siteFilter: String): List<VodItem> {
@@ -942,21 +941,42 @@ object SearchSiteCandidatePlanner {
         return score
     }
 
+    /**
+     * Strictly append-only streaming merge: preserves the exact order of already-displayed
+     * [existing] results (never prepending or reshuffling cards under the user's finger), ranks
+     * only the newly arrived [incoming] batch by relevance, appends it to the tail, and backfills
+     * missing covers in-place without moving any item's position.
+     */
     fun mergeAndRankSearchResults(
         existing: List<VodItem>,
         incoming: List<VodItem>,
         keyword: String,
     ): List<VodItem> {
         val seen = HashSet<String>(existing.size + incoming.size)
-        val merged = ArrayList<VodItem>(existing.size + incoming.size)
+        val preserved = ArrayList<VodItem>(existing.size)
         for (item in existing) {
             val k = "${item.siteKey}::${item.vodId}::${item.vodName}"
-            if (seen.add(k)) merged.add(item)
+            if (seen.add(k)) preserved.add(item)
         }
+
+        val freshUnique = ArrayList<VodItem>(incoming.size)
         for (item in incoming) {
             val k = "${item.siteKey}::${item.vodId}::${item.vodName}"
-            if (seen.add(k)) merged.add(item)
+            if (seen.add(k)) freshUnique.add(item)
         }
+
+        val rankedFresh = if (freshUnique.size > 1) {
+            freshUnique.sortedWith(
+                compareByDescending<VodItem> { scoreRelevance(it, keyword) }
+                    .thenByDescending { it.vodPic.isNotBlank() },
+            )
+        } else {
+            freshUnique
+        }
+
+        val merged = ArrayList<VodItem>(preserved.size + rankedFresh.size)
+        merged.addAll(preserved)
+        merged.addAll(rankedFresh)
 
         val coverByNorm = HashMap<String, String>()
         for (item in merged) {
@@ -967,7 +987,7 @@ object SearchSiteCandidatePlanner {
                 }
             }
         }
-        val enriched = if (coverByNorm.isEmpty()) {
+        return if (coverByNorm.isEmpty()) {
             merged
         } else {
             merged.map { item ->
@@ -980,10 +1000,5 @@ object SearchSiteCandidatePlanner {
                 }
             }
         }
-
-        return enriched.sortedWith(
-            compareByDescending<VodItem> { scoreRelevance(it, keyword) }
-                .thenByDescending { it.vodPic.isNotBlank() },
-        )
     }
 }

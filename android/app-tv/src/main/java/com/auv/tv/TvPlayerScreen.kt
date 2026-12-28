@@ -25,8 +25,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -85,9 +89,16 @@ fun TvPlayerScreen(
     val resolve by vm.resolveState.collectAsState()
     val liveDetail by vm.currentDetail.collectAsState()
     val lineProbes by vm.lineProbes.collectAsState()
+    val follows by vm.follows.collectAsState()
 
     val activeDetail = remember(liveDetail, detail) {
         liveDetail?.takeIf { it.vodId == detail.vodId && it.playLines.size >= detail.playLines.size } ?: detail
+    }
+    val normTitle = remember(activeDetail.vodName) {
+        MediaTitleNormalizer.normalizeTitle(activeDetail.vodName)
+    }
+    val isFollowed = remember(follows, normTitle) {
+        normTitle.isNotBlank() && follows.any { it.normKey == normTitle }
     }
 
     var lineIndex by remember { mutableIntStateOf(initialLineIndex) }
@@ -499,28 +510,64 @@ fun TvPlayerScreen(
                             }
                         }
 
-                        val statusIsActive = isLoadingOrBuffering || pState.isPlaying
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(if (statusIsActive) TvCinema.AccentCyanSoft else TvCinema.WarmBadgeBg)
-                                .border(
-                                    width = 0.9.dp,
-                                    color = if (statusIsActive) TvCinema.AccentCyanBorder else TvCinema.WarmBadgeBorder,
-                                    shape = RoundedCornerShape(999.dp),
-                                )
-                                .padding(horizontal = 14.dp, vertical = 6.dp),
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(
-                                text = when {
-                                    isLoadingOrBuffering -> "加载中"
-                                    pState.isPlaying -> "正在播放"
-                                    else -> "已暂停"
-                                },
-                                color = if (statusIsActive) TvCinema.AccentCyan else TvCinema.WarmBadgeText,
-                                fontSize = 12.5.sp,
-                                fontWeight = FontWeight.Bold,
-                            )
+                            if (isFollowed) {
+                                Row(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(Color(0xCC2B1512))
+                                        .border(0.9.dp, Color(0x99FF925E), RoundedCornerShape(999.dp))
+                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(6.dp)
+                                            .clip(CircleShape)
+                                            .background(Color(0xFFFF8243)),
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Icon(
+                                        Icons.Rounded.NotificationsActive,
+                                        contentDescription = null,
+                                        tint = Color(0xFFFF9E66),
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(
+                                        "已追更",
+                                        color = Color(0xFFFFDFC8),
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                }
+                            }
+                            val statusIsActive = isLoadingOrBuffering || pState.isPlaying
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(if (statusIsActive) TvCinema.AccentCyanSoft else TvCinema.WarmBadgeBg)
+                                    .border(
+                                        width = 0.9.dp,
+                                        color = if (statusIsActive) TvCinema.AccentCyanBorder else TvCinema.WarmBadgeBorder,
+                                        shape = RoundedCornerShape(999.dp),
+                                    )
+                                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                            ) {
+                                Text(
+                                    text = when {
+                                        isLoadingOrBuffering -> "加载中"
+                                        pState.isPlaying -> "正在播放"
+                                        else -> "已暂停"
+                                    },
+                                    color = if (statusIsActive) TvCinema.AccentCyan else TvCinema.WarmBadgeText,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
                         }
                     }
                 }
@@ -561,7 +608,7 @@ fun TvPlayerScreen(
                                 fontWeight = FontWeight.SemiBold,
                             )
                             Text(
-                                "确认键 暂停/播放  ·  左右 快退/快进  ·  下键 选集  ·  上键 设置",
+                                "确认键 暂停/播放  ·  左右 快退/快进  ·  下键 选集  ·  上键 追更/设置",
                                 color = TvCinema.TextSecondary,
                                 fontSize = 13.sp,
                             )
@@ -714,6 +761,17 @@ fun TvPlayerScreen(
                         }
                         TvPlayerDrawer.SETTINGS -> {
                             LazyColumn(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                                item {
+                                    Text("剧集追更", color = TvCinema.TextMuted, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                                    Spacer(Modifier.height(8.dp))
+                                    TvCinemaFollowButton(
+                                        isFollowed = isFollowed,
+                                        followedLabel = "已追更（点击取消）",
+                                        unfollowedLabel = "追更本剧",
+                                        onClick = { vm.toggleFollow(activeDetail) },
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
                                 item {
                                     Text("播放倍速", color = TvCinema.TextMuted, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                                     Spacer(Modifier.height(8.dp))

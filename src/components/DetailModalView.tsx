@@ -527,7 +527,10 @@ export const DetailModalView: React.FC<DetailModalViewProps> = ({
                 aria-pressed={isFollowed}
                 onClick={handleToggleFollow}
               >
-                {isFollowed ? <BellRing size={15} /> : <Bell size={15} />}
+                {isFollowed && <span className="tv-follow-dot" aria-hidden="true" />}
+                <span className="tv-follow-icon" aria-hidden="true">
+                  {isFollowed ? <BellRing size={15} /> : <Bell size={15} />}
+                </span>
                 <span>{isFollowed ? '已追更' : '追更'}</span>
               </button>
 

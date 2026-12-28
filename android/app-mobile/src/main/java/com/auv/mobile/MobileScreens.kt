@@ -170,6 +170,8 @@ import dev.chrisbanes.haze.haze
 import dev.chrisbanes.haze.hazeChild
 import com.auv.core.AmbientPalette
 import com.auv.core.ApkDownloadProgress
+import com.auv.core.ApkUpdateDownloadController
+import com.auv.core.ApkUpdateDownloadState
 import com.auv.core.ApkUpdater
 import com.auv.core.AuvAnalytics
 import com.auv.core.AuvMediaPlayer
@@ -241,8 +243,43 @@ fun MobileRootScreen(vm: MobileViewModel) {
     val activity = context as? Activity
     val scope = rememberCoroutineScope()
     var lastBackPressMs by remember { mutableLongStateOf(0L) }
-    var downloadState by remember { mutableStateOf<ApkDownloadProgress?>(null) }
-    var downloadJob by remember { mutableStateOf<Job?>(null) }
+    val updateDownloadUi by ApkUpdateDownloadController.state.collectAsState()
+    val downloadState: ApkDownloadProgress? = (updateDownloadUi as? ApkUpdateDownloadState.Downloading)?.progress
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var lifecycleResumeTick by remember { mutableIntStateOf(0) }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                lifecycleResumeTick += 1
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    LaunchedEffect(updateDownloadUi, lifecycleResumeTick) {
+        when (val st = updateDownloadUi) {
+            is ApkUpdateDownloadState.ReadyToInstall -> {
+                val isForeground = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+                if (isForeground) {
+                    val launched = ApkUpdater.launchApkInstaller(
+                        context = context,
+                        apkFile = java.io.File(st.apkPath),
+                        fileProviderAuthority = st.fileProviderAuthority,
+                    )
+                    if (launched) {
+                        ApkUpdateDownloadController.clearReadyNotification(context)
+                        ApkUpdateDownloadController.consumeTerminalEvent(st.sessionId)
+                        vm.dismissUpdate()
+                    }
+                }
+            }
+            is ApkUpdateDownloadState.Failed -> {
+                vm.showToast(st.message)
+                ApkUpdateDownloadController.consumeTerminalEvent(st.sessionId)
+            }
+            else -> {}
+        }
+    }
     var showInputCodeModal by remember { mutableStateOf(false) }
     var showDrivePickerModal by remember { mutableStateOf(false) }
     var showPan123LoginModal by remember { mutableStateOf(false) }
@@ -825,31 +862,38 @@ fun MobileRootScreen(vm: MobileViewModel) {
                     }
                 },
                 confirmButton = {
+                    val readyUpdate = updateDownloadUi as? ApkUpdateDownloadState.ReadyToInstall
                     WhitePrimaryPill(
-                        label = if (downloadState != null) "下载中" else "立即更新",
+                        label = when {
+                            downloadState != null -> "下载中"
+                            readyUpdate != null -> "立即安装"
+                            else -> "立即更新"
+                        },
                         enabled = downloadState == null,
                         onClick = {
-                            AuvAnalytics.track(
-                                "app_update_install_started",
-                                mapOf("target_version" to upd.version),
-                            )
-                            downloadJob?.cancel()
-                            downloadJob = scope.launch {
-                                downloadState = ApkDownloadProgress(fraction = 0f, stageLabel = "正在优选最快通道…")
-                                var ok = false
-                                try {
-                                    ok = ApkUpdater.downloadAndInstallApk(
-                                        context = context,
-                                        downloadUrl = upd.downloadUrl,
-                                        fileProviderAuthority = "${BuildConfig.APPLICATION_ID}.fileprovider",
-                                        mirrors = upd.mirrors,
-                                        onProgressUpdate = { downloadState = it },
-                                    )
-                                } finally {
-                                    downloadState = null
-                                    downloadJob = null
+                            if (readyUpdate != null) {
+                                val launched = ApkUpdater.launchApkInstaller(
+                                    context = context,
+                                    apkFile = java.io.File(readyUpdate.apkPath),
+                                    fileProviderAuthority = readyUpdate.fileProviderAuthority,
+                                )
+                                if (launched) {
+                                    ApkUpdateDownloadController.clearReadyNotification(context)
+                                    ApkUpdateDownloadController.consumeTerminalEvent(readyUpdate.sessionId)
+                                    vm.dismissUpdate()
+                                } else {
+                                    vm.showToast("无法拉起安装器，请检查安装未知应用权限")
                                 }
-                                if (ok) vm.dismissUpdate() else vm.showToast("更新包下载失败，请稍后重试")
+                            } else {
+                                AuvAnalytics.track(
+                                    "app_update_install_started",
+                                    mapOf("target_version" to upd.version),
+                                )
+                                ApkUpdateDownloadController.startDownload(
+                                    context = context,
+                                    update = upd,
+                                    fileProviderAuthority = "${BuildConfig.APPLICATION_ID}.fileprovider",
+                                )
                             }
                         },
                     )
@@ -858,9 +902,7 @@ fun MobileRootScreen(vm: MobileViewModel) {
                     TextButton(
                         onClick = {
                             if (downloadState != null) {
-                                downloadJob?.cancel()
-                                downloadJob = null
-                                downloadState = null
+                                ApkUpdateDownloadController.cancelDownload(context)
                             } else {
                                 vm.dismissUpdate()
                             }
@@ -4289,10 +4331,8 @@ private fun MobileDetailScreen(vm: MobileViewModel, titleHint: String, onBack: (
                                         vm.openPlayer(det, safeLineIdx, 0)
                                     }
                                 }
-                                FrostedIconPill(
-                                    label = if (isFollowed) "已追更" else "追更",
-                                    icon = if (isFollowed) Icons.Rounded.NotificationsActive else Icons.Rounded.NotificationsNone,
-                                    highlighted = isFollowed,
+                                CinemaFollowButton(
+                                    isFollowed = isFollowed,
                                     onClick = {
                                         val nowFollowed = vm.toggleFollow(det)
                                         if (nowFollowed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -5375,6 +5415,100 @@ fun FrostedGlassPill(label: String, onClick: () -> Unit) {
             .padding(horizontal = 16.dp, vertical = 10.dp),
     ) {
         Text(label, color = CinemaTheme.TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+    }
+}
+
+@Composable
+fun CinemaFollowButton(
+    isFollowed: Boolean,
+    onClick: () -> Unit,
+    compact: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
+    val shape = RoundedCornerShape(999.dp)
+    val iconScale by animateFloatAsState(
+        targetValue = if (isFollowed) 1.08f else 1f,
+        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium),
+        label = "followIconScale",
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (isFollowed) Color(0xA6FF925E) else CinemaTheme.GlassHighlight,
+        animationSpec = tween(durationMillis = 200),
+        label = "followBorderColor",
+    )
+    val labelColor by animateColorAsState(
+        targetValue = if (isFollowed) Color(0xFFFFDEC9) else CinemaTheme.TextPrimary,
+        animationSpec = tween(durationMillis = 200),
+        label = "followLabelColor",
+    )
+    val iconTint by animateColorAsState(
+        targetValue = if (isFollowed) Color(0xFFFF9C66) else CinemaTheme.IceCrystal,
+        animationSpec = tween(durationMillis = 200),
+        label = "followIconTint",
+    )
+
+    val surfaceMod = if (isFollowed) {
+        modifier
+            .shadow(
+                elevation = if (compact) 8.dp else 12.dp,
+                shape = shape,
+                ambientColor = Color(0x4DFF6B2B),
+                spotColor = Color(0x4DFF6B2B),
+            )
+            .clip(shape)
+            .background(Color(0xCC161018))
+            .background(
+                Brush.horizontalGradient(
+                    listOf(Color(0x45FF6B2B), Color(0x28FF9F43)),
+                ),
+            )
+            .border(1.dp, borderColor, shape)
+    } else {
+        modifier
+            .clip(shape)
+            .background(CinemaTheme.GlassSurfaceBrush)
+            .border(0.9.dp, borderColor, shape)
+    }
+
+    Row(
+        modifier = surfaceMod
+            .clickable(onClick = onClick)
+            .padding(
+                horizontal = if (compact) 12.dp else 16.dp,
+                vertical = if (compact) 7.dp else 10.dp,
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center,
+    ) {
+        if (isFollowed) {
+            Box(
+                modifier = Modifier
+                    .size(if (compact) 5.5.dp else 6.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFFFF8243)),
+            )
+            Spacer(Modifier.width(if (compact) 5.dp else 6.dp))
+        }
+        Icon(
+            imageVector = if (isFollowed) Icons.Rounded.NotificationsActive else Icons.Rounded.NotificationsNone,
+            contentDescription = if (isFollowed) "已追更" else "追更",
+            tint = iconTint,
+            modifier = Modifier
+                .size(if (compact) 15.dp else 16.dp)
+                .graphicsLayer {
+                    scaleX = iconScale
+                    scaleY = iconScale
+                },
+        )
+        Spacer(Modifier.width(if (compact) 4.dp else 5.dp))
+        Text(
+            text = if (isFollowed) "已追更" else "追更",
+            color = labelColor,
+            fontSize = if (compact) 12.sp else 13.sp,
+            fontWeight = if (isFollowed) FontWeight.Bold else FontWeight.SemiBold,
+            maxLines = 1,
+            softWrap = false,
+        )
     }
 }
 

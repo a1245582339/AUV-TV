@@ -133,6 +133,8 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.auv.core.AmbientPalette
 import com.auv.core.ApkDownloadProgress
+import com.auv.core.ApkUpdateDownloadController
+import com.auv.core.ApkUpdateDownloadState
 import com.auv.core.ApkUpdater
 import com.auv.core.AuvAnalytics
 import com.auv.core.AuvMediaPlayer
@@ -195,8 +197,43 @@ fun TvRootScreen(vm: TvViewModel) {
     val activity = context as? Activity
     val scope = rememberCoroutineScope()
     var lastBackMs by remember { mutableLongStateOf(0L) }
-    var downloadState by remember { mutableStateOf<ApkDownloadProgress?>(null) }
-    var downloadJob by remember { mutableStateOf<Job?>(null) }
+    val updateDownloadUi by ApkUpdateDownloadController.state.collectAsState()
+    val downloadState: ApkDownloadProgress? = (updateDownloadUi as? ApkUpdateDownloadState.Downloading)?.progress
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var lifecycleResumeTick by remember { mutableIntStateOf(0) }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                lifecycleResumeTick += 1
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    LaunchedEffect(updateDownloadUi, lifecycleResumeTick) {
+        when (val st = updateDownloadUi) {
+            is ApkUpdateDownloadState.ReadyToInstall -> {
+                val isForeground = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+                if (isForeground) {
+                    val launched = ApkUpdater.launchApkInstaller(
+                        context = context,
+                        apkFile = java.io.File(st.apkPath),
+                        fileProviderAuthority = st.fileProviderAuthority,
+                    )
+                    if (launched) {
+                        ApkUpdateDownloadController.clearReadyNotification(context)
+                        ApkUpdateDownloadController.consumeTerminalEvent(st.sessionId)
+                        vm.dismissUpdate()
+                    }
+                }
+            }
+            is ApkUpdateDownloadState.Failed -> {
+                vm.showBanner(st.message)
+                ApkUpdateDownloadController.consumeTerminalEvent(st.sessionId)
+            }
+            else -> {}
+        }
+    }
     var tvClaimErrorEpoch by remember { mutableIntStateOf(0) }
     var showDrivePickerDialog by remember { mutableStateOf(false) }
     var showPan123LoginDialog by remember { mutableStateOf(false) }
@@ -774,30 +811,33 @@ fun TvRootScreen(vm: TvViewModel) {
                     }
                 },
                 confirmButton = {
+                    val readyUpdate = updateDownloadUi as? ApkUpdateDownloadState.ReadyToInstall
                     TvFocusCard(
                         onClick = {
                             if (downloadState == null) {
-                                AuvAnalytics.track(
-                                    "app_update_install_started",
-                                    mapOf("target_version" to upd.version),
-                                )
-                                downloadJob?.cancel()
-                                downloadJob = scope.launch {
-                                    downloadState = ApkDownloadProgress(fraction = 0f, stageLabel = "正在优选最快通道…")
-                                    var ok = false
-                                    try {
-                                        ok = ApkUpdater.downloadAndInstallApk(
-                                            context = context,
-                                            downloadUrl = upd.downloadUrl,
-                                            fileProviderAuthority = "${BuildConfig.APPLICATION_ID}.fileprovider",
-                                            mirrors = upd.mirrors,
-                                            onProgressUpdate = { downloadState = it },
-                                        )
-                                    } finally {
-                                        downloadState = null
-                                        downloadJob = null
+                                if (readyUpdate != null) {
+                                    val launched = ApkUpdater.launchApkInstaller(
+                                        context = context,
+                                        apkFile = java.io.File(readyUpdate.apkPath),
+                                        fileProviderAuthority = readyUpdate.fileProviderAuthority,
+                                    )
+                                    if (launched) {
+                                        ApkUpdateDownloadController.clearReadyNotification(context)
+                                        ApkUpdateDownloadController.consumeTerminalEvent(readyUpdate.sessionId)
+                                        vm.dismissUpdate()
+                                    } else {
+                                        vm.showBanner("无法拉起安装器，请检查系统安装权限")
                                     }
-                                    if (ok) vm.dismissUpdate() else vm.showBanner("更新包下载失败，请稍后重试")
+                                } else {
+                                    AuvAnalytics.track(
+                                        "app_update_install_started",
+                                        mapOf("target_version" to upd.version),
+                                    )
+                                    ApkUpdateDownloadController.startDownload(
+                                        context = context,
+                                        update = upd,
+                                        fileProviderAuthority = "${BuildConfig.APPLICATION_ID}.fileprovider",
+                                    )
                                 }
                             }
                         },
@@ -805,7 +845,11 @@ fun TvRootScreen(vm: TvViewModel) {
                         cornerRadius = 999.dp,
                     ) {
                         Text(
-                            if (downloadState != null) "下载中" else "立即安装更新",
+                            when {
+                                downloadState != null -> "下载中"
+                                readyUpdate != null -> "立即安装"
+                                else -> "立即安装更新"
+                            },
                             color = TvCinema.OnPrimaryCta,
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
@@ -816,9 +860,7 @@ fun TvRootScreen(vm: TvViewModel) {
                     TextButton(
                         onClick = {
                             if (downloadState != null) {
-                                downloadJob?.cancel()
-                                downloadJob = null
-                                downloadState = null
+                                ApkUpdateDownloadController.cancelDownload(context)
                             } else {
                                 vm.dismissUpdate()
                             }
@@ -827,6 +869,70 @@ fun TvRootScreen(vm: TvViewModel) {
                         Text(if (downloadState != null) "取消下载" else "稍后再说", color = TvCinema.TextMuted)
                     }
                 },
+            )
+        }
+    }
+}
+
+@Composable
+fun TvCinemaFollowButton(
+    isFollowed: Boolean,
+    onClick: () -> Unit,
+    followedLabel: String = "已追更",
+    unfollowedLabel: String = "追更",
+    modifier: Modifier = Modifier,
+) {
+    TvFocusCard(
+        onClick = onClick,
+        selected = isFollowed,
+        idleBg = if (isFollowed) Color(0xD92B1512) else TvCinema.GlassFill,
+        cornerRadius = 999.dp,
+        modifier = modifier,
+    ) { focused ->
+        Row(
+            modifier = Modifier
+                .background(
+                    if (isFollowed) {
+                        Brush.horizontalGradient(listOf(Color(0x45FF6B2B), Color(0x24FF9F43)))
+                    } else {
+                        SolidColor(Color.Transparent)
+                    },
+                )
+                .padding(horizontal = 20.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+        ) {
+            if (isFollowed) {
+                Box(
+                    modifier = Modifier
+                        .size(6.5.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xFFFF8243)),
+                )
+                Spacer(Modifier.width(7.dp))
+            }
+            Icon(
+                imageVector = if (isFollowed) Icons.Rounded.NotificationsActive else Icons.Rounded.NotificationsNone,
+                contentDescription = null,
+                tint = when {
+                    isFollowed -> Color(0xFFFF9E66)
+                    focused -> TvCinema.AccentCyan
+                    else -> TvCinema.TextSecondary
+                },
+                modifier = Modifier.size(17.dp),
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = if (isFollowed) followedLabel else unfollowedLabel,
+                color = when {
+                    isFollowed -> Color(0xFFFFDFC8)
+                    focused -> TvCinema.AccentCyan
+                    else -> TvCinema.TextPrimary
+                },
+                fontWeight = FontWeight.Bold,
+                fontSize = 15.sp,
+                maxLines = 1,
+                softWrap = false,
             )
         }
     }
@@ -3868,39 +3974,10 @@ private fun TvDetailStage(vm: TvViewModel, titleHint: String, onBack: () -> Unit
                                     }
                                 }
                             }
-                            TvFocusCard(
+                            TvCinemaFollowButton(
+                                isFollowed = isFollowed,
                                 onClick = { vm.toggleFollow(det) },
-                                selected = isFollowed,
-                                idleBg = if (isFollowed) Color(0xCC2C1814) else TvCinema.GlassFill,
-                                cornerRadius = 999.dp,
-                            ) { focused ->
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Icon(
-                                        imageVector = if (isFollowed) Icons.Rounded.NotificationsActive else Icons.Rounded.NotificationsNone,
-                                        contentDescription = null,
-                                        tint = when {
-                                            isFollowed -> TvCinema.WarmBadgeText
-                                            focused -> TvCinema.AccentCyan
-                                            else -> TvCinema.TextSecondary
-                                        },
-                                        modifier = Modifier.size(17.dp),
-                                    )
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(
-                                        text = if (isFollowed) "已追更" else "追更",
-                                        color = when {
-                                            isFollowed -> TvCinema.WarmBadgeText
-                                            focused -> TvCinema.AccentCyan
-                                            else -> TvCinema.TextPrimary
-                                        },
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 15.sp,
-                                    )
-                                }
-                            }
+                            )
                             TvFocusCard(onClick = onBack, cornerRadius = 999.dp) { focused ->
                                 Text(
                                     "返回",

@@ -8,6 +8,7 @@ import androidx.core.content.FileProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -20,6 +21,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import okhttp3.Call
@@ -41,6 +43,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -554,12 +557,21 @@ object ApkUpdater {
         val probeTargets = candidates.take(8)
         val results = CopyOnWriteArrayList<MirrorProbeResult>()
         val activeCalls = CopyOnWriteArrayList<Call>()
+        val aborted = AtomicBoolean(false)
         val doneSignal = CompletableDeferred<Unit>()
         val remaining = AtomicInteger(probeTargets.size)
         val firstWinnerAt = AtomicLong(0L)
 
+        // Immediately cancel all blocking probe sockets when parent download job is cancelled.
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion {
+            aborted.set(true)
+            doneSignal.complete(Unit)
+            activeCalls.forEach { runCatching { it.cancel() } }
+        }
+
         val jobs = probeTargets.map { url ->
             launch(Dispatchers.IO) {
+                if (aborted.get() || !isActive) return@launch
                 val startNs = System.nanoTime()
                 val req = Request.Builder()
                     .url(url)
@@ -568,8 +580,14 @@ object ApkUpdater {
                     .build()
                 val call = probeHttp.newCall(req)
                 activeCalls.add(call)
+                if (aborted.get() || !isActive) {
+                    runCatching { call.cancel() }
+                    activeCalls.remove(call)
+                    return@launch
+                }
                 try {
                     call.execute().use { resp ->
+                        if (aborted.get() || !isActive) return@use
                         if (resp.code != 206 && resp.code != 200) return@use
                         val body = resp.body ?: return@use
                         val supportsRange = resp.code == 206 ||
@@ -582,15 +600,16 @@ object ApkUpdater {
                         val sample = ByteArray(PROBE_SAMPLE_BYTES.toInt())
                         var readTotal = 0
                         body.byteStream().use { input ->
-                            while (readTotal < sample.size) {
+                            while (readTotal < sample.size && !aborted.get() && isActive) {
                                 val n = input.read(sample, readTotal, sample.size - readTotal)
                                 if (n < 0) break
                                 readTotal += n
                             }
                         }
-                        if (resp.code == 200) {
+                        if (resp.code == 200 || aborted.get()) {
                             runCatching { call.cancel() }
                         }
+                        if (aborted.get() || !isActive) return@use
                         if (readTotal < 4 || !isZipMagic(sample, readTotal)) return@use
                         val elapsedMs = max(50L, (System.nanoTime() - startNs) / 1_000_000L)
                         val bps = (readTotal.toLong() * 1_000L) / elapsedMs
@@ -610,7 +629,8 @@ object ApkUpdater {
                             doneSignal.complete(Unit)
                         }
                     }
-                } catch (_: Throwable) {
+                } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
                     // Ignore failed mirror probe
                 } finally {
                     activeCalls.remove(call)
@@ -624,7 +644,7 @@ object ApkUpdater {
         // Wait until 2 fast winners arrive, or 1.1s after first winner, or 4.5s max probe window.
         val watchdog = launch {
             val deadline = System.currentTimeMillis() + 4_500L
-            while (isActive && !doneSignal.isCompleted) {
+            while (isActive && !aborted.get() && !doneSignal.isCompleted) {
                 val now = System.currentTimeMillis()
                 val first = firstWinnerAt.get()
                 if (first > 0L && now - first >= 1_100L) {
@@ -639,11 +659,17 @@ object ApkUpdater {
             }
         }
 
-        doneSignal.await()
-        watchdog.cancel()
-        activeCalls.forEach { runCatching { it.cancel() } }
-        jobs.forEach { it.cancel() }
+        try {
+            doneSignal.await()
+        } finally {
+            cancelHandle?.dispose()
+            aborted.set(true)
+            watchdog.cancel()
+            activeCalls.forEach { runCatching { it.cancel() } }
+            jobs.forEach { it.cancel() }
+        }
 
+        currentCoroutineContext().ensureActive()
         results.sortedByDescending { it.speedBytesPerSec }
     }
 
@@ -675,6 +701,15 @@ object ApkUpdater {
         val downloaded = AtomicLong(0L)
         val speedMeter = TransferSpeedMeter()
 
+        var tickerJob: Job? = null
+        var workerJobs: List<kotlinx.coroutines.Deferred<Boolean>> = emptyList()
+
+        // Immediately interrupt every active blocking OkHttp socket & stop progress ticks on cancellation.
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion {
+            aborted.set(true)
+            activeCalls.forEach { runCatching { it.cancel() } }
+        }
+
         try {
             raf.setLength(totalBytes)
 
@@ -702,18 +737,20 @@ object ApkUpdater {
             }
 
             // Smooth ~6 Hz progress emitter with real-time sliding-window speed.
-            val tickerJob = launch(Dispatchers.IO) {
+            tickerJob = launch(Dispatchers.IO) {
                 while (isActive && !aborted.get()) {
                     val cur = downloaded.get().coerceAtMost(totalBytes)
-                    onProgress(
-                        ApkDownloadProgress(
-                            fraction = (cur.toFloat() / totalBytes.toFloat()).coerceIn(0f, 0.999f),
-                            downloadedBytes = cur,
-                            totalBytes = totalBytes,
-                            speedBytesPerSec = speedMeter.bytesPerSecond(),
-                            stageLabel = "",
-                        ),
-                    )
+                    if (!aborted.get() && isActive) {
+                        onProgress(
+                            ApkDownloadProgress(
+                                fraction = (cur.toFloat() / totalBytes.toFloat()).coerceIn(0f, 0.999f),
+                                downloadedBytes = cur,
+                                totalBytes = totalBytes,
+                                speedBytesPerSec = speedMeter.bytesPerSecond(),
+                                stageLabel = "",
+                            ),
+                        )
+                    }
                     delay(150L)
                 }
             }
@@ -729,7 +766,7 @@ object ApkUpdater {
             }
 
             val workerCount = min(MAX_PARALLEL_WORKERS, max(1, queue.size))
-            val workerJobs = (0 until workerCount).map {
+            workerJobs = (0 until workerCount).map {
                 async(Dispatchers.IO) {
                     val buf = ByteArray(32 * 1024)
                     while (isActive && !aborted.get()) {
@@ -738,14 +775,21 @@ object ApkUpdater {
                         var chunkPos = chunk.start
                         var chunkDone = false
 
-                        while (isActive && !aborted.get() && !chunkDone && chunk.attempts < 6) {
+                        while (isActive && !aborted.get() && !chunkDone && chunk.attempts < 10) {
                             chunk.attempts++
                             val slot = pickMirror(triedMirrors) ?: break
                             triedMirrors.add(slot.url)
+                            if (triedMirrors.size >= mirrorList.size) {
+                                triedMirrors.clear()
+                            }
 
                             slot.semaphore.acquire()
                             var call: Call? = null
+                            var hadError = false
                             try {
+                                if (aborted.get() || !isActive) {
+                                    throw CancellationException("Download cancelled")
+                                }
                                 val expected = chunk.end - chunkPos + 1L
                                 val req = Request.Builder()
                                     .url(slot.url)
@@ -754,20 +798,30 @@ object ApkUpdater {
                                     .build()
                                 call = chunkHttp.newCall(req)
                                 activeCalls.add(call)
+                                if (aborted.get() || !isActive) {
+                                    runCatching { call.cancel() }
+                                    throw CancellationException("Download cancelled")
+                                }
                                 val chunkStartMs = System.currentTimeMillis()
                                 var attemptWritten = 0L
 
                                 call.execute().use { resp ->
+                                    if (aborted.get() || !isActive) {
+                                        throw CancellationException("Download cancelled")
+                                    }
                                     if (resp.code == 429 || resp.code == 503) {
                                         slot.penalize(cooldownMs = 5_000L, severe = false)
+                                        hadError = true
                                         return@use
                                     }
                                     if (resp.code != 206 && !(resp.code == 200 && chunkPos == 0L && chunk.end == totalBytes - 1L)) {
                                         slot.penalize(cooldownMs = 15_000L, severe = true)
+                                        hadError = true
                                         return@use
                                     }
                                     val body = resp.body ?: run {
                                         slot.penalize(cooldownMs = 10_000L, severe = true)
+                                        hadError = true
                                         return@use
                                     }
                                     val hasFasterAlternative = mirrorList.any {
@@ -776,11 +830,16 @@ object ApkUpdater {
 
                                     body.byteStream().use { input ->
                                         while (attemptWritten < expected) {
-                                            currentCoroutineContext().ensureActive()
+                                            if (aborted.get() || !isActive) {
+                                                throw CancellationException("Download cancelled")
+                                            }
                                             val toRead = min(buf.size.toLong(), expected - attemptWritten).toInt()
                                             val n = input.read(buf, 0, toRead)
                                             if (n < 0) break
                                             if (n > 0) {
+                                                if (aborted.get() || !isActive) {
+                                                    throw CancellationException("Download cancelled")
+                                                }
                                                 val bb = ByteBuffer.wrap(buf, 0, n)
                                                 var writeAt = chunkPos + attemptWritten
                                                 while (bb.hasRemaining()) {
@@ -813,26 +872,41 @@ object ApkUpdater {
                                     chunkDone = true
                                 } else if (attemptWritten == 0L) {
                                     slot.penalize(cooldownMs = 8_000L, severe = true)
+                                    hadError = true
                                 }
                             } catch (t: Throwable) {
-                                if (t is CancellationException || !isActive) throw t
+                                if (t is CancellationException) throw t
+                                // Convert socket-close / ClosedChannelException caused by cancellation
+                                // into CancellationException so it NEVER crashes the caller's scope.
+                                if (aborted.get() || !isActive) {
+                                    throw CancellationException("Download cancelled")
+                                }
                                 slot.penalize(cooldownMs = 8_000L, severe = true)
+                                hadError = true
                             } finally {
                                 call?.let { activeCalls.remove(it) }
                                 slot.semaphore.release()
                             }
+
+                            if (hadError && !chunkDone && isActive && !aborted.get()) {
+                                delay(250L)
+                            }
                         }
 
                         if (!chunkDone) {
+                            if (aborted.get() || !isActive) {
+                                throw CancellationException("Download cancelled")
+                            }
                             aborted.set(true)
                             return@async false
                         }
                     }
-                    true
+                    !aborted.get() && isActive
                 }
             }
 
             val allOk = workerJobs.awaitAll().all { it }
+            currentCoroutineContext().ensureActive()
             tickerJob.cancel()
             if (allOk && !aborted.get() && downloaded.get() >= totalBytes) {
                 channel.force(false)
@@ -851,7 +925,16 @@ object ApkUpdater {
             }
         } finally {
             withContext(NonCancellable) {
+                aborted.set(true)
+                cancelHandle?.dispose()
+                tickerJob?.cancel()
                 activeCalls.forEach { runCatching { it.cancel() } }
+                workerJobs.forEach { it.cancel() }
+                // Wait for worker/ticker coroutines to finish writing BEFORE closing the file channel!
+                withTimeoutOrNull(3_000L) {
+                    runCatching { tickerJob?.join() }
+                    workerJobs.forEach { runCatching { it.join() } }
+                }
                 runCatching { channel.close() }
                 runCatching { raf.close() }
             }
@@ -863,74 +946,108 @@ object ApkUpdater {
         candidates: List<String>,
         onProgress: (ApkDownloadProgress) -> Unit,
     ): Boolean {
-        for (candidateUrl in candidates) {
-            currentCoroutineContext().ensureActive()
-            val speedMeter = TransferSpeedMeter()
-            val ok = runCatching {
-                val req = Request.Builder()
-                    .url(candidateUrl)
-                    .header("Accept-Encoding", "identity")
-                    .build()
-                streamHttp.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use false
-                    val body = resp.body ?: return@use false
-                    val total = body.contentLength()
-                    var written = 0L
-                    var lastEmitMs = 0L
-                    var verifiedMagic = false
-                    body.byteStream().use { input ->
-                        apkFile.outputStream().use { output ->
-                            val buf = ByteArray(32 * 1024)
-                            while (true) {
-                                currentCoroutineContext().ensureActive()
-                                val n = input.read(buf)
-                                if (n < 0) break
-                                if (n == 0) continue
-                                if (!verifiedMagic) {
-                                    if (written == 0L && n >= 4 && !isZipMagic(buf, n)) {
-                                        return@use false
+        val aborted = AtomicBoolean(false)
+        val activeCall = AtomicReference<Call?>(null)
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion {
+            aborted.set(true)
+            activeCall.get()?.cancel()
+        }
+
+        try {
+            for (candidateUrl in candidates) {
+                currentCoroutineContext().ensureActive()
+                if (aborted.get()) throw CancellationException("Download cancelled")
+                val speedMeter = TransferSpeedMeter()
+                val ok = try {
+                    val req = Request.Builder()
+                        .url(candidateUrl)
+                        .header("Accept-Encoding", "identity")
+                        .build()
+                    val call = streamHttp.newCall(req)
+                    activeCall.set(call)
+                    if (aborted.get() || !currentCoroutineContext().isActive) {
+                        runCatching { call.cancel() }
+                        throw CancellationException("Download cancelled")
+                    }
+                    call.execute().use { resp ->
+                        if (aborted.get() || !currentCoroutineContext().isActive) {
+                            throw CancellationException("Download cancelled")
+                        }
+                        if (!resp.isSuccessful) return@use false
+                        val body = resp.body ?: return@use false
+                        val total = body.contentLength()
+                        var written = 0L
+                        var lastEmitMs = 0L
+                        var verifiedMagic = false
+                        body.byteStream().use { input ->
+                            apkFile.outputStream().use { output ->
+                                val buf = ByteArray(32 * 1024)
+                                while (true) {
+                                    currentCoroutineContext().ensureActive()
+                                    if (aborted.get()) throw CancellationException("Download cancelled")
+                                    val n = input.read(buf)
+                                    if (n < 0) break
+                                    if (n == 0) continue
+                                    if (!verifiedMagic) {
+                                        if (written == 0L && n >= 4 && !isZipMagic(buf, n)) {
+                                            return@use false
+                                        }
+                                        verifiedMagic = true
                                     }
-                                    verifiedMagic = true
-                                }
-                                output.write(buf, 0, n)
-                                written += n.toLong()
-                                speedMeter.record(n.toLong())
-                                val now = System.currentTimeMillis()
-                                if (now - lastEmitMs >= 150L) {
-                                    lastEmitMs = now
-                                    val frac = if (total > 0L) (written.toFloat() / total.toFloat()).coerceIn(0f, 0.999f) else 0f
-                                    onProgress(
-                                        ApkDownloadProgress(
-                                            fraction = frac,
-                                            downloadedBytes = written,
-                                            totalBytes = total,
-                                            speedBytesPerSec = speedMeter.bytesPerSecond(),
-                                            stageLabel = "",
-                                        ),
-                                    )
+                                    output.write(buf, 0, n)
+                                    written += n.toLong()
+                                    speedMeter.record(n.toLong())
+                                    val now = System.currentTimeMillis()
+                                    if (now - lastEmitMs >= 150L && !aborted.get() && currentCoroutineContext().isActive) {
+                                        lastEmitMs = now
+                                        val frac = if (total > 0L) (written.toFloat() / total.toFloat()).coerceIn(0f, 0.999f) else 0f
+                                        onProgress(
+                                            ApkDownloadProgress(
+                                                fraction = frac,
+                                                downloadedBytes = written,
+                                                totalBytes = total,
+                                                speedBytesPerSec = speedMeter.bytesPerSecond(),
+                                                stageLabel = "",
+                                            ),
+                                        )
+                                    }
                                 }
                             }
                         }
+                        currentCoroutineContext().ensureActive()
+                        if (written > 1024L && (total <= 0L || written == total)) {
+                            onProgress(
+                                ApkDownloadProgress(
+                                    fraction = 1f,
+                                    downloadedBytes = written,
+                                    totalBytes = if (total > 0L) total else written,
+                                    speedBytesPerSec = speedMeter.bytesPerSecond(),
+                                    stageLabel = "",
+                                ),
+                            )
+                            true
+                        } else {
+                            false
+                        }
                     }
-                    if (written > 1024L && (total <= 0L || written == total)) {
-                        onProgress(
-                            ApkDownloadProgress(
-                                fraction = 1f,
-                                downloadedBytes = written,
-                                totalBytes = if (total > 0L) total else written,
-                                speedBytesPerSec = speedMeter.bytesPerSecond(),
-                                stageLabel = "",
-                            ),
-                        )
-                        true
-                    } else {
-                        false
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    if (aborted.get() || !currentCoroutineContext().isActive) {
+                        throw CancellationException("Download cancelled")
                     }
+                    false
+                } finally {
+                    activeCall.set(null)
                 }
-            }.getOrDefault(false)
-            if (ok) return true
+                if (ok) return true
+            }
+            return false
+        } finally {
+            aborted.set(true)
+            cancelHandle?.dispose()
+            activeCall.getAndSet(null)?.let { runCatching { it.cancel() } }
         }
-        return false
     }
 
     private fun verifyDownloadedApk(context: Context, apkFile: File, expectedTotalBytes: Long): Boolean {
@@ -953,72 +1070,111 @@ object ApkUpdater {
         return true
     }
 
+    /**
+     * Downloads and verifies the APK file to cache, returning the verified [File] or `null` on failure.
+     * Throws [CancellationException] immediately if the calling coroutine is cancelled.
+     */
+    suspend fun downloadApkFile(
+        context: Context,
+        downloadUrl: String,
+        mirrors: List<String> = emptyList(),
+        onProgressUpdate: (ApkDownloadProgress) -> Unit,
+    ): File? = withContext(Dispatchers.IO) {
+        val dir = File(context.cacheDir, "apk_updates").apply { mkdirs() }
+        val apkFile = File(dir, "auv_update.apk")
+        // Unique temp file per attempt prevents rapid cancel+retry collisions.
+        val tmpFile = File(dir, "auv_update_${System.nanoTime()}.apk.part")
+
+        val candidates = expandMirrorDownloadUrls(downloadUrl, mirrors)
+        if (candidates.isEmpty()) return@withContext null
+
+        try {
+            currentCoroutineContext().ensureActive()
+            onProgressUpdate(ApkDownloadProgress(fraction = 0f, stageLabel = "正在优选最快通道…"))
+
+            val probed = probeFastestMirrors(candidates)
+            currentCoroutineContext().ensureActive()
+
+            val rangeWinners = probed.filter { it.supportsRange && it.totalBytes > 256 * 1024L }
+            val expectedTotalBytes = rangeWinners.firstOrNull()?.totalBytes
+                ?: probed.firstOrNull { it.totalBytes > 0L }?.totalBytes
+                ?: -1L
+
+            var ok = false
+            if (rangeWinners.isNotEmpty() && expectedTotalBytes > 256 * 1024L) {
+                ok = downloadParallelRange(
+                    apkFile = tmpFile,
+                    totalBytes = expectedTotalBytes,
+                    probed = rangeWinners,
+                    fallbackUrls = candidates,
+                    onProgress = onProgressUpdate,
+                )
+            }
+
+            currentCoroutineContext().ensureActive()
+            if (!ok) {
+                if (tmpFile.exists()) tmpFile.delete()
+                val orderedStreamUrls = (probed.map { it.url } + candidates).distinct()
+                ok = downloadSingleStream(
+                    apkFile = tmpFile,
+                    candidates = orderedStreamUrls,
+                    onProgress = onProgressUpdate,
+                )
+            }
+
+            currentCoroutineContext().ensureActive()
+            if (!ok || !verifyDownloadedApk(context, tmpFile, expectedTotalBytes)) {
+                return@withContext null
+            }
+
+            if (apkFile.exists()) apkFile.delete()
+            if (!tmpFile.renameTo(apkFile)) {
+                tmpFile.copyTo(apkFile, overwrite = true)
+                tmpFile.delete()
+            }
+            apkFile
+        } finally {
+            if (tmpFile.exists()) {
+                runCatching { tmpFile.delete() }
+            }
+        }
+    }
+
+    fun launchApkInstaller(
+        context: Context,
+        apkFile: File,
+        fileProviderAuthority: String,
+    ): Boolean {
+        if (!apkFile.exists()) return false
+        return runCatching {
+            val uri: Uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                FileProvider.getUriForFile(context, fileProviderAuthority, apkFile)
+            } else {
+                Uri.fromFile(apkFile)
+            }
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(intent)
+            true
+        }.getOrDefault(false)
+    }
+
     suspend fun downloadAndInstallApk(
         context: Context,
         downloadUrl: String,
         fileProviderAuthority: String,
         mirrors: List<String> = emptyList(),
         onProgressUpdate: (ApkDownloadProgress) -> Unit,
-    ): Boolean = withContext(Dispatchers.IO) {
-        val dir = File(context.cacheDir, "apk_updates").apply { mkdirs() }
-        val apkFile = File(dir, "auv_update.apk")
-        val tmpFile = File(dir, "auv_update.apk.part")
-        if (tmpFile.exists()) tmpFile.delete()
-
-        val candidates = expandMirrorDownloadUrls(downloadUrl, mirrors)
-        if (candidates.isEmpty()) return@withContext false
-
-        onProgressUpdate(ApkDownloadProgress(fraction = 0f, stageLabel = "正在优选最快通道…"))
-
-        val probed = probeFastestMirrors(candidates)
-        val rangeWinners = probed.filter { it.supportsRange && it.totalBytes > 256 * 1024L }
-        val expectedTotalBytes = rangeWinners.firstOrNull()?.totalBytes
-            ?: probed.firstOrNull { it.totalBytes > 0L }?.totalBytes
-            ?: -1L
-
-        var ok = false
-        if (rangeWinners.isNotEmpty() && expectedTotalBytes > 256 * 1024L) {
-            ok = downloadParallelRange(
-                apkFile = tmpFile,
-                totalBytes = expectedTotalBytes,
-                probed = rangeWinners,
-                fallbackUrls = candidates,
-                onProgress = onProgressUpdate,
-            )
-        }
-
-        if (!ok) {
-            if (tmpFile.exists()) tmpFile.delete()
-            val orderedStreamUrls = (probed.map { it.url } + candidates).distinct()
-            ok = downloadSingleStream(
-                apkFile = tmpFile,
-                candidates = orderedStreamUrls,
-                onProgress = onProgressUpdate,
-            )
-        }
-
-        if (!ok || !verifyDownloadedApk(context, tmpFile, expectedTotalBytes)) {
-            if (tmpFile.exists()) tmpFile.delete()
-            return@withContext false
-        }
-
-        if (apkFile.exists()) apkFile.delete()
-        if (!tmpFile.renameTo(apkFile)) {
-            tmpFile.copyTo(apkFile, overwrite = true)
-            tmpFile.delete()
-        }
-
-        val uri: Uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            FileProvider.getUriForFile(context, fileProviderAuthority, apkFile)
-        } else {
-            Uri.fromFile(apkFile)
-        }
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, "application/vnd.android.package-archive")
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        context.startActivity(intent)
-        true
+    ): Boolean {
+        val apkFile = downloadApkFile(
+            context = context,
+            downloadUrl = downloadUrl,
+            mirrors = mirrors,
+            onProgressUpdate = onProgressUpdate,
+        ) ?: return false
+        return launchApkInstaller(context, apkFile, fileProviderAuthority)
     }
 
     /** Backwards-compatible overload emitting simple 0f..1f progress fraction. */

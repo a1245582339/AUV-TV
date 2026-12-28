@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import Hls from 'hls.js';
 import {
+  Bell,
+  BellRing,
   ChevronLeft,
   Gauge,
   ListVideo,
@@ -31,6 +33,11 @@ import {
 } from '../engine/adapters/netdiskAdapter';
 import { CLOUD_PROVIDER_META } from '../engine/cloudQrAuth';
 import { resolveEpisodePlayback } from '../engine/spiderRouter';
+import {
+  getFollowRecordByTitle,
+  markFollowUpdateRead,
+  toggleFollowSeries,
+} from '../storage/followStore';
 import {
   getPlayerSettings,
   hasCloudCredential,
@@ -291,6 +298,29 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
   >('none');
   const [subtitleCue, setSubtitleCue] = useState('');
   const [nowClock, setNowClock] = useState('');
+  const [isFollowed, setIsFollowed] = useState(() => Boolean(getFollowRecordByTitle(detail.vod_name)));
+
+  useEffect(() => {
+    if (!detail.vod_name) {
+      setIsFollowed(false);
+      return;
+    }
+    const syncFollow = () => {
+      const rec = getFollowRecordByTitle(detail.vod_name);
+      setIsFollowed(Boolean(rec));
+      if (rec?.hasUnreadUpdate) {
+        markFollowUpdateRead(detail.vod_name);
+      }
+    };
+    syncFollow();
+    window.addEventListener('tvbox-follows-updated', syncFollow);
+    return () => window.removeEventListener('tvbox-follows-updated', syncFollow);
+  }, [detail.vod_name]);
+
+  const handleToggleFollow = useCallback(() => {
+    const res = toggleFollowSeries(detail);
+    setIsFollowed(res.followed);
+  }, [detail]);
   const [speedLabel, setSpeedLabel] = useState('');
   const clientBytesWindowRef = useRef<{ bytes: number; ts: number }>({
     bytes: 0,
@@ -1673,7 +1703,23 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
                 </span>
               )}
             </div>
-            <div className="tv-osd-clock">{nowClock}</div>
+            <div className="tv-osd-top-right">
+              <button
+                type="button"
+                className={`tv-pill-btn tv-follow-btn is-compact ${isFollowed ? 'is-active' : ''}`}
+                data-testid="player-follow-btn"
+                aria-pressed={isFollowed}
+                onClick={handleToggleFollow}
+                title={isFollowed ? '取消追更' : '加入追更列表'}
+              >
+                {isFollowed && <span className="tv-follow-dot" aria-hidden="true" />}
+                <span className="tv-follow-icon" aria-hidden="true">
+                  {isFollowed ? <BellRing size={14} /> : <Bell size={14} />}
+                </span>
+                <span>{isFollowed ? '已追更' : '追更'}</span>
+              </button>
+              <div className="tv-osd-clock">{nowClock}</div>
+            </div>
           </div>
 
           <div className="tv-osd-bottom">

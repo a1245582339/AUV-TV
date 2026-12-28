@@ -2,7 +2,11 @@
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { resetSearchViewMemorySnapshot, SearchView } from '../../src/components/SearchView';
+import {
+  appendStreamingSearchBatch,
+  resetSearchViewMemorySnapshot,
+  SearchView,
+} from '../../src/components/SearchView';
 import {
   buildLiveHotSearchKeywords,
   clearDoubanHotKeywordsCache,
@@ -330,5 +334,40 @@ describe('Search history, live Douban/subscription hot search, and Home→Search
 
     act(() => root.unmount());
     container.remove();
+  });
+
+  it('strictly appends incoming streaming search batches at the tail and never prepends before existing hits', () => {
+    const first: VodItem[] = [
+      {
+        vod_id: 'a1',
+        vod_name: '庆余年 第二季',
+        vod_pic: '',
+        siteKey: 'site_a',
+        siteName: '片源A',
+      },
+    ];
+    const second: VodItem[] = [
+      {
+        vod_id: 'b2',
+        vod_name: '庆余年 番外',
+        vod_pic: '',
+        siteKey: 'site_b',
+        siteName: '片源B',
+      },
+      {
+        vod_id: 'b1',
+        vod_name: '庆余年',
+        vod_pic: 'https://img.example/qyn.jpg',
+        siteKey: 'site_b',
+        siteName: '片源B',
+      },
+    ];
+
+    const merged = appendStreamingSearchBatch(first, second, '庆余年');
+    // Existing item MUST stay locked at index 0 even though b1 has a higher exact-match score!
+    expect(merged.map((x) => x.vod_id)).toEqual(['a1', 'b1', 'b2']);
+    // Duplicate incoming items are ignored without changing order
+    const deduped = appendStreamingSearchBatch(merged, [first[0], second[1]], '庆余年');
+    expect(deduped.map((x) => x.vod_id)).toEqual(['a1', 'b1', 'b2']);
   });
 });

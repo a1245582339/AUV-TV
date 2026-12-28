@@ -56,6 +56,32 @@ let lastSearchSnapshot: {
   incomplete: false,
 };
 
+export function appendStreamingSearchBatch(
+  existing: VodItem[],
+  incoming: VodItem[],
+  keyword: string
+): VodItem[] {
+  if (incoming.length === 0) return existing;
+  const seen = new Set<string>();
+  for (const item of existing) {
+    seen.add(`${item.siteKey}::${item.vod_id}::${item.vod_name}`);
+  }
+  const rankedIncoming = filterAndRankVodItems(
+    incoming.map((item) => ({ item })),
+    keyword
+  );
+  const appended: VodItem[] = [];
+  for (const item of rankedIncoming) {
+    const key = `${item.siteKey}::${item.vod_id}::${item.vod_name}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      appended.push(item);
+    }
+  }
+  if (appended.length === 0) return existing;
+  return [...existing, ...appended];
+}
+
 export function resetSearchViewMemorySnapshot(): void {
   lastSearchSnapshot = {
     scope: '',
@@ -302,10 +328,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
         clean,
         (batch) => {
           if (batch.length === 0) return;
-          accumulatedFresh = filterAndRankVodItems(
-            [...accumulatedFresh, ...batch].map((item) => ({ item })),
-            clean
-          );
+          accumulatedFresh = appendStreamingSearchBatch(accumulatedFresh, batch, clean);
           const nextFilter = siteFilterRef.current || '__all__';
           lastSearchSnapshot = {
             scope: subscriptionScope,

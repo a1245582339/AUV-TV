@@ -1,11 +1,15 @@
 package com.auv.mobile
 
+import android.Manifest
 import android.app.Activity
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
 import android.os.Build
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -90,6 +94,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -125,9 +130,31 @@ fun MobilePlayerScreen(
     val resolveState by vm.playerResolve.collectAsState()
     val liveDetail by vm.currentDetail.collectAsState()
     val lineProbes by vm.lineProbes.collectAsState()
+    val follows by vm.follows.collectAsState()
+    val notifPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { _ -> }
 
     val activeDetail = remember(liveDetail, detail) {
         liveDetail?.takeIf { it.vodId == detail.vodId && it.playLines.size >= detail.playLines.size } ?: detail
+    }
+    val normTitle = remember(activeDetail.vodName) {
+        MediaTitleNormalizer.normalizeTitle(activeDetail.vodName)
+    }
+    val isFollowed = remember(follows, normTitle) {
+        normTitle.isNotBlank() && follows.any { it.normKey == normTitle }
+    }
+    val handleToggleFollow: () -> Unit = {
+        val nowFollowed = vm.toggleFollow(activeDetail)
+        if (nowFollowed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
     }
 
     var lineIndex by remember { mutableIntStateOf(initialLineIndex) }
@@ -527,8 +554,18 @@ fun MobilePlayerScreen(
                                 }
                             }
                             if (isFullscreen) {
-                                IconButton(onClick = { activeSheet = PlayerSheet.EPISODES }) {
-                                    Icon(Icons.AutoMirrored.Rounded.ViewList, "选集", tint = CinemaTheme.AccentCyan)
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    CinemaFollowButton(
+                                        isFollowed = isFollowed,
+                                        compact = true,
+                                        onClick = handleToggleFollow,
+                                    )
+                                    IconButton(onClick = { activeSheet = PlayerSheet.EPISODES }) {
+                                        Icon(Icons.AutoMirrored.Rounded.ViewList, "选集", tint = CinemaTheme.AccentCyan)
+                                    }
                                 }
                             }
                         }
@@ -751,27 +788,51 @@ fun MobilePlayerScreen(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            Spacer(Modifier.height(3.dp))
+                            Spacer(Modifier.height(4.dp))
                             val meta = listOfNotNull(
                                 activeDetail.siteName.takeIf { it.isNotBlank() },
                                 activeDetail.vodYear?.takeIf { it.isNotBlank() },
                                 activeDetail.vodRemarks?.takeIf { it.isNotBlank() },
                             ).joinToString(" · ")
-                            if (meta.isNotEmpty()) {
-                                Text(meta, color = CinemaTheme.TextMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-                        }
-                        resolutionBadge?.let { lbl ->
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .background(CinemaTheme.WarmBadgeBg)
-                                    .border(0.75.dp, CinemaTheme.WarmBadgeBorder, RoundedCornerShape(999.dp))
-                                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                Text(lbl, color = CinemaTheme.WarmBadgeText, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                resolutionBadge?.let { lbl ->
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(CinemaTheme.WarmBadgeBg)
+                                            .border(0.75.dp, CinemaTheme.WarmBadgeBorder, RoundedCornerShape(6.dp))
+                                            .padding(horizontal = 7.dp, vertical = 2.dp),
+                                    ) {
+                                        Text(
+                                            lbl,
+                                            color = CinemaTheme.WarmBadgeText,
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
+                                    }
+                                }
+                                if (meta.isNotEmpty()) {
+                                    Text(
+                                        meta,
+                                        color = CinemaTheme.TextMuted,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
                         }
+                        Spacer(Modifier.width(12.dp))
+                        CinemaFollowButton(
+                            isFollowed = isFollowed,
+                            compact = true,
+                            onClick = handleToggleFollow,
+                        )
                     }
 
                     Spacer(Modifier.height(14.dp))
