@@ -236,7 +236,7 @@
   background-color: transparent !important;
 }
 
-.dark .VPNavBarMenu {
+.VPNavBarMenu {
   align-items: center;
 }
 
@@ -272,6 +272,7 @@
 
 /* Prominent Top-Right Client Download CTA in Navbar (Light & Dark) */
 .VPNavBarMenuLink[href='/download'] {
+  align-self: center;
   margin-left: 8px;
   height: 34px;
   line-height: 34px;
