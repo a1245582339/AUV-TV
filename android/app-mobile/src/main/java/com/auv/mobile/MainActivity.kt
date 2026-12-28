@@ -14,6 +14,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil.Coil
 import coil.ImageLoader
+import com.auv.core.AuvAnalytics
 import com.auv.core.AuvHttpClients
 
 class MainActivity : ComponentActivity() {
@@ -21,6 +22,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AuvAnalytics.init(
+            store = vm.repo.store,
+            appPlatform = AuvAnalytics.PLATFORM_MOBILE,
+            appVersion = BuildConfig.VERSION_NAME,
+        )
         Coil.setImageLoader(
             ImageLoader.Builder(applicationContext)
                 .okHttpClient { AuvHttpClients.createPosterImageClient() }

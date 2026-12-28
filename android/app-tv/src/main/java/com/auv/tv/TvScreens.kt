@@ -132,6 +132,7 @@ import coil.request.ImageRequest
 import com.auv.core.AmbientPalette
 import com.auv.core.ApkDownloadProgress
 import com.auv.core.ApkUpdater
+import com.auv.core.AuvAnalytics
 import com.auv.core.AuvMediaPlayer
 import com.auv.core.CategoryCatalog
 import com.auv.core.FollowedSeriesItem
@@ -772,6 +773,10 @@ fun TvRootScreen(vm: TvViewModel) {
                     TvFocusCard(
                         onClick = {
                             if (downloadState == null) {
+                                AuvAnalytics.track(
+                                    "app_update_install_started",
+                                    mapOf("target_version" to upd.version),
+                                )
                                 downloadJob?.cancel()
                                 downloadJob = scope.launch {
                                     downloadState = ApkDownloadProgress(fraction = 0f, stageLabel = "正在优选最快通道…")
@@ -3250,6 +3255,8 @@ private fun TvLiveStage(vm: TvViewModel, onExitLive: () -> Unit) {
     val currentChannel = currentGroup?.channels?.getOrNull(channelIdx)
     var triedLinesForChannel by remember(currentChannel?.id) { mutableIntStateOf(0) }
     var activeOpenToken by remember { mutableStateOf(-1L) }
+    var trackedLivePlayToken by remember { mutableLongStateOf(-1L) }
+    var trackedLiveFailToken by remember { mutableLongStateOf(-1L) }
 
     LaunchedEffect(drawerVisible, sources.size) {
         if (!drawerVisible && sources.isNotEmpty()) {
@@ -3257,15 +3264,37 @@ private fun TvLiveStage(vm: TvViewModel, onExitLive: () -> Unit) {
         }
     }
 
+    LaunchedEffect(pState.isPlaying, pState.videoWidth, activeOpenToken) {
+        if ((pState.isPlaying || pState.videoWidth > 0) && activeOpenToken > 0L && trackedLivePlayToken != activeOpenToken) {
+            trackedLivePlayToken = activeOpenToken
+            val lineUrl = currentChannel?.lines?.getOrNull(lineIdx)?.url
+                ?: currentChannel?.lines?.firstOrNull()?.url
+            AuvAnalytics.track(
+                "live_channel_played",
+                mapOf("stream_kind" to AuvAnalytics.classifyLiveStreamKind(lineUrl)),
+            )
+        }
+    }
+
     LaunchedEffect(pState.errorMessage, pState.errorOpenToken, currentChannel?.id, lineIdx) {
         val ch = currentChannel ?: return@LaunchedEffect
-        if (pState.errorMessage != null &&
-            pState.errorOpenToken == activeOpenToken &&
-            ch.lines.size > 1 &&
-            triedLinesForChannel + 1 < ch.lines.size
-        ) {
-            triedLinesForChannel += 1
-            vm.stepLiveLine(1)
+        val errMsg = pState.errorMessage
+        if (errMsg != null && pState.errorOpenToken == activeOpenToken) {
+            if (activeOpenToken > 0L && trackedLiveFailToken != activeOpenToken) {
+                trackedLiveFailToken = activeOpenToken
+                val lineUrl = ch.lines.getOrNull(lineIdx)?.url ?: ch.lines.firstOrNull()?.url
+                AuvAnalytics.track(
+                    "live_channel_failed",
+                    mapOf(
+                        "stream_kind" to AuvAnalytics.classifyLiveStreamKind(lineUrl),
+                        "error_kind" to AuvAnalytics.classifyErrorKind(errMsg),
+                    ),
+                )
+            }
+            if (ch.lines.size > 1 && triedLinesForChannel + 1 < ch.lines.size) {
+                triedLinesForChannel += 1
+                vm.stepLiveLine(1)
+            }
         }
     }
 
@@ -4103,7 +4132,7 @@ private fun TvSearchStage(vm: TvViewModel) {
                                 items(searchHistory, key = { term -> "tv_hist_$term" }) { term ->
                                     TvCategoryPill(term, false) {
                                         input = term
-                                        vm.searchVod(term)
+                                        vm.searchVod(term, trigger = "history")
                                     }
                                 }
                             }
@@ -4128,7 +4157,7 @@ private fun TvSearchStage(vm: TvViewModel) {
                                 items(hotKeywords, key = { term -> "tv_hot_$term" }) { term ->
                                     TvCategoryPill(term, false) {
                                         input = term
-                                        vm.searchVod(term)
+                                        vm.searchVod(term, trigger = "hot")
                                     }
                                 }
                             }

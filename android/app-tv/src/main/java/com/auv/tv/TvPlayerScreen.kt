@@ -61,6 +61,7 @@ import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import com.auv.core.AuvAnalytics
 import com.auv.core.AuvMediaPlayer
 import com.auv.core.MediaTitleNormalizer
 import com.auv.core.NetdiskProviderResolver
@@ -120,11 +121,47 @@ fun TvPlayerScreen(
         )
     }
 
-    LaunchedEffect(isCurrentLinePlaying, lineIndex) {
+    var trackedStartedSeq by remember { mutableLongStateOf(-1L) }
+    var trackedFailedSeq by remember { mutableLongStateOf(-1L) }
+
+    LaunchedEffect(isCurrentLinePlaying, lineIndex, resolve.resolveSeq) {
         if (isCurrentLinePlaying) {
             failedLines.remove(lineIndex)
             val bps = vm.repo.getProxyStats().bps.toLong()
             vm.markLinePlaybackHealthy(lineIndex, bps)
+            if (resolve.resolveSeq > 0L && trackedStartedSeq != resolve.resolveSeq) {
+                trackedStartedSeq = resolve.resolveSeq
+                AuvAnalytics.track(
+                    "vod_play_started",
+                    mapOf(
+                        "source_kind" to AuvAnalytics.classifyVodSourceKind(
+                            currentEp?.url,
+                            currentLine?.cloudProvider,
+                            currentEp?.netdiskType,
+                        ),
+                        "core_mode" to "exoplayer",
+                    ),
+                )
+            }
+        }
+    }
+
+    LaunchedEffect(pState.errorMessage, resolve.resolveSeq, resolve.error) {
+        val playerErr = pState.errorMessage
+        if (playerErr != null && resolve.error == null && resolve.resolveSeq > 0L && trackedFailedSeq != resolve.resolveSeq) {
+            trackedFailedSeq = resolve.resolveSeq
+            AuvAnalytics.track(
+                "vod_play_failed",
+                mapOf(
+                    "source_kind" to AuvAnalytics.classifyVodSourceKind(
+                        currentEp?.url,
+                        currentLine?.cloudProvider,
+                        currentEp?.netdiskType,
+                    ),
+                    "core_mode" to "exoplayer",
+                    "error_kind" to AuvAnalytics.classifyErrorKind(playerErr),
+                ),
+            )
         }
     }
 

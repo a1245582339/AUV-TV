@@ -171,6 +171,7 @@ import dev.chrisbanes.haze.hazeChild
 import com.auv.core.AmbientPalette
 import com.auv.core.ApkDownloadProgress
 import com.auv.core.ApkUpdater
+import com.auv.core.AuvAnalytics
 import com.auv.core.AuvMediaPlayer
 import com.auv.core.CategoryCatalog
 import com.auv.core.FollowedSeriesItem
@@ -838,6 +839,10 @@ fun MobileRootScreen(vm: MobileViewModel) {
                         label = if (downloadState != null) "下载中" else "立即更新",
                         enabled = downloadState == null,
                         onClick = {
+                            AuvAnalytics.track(
+                                "app_update_install_started",
+                                mapOf("target_version" to upd.version),
+                            )
                             downloadJob?.cancel()
                             downloadJob = scope.launch {
                                 downloadState = ApkDownloadProgress(fraction = 0f, stageLabel = "正在优选最快通道…")
@@ -3220,6 +3225,8 @@ private fun MobileLiveScreen(vm: MobileViewModel) {
 
     var triedLinesForCh by remember(activeChannel?.id) { mutableIntStateOf(0) }
     var activeOpenToken by remember { mutableLongStateOf(-1L) }
+    var trackedLivePlayToken by remember { mutableLongStateOf(-1L) }
+    var trackedLiveFailToken by remember { mutableLongStateOf(-1L) }
 
     LaunchedEffect(activeChannel, activeLineIdx) {
         val ch = activeChannel ?: return@LaunchedEffect
@@ -3236,15 +3243,37 @@ private fun MobileLiveScreen(vm: MobileViewModel) {
         )
     }
 
+    LaunchedEffect(liveState.isPlaying, liveState.videoWidth, activeOpenToken) {
+        if ((liveState.isPlaying || liveState.videoWidth > 0) && activeOpenToken > 0L && trackedLivePlayToken != activeOpenToken) {
+            trackedLivePlayToken = activeOpenToken
+            val lineUrl = activeChannel?.lines?.getOrNull(activeLineIdx)?.url
+                ?: activeChannel?.lines?.firstOrNull()?.url
+            AuvAnalytics.track(
+                "live_channel_played",
+                mapOf("stream_kind" to AuvAnalytics.classifyLiveStreamKind(lineUrl)),
+            )
+        }
+    }
+
     LaunchedEffect(liveState.errorMessage, liveState.errorOpenToken, activeChannel?.id, activeLineIdx) {
         val ch = activeChannel ?: return@LaunchedEffect
-        if (liveState.errorMessage != null &&
-            liveState.errorOpenToken == activeOpenToken &&
-            ch.lines.size > 1 &&
-            triedLinesForCh + 1 < ch.lines.size
-        ) {
-            triedLinesForCh += 1
-            vm.selectLiveChannel(ch, (activeLineIdx + 1) % ch.lines.size)
+        val errMsg = liveState.errorMessage
+        if (errMsg != null && liveState.errorOpenToken == activeOpenToken) {
+            if (activeOpenToken > 0L && trackedLiveFailToken != activeOpenToken) {
+                trackedLiveFailToken = activeOpenToken
+                val lineUrl = ch.lines.getOrNull(activeLineIdx)?.url ?: ch.lines.firstOrNull()?.url
+                AuvAnalytics.track(
+                    "live_channel_failed",
+                    mapOf(
+                        "stream_kind" to AuvAnalytics.classifyLiveStreamKind(lineUrl),
+                        "error_kind" to AuvAnalytics.classifyErrorKind(errMsg),
+                    ),
+                )
+            }
+            if (ch.lines.size > 1 && triedLinesForCh + 1 < ch.lines.size) {
+                triedLinesForCh += 1
+                vm.selectLiveChannel(ch, (activeLineIdx + 1) % ch.lines.size)
+            }
         }
     }
 
@@ -3740,7 +3769,7 @@ private fun MobileSearchScreen(vm: MobileViewModel) {
                                     .frostedGlass(RoundedCornerShape(999.dp))
                                     .clickable {
                                         input = term
-                                        vm.searchVod(term)
+                                        vm.searchVod(term, trigger = "history")
                                     }
                                     .padding(start = 13.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -3787,7 +3816,7 @@ private fun MobileSearchScreen(vm: MobileViewModel) {
                                     .frostedGlass(RoundedCornerShape(999.dp))
                                     .clickable {
                                         input = kw
-                                        vm.searchVod(kw)
+                                        vm.searchVod(kw, trigger = "hot")
                                     }
                                     .padding(horizontal = 14.dp, vertical = 7.dp),
                             ) {

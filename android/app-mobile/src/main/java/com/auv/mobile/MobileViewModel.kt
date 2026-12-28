@@ -9,6 +9,7 @@ import androidx.lifecycle.viewModelScope
 import com.auv.core.TvBoxSite
 import com.auv.core.AggregatePanDriveGroup
 import com.auv.core.ApkUpdater
+import com.auv.core.AuvAnalytics
 import com.auv.core.AuvRepository
 import com.auv.core.NetdiskSyncErrorFormatter
 import com.auv.core.AvailableApkUpdate
@@ -479,6 +480,12 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     private var claimPairJob: Job? = null
 
     init {
+        AuvAnalytics.init(
+            store = repo.store,
+            appPlatform = AuvAnalytics.PLATFORM_MOBILE,
+            appVersion = BuildConfig.VERSION_NAME,
+        )
+        AuvAnalytics.trackAppOpenedOnce(hasSubscription = !_subscription.value?.sites.isNullOrEmpty())
         viewModelScope.launch {
             repo.syncFailureEvents.collect { notice ->
                 showToast(notice.message)
@@ -579,6 +586,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         }
         _searchEnteredByJump.value = false
         if (tab != prevTab) {
+            AuvAnalytics.track("tab_switched", mapOf("tab" to tab.name.lowercase()))
             if (tab == MobileTab.HISTORY) {
                 if (tabBackStack.lastOrNull() != prevTab) {
                     tabBackStack.addLast(prevTab)
@@ -1125,6 +1133,10 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                         resetCategoryHubForSubscriptionChange()
                         refreshHotSearch(forceRefresh = true)
                         if (!fromSync) {
+                            AuvAnalytics.track(
+                                "vod_source_configured",
+                                mapOf("status" to "success", "site_count" to sub.sites.size),
+                            )
                             showToast("已加载点播源")
                             if (repo.getSyncStatus().isLinked) {
                                 scheduleDebouncedSyncPush()
@@ -1136,7 +1148,13 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                 .onFailure {
                     val err = friendlyError(it, "点播源加载失败")
                     _homeError.value = err
-                    if (!fromSync) showToast(err)
+                    if (!fromSync) {
+                        AuvAnalytics.track(
+                            "vod_source_configured",
+                            mapOf("status" to "error", "error_kind" to AuvAnalytics.classifyErrorKind(it.message ?: err)),
+                        )
+                        showToast(err)
+                    }
                 }
             _homeLoading.value = false
         }
@@ -1174,6 +1192,10 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
             if (fallbackLives.isNotEmpty()) {
                 loadLiveSource(0, forceRefresh = true, allowFallback = true)
             }
+            AuvAnalytics.track(
+                "live_source_configured",
+                mapOf("status" to "success", "mode" to "cleared"),
+            )
             showToast("已清空独立直播源")
             return
         }
@@ -1201,6 +1223,10 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                         )
                     }
                     if (!fromSync) {
+                        AuvAnalytics.track(
+                            "live_source_configured",
+                            mapOf("status" to "success", "mode" to "custom"),
+                        )
                         showToast("已加载直播源")
                         if (repo.getSyncStatus().isLinked) {
                             scheduleDebouncedSyncPush()
@@ -1210,7 +1236,17 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                 .onFailure {
                     val err = friendlyError(it, "直播源解析失败")
                     _liveError.value = err
-                    if (!fromSync) showToast(err)
+                    if (!fromSync) {
+                        AuvAnalytics.track(
+                            "live_source_configured",
+                            mapOf(
+                                "status" to "error",
+                                "mode" to "custom",
+                                "error_kind" to AuvAnalytics.classifyErrorKind(it.message ?: err),
+                            ),
+                        )
+                        showToast(err)
+                    }
                     _liveLoading.value = false
                 }
         }
@@ -1410,13 +1446,26 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         _activeLiveLineIdx.value = lineIdx.coerceIn(0, (ch.lines.size - 1).coerceAtLeast(0))
     }
 
-    fun searchVod(query: String, fromJump: Boolean = false) {
+    fun searchVod(
+        query: String,
+        fromJump: Boolean = false,
+        trigger: String = if (fromJump) "home_card" else "manual",
+    ) {
         val clean = query.trim()
         if (!fromJump) {
             _searchEnteredByJump.value = false
         }
         _searchQuery.value = clean
         if (clean.isEmpty()) return
+        val hasSub = !_subscription.value?.sites.isNullOrEmpty()
+        AuvAnalytics.track(
+            "search_submitted",
+            mapOf(
+                "has_subscription" to hasSub,
+                "query_length" to clean.length,
+                "trigger" to trigger,
+            ),
+        )
         _searchHistory.value = searchHistoryStore.record(clean)
         if (_subscription.value?.sites.isNullOrEmpty()) {
             searchJob?.cancel()
@@ -1718,12 +1767,17 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         lastPlayerResolveArgs = Triple(detail, lineIndex, episodeIndex)
         playerResolveJob?.cancel()
         val seq = ++playerResolveSeq
+        val sourceKind = AuvAnalytics.classifyVodSourceKind(ep.url, line.cloudProvider, ep.netdiskType)
         playerResolveJob = viewModelScope.launch {
             _playerResolve.value = PlayerResolveState(loading = true, resolveSeq = seq)
             try {
                 val stream = repo.resolvePlayableStream(ep.url, effectiveSiteKey, preferRaw)
                 _playerResolve.value = PlayerResolveState(loading = false, stream = stream, resolveSeq = seq)
             } catch (e: NativeCoreException.AuthRequired) {
+                AuvAnalytics.track(
+                    "vod_play_failed",
+                    mapOf("source_kind" to sourceKind, "core_mode" to "exoplayer", "error_kind" to "auth_required"),
+                )
                 _playerResolve.value = PlayerResolveState(
                     loading = false,
                     error = e.reason,
@@ -1731,12 +1785,28 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                     resolveSeq = seq,
                 )
             } catch (e: NativeCoreException.ShareDead) {
+                AuvAnalytics.track(
+                    "vod_play_failed",
+                    mapOf(
+                        "source_kind" to sourceKind,
+                        "core_mode" to "exoplayer",
+                        "error_kind" to AuvAnalytics.classifyErrorKind(e.reason),
+                    ),
+                )
                 _playerResolve.value = PlayerResolveState(
                     loading = false,
                     error = e.reason,
                     resolveSeq = seq,
                 )
             } catch (e: NativeCoreException.Failure) {
+                AuvAnalytics.track(
+                    "vod_play_failed",
+                    mapOf(
+                        "source_kind" to sourceKind,
+                        "core_mode" to "exoplayer",
+                        "error_kind" to AuvAnalytics.classifyErrorKind(e.reason),
+                    ),
+                )
                 _playerResolve.value = PlayerResolveState(
                     loading = false,
                     error = e.reason,
@@ -1744,9 +1814,18 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                 )
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
+                val msg = t.message ?: "解析播放流失败"
+                AuvAnalytics.track(
+                    "vod_play_failed",
+                    mapOf(
+                        "source_kind" to sourceKind,
+                        "core_mode" to "exoplayer",
+                        "error_kind" to AuvAnalytics.classifyErrorKind(msg),
+                    ),
+                )
                 _playerResolve.value = PlayerResolveState(
                     loading = false,
-                    error = t.message ?: "解析播放流失败",
+                    error = msg,
                     resolveSeq = seq,
                 )
             }
@@ -2011,6 +2090,10 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                 val (poll, summary) = outcome
                 if (poll.claimed) {
                     if (_pairingSession.value?.code == session.code) {
+                        AuvAnalytics.track(
+                            "sync_device_paired",
+                            mapOf("provider" to (repo.store.syncDriveProvider ?: "unknown"), "mode" to "create"),
+                        )
                         _pairingSession.value = null
                         _showCodeModalOpen.value = false
                         _createPairError.value = null
@@ -2068,6 +2151,10 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                 if (claimPairJob == thisJob) {
                     when (outcome) {
                         is ClaimPairingOutcome.Paired -> {
+                            AuvAnalytics.track(
+                                "sync_device_paired",
+                                mapOf("provider" to (repo.store.syncDriveProvider ?: "unknown"), "mode" to "claim"),
+                            )
                             refreshSyncFlows()
                             onCompleted?.invoke()
                             applySyncSummaryToUi(
@@ -2112,6 +2199,10 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
             runCatching { repo.claimPairingCode(pending.code, overwriteOnConflict = true) }
                 .onSuccess { outcome ->
                     if (outcome is ClaimPairingOutcome.Paired) {
+                        AuvAnalytics.track(
+                            "sync_device_paired",
+                            mapOf("provider" to (repo.store.syncDriveProvider ?: "unknown"), "mode" to "claim"),
+                        )
                         val summary = outcome.summary
                         cancelLiveLoad()
                         _subscription.value = null
@@ -2296,6 +2387,10 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                         val autoProv = pendingAutoSelectSyncDrive
                         pendingAutoSelectSyncDrive = null
                         val sessionProv = session.provider?.trim()?.lowercase()
+                        val loggedInProv = NetdiskProviderResolver.canonicalKey(
+                            sessionProv?.takeIf { it.isNotBlank() } ?: autoProv ?: _qrProvider.value,
+                        ).ifBlank { "unknown" }
+                        AuvAnalytics.track("netdisk_login_completed", mapOf("provider" to loggedInProv))
                         if (!autoProv.isNullOrBlank() && (sessionProv.isNullOrBlank() || sessionProv == autoProv)) {
                             repo.selectSyncDrive(autoProv)
                         }
@@ -2361,6 +2456,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
             _pan123LoginError.value = null
             runCatching { repo.cloudPan123Login(cleanPassport, password) }
                 .onSuccess {
+                    AuvAnalytics.track("netdisk_login_completed", mapOf("provider" to SyncDriveProvider.PAN123.key))
                     if (autoSelectAsSyncDrive) {
                         repo.selectSyncDrive(SyncDriveProvider.PAN123.key)
                     }
@@ -2465,16 +2561,29 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 when (val res = ApkUpdater.checkForUpdateDetailed(BuildConfig.VERSION_NAME, "mobile-arm64")) {
                     is UpdateCheckResult.Available -> {
-                        if (!silent || repo.store.skippedUpdateVersion != res.update.version) {
+                        val skipped = silent && repo.store.skippedUpdateVersion == res.update.version
+                        AuvAnalytics.track(
+                            "app_update_checked",
+                            mapOf("manual" to !silent, "outcome" to if (skipped) "skipped" else "available"),
+                        )
+                        if (!skipped) {
                             _availableUpdate.value = res.update
                         }
                     }
                     is UpdateCheckResult.UpToDate -> {
+                        AuvAnalytics.track(
+                            "app_update_checked",
+                            mapOf("manual" to !silent, "outcome" to "up_to_date"),
+                        )
                         if (!silent) {
                             showToast("当前已是最新版本 v${BuildConfig.VERSION_NAME}")
                         }
                     }
                     UpdateCheckResult.Failed -> {
+                        AuvAnalytics.track(
+                            "app_update_checked",
+                            mapOf("manual" to !silent, "outcome" to "error"),
+                        )
                         if (!silent) {
                             showToast("检查更新失败，请稍后重试")
                         }
