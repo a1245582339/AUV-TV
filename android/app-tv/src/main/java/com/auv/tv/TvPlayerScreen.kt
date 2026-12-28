@@ -71,6 +71,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import com.auv.core.AuvAnalytics
 import com.auv.core.AuvMediaPlayer
@@ -317,10 +318,17 @@ fun TvPlayerScreen(
     }
 
     LaunchedEffect(resolve.resolveSeq, resolve.stream?.streamUrl) {
-        val url = resolve.stream?.streamUrl ?: return@LaunchedEffect
+        val stream = resolve.stream ?: return@LaunchedEffect
+        val url = stream.streamUrl
+        if (url.isBlank()) return@LaunchedEffect
         val resumeMs = pendingResumeMs
         pendingResumeMs = 0L
-        player.open(url, resumeMs)
+        player.open(
+            url = url,
+            startPositionMs = resumeMs,
+            headers = stream.headers,
+            externalSubtitles = stream.subtitles,
+        )
     }
 
     // 1s progress poll & throughput telemetry (strictly honors user-selected line; NEVER auto-switches lines)
@@ -400,6 +408,22 @@ fun TvPlayerScreen(
                     )
                     this.player = player.exoPlayer
                     this.resizeMode = resizeMode
+                    subtitleView?.apply {
+                        setApplyEmbeddedStyles(true)
+                        setApplyEmbeddedFontSizes(false)
+                        setFractionalTextSize(0.056f)
+                        setBottomPaddingFraction(0.07f)
+                        setStyle(
+                            CaptionStyleCompat(
+                                android.graphics.Color.WHITE,
+                                android.graphics.Color.TRANSPARENT,
+                                android.graphics.Color.TRANSPARENT,
+                                CaptionStyleCompat.EDGE_TYPE_OUTLINE,
+                                android.graphics.Color.argb(220, 0, 0, 0),
+                                null,
+                            ),
+                        )
+                    }
                 }.also { playerViewRef = it }
             },
             update = {
@@ -998,9 +1022,25 @@ fun TvPlayerScreen(
                                 }
                                 if (pState.subtitleTracks.isNotEmpty()) {
                                     item {
-                                        Text("内封字幕", color = TvCinema.TextMuted, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                                        Text("字幕选择", color = TvCinema.TextMuted, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                                         Spacer(Modifier.height(8.dp))
                                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            val isSubOff = pState.subtitlesDisabled || pState.subtitleTracks.none { it.selected }
+                                            TvFocusCard(
+                                                onClick = { player.disableSubtitles() },
+                                                selected = isSubOff,
+                                                cornerRadius = 10.dp,
+                                                scaleOnFocus = 1.03f,
+                                                modifier = Modifier.fillMaxWidth(),
+                                            ) { focused ->
+                                                Text(
+                                                    "关闭字幕",
+                                                    color = if (focused || isSubOff) TvCinema.AccentCyan else TvCinema.TextPrimary,
+                                                    fontSize = 14.sp,
+                                                    fontWeight = if (focused || isSubOff) FontWeight.Bold else FontWeight.Normal,
+                                                    modifier = Modifier.padding(12.dp),
+                                                )
+                                            }
                                             pState.subtitleTracks.forEach { sub ->
                                                 TvFocusCard(
                                                     onClick = { player.selectTrack(C.TRACK_TYPE_TEXT, sub) },

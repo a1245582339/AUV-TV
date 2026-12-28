@@ -4,7 +4,7 @@ pub mod mpv_ffi;
 pub mod mpv_player;
 
 use java_spider::{JavaSpiderInvokeRequest, JavaSpiderState, JavaSpiderStatus};
-use mpv_player::{MpvAvailability, MpvPlaybackState, MpvState};
+use mpv_player::{MpvAvailability, MpvExternalSubtitle, MpvPlaybackState, MpvState};
 use serde::Serialize;
 use std::sync::{
     atomic::{AtomicU16, Ordering},
@@ -190,6 +190,7 @@ async fn mpv_open(
     start_sec: Option<f64>,
     speed: Option<f64>,
     aspect_mode: Option<String>,
+    subtitles: Option<Vec<MpvExternalSubtitle>>,
 ) -> Result<(), String> {
     state.open(
         &app,
@@ -198,6 +199,7 @@ async fn mpv_open(
         start_sec.unwrap_or(0.0),
         speed.unwrap_or(1.0),
         aspect_mode.as_deref().unwrap_or("contain"),
+        subtitles.unwrap_or_default(),
     )
 }
 
@@ -210,6 +212,7 @@ async fn mpv_open_playlist(
     start_sec: Option<f64>,
     speed: Option<f64>,
     aspect_mode: Option<String>,
+    subtitles: Option<Vec<MpvExternalSubtitle>>,
 ) -> Result<(), String> {
     state.open_playlist(
         &app,
@@ -218,6 +221,7 @@ async fn mpv_open_playlist(
         start_sec.unwrap_or(0.0),
         speed.unwrap_or(1.0),
         aspect_mode.as_deref().unwrap_or("contain"),
+        subtitles.unwrap_or_default(),
     )
 }
 
@@ -287,6 +291,29 @@ async fn mpv_select_sub_track(
     track_id: i64,
 ) -> Result<(), String> {
     state.select_sub_track(track_id)
+}
+
+#[tauri::command]
+async fn mpv_add_sub_track(
+    state: tauri::State<'_, MpvState>,
+    url: String,
+    title: Option<String>,
+    lang: Option<String>,
+    select: Option<bool>,
+) -> Result<(), String> {
+    state.add_sub_track(&url, title.as_deref(), lang.as_deref(), select.unwrap_or(true))
+}
+
+#[tauri::command]
+async fn mpv_add_sub_content(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, MpvState>,
+    bytes: Vec<u8>,
+    filename: String,
+    title: Option<String>,
+    select: Option<bool>,
+) -> Result<(), String> {
+    state.add_sub_content(&app, &bytes, &filename, title.as_deref(), select.unwrap_or(true))
 }
 
 #[tauri::command]
@@ -389,6 +416,8 @@ pub fn run() {
             mpv_set_hdr_passthrough,
             mpv_select_audio_track,
             mpv_select_sub_track,
+            mpv_add_sub_track,
+            mpv_add_sub_content,
             mpv_get_state,
             java_spider_status,
             java_spider_invoke

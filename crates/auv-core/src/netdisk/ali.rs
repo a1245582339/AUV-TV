@@ -1,12 +1,14 @@
 use super::{
-    cleanup, extras_dir_re, extract_ali_share_id, format_episode_label, is_cloud_share_dead,
-    is_cloud_share_token_expired, sort_share_files, url_dec, url_enc, video_ext_re, AliSession,
-    NetdiskRuntime, ShareListOutcome, TrackedTempFile, ALI_API_HOSTS, ALI_ORIGIN, BROWSER_HTML_UA,
+    cleanup, dedupe_external_subtitles, extras_dir_re, extract_ali_share_id, format_episode_label,
+    format_subtitle_display_name, infer_subtitle_format, infer_subtitle_lang, is_cloud_share_dead,
+    is_cloud_share_token_expired, match_subtitles_for_video, sort_share_files, subtitle_ext_re,
+    url_dec, url_enc, video_ext_re, AliSession, NetdiskRuntime, ShareListOutcome,
+    ShareSubtitleEntry, TrackedTempFile, ALI_API_HOSTS, ALI_ORIGIN, BROWSER_HTML_UA,
     CLOUD_TEMP_DIR_NAME,
 };
 use crate::error::{AuvError, AuvResult};
 use crate::http::HttpRequest;
-use crate::model::{CloudFileItem, CloudProvider, ResolvedStream, VodEpisode};
+use crate::model::{CloudFileItem, CloudProvider, ExternalSubtitle, ResolvedStream, VodEpisode};
 use auv_proxy::ProxyUrlOptions;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -218,6 +220,7 @@ pub async fn list_share_episodes_outcome(
 
     let list_url = format!("{}/adrive/v3/file/list_by_share", host);
     let mut collected: HashMap<String, (String, String, u64, String)> = HashMap::new();
+    let mut subtitles_collected: HashMap<String, ShareSubtitleEntry> = HashMap::new();
     let mut parents = vec![("root".to_string(), String::new())];
     for _ in 0..4 {
         if parents.is_empty() {
@@ -262,6 +265,21 @@ pub async fn list_share_episodes_outcome(
                 } else if kind == "file" && video_ext_re().is_match(&name) {
                     let size = item.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
                     collected.insert(fid.clone(), (fid, name, size, label.clone()));
+                } else if kind == "file" && subtitle_ext_re().is_match(&name) {
+                    let size = item.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+                    subtitles_collected.insert(
+                        fid.clone(),
+                        ShareSubtitleEntry {
+                            file_id: fid,
+                            file_name: name,
+                            fid_token: None,
+                            pdir_fid: Some(pid.clone()),
+                            folder_label: label.clone(),
+                            extra_s3: None,
+                            extra_etag: None,
+                            size,
+                        },
+                    );
                 }
             }
         }
@@ -271,6 +289,12 @@ pub async fn list_share_episodes_outcome(
     let mut list: Vec<(String, String, u64, String)> = collected.into_values().collect();
     sort_share_files(&mut list, |(_, n, _, _)| n.as_str());
     let total = list.len();
+    rt.set_share_subtitles(
+        CloudProvider::Ali,
+        &share_id,
+        total,
+        subtitles_collected.into_values().collect(),
+    );
     let episodes: Vec<VodEpisode> = list
         .into_iter()
         .enumerate()
@@ -504,6 +528,7 @@ pub async fn resolve_play_playback(
                         },
                         resolution_label: Some("原画".to_string()),
                         headers,
+                        subtitles: Vec::new(),
                     });
                 }
             }
@@ -515,6 +540,7 @@ pub async fn resolve_play_playback(
                 "drive_id": drive_id,
                 "file_id": file_id,
                 "category": "live_transcoding",
+                "get_subtitle_info": true,
                 "template_id": "",
                 "url_expire_sec": 14400,
             })
@@ -530,7 +556,9 @@ pub async fn resolve_play_playback(
                     "阿里云盘登录已过期，请重新扫码登录",
                 ));
             }
-            if let Some((u, label)) = pick_best_transcode(&res.json().unwrap_or(Value::Null)) {
+            let preview_val = res.json().unwrap_or(Value::Null);
+            if let Some((u, label)) = pick_best_transcode(&preview_val) {
+                let preview_subs = extract_ali_preview_subtitles(rt, &preview_val);
                 return Ok(ResolvedStream {
                     stream_url: rt.proxied_media_url(
                         &u,
@@ -547,6 +575,7 @@ pub async fn resolve_play_playback(
                     format: "hls".to_string(),
                     resolution_label: Some(label),
                     headers: HashMap::new(),
+                    subtitles: preview_subs,
                 });
             }
         }
@@ -654,6 +683,16 @@ pub async fn resolve_play_playback(
                     let mut headers = HashMap::new();
                     headers.insert("User-Agent".into(), BROWSER_HTML_UA.into());
                     headers.insert("Referer".into(), format!("{}/", ALI_ORIGIN));
+                    let share_subs = resolve_ali_share_subtitles(
+                        rt,
+                        &session.access_token,
+                        &share_id,
+                        &mut share_token,
+                        &file_name,
+                        &mut refreshed_once,
+                        &mut share_dead,
+                    )
+                    .await;
                     return Ok(ResolvedStream {
                         stream_url: proxied,
                         raw_url: dl.to_string(),
@@ -665,6 +704,7 @@ pub async fn resolve_play_playback(
                         },
                         resolution_label: Some("原画".to_string()),
                         headers,
+                        subtitles: share_subs,
                     });
                 }
             }
@@ -696,6 +736,18 @@ pub async fn resolve_play_playback(
         .await
         {
             if let Some((u, label)) = pick_best_transcode(&val) {
+                let mut subs = extract_ali_preview_subtitles(rt, &val);
+                let share_subs = resolve_ali_share_subtitles(
+                    rt,
+                    &session.access_token,
+                    &share_id,
+                    &mut share_token,
+                    &file_name,
+                    &mut refreshed_once,
+                    &mut share_dead,
+                )
+                .await;
+                subs.extend(share_subs);
                 return Ok(ResolvedStream {
                     stream_url: rt.proxied_media_url(
                         &u,
@@ -712,6 +764,7 @@ pub async fn resolve_play_playback(
                     format: "hls".to_string(),
                     resolution_label: Some(label),
                     headers: HashMap::new(),
+                    subtitles: dedupe_external_subtitles(subs),
                 });
             }
         }
@@ -811,7 +864,23 @@ pub async fn resolve_play_playback(
                 } else {
                     format!("nd:ali:directhls:{}:{}:{}", drive_id, saved_id, url_enc(&file_name))
                 };
-                return Box::pin(resolve_play_playback(rt, &direct_proto, prefer_raw)).await;
+                let mut resolved =
+                    Box::pin(resolve_play_playback(rt, &direct_proto, prefer_raw)).await?;
+                let share_subs = resolve_ali_share_subtitles(
+                    rt,
+                    &session.access_token,
+                    &share_id,
+                    &mut share_token,
+                    &file_name,
+                    &mut refreshed_once,
+                    &mut share_dead,
+                )
+                .await;
+                if !share_subs.is_empty() {
+                    resolved.subtitles.extend(share_subs);
+                    resolved.subtitles = dedupe_external_subtitles(resolved.subtitles);
+                }
+                return Ok(resolved);
             }
         }
     }
@@ -820,4 +889,134 @@ pub async fn resolve_play_playback(
         return Err(AuvError::ShareDead("该分享链接已失效，请切换其他线路".into()));
     }
     Err(AuvError::Other("无法获取阿里云盘播放流，请重试或切换线路".into()))
+}
+
+pub(crate) fn extract_ali_preview_subtitles(
+    rt: &NetdiskRuntime,
+    val: &Value,
+) -> Vec<ExternalSubtitle> {
+    let Some(list) = val
+        .pointer("/video_preview_play_info/live_transcoding_subtitle_task_list")
+        .and_then(|v| v.as_array())
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in list {
+        let status = item.get("status").and_then(|v| v.as_str()).unwrap_or("");
+        if !status.is_empty() && !status.eq_ignore_ascii_case("finished") {
+            continue;
+        }
+        let Some(url) = item.get("url").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let lang = item
+            .get("language")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let format = infer_subtitle_format(url, Some("vtt")).or_else(|| Some("vtt".to_string()));
+        let name = format_subtitle_display_name("", lang.as_deref(), format.as_deref());
+        let proxied = rt.proxied_media_url(
+            url,
+            &ProxyUrlOptions {
+                ua: Some(BROWSER_HTML_UA.to_string()),
+                referer: Some(format!("{}/", ALI_ORIGIN)),
+                is_media_stream: false,
+                is_cloud_netdisk: true,
+                ..Default::default()
+            },
+        );
+        out.push(ExternalSubtitle {
+            url: proxied,
+            name,
+            lang,
+            format,
+        });
+    }
+    dedupe_external_subtitles(out)
+}
+
+async fn resolve_ali_share_subtitles(
+    rt: &NetdiskRuntime,
+    access_token: &str,
+    share_id: &str,
+    share_token: &mut String,
+    video_file_name: &str,
+    refreshed_once: &mut bool,
+    share_dead: &mut bool,
+) -> Vec<ExternalSubtitle> {
+    let Some((video_count, candidates)) = rt.get_share_subtitles(CloudProvider::Ali, share_id)
+    else {
+        return Vec::new();
+    };
+    let matched = match_subtitles_for_video(&candidates, video_file_name, video_count);
+    if matched.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for entry in matched {
+        let mut req = HttpRequest::post_json(
+            format!("{}/v2/file/get_share_link_download_url", ALI_API_HOSTS[0]),
+            json!({ "share_id": share_id, "file_id": entry.file_id, "expire_sec": 14400 })
+                .to_string(),
+        );
+        req.ua = Some(BROWSER_HTML_UA.to_string());
+        req.origin = Some(ALI_ORIGIN.to_string());
+        req.referer = Some(format!("{}/", ALI_ORIGIN));
+        req.extra_headers
+            .insert("Authorization".into(), format!("Bearer {}", access_token));
+        req.extra_headers
+            .insert("x-share-token".into(), share_token.clone());
+        req.timeout_ms = Some(4_000);
+        let Ok(res) = rt.transport.send(req).await else {
+            continue;
+        };
+        let val: Value = res.json().unwrap_or(Value::Null);
+        if !res.is_ok() {
+            let code_s = val.get("code").and_then(|v| v.as_str());
+            let msg_s = val.get("message").and_then(|v| v.as_str());
+            if is_cloud_share_dead(None, code_s, msg_s) {
+                *share_dead = true;
+                break;
+            }
+            if !*refreshed_once && is_cloud_share_token_expired(None, code_s, msg_s) {
+                *refreshed_once = true;
+                let pass = rt.get_passcode(CloudProvider::Ali, share_id);
+                let (ntok, _, _) = request_share_token(rt, share_id, &pass).await;
+                if !ntok.is_empty() {
+                    *share_token = ntok;
+                    rt.set_fresh_share_session(CloudProvider::Ali, share_id, share_token, None);
+                }
+            }
+            continue;
+        }
+        let Some(dl) = val
+            .get("download_url")
+            .or_else(|| val.get("url"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let format = infer_subtitle_format(&entry.file_name, None);
+        let lang = infer_subtitle_lang(&entry.file_name);
+        let proxied = rt.proxied_media_url(
+            dl,
+            &ProxyUrlOptions {
+                ua: Some(BROWSER_HTML_UA.to_string()),
+                referer: Some(format!("{}/", ALI_ORIGIN)),
+                is_media_stream: false,
+                is_cloud_netdisk: true,
+                ..Default::default()
+            },
+        );
+        out.push(ExternalSubtitle {
+            url: proxied,
+            name: format_subtitle_display_name(&entry.file_name, lang.as_deref(), format.as_deref()),
+            lang,
+            format,
+        });
+    }
+    dedupe_external_subtitles(out)
 }

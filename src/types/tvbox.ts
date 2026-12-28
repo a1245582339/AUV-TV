@@ -107,6 +107,14 @@ export interface AggregatePanDriveGroup {
   items: AggregatePanResourceItem[];
 }
 
+export interface ExternalSubtitle {
+  url: string;
+  name: string;
+  lang?: string;
+  format?: 'srt' | 'ass' | 'ssa' | 'vtt' | 'ttml' | string;
+  headers?: Record<string, string>;
+}
+
 export interface VodEpisode {
   name: string;
   subLabel?: string;
@@ -117,6 +125,7 @@ export interface VodEpisode {
   netdiskType?: NetdiskCloudType;
   requiresAuth?: boolean;
   headers?: Record<string, string>;
+  subtitles?: ExternalSubtitle[];
 }
 
 export interface VodPlayLine {

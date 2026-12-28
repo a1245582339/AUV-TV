@@ -1,13 +1,14 @@
 use super::{
-    cleanup, compact_cookie_for_url, extras_dir_re, extract_uc_pwd_id, format_episode_label,
+    cleanup, compact_cookie_for_url, dedupe_external_subtitles, extras_dir_re, extract_uc_pwd_id,
+    format_episode_label, format_subtitle_display_name, infer_subtitle_format, infer_subtitle_lang,
     is_cloud_share_dead, is_cloud_share_token_expired, is_quota_error, is_upstream_auth_failure,
-    sort_share_files, url_dec, url_enc, video_ext_re, NetdiskRuntime, ShareListOutcome,
-    TrackedTempFile, BROWSER_HTML_UA, CLOUD_TEMP_DIR_NAME, UC_DRIVE_ORIGIN, UC_DRIVE_REFERER,
-    UC_PC_API_BASE, UC_PC_UA,
+    match_subtitles_for_video, sort_share_files, subtitle_ext_re, url_dec, url_enc, video_ext_re,
+    NetdiskRuntime, ShareListOutcome, ShareSubtitleEntry, TrackedTempFile, BROWSER_HTML_UA,
+    CLOUD_TEMP_DIR_NAME, UC_DRIVE_ORIGIN, UC_DRIVE_REFERER, UC_PC_API_BASE, UC_PC_UA,
 };
 use crate::error::{AuvError, AuvResult};
 use crate::http::{merge_cookies, strip_cookie_key, HttpRequest};
-use crate::model::{CloudFileItem, CloudProvider, ResolvedStream, VodEpisode};
+use crate::model::{CloudFileItem, CloudProvider, ExternalSubtitle, ResolvedStream, VodEpisode};
 use auv_proxy::ProxyUrlOptions;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -226,6 +227,7 @@ pub async fn list_share_episodes_outcome(
     }
 
     let mut collected: HashMap<String, (UcEntry, String)> = HashMap::new();
+    let mut subtitles_collected: HashMap<String, ShareSubtitleEntry> = HashMap::new();
     let mut current: Vec<(String, String)> = vec![("0".to_string(), String::new())];
     let mut visited = 0usize;
     for _ in 0..4 {
@@ -247,6 +249,20 @@ pub async fn list_share_episodes_outcome(
                     }
                 } else if video_ext_re().is_match(&e.file_name) {
                     collected.insert(e.fid.clone(), (e, label.clone()));
+                } else if subtitle_ext_re().is_match(&e.file_name) {
+                    subtitles_collected.insert(
+                        e.fid.clone(),
+                        ShareSubtitleEntry {
+                            file_id: e.fid.clone(),
+                            file_name: e.file_name.clone(),
+                            fid_token: e.share_fid_token.clone(),
+                            pdir_fid: e.pdir_fid.clone().or_else(|| Some(dir_fid.clone())),
+                            folder_label: label.clone(),
+                            extra_s3: None,
+                            extra_etag: None,
+                            size: e.size.unwrap_or(0),
+                        },
+                    );
                 }
             }
         }
@@ -259,11 +275,22 @@ pub async fn list_share_episodes_outcome(
             fid_tokens.insert(e.fid.clone(), tk.clone());
         }
     }
+    for sub in subtitles_collected.values() {
+        if let Some(ref tk) = sub.fid_token {
+            fid_tokens.insert(sub.file_id.clone(), tk.clone());
+        }
+    }
     rt.set_fresh_share_session(CloudProvider::Uc, &pwd_id, &stoken, Some(&fid_tokens));
 
     let mut list: Vec<(UcEntry, String)> = collected.into_values().collect();
     sort_share_files(&mut list, |(e, _)| &e.file_name);
     let total = list.len();
+    rt.set_share_subtitles(
+        CloudProvider::Uc,
+        &pwd_id,
+        total,
+        subtitles_collected.into_values().collect(),
+    );
     let episodes: Vec<VodEpisode> = list
         .into_iter()
         .enumerate()
@@ -658,6 +685,7 @@ async fn request_download_stream(
             },
             resolution_label: Some("原画".to_string()),
             headers,
+            subtitles: Vec::new(),
         }),
         false,
         code,
@@ -978,7 +1006,15 @@ pub async fn resolve_play_playback(
                     s = retry.0;
                     auth_fail = retry.1;
                 }
-                if let Some(stream) = s {
+                if let Some(mut stream) = s {
+                    stream.subtitles = resolve_uc_share_subtitles(
+                        rt,
+                        &cookie,
+                        &pwd_id,
+                        &stoken,
+                        &file_name,
+                    )
+                    .await;
                     return Ok(stream);
                 }
                 if auth_fail {
@@ -1037,7 +1073,15 @@ pub async fn resolve_play_playback(
                 });
                 let (s, _, code, msg) =
                     request_download_stream(rt, payload.clone(), Some(&cookie), &file_name).await;
-                if let Some(stream) = s {
+                if let Some(mut stream) = s {
+                    stream.subtitles = resolve_uc_share_subtitles(
+                        rt,
+                        &cookie,
+                        &pwd_id,
+                        &stoken,
+                        &file_name,
+                    )
+                    .await;
                     return Ok(stream);
                 }
                 if attempt == 0 && is_cloud_share_token_expired(code, None, msg.as_deref()) && !stoken_refreshed {
@@ -1053,7 +1097,15 @@ pub async fn resolve_play_playback(
                 }
                 let (s_anon, _, _, _) =
                     request_download_stream(rt, payload, None, &file_name).await;
-                if let Some(stream) = s_anon {
+                if let Some(mut stream) = s_anon {
+                    stream.subtitles = resolve_uc_share_subtitles(
+                        rt,
+                        &cookie,
+                        &pwd_id,
+                        &stoken,
+                        &file_name,
+                    )
+                    .await;
                     return Ok(stream);
                 }
                 break;
@@ -1136,6 +1188,14 @@ pub async fn resolve_play_playback(
                     headers.insert("Referer".to_string(), UC_DRIVE_REFERER.to_string());
                     headers.insert("Origin".to_string(), UC_DRIVE_ORIGIN.to_string());
                     headers.insert("Cookie".to_string(), ck);
+                    let share_subs = resolve_uc_share_subtitles(
+                        rt,
+                        &cookie,
+                        &pwd_id,
+                        &stoken,
+                        &file_name,
+                    )
+                    .await;
                     return Ok(ResolvedStream {
                         stream_url: proxied,
                         raw_url: url,
@@ -1143,6 +1203,7 @@ pub async fn resolve_play_playback(
                         format: "hls".to_string(),
                         resolution_label: Some(label),
                         headers,
+                        subtitles: share_subs,
                     });
                 }
             }
@@ -1153,4 +1214,95 @@ pub async fn resolve_play_playback(
         return Err(AuvError::ShareDead("该分享链接已失效，请切换其他线路".into()));
     }
     Err(AuvError::Other("无法获取 UC 网盘普画播放流，请重试或切换线路".into()))
+}
+
+async fn resolve_uc_share_subtitles(
+    rt: &NetdiskRuntime,
+    cookie: &str,
+    pwd_id: &str,
+    stoken: &str,
+    video_file_name: &str,
+) -> Vec<ExternalSubtitle> {
+    if pwd_id.is_empty() || stoken.is_empty() {
+        return Vec::new();
+    }
+    let Some((video_count, candidates)) = rt.get_share_subtitles(CloudProvider::Uc, pwd_id) else {
+        return Vec::new();
+    };
+    let matched = match_subtitles_for_video(&candidates, video_file_name, video_count);
+    if matched.is_empty() {
+        return Vec::new();
+    }
+    let fids: Vec<String> = matched.iter().map(|e| e.file_id.clone()).collect();
+    let fids_token: Vec<String> = matched
+        .iter()
+        .map(|e| e.fid_token.clone().unwrap_or_default())
+        .collect();
+    let mut name_by_fid: HashMap<String, String> = matched
+        .iter()
+        .map(|e| (e.file_id.clone(), e.file_name.clone()))
+        .collect();
+    let mut req = HttpRequest::post_json(
+        format!("{}/1/clouddrive/file/download?pr=UCBrowser&fr=pc&entry=ft", UC_PC_API_BASE),
+        json!({
+            "fids": fids,
+            "pwd_id": pwd_id,
+            "stoken": stoken,
+            "fids_token": fids_token,
+        })
+        .to_string(),
+    );
+    req.ua = Some(UC_PC_UA.to_string());
+    req.origin = Some(UC_DRIVE_ORIGIN.to_string());
+    req.referer = Some(UC_DRIVE_REFERER.to_string());
+    if !cookie.is_empty() {
+        req.cookie = Some(cookie.to_string());
+    }
+    req.timeout_ms = Some(4_000);
+    let Ok(res) = rt.transport.send(req).await else {
+        return Vec::new();
+    };
+    let val: Value = res.json().unwrap_or(Value::Null);
+    let Some(items) = val.get("data").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let ck = compact_cookie_for_url(cookie);
+    let mut out = Vec::new();
+    for item in items {
+        let Some(dl) = item
+            .get("download_url")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let fid_key = item.get("fid").and_then(|v| v.as_str()).unwrap_or("");
+        let fname = item
+            .get("file_name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .or_else(|| name_by_fid.remove(fid_key))
+            .unwrap_or_default();
+        let format = infer_subtitle_format(&fname, None).or_else(|| infer_subtitle_format(dl, None));
+        let lang = infer_subtitle_lang(&fname);
+        let proxied = rt.proxied_media_url(
+            dl,
+            &ProxyUrlOptions {
+                ua: Some(UC_PC_UA.to_string()),
+                referer: Some(UC_DRIVE_REFERER.to_string()),
+                cookie: if ck.is_empty() { None } else { Some(ck.clone()) },
+                is_media_stream: false,
+                is_cloud_netdisk: true,
+                ..Default::default()
+            },
+        );
+        out.push(ExternalSubtitle {
+            url: proxied,
+            name: format_subtitle_display_name(&fname, lang.as_deref(), format.as_deref()),
+            lang,
+            format,
+        });
+    }
+    dedupe_external_subtitles(out)
 }

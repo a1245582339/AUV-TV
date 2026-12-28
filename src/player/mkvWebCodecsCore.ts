@@ -338,6 +338,10 @@ export class MkvWebCodecsSession {
   private playbackPtsOriginMs = 0;
   private hasPtsOrigin = false;
   private lastVideoPtsMs = 0;
+  private parsedTracks: MkvTrackInfo[] = [];
+  private activeAudioTrackNum = -1;
+  private activeSubTrackNum = -1;
+  private audioConfigEpoch = 0;
   public paused = false;
 
   constructor(
@@ -352,6 +356,34 @@ export class MkvWebCodecsSession {
 
   public setDvToneMap(enabled: boolean): void {
     this.renderer.dvToneMap = enabled;
+  }
+
+  public getActiveAudioTrackNumber(): number {
+    return this.activeAudioTrackNum;
+  }
+
+  public getActiveSubtitleTrackNumber(): number {
+    return this.activeSubTrackNum;
+  }
+
+  public async selectAudioTrack(trackNumber: number): Promise<boolean> {
+    const target = this.parsedTracks.find((t) => t.type === 'audio' && t.number === trackNumber);
+    if (!target) return false;
+    this.activeAudioTrackNum = target.number;
+    await this.configureAudioDecoder(target);
+    return true;
+  }
+
+  public selectSubtitleTrack(trackNumber: number | null): void {
+    if (trackNumber === null || trackNumber <= 0) {
+      this.activeSubTrackNum = -1;
+      this.callbacks.onSubtitleText?.('');
+      return;
+    }
+    const target = this.parsedTracks.find((t) => t.type === 'subtitle' && t.number === trackNumber);
+    if (!target) return;
+    this.activeSubTrackNum = target.number;
+    this.callbacks.onSubtitleText?.('');
   }
 
   private failAndAbort(msg: string): void {
@@ -444,8 +476,6 @@ export class MkvWebCodecsSession {
       let checkedEbmlMagic = false;
       let skipBytesRemaining = 0;
       let videoTrackNum = -1;
-      let audioTrackNum = -1;
-      let subTrackNum = -1;
       let timecodeScaleNs = 1_000_000; // default 1ms
       let currentClusterPtsMs = 0;
 
@@ -579,6 +609,7 @@ export class MkvWebCodecsSession {
             if (scale && scale > 0) timecodeScaleNs = scale;
           } else if (id === 0x1654ae6b && !tracksParsed) {
             const tracks = this.parseTracksElement(payload);
+            this.parsedTracks = tracks;
             tracksParsed = true;
             tracksParsedAtMs = Date.now();
             this.callbacks.onTracks?.(tracks);
@@ -601,11 +632,11 @@ export class MkvWebCodecsSession {
             }
 
             if (aTrack) {
-              audioTrackNum = aTrack.number;
+              this.activeAudioTrackNum = aTrack.number;
               await this.configureAudioDecoder(aTrack);
             }
             if (sTrack) {
-              subTrackNum = sTrack.number;
+              this.activeSubTrackNum = sTrack.number;
             }
           } else if (id === 0xe7) {
             currentClusterPtsMs =
@@ -616,8 +647,8 @@ export class MkvWebCodecsSession {
               currentClusterPtsMs,
               timecodeScaleNs,
               videoTrackNum,
-              audioTrackNum,
-              subTrackNum
+              this.activeAudioTrackNum,
+              this.activeSubTrackNum
             );
           } else if (id === 0xa0) {
             this.handleBlockGroup(
@@ -625,8 +656,8 @@ export class MkvWebCodecsSession {
               currentClusterPtsMs,
               timecodeScaleNs,
               videoTrackNum,
-              audioTrackNum,
-              subTrackNum
+              this.activeAudioTrackNum,
+              this.activeSubTrackNum
             );
           }
 
@@ -849,6 +880,7 @@ export class MkvWebCodecsSession {
 
   private async configureAudioDecoder(track: MkvTrackInfo): Promise<void> {
     if (typeof AudioDecoder === 'undefined') return;
+    const epoch = ++this.audioConfigEpoch;
     let codec = '';
     if (track.codecId.includes('AAC')) codec = 'mp4a.40.2';
     else if (track.codecId.includes('OPUS')) codec = 'opus';
@@ -865,9 +897,19 @@ export class MkvWebCodecsSession {
     if (track.codecPrivate) cfg.description = track.codecPrivate;
 
     const sup = await AudioDecoder.isConfigSupported(cfg).catch(() => ({ supported: false }));
-    if (!sup.supported) return;
+    if (!sup.supported || this.aborted || epoch !== this.audioConfigEpoch) return;
 
-    this.audioCtx = new AudioContext();
+    try {
+      if (this.audioDecoder && this.audioDecoder.state !== 'closed') {
+        this.audioDecoder.close();
+      }
+    } catch {
+      // ignore
+    }
+    this.audioDecoder = null;
+    if (!this.audioCtx) {
+      this.audioCtx = new AudioContext();
+    }
     this.nextAudioTime = this.audioCtx.currentTime;
     this.audioDecoder = new AudioDecoder({
       output: (audioData) => {

@@ -1,5 +1,6 @@
 import { isTauriRuntime } from '../transport/proxyClient';
 import type {
+  ExternalSubtitle,
   TvBoxSite,
   VodCategory,
   VodDetail,
@@ -45,6 +46,7 @@ export interface JavaSpiderResolvedMedia {
   headers: Record<string, string>;
   parse: number;
   resolutionLabel?: string;
+  subtitles?: ExternalSubtitle[];
 }
 
 const JAVA_SPIDER_URL_PREFIX = 'javaspider:';
@@ -227,6 +229,124 @@ export function parseSpiderHeaderField(rawHeader: unknown): Record<string, strin
     }
   }
   return headers;
+}
+
+function splitInlineHeaderSuffix(rawUrl: string): {
+  url: string;
+  headers: Record<string, string>;
+} {
+  const trimmed = rawUrl.trim();
+  const pipeIdx = trimmed.indexOf('|');
+  if (pipeIdx <= 0) return { url: trimmed, headers: {} };
+  const suffix = trimmed.slice(pipeIdx + 1);
+  if (!suffix.includes('=')) return { url: trimmed, headers: {} };
+  const headers: Record<string, string> = {};
+  const params = new URLSearchParams(suffix);
+  for (const [k, v] of params.entries()) {
+    if (k.trim() && v.trim()) {
+      headers[k.trim()] = v.trim();
+    }
+  }
+  return { url: trimmed.slice(0, pipeIdx).trim(), headers };
+}
+
+function inferSpiderSubFormat(nameOrUrl: string, rawFormat?: string): string | undefined {
+  const fmt = (rawFormat || '').trim().toLowerCase();
+  if (fmt.includes('vtt')) return 'vtt';
+  if (fmt.includes('ass')) return 'ass';
+  if (fmt.includes('ssa')) return 'ssa';
+  if (fmt.includes('subrip') || fmt.includes('srt')) return 'srt';
+  if (fmt.includes('ttml')) return 'ttml';
+  const clean = nameOrUrl.split('?')[0].split('#')[0].trim().toLowerCase();
+  if (clean.endsWith('.vtt')) return 'vtt';
+  if (clean.endsWith('.ass')) return 'ass';
+  if (clean.endsWith('.ssa')) return 'ssa';
+  if (clean.endsWith('.srt')) return 'srt';
+  if (clean.endsWith('.ttml')) return 'ttml';
+  return undefined;
+}
+
+export function parseSpiderSubtitles(
+  rawSubs: unknown,
+  rawSubt?: unknown
+): ExternalSubtitle[] {
+  const out: ExternalSubtitle[] = [];
+  const seen = new Set<string>();
+
+  const pushEntry = (
+    rawUrl: string,
+    rawName?: string,
+    rawLang?: string,
+    rawFormat?: string,
+    extraHeaders?: Record<string, string>
+  ) => {
+    const split = splitInlineHeaderSuffix(rawUrl);
+    if (!/^https?:\/\//i.test(split.url)) return;
+    if (seen.has(split.url)) return;
+    seen.add(split.url);
+    const mergedHeaders = { ...(extraHeaders || {}), ...split.headers };
+    const format =
+      inferSpiderSubFormat(rawName || '', rawFormat) || inferSpiderSubFormat(split.url);
+    const lang = (rawLang || '').trim() || undefined;
+    const cleanName = (rawName || '').trim();
+    const fallbackName = lang
+      ? `${lang.toUpperCase()}${format ? ` (${format.toUpperCase()})` : ''}`
+      : `外挂字幕 ${out.length + 1}`;
+    out.push({
+      url: split.url,
+      name: cleanName || fallbackName,
+      lang,
+      format,
+      ...(Object.keys(mergedHeaders).length > 0 ? { headers: mergedHeaders } : {}),
+    });
+  };
+
+  const ingestArray = (arr: unknown[]) => {
+    for (const item of arr) {
+      if (typeof item === 'string') {
+        pushEntry(item);
+      } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+        const rec = item as Record<string, unknown>;
+        const u = String(rec.url ?? '').trim();
+        const name = String(rec.name ?? rec.title ?? rec.label ?? '').trim() || undefined;
+        const lang = String(rec.lang ?? rec.language ?? '').trim() || undefined;
+        const format = String(rec.format ?? rec.mime ?? rec.type ?? '').trim() || undefined;
+        const hdrs = parseSpiderHeaderField(rec.header ?? rec.headers);
+        pushEntry(u, name, lang, format, hdrs);
+      }
+    }
+  };
+
+  if (Array.isArray(rawSubs)) {
+    ingestArray(rawSubs);
+  } else if (typeof rawSubs === 'string') {
+    const trimmed = rawSubs.trim();
+    if (trimmed.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) ingestArray(parsed);
+      } catch {
+        // ignore invalid JSON string
+      }
+    } else if (/^https?:\/\//i.test(trimmed)) {
+      pushEntry(trimmed);
+    }
+  }
+
+  if (typeof rawSubt === 'string' && rawSubt.trim()) {
+    for (const seg of rawSubt.split('#')) {
+      const t = seg.trim();
+      if (!t) continue;
+      const dollar = t.indexOf('$');
+      if (dollar > 0) {
+        pushEntry(t.slice(dollar + 1), t.slice(0, dollar));
+      } else {
+        pushEntry(t);
+      }
+    }
+  }
+
+  return out;
 }
 
 function isPlayableCandidateUrl(val: string): boolean {
@@ -571,11 +691,13 @@ export async function resolveJavaSpiderPlay(
   if (parsed) {
     const extracted = extractJavaSpiderPlayUrl(parsed.url);
     if (extracted?.url) {
+      const subtitles = parseSpiderSubtitles(parsed.subs, parsed.subt);
       return {
         url: extracted.url,
         headers: parseSpiderHeaderField(parsed.header),
         parse: Number(parsed.parse ?? 0) || 0,
         resolutionLabel: extracted.qualityLabel,
+        ...(subtitles.length > 0 ? { subtitles } : {}),
       };
     }
   }

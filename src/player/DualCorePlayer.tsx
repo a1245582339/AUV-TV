@@ -63,6 +63,7 @@ import {
 } from '../transport/proxyClient';
 import type {
   CloudProviderKey,
+  ExternalSubtitle,
   TvBoxSubscription,
   VodDetail,
   VodEpisode,
@@ -71,12 +72,19 @@ import type {
 import { isMobilePlaybackDevice } from '../utils/deviceEnv';
 import { countRealEpisodesFromEpisodes } from '../utils/mediaTitle';
 import { DanmakuCanvas } from './DanmakuCanvas';
-import { MkvWebCodecsSession } from './mkvWebCodecsCore';
+import { MkvWebCodecsSession, type MkvTrackInfo } from './mkvWebCodecsCore';
+import {
+  decodeSubtitleBytes,
+  findActiveSubtitleText,
+  parseSubtitleText,
+  type SubtitleCue,
+} from './subtitleParser';
 import {
   createWebPrefetchHlsLoader,
   WebHlsPrefetchPool,
 } from './webHlsAccelerator';
 import {
+  addNativeMpvSubContent,
   checkNativeMpvAvailability,
   formatMpvTrackLabel,
   getDesktopWindowFullscreen,
@@ -93,8 +101,73 @@ import {
   setNativeMpvSpeed,
   stopNativeMpv,
   toggleNativeMpvPause,
+  type MpvExternalSubtitle,
   type MpvMediaTrack,
 } from './nativeMpvBridge';
+
+interface WebTrackItem {
+  id: number;
+  label: string;
+  selected: boolean;
+  source: 'hls' | 'mkv' | 'native';
+}
+
+interface ExternalSubTrackItem {
+  id: string;
+  url: string;
+  name: string;
+  lang?: string;
+  format?: string;
+  localCues?: SubtitleCue[];
+}
+
+function formatFriendlyWebLang(raw?: string): string {
+  const code = (raw || '').trim().toLowerCase().replace(/_/g, '-');
+  if (!code || code === 'und' || code === 'unknown') return '';
+  if (code === 'zh-hans' || code === 'zh-cn' || code === 'chs' || code === 'cmn') return '简体中文';
+  if (code === 'zh-hant' || code === 'zh-tw' || code === 'zh-hk' || code === 'cht') return '繁体中文';
+  if (code === 'yue' || code === 'zh-yue') return '粤语';
+  if (code === 'zh' || code === 'chi' || code === 'zho') return '中文';
+  if (code === 'en' || code === 'eng' || code.startsWith('en-')) return '英语';
+  if (code === 'ja' || code === 'jpn') return '日语';
+  if (code === 'ko' || code === 'kor') return '韩语';
+  return code.toUpperCase();
+}
+
+function formatWebTrackLabel(
+  name: string | undefined,
+  lang: string | undefined,
+  codec: string | undefined,
+  fallbackPrefix: string,
+  index: number
+): string {
+  const cleanName = (name || '').trim();
+  const langLabel = formatFriendlyWebLang(lang);
+  const base =
+    cleanName && cleanName.toLowerCase() !== 'und'
+      ? cleanName
+      : langLabel || `${fallbackPrefix} ${index + 1}`;
+  const meta: string[] = [];
+  if (
+    langLabel &&
+    cleanName &&
+    !cleanName.toLowerCase().includes(langLabel.toLowerCase()) &&
+    !(lang && cleanName.toLowerCase().includes(lang.toLowerCase()))
+  ) {
+    meta.push(langLabel);
+  }
+  if (codec) {
+    const cleanCodec = codec
+      .replace(/^A_/, '')
+      .replace(/^S_TEXT\//, '')
+      .replace(/^UTF8$/i, 'SRT')
+      .toUpperCase();
+    if (cleanCodec && !base.toUpperCase().includes(cleanCodec)) {
+      meta.push(cleanCodec);
+    }
+  }
+  return meta.length > 0 ? `${base} (${meta.join(' · ')})` : base;
+}
 
 interface DualCorePlayerProps {
   detail: VodDetail;
@@ -279,6 +352,13 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
   );
   const [mpvAudioTracks, setMpvAudioTracks] = useState<MpvMediaTrack[]>([]);
   const [mpvSubTracks, setMpvSubTracks] = useState<MpvMediaTrack[]>([]);
+  const [webAudioTracks, setWebAudioTracks] = useState<WebTrackItem[]>([]);
+  const [webSubTracks, setWebSubTracks] = useState<WebTrackItem[]>([]);
+  const [externalSubTracks, setExternalSubTracks] = useState<ExternalSubTrackItem[]>([]);
+  const [activeExternalSubId, setActiveExternalSubId] = useState<string | null>(null);
+  const externalCueCacheRef = useRef<Map<string, SubtitleCue[]>>(new Map());
+  const activeExternalCuesRef = useRef<SubtitleCue[]>([]);
+  const localSubInputRef = useRef<HTMLInputElement | null>(null);
   const [mpvEngineBadge, setMpvEngineBadge] = useState('');
   const [mpvSurfaceAligned, setMpvSurfaceAligned] = useState(false);
   const [speedIdx, setSpeedIdx] = useState(1);
@@ -653,7 +733,30 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
         canvasRef.current,
         proxiedMkv,
         {
-          onTracks: () => {},
+          onTracks: (tracks: MkvTrackInfo[]) => {
+            const audioList = tracks.filter((t) => t.type === 'audio');
+            const subList = tracks.filter((t) => t.type === 'subtitle');
+            setWebAudioTracks(
+              audioList.map((t, idx) => ({
+                id: t.number,
+                label: formatWebTrackLabel(t.name, t.language, t.codecId, '音轨', idx),
+                selected: idx === 0,
+                source: 'mkv',
+              }))
+            );
+            setWebSubTracks(
+              subList.map((t, idx) => ({
+                id: t.number,
+                label: formatWebTrackLabel(t.name, t.language, t.codecId, '字幕', idx),
+                selected: idx === 0,
+                source: 'mkv',
+              }))
+            );
+            if (subList.length > 0) {
+              setActiveExternalSubId(null);
+              activeExternalCuesRef.current = [];
+            }
+          },
           onResolution: (w, h) => {
             setResolutionBadge(w >= 3600 ? '4K' : w >= 1900 ? '1080P' : `${w}×${h}`);
             setLoading(false);
@@ -661,7 +764,11 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
             reportVodPlayStarted('wasm-webcodecs');
           },
           onTimeUpdate: (sec) => setCurrentTime(sec),
-          onSubtitleText: (txt) => setSubtitleCue(txt),
+          onSubtitleText: (txt) => {
+            if (!activeExternalCuesRef.current.length) {
+              setSubtitleCue(txt);
+            }
+          },
           onThroughputBytes: recordClientStreamBytes,
           onError: (msg) => {
             setLoading(false);
@@ -705,6 +812,12 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
     setMpvHdrActive(false);
     setMpvAudioTracks([]);
     setMpvSubTracks([]);
+    setWebAudioTracks([]);
+    setWebSubTracks([]);
+    setExternalSubTracks([]);
+    setActiveExternalSubId(null);
+    activeExternalCuesRef.current = [];
+    externalCueCacheRef.current.clear();
     setMpvEngineBadge('');
     mpvAutoNextTriggeredRef.current = false;
     mpvErrorHandledRef.current = false;
@@ -741,6 +854,20 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
           setResolutionBadge(resolved.resolutionLabel);
         }
 
+        const resolvedExternalSubs: ExternalSubTrackItem[] = (resolved.subtitles || [])
+          .filter((s: ExternalSubtitle) => Boolean(s?.url?.trim()))
+          .map((s, idx) => ({
+            id: `ext-${idx}-${s.url}`,
+            url: s.url.trim(),
+            name: s.name?.trim() || `外挂字幕 ${idx + 1}`,
+            lang: s.lang,
+            format: s.format,
+          }));
+        setExternalSubTracks(resolvedExternalSubs);
+        if (!isTauriRuntime() && resolvedExternalSubs.length > 0) {
+          setActiveExternalSubId(resolvedExternalSubs[0].id);
+        }
+
         if (resolved.format === 'magnet') {
           setLoading(false);
           setErrorMsg('该片源为磁力链接，可使用外部播放器打开或切换其他线路');
@@ -761,11 +888,28 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
                     ? settings.skipIntroSec
                     : 0;
               pendingSeekSecRef.current = 0;
+              const mpvProxyBase =
+                resolvedExternalSubs.some((s) => s.url.startsWith('/api/proxy'))
+                  ? await resolveProxyBase(true)
+                  : '';
+              const mpvSubtitles: MpvExternalSubtitle[] = resolvedExternalSubs.map((s) => {
+                let subUrl = s.url;
+                if (subUrl.startsWith('/api/proxy') && mpvProxyBase) {
+                  const qs = subUrl.includes('?') ? subUrl.slice(subUrl.indexOf('?')) : '';
+                  subUrl = `${mpvProxyBase}${qs}`;
+                }
+                return {
+                  url: subUrl,
+                  title: s.name,
+                  lang: s.lang,
+                };
+              });
               const openOpts = {
                 hdrPassthrough: settings.hdrPassthrough !== false,
                 startSec,
                 speed: SPEED_OPTIONS[speedIdx],
                 aspectMode: RATIO_OPTIONS[ratioIdx].key,
+                subtitles: mpvSubtitles,
               };
 
               if (resolved.streamUrl.startsWith('blob:')) {
@@ -927,10 +1071,44 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
                 : resolved.streamUrl;
             hls.loadSource(sourceUrl);
             hls.attachMedia(videoRef.current);
+            const syncHlsTracks = () => {
+              if (cancelled) return;
+              const aTracks = hls.audioTracks || [];
+              if (aTracks.length > 0) {
+                setWebAudioTracks(
+                  aTracks.map((t, idx) => ({
+                    id: t.id ?? idx,
+                    label: formatWebTrackLabel(t.name, t.lang, t.audioCodec, '音轨', idx),
+                    selected: hls.audioTrack === (t.id ?? idx),
+                    source: 'hls',
+                  }))
+                );
+              }
+              const sTracks = hls.subtitleTracks || [];
+              if (sTracks.length > 0) {
+                setWebSubTracks(
+                  sTracks.map((t, idx) => ({
+                    id: t.id ?? idx,
+                    label: formatWebTrackLabel(t.name, t.lang, undefined, '字幕', idx),
+                    selected: hls.subtitleTrack === (t.id ?? idx),
+                    source: 'hls',
+                  }))
+                );
+                if (hls.subtitleTrack >= 0) {
+                  setActiveExternalSubId(null);
+                  activeExternalCuesRef.current = [];
+                }
+              }
+            };
             hls.on(Hls.Events.MANIFEST_PARSED, () => {
               if (cancelled) return;
+              syncHlsTracks();
               void videoRef.current?.play().catch(() => {});
             });
+            hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, syncHlsTracks);
+            hls.on(Hls.Events.AUDIO_TRACK_SWITCHED, syncHlsTracks);
+            hls.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, syncHlsTracks);
+            hls.on(Hls.Events.SUBTITLE_TRACK_SWITCH, syncHlsTracks);
             hls.on(Hls.Events.FRAG_LOADED, (_ev, data) => {
               if (webPrefetchPoolRef.current) return;
               const loaded = data.frag?.stats?.total || 0;
@@ -1050,6 +1228,165 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
     settings.dvToneMap,
     settings.preferredCore,
   ]);
+
+  // Fetch & parse selected Web external subtitle track (SRT / VTT / ASS / SSA)
+  useEffect(() => {
+    if (activeCore === 'native-mpv') return;
+    if (!activeExternalSubId) {
+      activeExternalCuesRef.current = [];
+      return;
+    }
+    const target = externalSubTracks.find((t) => t.id === activeExternalSubId);
+    if (!target) {
+      activeExternalCuesRef.current = [];
+      setSubtitleCue('');
+      return;
+    }
+    if (target.localCues) {
+      activeExternalCuesRef.current = target.localCues;
+      setSubtitleCue(findActiveSubtitleText(target.localCues, currentTimeRef.current));
+      return;
+    }
+    const cached = externalCueCacheRef.current.get(target.url);
+    if (cached) {
+      activeExternalCuesRef.current = cached;
+      setSubtitleCue(findActiveSubtitleText(cached, currentTimeRef.current));
+      return;
+    }
+    let alive = true;
+    void (async () => {
+      try {
+        const res = await fetch(target.url);
+        if (!alive || !res.ok) return;
+        const buf = await res.arrayBuffer();
+        if (!alive) return;
+        const decoded = decodeSubtitleBytes(buf);
+        const cues = parseSubtitleText(decoded, target.format);
+        externalCueCacheRef.current.set(target.url, cues);
+        if (!alive) return;
+        activeExternalCuesRef.current = cues;
+        setSubtitleCue(findActiveSubtitleText(cues, currentTimeRef.current));
+      } catch {
+        // Ignore broken external subtitle without disturbing video playback
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [activeCore, activeExternalSubId, externalSubTracks]);
+
+  // Keep active Web external subtitle cue synced with playback time
+  useEffect(() => {
+    if (activeCore === 'native-mpv' || !activeExternalSubId) return;
+    const cues = activeExternalCuesRef.current;
+    if (cues.length === 0) return;
+    const nextText = findActiveSubtitleText(cues, currentTime);
+    setSubtitleCue((prev) => (prev === nextText ? prev : nextText));
+  }, [activeCore, activeExternalSubId, currentTime]);
+
+  const handleSelectWebAudioTrack = useCallback((trk: WebTrackItem) => {
+    if (trk.source === 'hls' && hlsRef.current) {
+      hlsRef.current.audioTrack = trk.id;
+      setWebAudioTracks((prev) => prev.map((x) => ({ ...x, selected: x.id === trk.id })));
+      return;
+    }
+    if (trk.source === 'mkv' && mkvSessionRef.current) {
+      void mkvSessionRef.current.selectAudioTrack(trk.id);
+      setWebAudioTracks((prev) => prev.map((x) => ({ ...x, selected: x.id === trk.id })));
+      return;
+    }
+    if (trk.source === 'native' && videoRef.current) {
+      const nativeAudio = (
+        videoRef.current as HTMLVideoElement & {
+          audioTracks?: ArrayLike<{ enabled: boolean }>;
+        }
+      ).audioTracks;
+      if (nativeAudio && nativeAudio.length > 0) {
+        for (let i = 0; i < nativeAudio.length; i++) {
+          nativeAudio[i].enabled = i === trk.id;
+        }
+        setWebAudioTracks((prev) => prev.map((x) => ({ ...x, selected: x.id === trk.id })));
+      }
+    }
+  }, []);
+
+  const handleDisableWebSubtitles = useCallback(() => {
+    setActiveExternalSubId(null);
+    activeExternalCuesRef.current = [];
+    setSubtitleCue('');
+    if (hlsRef.current) {
+      hlsRef.current.subtitleTrack = -1;
+    }
+    if (mkvSessionRef.current) {
+      mkvSessionRef.current.selectSubtitleTrack(null);
+    }
+    if (videoRef.current?.textTracks) {
+      for (let i = 0; i < videoRef.current.textTracks.length; i++) {
+        videoRef.current.textTracks[i].mode = 'disabled';
+      }
+    }
+    setWebSubTracks((prev) => prev.map((x) => ({ ...x, selected: false })));
+  }, []);
+
+  const handleSelectWebEmbeddedSub = useCallback((trk: WebTrackItem) => {
+    setActiveExternalSubId(null);
+    activeExternalCuesRef.current = [];
+    setSubtitleCue('');
+    if (trk.source === 'hls' && hlsRef.current) {
+      hlsRef.current.subtitleTrack = trk.id;
+      hlsRef.current.subtitleDisplay = true;
+    } else if (trk.source === 'mkv' && mkvSessionRef.current) {
+      mkvSessionRef.current.selectSubtitleTrack(trk.id);
+    } else if (trk.source === 'native' && videoRef.current?.textTracks) {
+      for (let i = 0; i < videoRef.current.textTracks.length; i++) {
+        videoRef.current.textTracks[i].mode = i === trk.id ? 'showing' : 'disabled';
+      }
+    }
+    setWebSubTracks((prev) => prev.map((x) => ({ ...x, selected: x.id === trk.id })));
+  }, []);
+
+  const handleSelectWebExternalSub = useCallback((ext: ExternalSubTrackItem) => {
+    if (hlsRef.current) {
+      hlsRef.current.subtitleTrack = -1;
+    }
+    if (mkvSessionRef.current) {
+      mkvSessionRef.current.selectSubtitleTrack(null);
+    }
+    if (videoRef.current?.textTracks) {
+      for (let i = 0; i < videoRef.current.textTracks.length; i++) {
+        videoRef.current.textTracks[i].mode = 'disabled';
+      }
+    }
+    setWebSubTracks((prev) => prev.map((x) => ({ ...x, selected: false })));
+    setActiveExternalSubId(ext.id);
+  }, []);
+
+  const handleLocalSubtitleFilePicked = useCallback(
+    async (e: React.ChangeEvent<HTMLInputElement>) => {
+      const file = e.target.files?.[0];
+      e.target.value = '';
+      if (!file) return;
+      const buf = await file.arrayBuffer();
+      if (activeCore === 'native-mpv') {
+        await addNativeMpvSubContent(new Uint8Array(buf), file.name, file.name, true).catch(() => {});
+        return;
+      }
+      const decoded = decodeSubtitleBytes(buf);
+      const ext = file.name.split('.').pop()?.toLowerCase();
+      const cues = parseSubtitleText(decoded, ext);
+      const id = `local-${Date.now()}-${file.name}`;
+      const newTrack: ExternalSubTrackItem = {
+        id,
+        url: `local://${file.name}`,
+        name: file.name,
+        format: ext,
+        localCues: cues,
+      };
+      setExternalSubTracks((prev) => [newTrack, ...prev]);
+      handleSelectWebExternalSub(newTrack);
+    },
+    [activeCore, handleSelectWebExternalSub]
+  );
 
   useEffect(() => {
     if (activeCore !== 'native-mpv') return;
@@ -1545,6 +1882,46 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
           }
           if (SPEED_OPTIONS[speedIdx] !== 1.0) {
             v.playbackRate = SPEED_OPTIONS[speedIdx];
+          }
+          // Inspect native <video> audioTracks (Safari / browsers exposing MediaTrackList) & textTracks
+          if (!hlsRef.current) {
+            const nativeAudio = (
+              v as HTMLVideoElement & {
+                audioTracks?: ArrayLike<{
+                  id?: string;
+                  label?: string;
+                  language?: string;
+                  enabled: boolean;
+                }>;
+              }
+            ).audioTracks;
+            if (nativeAudio && nativeAudio.length > 0) {
+              const items: WebTrackItem[] = [];
+              for (let i = 0; i < nativeAudio.length; i++) {
+                const t = nativeAudio[i];
+                items.push({
+                  id: i,
+                  label: formatWebTrackLabel(t.label, t.language, undefined, '音轨', i),
+                  selected: Boolean(t.enabled),
+                  source: 'native',
+                });
+              }
+              setWebAudioTracks(items);
+            }
+            if (v.textTracks && v.textTracks.length > 0) {
+              const tItems: WebTrackItem[] = [];
+              for (let i = 0; i < v.textTracks.length; i++) {
+                const t = v.textTracks[i];
+                if (t.kind !== 'subtitles' && t.kind !== 'captions') continue;
+                tItems.push({
+                  id: i,
+                  label: formatWebTrackLabel(t.label, t.language, undefined, '字幕', tItems.length),
+                  selected: t.mode === 'showing',
+                  source: 'native',
+                });
+              }
+              if (tItems.length > 0) setWebSubTracks(tItems);
+            }
           }
         }}
         onLoadedData={(e) => {
@@ -2195,44 +2572,110 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
                   )}
                 </div>
 
-                {activeCore === 'native-mpv' && mpvAudioTracks.length > 1 && (
+                <input
+                  ref={localSubInputRef}
+                  type="file"
+                  accept=".srt,.ass,.ssa,.vtt"
+                  style={{ display: 'none' }}
+                  onChange={(ev) => void handleLocalSubtitleFilePicked(ev)}
+                />
+
+                {((activeCore === 'native-mpv' && mpvAudioTracks.length > 1) ||
+                  (activeCore !== 'native-mpv' && webAudioTracks.length > 1)) && (
                   <div className="tv-osd-drawer-row" data-testid="player-audio-tracks">
                     <span className="tv-osd-drawer-label">音轨</span>
-                    {mpvAudioTracks.map((trk) => (
-                      <button
-                        key={`aid-${trk.id}`}
-                        type="button"
-                        className={`tv-pill-btn ${trk.selected ? 'is-active' : ''}`}
-                        onClick={() => void selectNativeMpvAudioTrack(trk.id)}
-                      >
-                        {formatMpvTrackLabel(trk, '音轨')}
-                      </button>
-                    ))}
+                    {activeCore === 'native-mpv'
+                      ? mpvAudioTracks.map((trk) => (
+                          <button
+                            key={`aid-${trk.id}`}
+                            type="button"
+                            className={`tv-pill-btn ${trk.selected ? 'is-active' : ''}`}
+                            onClick={() => void selectNativeMpvAudioTrack(trk.id)}
+                          >
+                            {formatMpvTrackLabel(trk, '音轨')}
+                          </button>
+                        ))
+                      : webAudioTracks.map((trk) => (
+                          <button
+                            key={`web-aid-${trk.source}-${trk.id}`}
+                            type="button"
+                            className={`tv-pill-btn ${trk.selected ? 'is-active' : ''}`}
+                            onClick={() => handleSelectWebAudioTrack(trk)}
+                          >
+                            {trk.label}
+                          </button>
+                        ))}
                   </div>
                 )}
 
-                {activeCore === 'native-mpv' && mpvSubTracks.length > 0 && (
-                  <div className="tv-osd-drawer-row" data-testid="player-sub-tracks">
-                    <span className="tv-osd-drawer-label">字幕</span>
-                    <button
-                      type="button"
-                      className={`tv-pill-btn ${mpvSubTracks.every((t) => !t.selected) ? 'is-active' : ''}`}
-                      onClick={() => void selectNativeMpvSubTrack(0)}
-                    >
-                      关闭字幕
-                    </button>
-                    {mpvSubTracks.map((trk) => (
-                      <button
-                        key={`sid-${trk.id}`}
-                        type="button"
-                        className={`tv-pill-btn ${trk.selected ? 'is-active' : ''}`}
-                        onClick={() => void selectNativeMpvSubTrack(trk.id)}
-                      >
-                        {formatMpvTrackLabel(trk, '字幕')}
-                      </button>
-                    ))}
-                  </div>
-                )}
+                <div className="tv-osd-drawer-row" data-testid="player-sub-tracks">
+                  <span className="tv-osd-drawer-label">字幕</span>
+                  {activeCore === 'native-mpv' ? (
+                    <>
+                      {mpvSubTracks.length > 0 && (
+                        <>
+                          <button
+                            type="button"
+                            className={`tv-pill-btn ${mpvSubTracks.every((t) => !t.selected) ? 'is-active' : ''}`}
+                            onClick={() => void selectNativeMpvSubTrack(0)}
+                          >
+                            关闭字幕
+                          </button>
+                          {mpvSubTracks.map((trk) => (
+                            <button
+                              key={`sid-${trk.id}`}
+                              type="button"
+                              className={`tv-pill-btn ${trk.selected ? 'is-active' : ''}`}
+                              onClick={() => void selectNativeMpvSubTrack(trk.id)}
+                            >
+                              {formatMpvTrackLabel(trk, '字幕')}
+                            </button>
+                          ))}
+                        </>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      {(webSubTracks.length > 0 || externalSubTracks.length > 0) && (
+                        <button
+                          type="button"
+                          className={`tv-pill-btn ${!activeExternalSubId && webSubTracks.every((t) => !t.selected) ? 'is-active' : ''}`}
+                          onClick={handleDisableWebSubtitles}
+                        >
+                          关闭字幕
+                        </button>
+                      )}
+                      {webSubTracks.map((trk) => (
+                        <button
+                          key={`web-sid-${trk.source}-${trk.id}`}
+                          type="button"
+                          className={`tv-pill-btn ${!activeExternalSubId && trk.selected ? 'is-active' : ''}`}
+                          onClick={() => handleSelectWebEmbeddedSub(trk)}
+                        >
+                          {trk.label}
+                        </button>
+                      ))}
+                      {externalSubTracks.map((ext) => (
+                        <button
+                          key={ext.id}
+                          type="button"
+                          className={`tv-pill-btn ${activeExternalSubId === ext.id ? 'is-active' : ''}`}
+                          onClick={() => handleSelectWebExternalSub(ext)}
+                        >
+                          {ext.name.startsWith('外挂') ? ext.name : `外挂 · ${ext.name}`}
+                        </button>
+                      ))}
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    className="tv-pill-btn"
+                    data-testid="player-local-sub-btn"
+                    onClick={() => localSubInputRef.current?.click()}
+                  >
+                    本地字幕
+                  </button>
+                </div>
               </div>
             )}
           </div>

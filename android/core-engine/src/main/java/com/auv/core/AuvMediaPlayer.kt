@@ -14,6 +14,7 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
@@ -105,6 +106,7 @@ data class TrackOption(
     val trackIndex: Int,
     val label: String,
     val selected: Boolean,
+    val isExternal: Boolean = false,
 )
 
 data class PlaybackUiState(
@@ -121,6 +123,7 @@ data class PlaybackUiState(
     val errorOpenToken: Long = -1L,
     val audioTracks: List<TrackOption> = emptyList(),
     val subtitleTracks: List<TrackOption> = emptyList(),
+    val subtitlesDisabled: Boolean = false,
 )
 
 /**
@@ -147,9 +150,11 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
     private var lastDirectOrigin: String? = null
     private var lastDirectCookie: String? = null
     private var lastExtraHeaders: Map<String, String> = emptyMap()
+    private var lastExternalSubtitles: List<ExternalSubtitle> = emptyList()
     private var lastIsLive: Boolean = false
     private var lastUsedMimeType: String? = null
     private var retriedMimeFlip: Boolean = false
+    private var retriedWithoutExternalSubs: Boolean = false
     private var retriedDirectFallback: Boolean = false
     private var retriedSameStream: Boolean = false
     private var hasReachedReady: Boolean = false
@@ -175,8 +180,10 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
             .setBackBuffer(if (isTvLowMem) 5_000 else 15_000, true)
             .build()
 
+        val mediaDataSourceFactory = DefaultDataSource.Factory(context.applicationContext, dataSourceFactory)
+
         exoPlayer = ExoPlayer.Builder(context.applicationContext, renderersFactory)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
+            .setMediaSourceFactory(DefaultMediaSourceFactory(mediaDataSourceFactory))
             .setLoadControl(loadControl)
             .build()
 
@@ -241,7 +248,16 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
                     maxOf(exoPlayer.currentPosition.coerceAtLeast(0L), lastKnownPositionMs)
                 }
 
-                // 1) If stream already played cleanly (or hit a hardware decoder / Surface loss error
+                // 1) If an external subtitle URI failed to load during startup, immediately retry
+                //    the main video stream without external subtitles so playback is never blocked.
+                if (currentUrl != null && !hasReachedReady && !retriedWithoutExternalSubs && lastExternalSubtitles.isNotEmpty()) {
+                    retriedWithoutExternalSubs = true
+                    lastExternalSubtitles = emptyList()
+                    prepareMediaItem(currentUrl, resumePos, lastUsedMimeType)
+                    return
+                }
+
+                // 2) If stream already played cleanly (or hit a hardware decoder / Surface loss error
                 //    after background-to-foreground switch), retry the EXACT SAME URL and MIME type
                 //    at the preserved playback position — NEVER flip a working HLS MIME type to null.
                 if (currentUrl != null && shouldRetrySameStreamOnError(hasReachedReady, retriedSameStream, error.errorCode)) {
@@ -426,6 +442,23 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
         if (!mimeType.isNullOrBlank()) {
             builder.setMimeType(mimeType)
         }
+        if (lastExternalSubtitles.isNotEmpty()) {
+            val subConfigs = lastExternalSubtitles.mapIndexedNotNull { idx, sub ->
+                val subUrl = sub.url.trim()
+                if (subUrl.isEmpty()) return@mapIndexedNotNull null
+                val subMime = resolveSubtitleMimeType(sub.format, subUrl, sub.name)
+                MediaItem.SubtitleConfiguration.Builder(Uri.parse(subUrl))
+                    .setId("$EXTERNAL_SUB_ID_PREFIX$idx")
+                    .setMimeType(subMime)
+                    .setLanguage(sub.lang?.takeIf { it.isNotBlank() })
+                    .setLabel(formatExternalSubtitleLabel(sub, idx))
+                    .setSelectionFlags(if (idx == 0) C.SELECTION_FLAG_DEFAULT else 0)
+                    .build()
+            }
+            if (subConfigs.isNotEmpty()) {
+                builder.setSubtitleConfigurations(subConfigs)
+            }
+        }
         // Pass startPositionMs BEFORE prepare() so HLS/progressive sources jump directly to the
         // target segment without buffering from 00:00 first.
         if (seekMs > 0L) {
@@ -461,6 +494,7 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
         ua: String? = null,
         referer: String? = null,
         headers: Map<String, String> = emptyMap(),
+        externalSubtitles: List<ExternalSubtitle> = emptyList(),
     ): Long {
         val token = ++currentOpenToken
         _state.value = _state.value.copy(
@@ -468,6 +502,9 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
             errorOpenToken = -1L,
             openToken = token,
             isBuffering = true,
+            audioTracks = emptyList(),
+            subtitleTracks = emptyList(),
+            subtitlesDisabled = false,
         )
         val proxyParams = extractProxyMetadata(url)
         val isCloudProxy = proxyParams.isCloud
@@ -491,13 +528,21 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
         lastDirectOrigin = effectiveOrigin
         lastDirectCookie = effectiveCookie
         lastExtraHeaders = headers
+        lastExternalSubtitles = externalSubtitles.filter { it.url.isNotBlank() }
         lastIsLive = isLive
         retriedMimeFlip = false
+        retriedWithoutExternalSubs = false
         retriedDirectFallback = false
         retriedSameStream = false
         hasReachedReady = false
         lastKnownPositionMs = startPositionMs.coerceAtLeast(0L)
         wasPlayingBeforeBackground = false
+        // Reset per-media track overrides so previous episode's audio/subtitle override doesn't stick.
+        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters.buildUpon()
+            .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            .build()
         _state.value = _state.value.copy(videoWidth = 0, videoHeight = 0)
         if (isLocalProxyEndpoint(url)) {
             applyProxyHeaders(headers)
@@ -505,7 +550,7 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
             applyDirectHeaders(effectiveUa, effectiveReferer, effectiveOrigin, effectiveCookie, headers)
         }
         val mimeType = inferMimeType(url, isLive)
-        Log.i(TAG, "open(isLive=$isLive, mime=$mimeType, url=${url.take(180)})")
+        Log.i(TAG, "open(isLive=$isLive, mime=$mimeType, extSubs=${lastExternalSubtitles.size}, url=${url.take(180)})")
         prepareMediaItem(url, startPositionMs, mimeType)
         return token
     }
@@ -583,9 +628,43 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
         val groups = exoPlayer.currentTracks.groups
         val group = groups.getOrNull(option.groupIndex) ?: return
         val builder = exoPlayer.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(trackType, false)
             .clearOverridesOfType(trackType)
             .addOverride(TrackSelectionOverride(group.mediaTrackGroup, option.trackIndex))
         exoPlayer.trackSelectionParameters = builder.build()
+        if (trackType == C.TRACK_TYPE_TEXT) {
+            _state.value = _state.value.copy(subtitlesDisabled = false)
+        }
+        parseTracks(exoPlayer.currentTracks)
+    }
+
+    fun disableSubtitles() {
+        val builder = exoPlayer.trackSelectionParameters.buildUpon()
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+        exoPlayer.trackSelectionParameters = builder.build()
+        _state.value = _state.value.copy(
+            subtitlesDisabled = true,
+            subtitleTracks = _state.value.subtitleTracks.map { it.copy(selected = false) },
+        )
+    }
+
+    fun addExternalSubtitle(subtitle: ExternalSubtitle) {
+        val cleanUrl = subtitle.url.trim()
+        if (cleanUrl.isEmpty()) return
+        val url = lastOpenUrl ?: return
+        val resumePos = if (lastIsLive) 0L else exoPlayer.currentPosition.coerceAtLeast(lastKnownPositionMs)
+        val wasPlaying = exoPlayer.playWhenReady || exoPlayer.isPlaying
+        val existingIdx = lastExternalSubtitles.indexOfFirst { it.url == cleanUrl }
+        if (existingIdx < 0) {
+            lastExternalSubtitles = listOf(subtitle) + lastExternalSubtitles
+        }
+        retriedWithoutExternalSubs = false
+        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters.buildUpon()
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            .build()
+        prepareMediaItem(url, resumePos, lastUsedMimeType, autoPlay = wasPlaying)
     }
 
     fun pollProgress() {
@@ -619,27 +698,161 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
     private fun parseTracks(tracks: Tracks) {
         val audio = mutableListOf<TrackOption>()
         val subs = mutableListOf<TrackOption>()
+        val subsDisabled = exoPlayer.trackSelectionParameters.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT)
         tracks.groups.forEachIndexed { gIdx, group ->
             val type = group.type
             if (type != C.TRACK_TYPE_AUDIO && type != C.TRACK_TYPE_TEXT) return@forEachIndexed
             for (tIdx in 0 until group.length) {
                 val fmt = group.getTrackFormat(tIdx)
-                val lang = fmt.language ?: ""
-                val label = fmt.label ?: if (lang.isNotBlank()) lang.uppercase() else "轨道 ${tIdx + 1}"
+                val isExternal = type == C.TRACK_TYPE_TEXT &&
+                    fmt.id?.startsWith(EXTERNAL_SUB_ID_PREFIX) == true
+                val label = if (type == C.TRACK_TYPE_AUDIO) {
+                    formatAudioTrackLabel(
+                        rawLabel = fmt.label,
+                        rawLang = fmt.language,
+                        sampleMimeType = fmt.sampleMimeType,
+                        channelCount = fmt.channelCount,
+                        index = audio.size,
+                    )
+                } else {
+                    formatSubtitleTrackLabel(
+                        rawLabel = fmt.label,
+                        rawLang = fmt.language,
+                        sampleMimeType = fmt.sampleMimeType,
+                        isExternal = isExternal,
+                        index = subs.size,
+                    )
+                }
+                val selected = if (type == C.TRACK_TYPE_TEXT && subsDisabled) {
+                    false
+                } else {
+                    group.isTrackSelected(tIdx)
+                }
                 val opt = TrackOption(
                     groupIndex = gIdx,
                     trackIndex = tIdx,
                     label = label,
-                    selected = group.isTrackSelected(tIdx),
+                    selected = selected,
+                    isExternal = isExternal,
                 )
                 if (type == C.TRACK_TYPE_AUDIO) audio.add(opt) else subs.add(opt)
             }
         }
-        _state.value = _state.value.copy(audioTracks = audio, subtitleTracks = subs)
+        _state.value = _state.value.copy(
+            audioTracks = audio,
+            subtitleTracks = subs,
+            subtitlesDisabled = subsDisabled,
+        )
     }
 
     companion object {
         private const val TAG = "AuvMediaPlayer"
+        internal const val EXTERNAL_SUB_ID_PREFIX = "auv-ext-sub:"
+
+        internal fun resolveSubtitleMimeType(format: String?, url: String, name: String): String {
+            val fmt = format?.trim()?.lowercase().orEmpty()
+            val combined = "$fmt ${name.lowercase()} ${url.substringBefore('?').substringBefore('#').lowercase()}"
+            return when {
+                combined.contains("vtt") || combined.contains(".vtt") -> MimeTypes.TEXT_VTT
+                combined.contains("ass") || combined.contains("ssa") || combined.contains(".ass") || combined.contains(".ssa") -> MimeTypes.TEXT_SSA
+                combined.contains("ttml") || combined.contains(".ttml") -> MimeTypes.APPLICATION_TTML
+                else -> MimeTypes.APPLICATION_SUBRIP
+            }
+        }
+
+        internal fun formatExternalSubtitleLabel(sub: ExternalSubtitle, index: Int): String {
+            val clean = sub.name.trim()
+            val base = clean.ifEmpty {
+                friendlyLanguageLabel(sub.lang) ?: "字幕 ${index + 1}"
+            }
+            return if (base.startsWith("外挂")) base else "外挂 · $base"
+        }
+
+        internal fun friendlyLanguageLabel(rawLang: String?): String? {
+            val code = rawLang?.trim()?.lowercase()?.replace('_', '-').orEmpty()
+            if (code.isEmpty() || code == "und" || code == "unknown") return null
+            return when {
+                code == "zh-hans" || code == "zh-cn" || code == "chs" || code == "cmn" -> "简体中文"
+                code == "zh-hant" || code == "zh-tw" || code == "zh-hk" || code == "cht" -> "繁体中文"
+                code == "yue" || code == "zh-yue" -> "粤语"
+                code == "zh" || code == "chi" || code == "zho" -> "中文"
+                code == "en" || code == "eng" || code.startsWith("en-") -> "英语"
+                code == "ja" || code == "jpn" -> "日语"
+                code == "ko" || code == "kor" -> "韩语"
+                code == "fr" || code == "fra" || code == "fre" -> "法语"
+                code == "de" || code == "deu" || code == "ger" -> "德语"
+                code == "es" || code == "spa" -> "西班牙语"
+                code == "ru" || code == "rus" -> "俄语"
+                else -> code.uppercase()
+            }
+        }
+
+        internal fun formatAudioTrackLabel(
+            rawLabel: String?,
+            rawLang: String?,
+            sampleMimeType: String?,
+            channelCount: Int,
+            index: Int,
+        ): String {
+            val labelClean = rawLabel?.trim()?.takeIf { it.isNotEmpty() && !it.equals("und", ignoreCase = true) }
+            val langNice = friendlyLanguageLabel(rawLang)
+            val base = when {
+                labelClean != null && langNice != null && !labelClean.contains(langNice, ignoreCase = true) ->
+                    "$labelClean ($langNice)"
+                labelClean != null -> labelClean
+                langNice != null -> langNice
+                else -> "音轨 ${index + 1}"
+            }
+            val meta = mutableListOf<String>()
+            val codec = when (sampleMimeType?.lowercase()) {
+                MimeTypes.AUDIO_AAC -> "AAC"
+                MimeTypes.AUDIO_E_AC3, MimeTypes.AUDIO_E_AC3_JOC -> "EAC3"
+                MimeTypes.AUDIO_AC3 -> "AC3"
+                MimeTypes.AUDIO_DTS, MimeTypes.AUDIO_DTS_HD, MimeTypes.AUDIO_DTS_X -> "DTS"
+                MimeTypes.AUDIO_TRUEHD -> "TrueHD"
+                MimeTypes.AUDIO_FLAC -> "FLAC"
+                MimeTypes.AUDIO_OPUS -> "Opus"
+                MimeTypes.AUDIO_MPEG -> "MP3"
+                else -> null
+            }
+            if (codec != null) meta.add(codec)
+            when {
+                channelCount >= 8 -> meta.add("7.1")
+                channelCount >= 6 -> meta.add("5.1")
+                channelCount == 2 -> meta.add("立体声")
+            }
+            return if (meta.isNotEmpty()) "$base · ${meta.joinToString(" ")}" else base
+        }
+
+        internal fun formatSubtitleTrackLabel(
+            rawLabel: String?,
+            rawLang: String?,
+            sampleMimeType: String?,
+            isExternal: Boolean,
+            index: Int,
+        ): String {
+            val labelClean = rawLabel?.trim()?.takeIf { it.isNotEmpty() && !it.equals("und", ignoreCase = true) }
+            val langNice = friendlyLanguageLabel(rawLang)
+            val base = when {
+                labelClean != null -> labelClean
+                langNice != null -> langNice
+                else -> "字幕 ${index + 1}"
+            }
+            val prefixed = if (isExternal && !base.startsWith("外挂")) "外挂 · $base" else base
+            val fmtTag = when (sampleMimeType?.lowercase()) {
+                MimeTypes.TEXT_SSA -> "ASS"
+                MimeTypes.TEXT_VTT -> "VTT"
+                MimeTypes.APPLICATION_SUBRIP -> "SRT"
+                MimeTypes.APPLICATION_PGS -> "PGS"
+                MimeTypes.APPLICATION_DVBSUBS -> "DVB"
+                else -> null
+            }
+            return if (fmtTag != null && !prefixed.contains(fmtTag, ignoreCase = true)) {
+                "$prefixed ($fmtTag)"
+            } else {
+                prefixed
+            }
+        }
 
         internal data class ProxyUrlMetadata(
             val targetUrl: String? = null,

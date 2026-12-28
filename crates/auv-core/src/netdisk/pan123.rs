@@ -1,11 +1,13 @@
 use super::{
-    extras_dir_re, extract_pan123_share_key, format_episode_label, is_cloud_share_dead,
-    is_upstream_auth_failure, sort_share_files, url_dec, url_enc, video_ext_re, NetdiskRuntime,
-    ShareListOutcome, BROWSER_HTML_UA, PAN123_API_HOSTS, PAN123_ORIGIN,
+    dedupe_external_subtitles, extras_dir_re, extract_pan123_share_key, format_episode_label,
+    format_subtitle_display_name, infer_subtitle_format, infer_subtitle_lang, is_cloud_share_dead,
+    is_upstream_auth_failure, match_subtitles_for_video, sort_share_files, subtitle_ext_re,
+    url_dec, url_enc, video_ext_re, NetdiskRuntime, ShareListOutcome, ShareSubtitleEntry,
+    BROWSER_HTML_UA, PAN123_API_HOSTS, PAN123_ORIGIN,
 };
 use crate::error::{AuvError, AuvResult};
 use crate::http::HttpRequest;
-use crate::model::{CloudProvider, ResolvedStream, VodEpisode};
+use crate::model::{CloudProvider, ExternalSubtitle, ResolvedStream, VodEpisode};
 use auv_proxy::ProxyUrlOptions;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -21,6 +23,7 @@ pub async fn list_share_episodes_outcome(
     let authed = !rt.credentials().pan123_token.trim().is_empty();
     let mut collected: HashMap<String, (String, String, String, u64, String, String)> =
         HashMap::new();
+    let mut subtitles_collected: HashMap<String, ShareSubtitleEntry> = HashMap::new();
     let mut saw_dead = false;
     let mut saw_auth = false;
 
@@ -95,6 +98,31 @@ pub async fn list_share_episodes_outcome(
                             .unwrap_or("")
                             .to_string();
                         collected.insert(fid.clone(), (fid, name, s3, size, etag, label.clone()));
+                    } else if subtitle_ext_re().is_match(&name) {
+                        let s3 = it
+                            .get("S3KeyFlag")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let size = it.get("Size").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let etag = it
+                            .get("Etag")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        subtitles_collected.insert(
+                            fid.clone(),
+                            ShareSubtitleEntry {
+                                file_id: fid,
+                                file_name: name,
+                                fid_token: None,
+                                pdir_fid: None,
+                                folder_label: label.clone(),
+                                extra_s3: Some(s3),
+                                extra_etag: Some(etag),
+                                size,
+                            },
+                        );
                     }
                 }
             }
@@ -109,6 +137,12 @@ pub async fn list_share_episodes_outcome(
         collected.into_values().collect();
     sort_share_files(&mut list, |(_, n, _, _, _, _)| n.as_str());
     let total = list.len();
+    rt.set_share_subtitles(
+        CloudProvider::Pan123,
+        &share_key,
+        total,
+        subtitles_collected.into_values().collect(),
+    );
     let episodes: Vec<VodEpisode> = list
         .into_iter()
         .enumerate()
@@ -237,6 +271,14 @@ pub async fn resolve_play_playback(
                     let mut headers = HashMap::new();
                     headers.insert("User-Agent".into(), BROWSER_HTML_UA.into());
                     headers.insert("Referer".into(), format!("{}/", PAN123_ORIGIN));
+                    let share_subs = resolve_pan123_share_subtitles(
+                        rt,
+                        host,
+                        &share_key,
+                        &token,
+                        &file_name,
+                    )
+                    .await;
                     return Ok(ResolvedStream {
                         stream_url: proxied,
                         raw_url: dl.to_string(),
@@ -248,6 +290,7 @@ pub async fn resolve_play_playback(
                         },
                         resolution_label: Some("原画".to_string()),
                         headers,
+                        subtitles: share_subs,
                     });
                 }
             }
@@ -266,4 +309,79 @@ pub async fn resolve_play_playback(
     Err(AuvError::Other(
         "无法获取 123 云盘直链，请登录或切换其他线路".into(),
     ))
+}
+
+async fn resolve_pan123_share_subtitles(
+    rt: &NetdiskRuntime,
+    host: &str,
+    share_key: &str,
+    token: &str,
+    video_file_name: &str,
+) -> Vec<ExternalSubtitle> {
+    let Some((video_count, candidates)) = rt.get_share_subtitles(CloudProvider::Pan123, share_key)
+    else {
+        return Vec::new();
+    };
+    let matched = match_subtitles_for_video(&candidates, video_file_name, video_count);
+    if matched.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for entry in matched {
+        let mut req = HttpRequest::post_json(
+            format!("{}/b/api/share/download/info", host),
+            json!({
+                "ShareKey": share_key,
+                "FileID": entry.file_id.parse::<i64>().unwrap_or(0),
+                "S3KeyFlag": entry.extra_s3.as_deref().unwrap_or(""),
+                "Size": entry.size,
+                "Etag": entry.extra_etag.as_deref().unwrap_or(""),
+            })
+            .to_string(),
+        );
+        req.ua = Some(BROWSER_HTML_UA.to_string());
+        req.origin = Some(PAN123_ORIGIN.to_string());
+        req.referer = Some(format!("{}/", PAN123_ORIGIN));
+        req.extra_headers.insert("platform".into(), "web".into());
+        req.extra_headers.insert("App-Version".into(), "3".into());
+        req.timeout_ms = Some(4_000);
+        if !token.trim().is_empty() {
+            let auth = if token.trim().starts_with("Bearer ") {
+                token.trim().to_string()
+            } else {
+                format!("Bearer {}", token.trim())
+            };
+            req.extra_headers.insert("Authorization".into(), auth);
+        }
+        let Ok(res) = rt.transport.send(req).await else {
+            continue;
+        };
+        let val: Value = res.json().unwrap_or(Value::Null);
+        let Some(dl) = val
+            .pointer("/data/DownloadURL")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let format = infer_subtitle_format(&entry.file_name, None);
+        let lang = infer_subtitle_lang(&entry.file_name);
+        let proxied = rt.proxied_media_url(
+            dl,
+            &ProxyUrlOptions {
+                ua: Some(BROWSER_HTML_UA.to_string()),
+                referer: Some(format!("{}/", PAN123_ORIGIN)),
+                is_media_stream: false,
+                is_cloud_netdisk: true,
+                ..Default::default()
+            },
+        );
+        out.push(ExternalSubtitle {
+            url: proxied,
+            name: format_subtitle_display_name(&entry.file_name, lang.as_deref(), format.as_deref()),
+            lang,
+            format,
+        });
+    }
+    dedupe_external_subtitles(out)
 }

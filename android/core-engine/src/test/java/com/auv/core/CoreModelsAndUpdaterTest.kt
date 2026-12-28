@@ -1069,4 +1069,54 @@ class CoreModelsAndUpdaterTest {
         assertFalse(ApkUpdater.shouldRunScheduledAutoCheck(false, 0L, now))
         assertFalse(ApkUpdater.shouldRunScheduledAutoCheck(false, now - ApkUpdater.AUTO_UPDATE_CHECK_INTERVAL_MS * 3, now))
     }
+
+    @Test
+    fun externalSubtitleResolutionAndTrackLabelFormatting() {
+        assertEquals(
+            androidx.media3.common.MimeTypes.APPLICATION_SUBRIP,
+            AuvMediaPlayer.resolveSubtitleMimeType("srt", "https://cdn.example.com/a.srt", "中文字幕"),
+        )
+        assertEquals(
+            androidx.media3.common.MimeTypes.TEXT_SSA,
+            AuvMediaPlayer.resolveSubtitleMimeType(null, "https://cdn.example.com/a.ass?token=1", "特效"),
+        )
+        assertEquals(
+            androidx.media3.common.MimeTypes.TEXT_VTT,
+            AuvMediaPlayer.resolveSubtitleMimeType("vtt", "https://cdn.example.com/sub", "VTT"),
+        )
+
+        val audioLbl = AuvMediaPlayer.formatAudioTrackLabel(
+            rawLabel = null,
+            rawLang = "zh-CN",
+            sampleMimeType = androidx.media3.common.MimeTypes.AUDIO_E_AC3,
+            channelCount = 6,
+            index = 0,
+        )
+        assertEquals("简体中文 · EAC3 5.1", audioLbl)
+
+        val subLbl = AuvMediaPlayer.formatSubtitleTrackLabel(
+            rawLabel = "中英双语",
+            rawLang = "zh-Hans",
+            sampleMimeType = androidx.media3.common.MimeTypes.TEXT_SSA,
+            isExternal = true,
+            index = 0,
+        )
+        assertEquals("外挂 · 中英双语 (ASS)", subLbl)
+
+        val streamJson = """
+            {
+              "streamUrl": "http://127.0.0.1:8080/proxy?url=test",
+              "rawUrl": "https://cdn.example.com/movie.mkv",
+              "upstreamHost": "夸父云盘",
+              "format": "mkv",
+              "subtitles": [
+                {"url": "http://127.0.0.1:8080/proxy?url=sub", "name": "中英双语.ass", "lang": "zh-Hans", "format": "ass"}
+              ]
+            }
+        """.trimIndent()
+        val parsed = json.decodeFromString<ResolvedStream>(streamJson)
+        assertEquals(1, parsed.subtitles.size)
+        assertEquals("中英双语.ass", parsed.subtitles[0].name)
+        assertEquals("ass", parsed.subtitles[0].format)
+    }
 }

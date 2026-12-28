@@ -10,8 +10,8 @@ use crate::error::{AuvError, AuvResult};
 use crate::host::{load_credentials, load_share_passcodes, save_credentials, save_share_passcodes, SecretStore};
 use crate::http::{merge_cookies, HttpRequest, HttpTransport};
 use crate::model::{
-    AggregatePanDriveGroup, AggregatePanResourceItem, CloudCredentials, CloudProvider, TvBoxSite,
-    VodDetail, VodEpisode, VodPlayLine,
+    AggregatePanDriveGroup, AggregatePanResourceItem, CloudCredentials, CloudProvider,
+    ExternalSubtitle, TvBoxSite, VodDetail, VodEpisode, VodPlayLine,
 };
 use crate::search::{normalize_for_search_match, score_vod_relevance, SearchMeta};
 use auv_proxy::{build_proxied_url, ProxyUrlOptions};
@@ -87,6 +87,18 @@ pub struct TrackedTempFile {
     pub episode_url: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct ShareSubtitleEntry {
+    pub file_id: String,
+    pub file_name: String,
+    pub fid_token: Option<String>,
+    pub pdir_fid: Option<String>,
+    pub folder_label: String,
+    pub extra_s3: Option<String>,
+    pub extra_etag: Option<String>,
+    pub size: u64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ShareListOutcome {
     pub episodes: Vec<VodEpisode>,
@@ -107,6 +119,7 @@ pub struct NetdiskRuntime {
     pub active_temp_files: Mutex<HashMap<String, Vec<TrackedTempFile>>>,
     pub temp_op_locks: Mutex<HashMap<CloudProvider, Arc<tokio::sync::Mutex<()>>>>,
     pub recently_deleted_temp_ids: Mutex<HashMap<(CloudProvider, String), Instant>>,
+    pub share_subtitles_cache: Mutex<HashMap<String, (usize, Vec<ShareSubtitleEntry>)>>,
 }
 
 impl NetdiskRuntime {
@@ -129,7 +142,40 @@ impl NetdiskRuntime {
             active_temp_files: Mutex::new(HashMap::new()),
             temp_op_locks: Mutex::new(HashMap::new()),
             recently_deleted_temp_ids: Mutex::new(HashMap::new()),
+            share_subtitles_cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn set_share_subtitles(
+        &self,
+        provider: CloudProvider,
+        share_key: &str,
+        video_count: usize,
+        subs: Vec<ShareSubtitleEntry>,
+    ) {
+        let key = format!("{}:{}", provider.as_str(), share_key.trim());
+        if let Ok(mut g) = self.share_subtitles_cache.lock() {
+            if subs.is_empty() {
+                g.remove(&key);
+            } else {
+                if g.len() > 64 {
+                    g.clear();
+                }
+                g.insert(key, (video_count, subs));
+            }
+        }
+    }
+
+    pub fn get_share_subtitles(
+        &self,
+        provider: CloudProvider,
+        share_key: &str,
+    ) -> Option<(usize, Vec<ShareSubtitleEntry>)> {
+        let key = format!("{}:{}", provider.as_str(), share_key.trim());
+        self.share_subtitles_cache
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&key).cloned())
     }
 
     /// Per-provider async mutex serializing `TVBox缓存` delete/cleanup vs re-enter lookup/save
@@ -460,11 +506,244 @@ pub fn video_ext_re() -> &'static Regex {
     })
 }
 
+pub fn subtitle_ext_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)\.(srt|ass|ssa|vtt)$").unwrap())
+}
+
+pub fn subtitle_dir_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)^(?:字幕|外挂字幕|subs?|subtitles?)$").unwrap())
+}
+
 pub fn extras_dir_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)^(?:花絮|预告|预告片|片花|海报|封面|壁纸|字幕|外挂字幕|字体|sample|extras|featurettes|ost|原声)$").unwrap()
+        Regex::new(r"(?i)^(?:花絮|预告|预告片|片花|海报|封面|壁纸|字体|sample|extras|featurettes|ost|原声)$").unwrap()
     })
+}
+
+pub fn infer_subtitle_format(name_or_url: &str, explicit_format: Option<&str>) -> Option<String> {
+    if let Some(raw) = explicit_format {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower.contains("vtt") {
+            return Some("vtt".to_string());
+        }
+        if lower.contains("ass") {
+            return Some("ass".to_string());
+        }
+        if lower.contains("ssa") {
+            return Some("ssa".to_string());
+        }
+        if lower.contains("subrip") || lower.contains("srt") {
+            return Some("srt".to_string());
+        }
+        if lower.contains("ttml") {
+            return Some("ttml".to_string());
+        }
+    }
+    let clean = name_or_url
+        .split('?')
+        .next()
+        .unwrap_or(name_or_url)
+        .split('#')
+        .next()
+        .unwrap_or(name_or_url)
+        .trim()
+        .to_ascii_lowercase();
+    if clean.ends_with(".vtt") {
+        Some("vtt".to_string())
+    } else if clean.ends_with(".ass") {
+        Some("ass".to_string())
+    } else if clean.ends_with(".ssa") {
+        Some("ssa".to_string())
+    } else if clean.ends_with(".srt") {
+        Some("srt".to_string())
+    } else if clean.ends_with(".ttml") || clean.ends_with(".xml") {
+        Some("ttml".to_string())
+    } else {
+        None
+    }
+}
+
+pub fn infer_subtitle_lang(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    if text.contains("简英")
+        || text.contains("中英")
+        || text.contains("双语")
+        || lower.contains("chs&eng")
+        || lower.contains("chs.eng")
+        || lower.contains("zh-cn")
+        || lower.contains("zh_cn")
+        || lower.contains("chs")
+        || lower.contains("sc.")
+        || lower.ends_with(".sc")
+        || text.contains("简体")
+        || text.contains("简中")
+    {
+        return Some("zh-Hans".to_string());
+    }
+    if text.contains("繁英")
+        || text.contains("繁体")
+        || text.contains("繁中")
+        || lower.contains("zh-tw")
+        || lower.contains("zh_tw")
+        || lower.contains("zh-hk")
+        || lower.contains("cht")
+        || lower.contains("tc.")
+        || lower.ends_with(".tc")
+    {
+        return Some("zh-Hant".to_string());
+    }
+    if text.contains("中文") || text.contains("国语") || lower.contains(".zh") || lower.contains("chi") {
+        return Some("zh".to_string());
+    }
+    if text.contains("英文") || text.contains("英语") || lower.contains(".eng") || lower.contains(".en.") || lower.ends_with(".en") {
+        return Some("en".to_string());
+    }
+    if text.contains("日文") || text.contains("日语") || lower.contains(".jpn") || lower.contains(".ja") {
+        return Some("ja".to_string());
+    }
+    if text.contains("韩文") || text.contains("韩语") || lower.contains(".kor") || lower.contains(".ko") {
+        return Some("ko".to_string());
+    }
+    None
+}
+
+pub fn format_subtitle_display_name(
+    raw_name: &str,
+    lang: Option<&str>,
+    format: Option<&str>,
+) -> String {
+    let clean = raw_name.trim();
+    if !clean.is_empty() {
+        return clean.to_string();
+    }
+    let lang_lower = lang.unwrap_or("").to_ascii_lowercase();
+    let lang_label = match lang_lower.as_str() {
+        "zh-hans" | "zh-cn" | "chs" | "chi" | "zho" | "zh" => "中文",
+        "zh-hant" | "zh-tw" | "zh-hk" | "cht" => "繁体中文",
+        "en" | "eng" => "英文",
+        "ja" | "jpn" => "日文",
+        "ko" | "kor" => "韩文",
+        other if !other.is_empty() => other,
+        _ => "外挂字幕",
+    };
+    if let Some(fmt) = format.filter(|f| !f.trim().is_empty()) {
+        format!("{} ({})", lang_label, fmt.to_ascii_uppercase())
+    } else {
+        lang_label.to_string()
+    }
+}
+
+fn strip_file_extension(name: &str) -> String {
+    let trimmed = name.trim();
+    if let Some(dot) = trimmed.rfind('.') {
+        if dot > 0 && trimmed.len() - dot <= 6 {
+            return trimmed[..dot].to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn extract_season_ep_key(file_name: &str) -> Option<(u32, u32)> {
+    static SE_RE: OnceLock<Regex> = OnceLock::new();
+    let se_re = SE_RE.get_or_init(|| {
+        Regex::new(r"(?i)S(\d{1,2})\s*[.\-_ ]*E(\d{1,4})").unwrap()
+    });
+    if let Some(cap) = se_re.captures(file_name) {
+        if let (Ok(s), Ok(e)) = (cap[1].parse::<u32>(), cap[2].parse::<u32>()) {
+            return Some((s, e));
+        }
+    }
+    static EP_RE: OnceLock<Regex> = OnceLock::new();
+    let ep_re = EP_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:第\s*(\d{1,4})\s*[集话期]|(?:^|[^a-z0-9])(?:EP?|SP)\s*0*(\d{1,4})(?:[^0-9]|$))").unwrap()
+    });
+    if let Some(cap) = ep_re.captures(file_name) {
+        let num_str = cap.get(1).or_else(|| cap.get(2)).map(|m| m.as_str())?;
+        if let Ok(e) = num_str.parse::<u32>() {
+            return Some((0, e));
+        }
+    }
+    None
+}
+
+/// Match sibling subtitle files in a netdisk share to a specific video file.
+/// Prioritizes: (1) exact stem prefix match, (2) same episode number match, (3) single-movie share.
+pub fn match_subtitles_for_video<'a>(
+    candidates: &'a [ShareSubtitleEntry],
+    video_file_name: &str,
+    video_count_in_share: usize,
+) -> Vec<&'a ShareSubtitleEntry> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let video_stem = strip_file_extension(video_file_name).to_ascii_lowercase();
+    let video_ep = extract_season_ep_key(video_file_name);
+
+    let mut scored: Vec<(i32, usize, &'a ShareSubtitleEntry)> = Vec::new();
+    for (idx, sub) in candidates.iter().enumerate() {
+        let sub_stem = strip_file_extension(&sub.file_name).to_ascii_lowercase();
+        let mut score = 0i32;
+
+        if !video_stem.is_empty() && !sub_stem.is_empty() {
+            if sub_stem == video_stem {
+                score = 100;
+            } else if sub_stem.starts_with(&video_stem)
+                && sub_stem.len() > video_stem.len()
+                && matches!(
+                    sub_stem.as_bytes().get(video_stem.len()),
+                    Some(b'.') | Some(b'_') | Some(b'-') | Some(b' ') | Some(b'[') | Some(b'(')
+                )
+            {
+                score = 95;
+            } else if video_stem.starts_with(&sub_stem) && sub_stem.len() >= 6 {
+                score = 80;
+            }
+        }
+
+        if score == 0 {
+            if let (Some((vs, ve)), Some((ss, se))) = (video_ep, extract_season_ep_key(&sub.file_name)) {
+                if ve == se && (vs == ss || vs == 0 || ss == 0) {
+                    score = if vs == ss { 75 } else { 68 };
+                }
+            }
+        }
+
+        if score == 0 && video_count_in_share <= 1 {
+            score = 40;
+        }
+
+        if score > 0 {
+            // Boost Chinese / bilingual subtitles slightly so they rank first
+            let lang = infer_subtitle_lang(&sub.file_name);
+            let lang_bonus = match lang.as_deref() {
+                Some("zh-Hans") => 8,
+                Some("zh") => 6,
+                Some("zh-Hant") => 5,
+                Some("en") => 2,
+                _ => 0,
+            };
+            scored.push((score + lang_bonus, idx, sub));
+        }
+    }
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().take(6).map(|(_, _, s)| s).collect()
+}
+
+pub fn dedupe_external_subtitles(subs: Vec<ExternalSubtitle>) -> Vec<ExternalSubtitle> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for s in subs {
+        let u = s.url.trim();
+        if u.is_empty() || !seen.insert(u.to_string()) {
+            continue;
+        }
+        out.push(s);
+    }
+    out
 }
 
 pub fn is_cloud_share_token_expired(code_num: Option<i64>, code_str: Option<&str>, message: Option<&str>) -> bool {
@@ -1169,4 +1448,68 @@ pub fn sort_share_files<T>(items: &mut [T], name_fn: impl Fn(&T) -> &str) {
         let nb = normalize_for_search_match(name_fn(b), false);
         na.cmp(&nb)
     });
+}
+
+#[cfg(test)]
+mod subtitle_tests {
+    use super::*;
+
+    fn mk_sub(id: &str, name: &str) -> ShareSubtitleEntry {
+        ShareSubtitleEntry {
+            file_id: id.to_string(),
+            file_name: name.to_string(),
+            fid_token: None,
+            pdir_fid: None,
+            folder_label: String::new(),
+            extra_s3: None,
+            extra_etag: None,
+            size: 1024,
+        }
+    }
+
+    #[test]
+    fn matches_exact_stem_and_ranks_chinese_first() {
+        let subs = vec![
+            mk_sub("1", "Dune.2024.2160p.eng.srt"),
+            mk_sub("2", "Dune.2024.2160p.chs.ass"),
+            mk_sub("3", "OtherMovie.srt"),
+        ];
+        let matched = match_subtitles_for_video(&subs, "Dune.2024.2160p.mkv", 2);
+        assert_eq!(matched.len(), 2);
+        assert_eq!(matched[0].file_id, "2");
+        assert_eq!(matched[1].file_id, "1");
+    }
+
+    #[test]
+    fn matches_episode_token_across_naming_variants() {
+        let subs = vec![
+            mk_sub("1", "Severance.S02E01.chs.srt"),
+            mk_sub("2", "Severance.S02E02.chs.srt"),
+            mk_sub("3", "Severance.S02E02.eng.vtt"),
+        ];
+        let matched = match_subtitles_for_video(&subs, "人生切割术.S02E02.4K.HDR.mkv", 10);
+        assert_eq!(matched.len(), 2);
+        assert_eq!(matched[0].file_id, "2");
+        assert_eq!(matched[1].file_id, "3");
+    }
+
+    #[test]
+    fn attaches_folder_subtitles_for_single_movie_share() {
+        let subs = vec![
+            mk_sub("1", "中英双语特效.ass"),
+            mk_sub("2", "English.srt"),
+        ];
+        let matched = match_subtitles_for_video(&subs, "Interstellar.2014.Remux.mkv", 1);
+        assert_eq!(matched.len(), 2);
+        assert_eq!(matched[0].file_id, "1");
+    }
+
+    #[test]
+    fn subtitle_dir_is_not_skipped_by_extras_dir_re() {
+        assert!(!extras_dir_re().is_match("字幕"));
+        assert!(!extras_dir_re().is_match("外挂字幕"));
+        assert!(extras_dir_re().is_match("预告片"));
+        assert!(subtitle_ext_re().is_match("ep01.chs.ass"));
+        assert!(subtitle_ext_re().is_match("movie.VTT"));
+    }
 }

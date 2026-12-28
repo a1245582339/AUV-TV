@@ -19,8 +19,8 @@ use crate::maccms::{
 };
 use crate::model::{
     AggregatePanDriveGroup, CategoryPayload, CloudCredentials, CloudFileItem, CloudProvider,
-    CloudQrPollResult, CloudQrSession, CustomLiveResolveResult, HomePayload, LiveGroup,
-    LoadedConfigResult, ResolvedStream, SiteCapability, TvBoxLiveSource, TvBoxSite,
+    CloudQrPollResult, CloudQrSession, CustomLiveResolveResult, ExternalSubtitle, HomePayload,
+    LiveGroup, LoadedConfigResult, ResolvedStream, SiteCapability, TvBoxLiveSource, TvBoxSite,
     TvBoxSubscription, VodCategory, VodDetail, VodItem,
 };
 use crate::netdisk::{
@@ -1033,6 +1033,7 @@ impl AuvEngine {
         let mut click_js: Option<String> = None;
         let mut spider_is_video_format = false;
         let mut spider_returned_url = false;
+        let mut raw_spider_subs: Vec<ParsedSpiderSubtitle> = Vec::new();
 
         // Per TVBox / FongMi protocol, `csp_*` spiders ALWAYS receive `playerContent(flag, id, vipFlags)`
         // so they can attach anti-hotlink headers, sign URLs, return local proxy URLs, or indicate parse/jx.
@@ -1062,6 +1063,7 @@ impl AuvEngine {
                 for (k, v) in parse_spider_headers(&val) {
                     custom_headers.insert(k, v);
                 }
+                raw_spider_subs = parse_spider_subtitles(&val);
                 parse_flag = parse_tvbox_bool_flag(val.get("parse"));
                 jx_flag = parse_tvbox_bool_flag(val.get("jx"));
                 spider_play_url = val
@@ -1093,9 +1095,21 @@ impl AuvEngine {
             custom_headers.entry(k).or_insert(v);
         }
 
+        let proxied_spider_subs = self.build_proxied_external_subtitles(
+            &raw_spider_subs,
+            &custom_headers,
+            hosts_header.as_deref(),
+        );
+
         // Handle post-playerContent netdisk schemes or share URLs
         if let Some(res) = self.resolve_netdisk_scheme(&target_url, prefer_raw).await {
-            return res;
+            return res.map(|mut s| {
+                if !proxied_spider_subs.is_empty() {
+                    s.subtitles.extend(proxied_spider_subs);
+                    s.subtitles = netdisk::dedupe_external_subtitles(s.subtitles);
+                }
+                s
+            });
         }
         let post_push = target_url
             .strip_prefix("push://")
@@ -1104,7 +1118,14 @@ impl AuvEngine {
         if let Some(provider) = detect_provider_from_share_url(post_push) {
             return self
                 .resolve_share_url_to_stream(provider, post_push, &site, prefer_raw)
-                .await;
+                .await
+                .map(|mut s| {
+                    if !proxied_spider_subs.is_empty() {
+                        s.subtitles.extend(proxied_spider_subs);
+                        s.subtitles = netdisk::dedupe_external_subtitles(s.subtitles);
+                    }
+                    s
+                });
         }
 
         // Apply spider-level or site-level `playUrl` prefix when spider asks for parse/jx or returned a relative/non-direct target
@@ -1229,7 +1250,47 @@ impl AuvEngine {
             format,
             resolution_label,
             headers: custom_headers,
+            subtitles: proxied_spider_subs,
         })
+    }
+
+    fn build_proxied_external_subtitles(
+        &self,
+        subs: &[ParsedSpiderSubtitle],
+        stream_headers: &HashMap<String, String>,
+        hosts_header: Option<&str>,
+    ) -> Vec<ExternalSubtitle> {
+        let mut out = Vec::new();
+        for sub in subs {
+            let mut merged = stream_headers.clone();
+            for (k, v) in &sub.headers {
+                merged.insert(k.clone(), v.clone());
+            }
+            let ua = get_header_ci(&merged, "user-agent");
+            let referer = get_header_ci(&merged, "referer");
+            let origin = get_header_ci(&merged, "origin");
+            let cookie = get_header_ci(&merged, "cookie");
+            let url = if is_loopback_http_url(&sub.url) {
+                sub.url.clone()
+            } else {
+                self.build_media_proxy_url_full(
+                    &sub.url,
+                    ua,
+                    referer,
+                    origin,
+                    cookie,
+                    hosts_header.map(|s| s.to_string()),
+                    false,
+                )
+            };
+            out.push(ExternalSubtitle {
+                url,
+                name: sub.name.clone(),
+                lang: sub.lang.clone(),
+                format: sub.format.clone(),
+            });
+        }
+        netdisk::dedupe_external_subtitles(out)
     }
 
     async fn try_resolve_json_play_url(
@@ -2154,6 +2215,134 @@ fn parse_spider_headers(val: &Value) -> HashMap<String, String> {
     headers
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ParsedSpiderSubtitle {
+    pub url: String,
+    pub name: String,
+    pub lang: Option<String>,
+    pub format: Option<String>,
+    pub headers: HashMap<String, String>,
+}
+
+pub(crate) fn parse_spider_subtitles(val: &Value) -> Vec<ParsedSpiderSubtitle> {
+    let mut out = Vec::new();
+    let mut push_entry = |raw_url: &str,
+                          raw_name: Option<&str>,
+                          raw_lang: Option<&str>,
+                          raw_format: Option<&str>,
+                          extra_headers: HashMap<String, String>| {
+        let (clean_url, inline_hdrs) = split_inline_url_headers(raw_url);
+        let u = clean_url.trim();
+        if !(u.starts_with("http://") || u.starts_with("https://")) {
+            return;
+        }
+        let mut headers = extra_headers;
+        for (k, v) in inline_hdrs {
+            headers.entry(k).or_insert(v);
+        }
+        let format = netdisk::infer_subtitle_format(raw_name.unwrap_or(u), raw_format)
+            .or_else(|| netdisk::infer_subtitle_format(u, None));
+        let lang = raw_lang
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| netdisk::infer_subtitle_lang(raw_name.unwrap_or(u)));
+        let name = netdisk::format_subtitle_display_name(
+            raw_name.unwrap_or(""),
+            lang.as_deref(),
+            format.as_deref(),
+        );
+        out.push(ParsedSpiderSubtitle {
+            url: u.to_string(),
+            name,
+            lang,
+            format,
+            headers,
+        });
+    };
+
+    let parse_subs_array = |arr: &[Value],
+                            push_fn: &mut dyn FnMut(
+        &str,
+        Option<&str>,
+        Option<&str>,
+        Option<&str>,
+        HashMap<String, String>,
+    )| {
+        for item in arr {
+            match item {
+                Value::String(s) => {
+                    push_fn(s, None, None, None, HashMap::new());
+                }
+                Value::Object(map) => {
+                    let url = map
+                        .get("url")
+                        .and_then(json_val_to_string)
+                        .unwrap_or_default();
+                    let name = map
+                        .get("name")
+                        .or_else(|| map.get("title"))
+                        .or_else(|| map.get("label"))
+                        .and_then(json_val_to_string);
+                    let lang = map
+                        .get("lang")
+                        .or_else(|| map.get("language"))
+                        .and_then(json_val_to_string);
+                    let format = map
+                        .get("format")
+                        .or_else(|| map.get("mime"))
+                        .or_else(|| map.get("type"))
+                        .and_then(json_val_to_string);
+                    let mut hdrs = HashMap::new();
+                    if let Some(h) = map.get("header").or_else(|| map.get("headers")) {
+                        parse_header_map_value(h, &mut hdrs);
+                    }
+                    push_fn(
+                        &url,
+                        name.as_deref(),
+                        lang.as_deref(),
+                        format.as_deref(),
+                        hdrs,
+                    );
+                }
+                _ => {}
+            }
+        }
+    };
+
+    if let Some(subs_val) = val.get("subs") {
+        match subs_val {
+            Value::Array(arr) => parse_subs_array(arr, &mut push_entry),
+            Value::String(raw) => {
+                let t = raw.trim();
+                if t.starts_with('[') {
+                    if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(t) {
+                        parse_subs_array(&arr, &mut push_entry);
+                    }
+                } else if t.starts_with("http://") || t.starts_with("https://") {
+                    push_entry(t, None, None, None, HashMap::new());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(subt) = val.get("subt").and_then(json_val_to_string) {
+        for part in subt.split('#') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some((label, url)) = trimmed.split_once('$') {
+                push_entry(url, Some(label), None, None, HashMap::new());
+            } else {
+                push_entry(trimmed, None, None, None, HashMap::new());
+            }
+        }
+    }
+
+    out
+}
+
 fn split_inline_url_headers(raw_url: &str) -> (String, HashMap<String, String>) {
     let trimmed = raw_url.trim();
     let mut out = HashMap::new();
@@ -2556,5 +2745,35 @@ mod vod_spider_playback_tests {
         let items = parse_spider_vod_items(&payload, &site);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].vod_id, "https://example.com/v?a=\"1\"&b=2");
+    }
+
+    #[test]
+    fn parse_spider_subtitles_supports_subs_array_and_subt_with_inline_headers() {
+        let payload = json!({
+            "subs": [
+                {
+                    "name": "中英双语",
+                    "lang": "zh-Hans",
+                    "format": "text/x-ssa",
+                    "url": "https://cdn.example.com/sub1.ass|Referer=https://ref.example.com/"
+                },
+                "https://cdn.example.com/en.vtt"
+            ],
+            "subt": "繁中$https://cdn.example.com/cht.srt"
+        });
+        let subs = parse_spider_subtitles(&payload);
+        assert_eq!(subs.len(), 3);
+        assert_eq!(subs[0].url, "https://cdn.example.com/sub1.ass");
+        assert_eq!(subs[0].name, "中英双语");
+        assert_eq!(subs[0].format.as_deref(), Some("ssa"));
+        assert_eq!(
+            subs[0].headers.get("Referer").map(|s| s.as_str()),
+            Some("https://ref.example.com/")
+        );
+        assert_eq!(subs[1].url, "https://cdn.example.com/en.vtt");
+        assert_eq!(subs[1].format.as_deref(), Some("vtt"));
+        assert_eq!(subs[2].url, "https://cdn.example.com/cht.srt");
+        assert_eq!(subs[2].name, "繁中");
+        assert_eq!(subs[2].format.as_deref(), Some("srt"));
     }
 }

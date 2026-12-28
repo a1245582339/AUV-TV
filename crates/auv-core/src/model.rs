@@ -257,6 +257,17 @@ pub struct LiveGroup {
     pub channels: Vec<LiveChannel>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalSubtitle {
+    pub url: String,
+    pub name: String,
+    #[serde(default)]
+    pub lang: Option<String>,
+    #[serde(default)]
+    pub format: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedStream {
@@ -266,6 +277,8 @@ pub struct ResolvedStream {
     pub format: String, // "hls" | "mp4" | "mkv" | "flv"
     pub resolution_label: Option<String>,
     pub headers: HashMap<String, String>,
+    #[serde(default)]
+    pub subtitles: Vec<ExternalSubtitle>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

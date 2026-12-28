@@ -10,6 +10,7 @@ import {
   type DirectHlsProxyProfile,
 } from '../player/webHlsAccelerator';
 import type {
+  ExternalSubtitle,
   TvBoxSite,
   TvBoxSubscription,
   VodDetail,
@@ -53,6 +54,7 @@ import {
 } from './adapters/maccmsAdapter';
 import {
   buildMultiCloudPlayLines,
+  dedupeExternalSubtitles,
   extractShareUrlProvider,
   inferCloudProviderFromHint,
   makeCloudAuthError,
@@ -62,7 +64,7 @@ import {
   netdiskSearch,
   resolveAliPlayPlayback,
   resolveBaiduPlayPlayback,
-  resolvePan123PlayStream,
+  resolvePan123PlayPlayback,
   resolveQuarkPlayPlayback,
   resolveUcPlayPlayback,
   rewriteHlsManifestWithProxy,
@@ -1033,6 +1035,43 @@ export interface ResolvedPlaybackTarget {
   geoBlockedOnProxy?: boolean;
   directWebHls?: boolean;
   proxyProfile?: DirectHlsProxyProfile;
+  subtitles?: ExternalSubtitle[];
+}
+
+function proxyExternalSubtitles(
+  subs: ExternalSubtitle[],
+  fallbackProfile: HlsHeaderProfile | null
+): ExternalSubtitle[] {
+  if (!subs.length) return [];
+  const out: ExternalSubtitle[] = [];
+  for (const sub of subs) {
+    const cleanUrl = (sub.url || '').trim();
+    if (!cleanUrl) continue;
+    const isAlreadyProxied =
+      cleanUrl.startsWith('/api/proxy?') ||
+      cleanUrl.includes('/api/proxy?') ||
+      cleanUrl.startsWith('http://127.0.0.1:') ||
+      cleanUrl.startsWith('blob:') ||
+      cleanUrl.startsWith('data:');
+    let finalUrl = cleanUrl;
+    if (!isAlreadyProxied && /^https?:\/\//i.test(cleanUrl)) {
+      const subProfile = sub.headers ? buildHeaderProfileFromRecord(sub.headers) : null;
+      finalUrl = buildProxiedUrl(cleanUrl, {
+        ua: subProfile?.ua || fallbackProfile?.ua || BROWSER_HLS_UA,
+        referer: subProfile?.referer || fallbackProfile?.referer,
+        origin: subProfile?.origin || fallbackProfile?.origin,
+        cookie: subProfile?.cookie || fallbackProfile?.cookie,
+        isMediaStream: false,
+      });
+    }
+    out.push({
+      url: finalUrl,
+      name: sub.name,
+      lang: sub.lang,
+      format: sub.format,
+    });
+  }
+  return dedupeExternalSubtitles(out);
 }
 
 const GEO_BLOCKED_PLAYBACK_ERROR =
@@ -1071,6 +1110,7 @@ export async function resolveEpisodePlayback(
     ? buildHeaderProfileFromRecord(episode.headers)
     : null;
   let spiderQualityLabel: string | undefined;
+  const collectedRawSubtitles: ExternalSubtitle[] = [...(episode.subtitles || [])];
 
   if (raw.startsWith('javaspider:')) {
     const decoded = decodeJavaSpiderEpisodeUrl(raw);
@@ -1107,7 +1147,18 @@ export async function resolveEpisodePlayback(
     if (spiderProfile) {
       preferredProfile = spiderProfile;
     }
+    if (resolved.subtitles && resolved.subtitles.length > 0) {
+      collectedRawSubtitles.push(...resolved.subtitles);
+    }
   }
+
+  const mergeWithSpiderSubtitles = (
+    cloudSubs?: ExternalSubtitle[]
+  ): ExternalSubtitle[] | undefined => {
+    const proxied = proxyExternalSubtitles(collectedRawSubtitles, preferredProfile);
+    const merged = dedupeExternalSubtitles([...(cloudSubs || []), ...proxied]);
+    return merged.length > 0 ? merged : undefined;
+  };
 
   // Normalize direct cloud share links (e.g. from Java spiders, drpy, or MacCMS) into native netdisk protocol
   const directShareProvider = extractShareUrlProvider(raw);
@@ -1169,6 +1220,7 @@ export async function resolveEpisodePlayback(
       upstreamHost: '夸父云盘',
       format: resolved.format,
       resolutionLabel: resolved.resolutionLabel,
+      subtitles: mergeWithSpiderSubtitles(resolved.subtitles),
     };
   }
 
@@ -1180,6 +1232,7 @@ export async function resolveEpisodePlayback(
       upstreamHost: '优汐云盘',
       format: resolved.format,
       resolutionLabel: resolved.resolutionLabel,
+      subtitles: mergeWithSpiderSubtitles(resolved.subtitles),
     };
   }
 
@@ -1191,6 +1244,7 @@ export async function resolveEpisodePlayback(
       upstreamHost: '嘟嘟云盘',
       format: resolved.format,
       resolutionLabel: resolved.resolutionLabel,
+      subtitles: mergeWithSpiderSubtitles(resolved.subtitles),
     };
   }
 
@@ -1202,17 +1256,20 @@ export async function resolveEpisodePlayback(
       upstreamHost: '阿狸云盘',
       format: resolved.format,
       resolutionLabel: resolved.resolutionLabel,
+      subtitles: mergeWithSpiderSubtitles(resolved.subtitles),
     };
   }
 
   if (raw.startsWith('nd:pan123:')) {
-    const targetUrl = await resolvePan123PlayStream(raw);
-    const isMkv = episode.isMkv || /\.mkv(\?|$)/i.test(episode.name);
+    const resolved = await resolvePan123PlayPlayback(raw);
+    const isMkv = resolved.format === 'mkv' || episode.isMkv || /\.mkv(\?|$)/i.test(episode.name);
     return {
-      streamUrl: targetUrl,
-      rawUrl: raw,
+      streamUrl: resolved.streamUrl,
+      rawUrl: resolved.rawUrl,
       upstreamHost: '123云盘',
       format: isMkv ? 'mkv' : 'mp4',
+      resolutionLabel: resolved.resolutionLabel,
+      subtitles: mergeWithSpiderSubtitles(resolved.subtitles),
     };
   }
 
@@ -1238,6 +1295,7 @@ export async function resolveEpisodePlayback(
       upstreamHost,
       format: 'mkv',
       resolutionLabel: spiderQualityLabel,
+      subtitles: mergeWithSpiderSubtitles(),
     };
   }
   if (/\.flv(\?|#|$)/i.test(lower)) {
@@ -1247,6 +1305,7 @@ export async function resolveEpisodePlayback(
       upstreamHost,
       format: 'flv',
       resolutionLabel: spiderQualityLabel,
+      subtitles: mergeWithSpiderSubtitles(),
     };
   }
   if (/\.mp4(\?|#|$)/i.test(lower)) {
@@ -1263,6 +1322,7 @@ export async function resolveEpisodePlayback(
       upstreamHost,
       format: 'mp4',
       resolutionLabel: spiderQualityLabel,
+      subtitles: mergeWithSpiderSubtitles(),
     };
   }
   if (isCloudDirectUrl && !/\.m3u8(\?|#|$)/i.test(lower)) {
@@ -1279,6 +1339,7 @@ export async function resolveEpisodePlayback(
       upstreamHost,
       format: episode.isMkv ? 'mkv' : 'mp4',
       resolutionLabel: spiderQualityLabel,
+      subtitles: mergeWithSpiderSubtitles(),
     };
   }
 
@@ -1417,6 +1478,7 @@ export async function resolveEpisodePlayback(
         removedAdSegments: settings.adFilter ? purified.removed_segments : 0,
         directWebHls: true,
         proxyProfile: winningProfile,
+        subtitles: mergeWithSpiderSubtitles(),
       };
     }
 
@@ -1445,6 +1507,7 @@ export async function resolveEpisodePlayback(
       removedAdSegments: settings.adFilter ? purified.removed_segments : 0,
       directWebHls: false,
       proxyProfile: winningProfile,
+      subtitles: mergeWithSpiderSubtitles(),
     };
   }
 
@@ -1507,6 +1570,7 @@ export async function resolveEpisodePlayback(
           geoBlockedOnProxy: true,
           directWebHls: true,
           proxyProfile: winningProfile,
+          subtitles: mergeWithSpiderSubtitles(),
         };
       }
 
@@ -1524,6 +1588,7 @@ export async function resolveEpisodePlayback(
         format: 'hls',
         skipProxyRetry: true,
         geoBlockedOnProxy: true,
+        subtitles: mergeWithSpiderSubtitles(),
       };
     }
 

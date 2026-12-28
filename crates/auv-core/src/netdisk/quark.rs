@@ -1,13 +1,16 @@
 use super::{
-    cleanup, compact_cookie_for_url, extras_dir_re, extract_quark_pwd_id, format_episode_label,
-    is_cloud_share_dead, is_cloud_share_token_expired, is_file_not_found_error, is_quota_error,
-    is_upstream_auth_failure, sort_share_files, url_dec, url_enc, video_ext_re, NetdiskRuntime,
-    ShareListOutcome, TrackedTempFile, CLOUD_TEMP_DIR_NAME, QUARK_CLIENT_UA, QUARK_CLIENT_UA_2520,
+    cleanup, compact_cookie_for_url, dedupe_external_subtitles, extras_dir_re,
+    extract_quark_pwd_id, format_episode_label, format_subtitle_display_name,
+    infer_subtitle_format, infer_subtitle_lang, is_cloud_share_dead,
+    is_cloud_share_token_expired, is_file_not_found_error, is_quota_error,
+    is_upstream_auth_failure, match_subtitles_for_video, sort_share_files, subtitle_ext_re,
+    url_dec, url_enc, video_ext_re, NetdiskRuntime, ShareListOutcome, ShareSubtitleEntry,
+    TrackedTempFile, CLOUD_TEMP_DIR_NAME, QUARK_CLIENT_UA, QUARK_CLIENT_UA_2520,
     QUARK_CLIENT_UA_V3, QUARK_DOWNLOAD_BASE, QUARK_DRIVE_BASE, QUARK_ORIGIN, QUARK_REFERER,
 };
 use crate::error::{AuvError, AuvResult};
 use crate::http::{merge_cookies, strip_cookie_key, HttpRequest};
-use crate::model::{CloudFileItem, CloudProvider, ResolvedStream, VodEpisode};
+use crate::model::{CloudFileItem, CloudProvider, ExternalSubtitle, ResolvedStream, VodEpisode};
 use auv_proxy::ProxyUrlOptions;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -235,6 +238,7 @@ pub async fn list_share_episodes_outcome(
 
     let mut is_owner = false;
     let mut collected: HashMap<String, (QuarkEntry, String)> = HashMap::new();
+    let mut subtitles_collected: HashMap<String, ShareSubtitleEntry> = HashMap::new();
     let mut current_level: Vec<(String, String)> = vec![("0".to_string(), String::new())];
     let mut visited = 0usize;
 
@@ -270,6 +274,20 @@ pub async fn list_share_episodes_outcome(
                     }
                 } else if video_ext_re().is_match(&e.file_name) {
                     collected.insert(e.fid.clone(), (e, label.clone()));
+                } else if subtitle_ext_re().is_match(&e.file_name) {
+                    subtitles_collected.insert(
+                        e.fid.clone(),
+                        ShareSubtitleEntry {
+                            file_id: e.fid.clone(),
+                            file_name: e.file_name.clone(),
+                            fid_token: e.share_fid_token.clone(),
+                            pdir_fid: e.pdir_fid.clone().or_else(|| Some(dir_fid.clone())),
+                            folder_label: label.clone(),
+                            extra_s3: None,
+                            extra_etag: None,
+                            size: e.size.unwrap_or(0),
+                        },
+                    );
                 }
             }
         }
@@ -282,11 +300,22 @@ pub async fn list_share_episodes_outcome(
             fid_tokens.insert(entry.fid.clone(), tk.clone());
         }
     }
+    for sub in subtitles_collected.values() {
+        if let Some(ref tk) = sub.fid_token {
+            fid_tokens.insert(sub.file_id.clone(), tk.clone());
+        }
+    }
     rt.set_fresh_share_session(CloudProvider::Quark, &pwd_id, &stoken, Some(&fid_tokens));
 
     let mut list: Vec<(QuarkEntry, String)> = collected.into_values().collect();
     sort_share_files(&mut list, |(e, _)| &e.file_name);
     let total = list.len();
+    rt.set_share_subtitles(
+        CloudProvider::Quark,
+        &pwd_id,
+        total,
+        subtitles_collected.into_values().collect(),
+    );
 
     let episodes: Vec<VodEpisode> = list
         .into_iter()
@@ -820,6 +849,7 @@ pub async fn resolve_owned_file_playback(
                         },
                         resolution_label: Some("原画".to_string()),
                         headers,
+                        subtitles: Vec::new(),
                     });
                 }
             }
@@ -920,6 +950,7 @@ pub async fn resolve_owned_file_playback(
                 format: "hls".to_string(),
                 resolution_label: Some(label),
                 headers,
+                subtitles: Vec::new(),
             });
         }
     }
@@ -1025,7 +1056,7 @@ pub async fn resolve_play_playback(
                 && !rt.is_temp_recently_deleted(CloudProvider::Quark, &it.fid)
         }) {
             match resolve_owned_file_playback(rt, &hit.fid, &file_name, prefer_raw).await {
-                Ok(stream) => {
+                Ok(mut stream) => {
                     rt.track_temp_file(TrackedTempFile {
                         provider: CloudProvider::Quark,
                         item_id: hit.fid.clone(),
@@ -1033,6 +1064,16 @@ pub async fn resolve_play_playback(
                         extra_drive_id: None,
                         episode_url: proto_url.to_string(),
                     });
+                    stream.subtitles = resolve_quark_share_subtitles(
+                        rt,
+                        &mut cookie,
+                        &temp_dir_fid,
+                        &pwd_id,
+                        &stoken,
+                        &file_name,
+                        proto_url,
+                    )
+                    .await;
                     return Ok(stream);
                 }
                 Err(err @ AuvError::AuthRequired { .. }) => return Err(err),
@@ -1334,9 +1375,9 @@ pub async fn resolve_play_playback(
         });
     }
 
-    match resolve_owned_file_playback(rt, &out.saved_fid, &file_name, prefer_raw).await {
-        Ok(stream) => Ok(stream),
-        Err(err @ AuvError::AuthRequired { .. }) => Err(err),
+    let mut resolved_stream = match resolve_owned_file_playback(rt, &out.saved_fid, &file_name, prefer_raw).await {
+        Ok(stream) => stream,
+        Err(err @ AuvError::AuthRequired { .. }) => return Err(err),
         Err(first_err) if is_file_not_found_error(None, Some(&first_err.to_string())) => {
             // Brief upstream indexing delay immediately after fresh save: wait once and retry.
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1363,8 +1404,216 @@ pub async fn resolve_play_playback(
                     episode_url: proto_url.to_string(),
                 });
             }
-            resolve_owned_file_playback(rt, &retry_fid, &file_name, prefer_raw).await
+            resolve_owned_file_playback(rt, &retry_fid, &file_name, prefer_raw).await?
         }
-        Err(err) => Err(err),
+        Err(err) => return Err(err),
+    };
+
+    resolved_stream.subtitles = resolve_quark_share_subtitles(
+        rt,
+        &mut cookie,
+        &temp_dir_fid,
+        &pwd_id,
+        &stoken,
+        &file_name,
+        proto_url,
+    )
+    .await;
+    Ok(resolved_stream)
+}
+
+async fn resolve_quark_share_subtitles(
+    rt: &NetdiskRuntime,
+    cookie: &mut String,
+    temp_dir_fid: &str,
+    pwd_id: &str,
+    stoken: &str,
+    video_file_name: &str,
+    episode_url: &str,
+) -> Vec<ExternalSubtitle> {
+    if pwd_id.is_empty() || stoken.is_empty() || temp_dir_fid == "0" {
+        return Vec::new();
     }
+    let Some((video_count, candidates)) = rt.get_share_subtitles(CloudProvider::Quark, pwd_id)
+    else {
+        return Vec::new();
+    };
+    let matched = match_subtitles_for_video(&candidates, video_file_name, video_count);
+    if matched.is_empty() {
+        return Vec::new();
+    }
+
+    let existing = list_user_dir(rt, temp_dir_fid, cookie).await.unwrap_or_default();
+    let mut ready_fids: Vec<(String, String)> = Vec::new();
+    let mut to_save: Vec<&ShareSubtitleEntry> = Vec::new();
+
+    for entry in matched {
+        if let Some(hit) = existing.iter().find(|it| {
+            !it.is_dir()
+                && it.file_name == entry.file_name
+                && !rt.is_temp_recently_deleted(CloudProvider::Quark, &it.fid)
+        }) {
+            ready_fids.push((hit.fid.clone(), entry.file_name.clone()));
+            rt.track_temp_file(TrackedTempFile {
+                provider: CloudProvider::Quark,
+                item_id: hit.fid.clone(),
+                file_name: entry.file_name.clone(),
+                extra_drive_id: None,
+                episode_url: episode_url.to_string(),
+            });
+        } else {
+            to_save.push(entry);
+        }
+    }
+
+    if !to_save.is_empty() {
+        let fid_list: Vec<String> = to_save.iter().map(|e| e.file_id.clone()).collect();
+        let fid_token_list: Vec<String> = to_save
+            .iter()
+            .map(|e| e.fid_token.clone().unwrap_or_default())
+            .collect();
+        let pdir_fid = to_save
+            .first()
+            .and_then(|e| e.pdir_fid.as_deref())
+            .unwrap_or("0");
+        let mut req = HttpRequest::post_json(
+            format!("{}share/sharepage/save?pr=ucpro&fr=pc", QUARK_DRIVE_BASE),
+            json!({
+                "fid_list": fid_list,
+                "fid_token_list": fid_token_list,
+                "to_pdir_fid": temp_dir_fid,
+                "pwd_id": pwd_id,
+                "stoken": stoken,
+                "pdir_fid": pdir_fid,
+                "scene": "link",
+            })
+            .to_string(),
+        );
+        req.ua = Some(QUARK_CLIENT_UA.to_string());
+        req.origin = Some(QUARK_ORIGIN.to_string());
+        req.referer = Some(QUARK_REFERER.to_string());
+        req.cookie = Some(cookie.clone());
+        req.capture_cookies = true;
+        req.timeout_ms = Some(4_500);
+        if let Ok(res) = rt.transport.send(req).await {
+            *cookie = rt.sync_rotated_cookie(CloudProvider::Quark, cookie, &res.set_cookies);
+            let val: Value = res.json().unwrap_or(Value::Null);
+            if let Some(task_id) = val.pointer("/data/task_id").and_then(|v| v.as_str()) {
+                for (retry, ms) in [80u64, 150, 250, 350, 450].iter().enumerate() {
+                    tokio::time::sleep(Duration::from_millis(*ms)).await;
+                    let mut u = Url::parse(&format!("{}task", QUARK_DRIVE_BASE)).unwrap();
+                    u.query_pairs_mut()
+                        .append_pair("pr", "ucpro")
+                        .append_pair("fr", "pc")
+                        .append_pair("task_id", task_id)
+                        .append_pair("retry_index", &retry.to_string());
+                    let mut t_req = HttpRequest::get(u.to_string());
+                    t_req.ua = Some(QUARK_CLIENT_UA.to_string());
+                    t_req.origin = Some(QUARK_ORIGIN.to_string());
+                    t_req.referer = Some(QUARK_REFERER.to_string());
+                    t_req.cookie = Some(cookie.clone());
+                    t_req.capture_cookies = true;
+                    t_req.timeout_ms = Some(3_000);
+                    let Ok(t_res) = rt.transport.send(t_req).await else {
+                        break;
+                    };
+                    *cookie =
+                        rt.sync_rotated_cookie(CloudProvider::Quark, cookie, &t_res.set_cookies);
+                    let tv: Value = t_res.json().unwrap_or(Value::Null);
+                    let st = tv.pointer("/data/status").and_then(|v| v.as_i64());
+                    if st == Some(2) {
+                        if let Some(arr) = tv
+                            .pointer("/data/save_as/save_as_top_fids")
+                            .and_then(|v| v.as_array())
+                        {
+                            for (idx, fid_val) in arr.iter().enumerate() {
+                                if let (Some(saved), Some(entry)) =
+                                    (fid_val.as_str().filter(|s| !s.is_empty()), to_save.get(idx))
+                                {
+                                    rt.clear_temp_deleted(CloudProvider::Quark, saved);
+                                    rt.track_temp_file(TrackedTempFile {
+                                        provider: CloudProvider::Quark,
+                                        item_id: saved.to_string(),
+                                        file_name: entry.file_name.clone(),
+                                        extra_drive_id: None,
+                                        episode_url: episode_url.to_string(),
+                                    });
+                                    ready_fids.push((saved.to_string(), entry.file_name.clone()));
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    if st == Some(3) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if ready_fids.is_empty() {
+        return Vec::new();
+    }
+
+    let fids_only: Vec<String> = ready_fids.iter().map(|(f, _)| f.clone()).collect();
+    let mut dl_req = HttpRequest::post_json(
+        format!("{}file/download?pr=ucpro&fr=pc", QUARK_DRIVE_BASE),
+        json!({ "fids": fids_only }).to_string(),
+    );
+    dl_req.ua = Some(QUARK_CLIENT_UA_2520.to_string());
+    dl_req.origin = Some(QUARK_ORIGIN.to_string());
+    dl_req.referer = Some(QUARK_REFERER.to_string());
+    dl_req.cookie = Some(cookie.clone());
+    dl_req.capture_cookies = true;
+    dl_req.timeout_ms = Some(4_500);
+    let Ok(dl_res) = rt.transport.send(dl_req).await else {
+        return Vec::new();
+    };
+    *cookie = rt.sync_rotated_cookie(CloudProvider::Quark, cookie, &dl_res.set_cookies);
+    let dl_val: Value = dl_res.json().unwrap_or(Value::Null);
+    let Some(items) = dl_val.get("data").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+
+    let ck = compact_cookie_for_url(cookie);
+    let mut name_by_fid: HashMap<String, String> = ready_fids.into_iter().collect();
+    let mut out = Vec::new();
+    for item in items {
+        let Some(dl) = item
+            .get("download_url")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let fid_key = item.get("fid").and_then(|v| v.as_str()).unwrap_or("");
+        let fname = item
+            .get("file_name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .or_else(|| name_by_fid.remove(fid_key))
+            .unwrap_or_default();
+        let format = infer_subtitle_format(&fname, None).or_else(|| infer_subtitle_format(dl, None));
+        let lang = infer_subtitle_lang(&fname);
+        let proxied = rt.proxied_media_url(
+            dl,
+            &ProxyUrlOptions {
+                ua: Some(QUARK_CLIENT_UA_2520.to_string()),
+                referer: Some(QUARK_REFERER.to_string()),
+                cookie: Some(ck.clone()),
+                is_media_stream: false,
+                is_cloud_netdisk: true,
+                ..Default::default()
+            },
+        );
+        out.push(ExternalSubtitle {
+            url: proxied,
+            name: format_subtitle_display_name(&fname, lang.as_deref(), format.as_deref()),
+            lang,
+            format,
+        });
+    }
+    dedupe_external_subtitles(out)
 }

@@ -1,7 +1,7 @@
 use crate::mpv_ffi::{
     MpvHandle, MpvLib, MpvPolledEvent, MPV_END_FILE_REASON_EOF, MPV_END_FILE_REASON_ERROR,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -32,6 +32,16 @@ pub struct MpvAvailability {
     pub reason: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MpvExternalSubtitle {
+    pub url: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub lang: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct MpvMediaTrack {
@@ -41,6 +51,7 @@ pub struct MpvMediaTrack {
     pub lang: String,
     pub codec: String,
     pub selected: bool,
+    pub external: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -92,6 +103,7 @@ pub struct MpvState {
     file_loaded: AtomicBool,
     eof_reached: AtomicBool,
     last_error: Mutex<Option<String>>,
+    pending_external_subs: Mutex<Vec<MpvExternalSubtitle>>,
     event_loop_started: AtomicBool,
 }
 
@@ -113,6 +125,7 @@ impl Default for MpvState {
             file_loaded: AtomicBool::new(false),
             eof_reached: AtomicBool::new(false),
             last_error: Mutex::new(None),
+            pending_external_subs: Mutex::new(Vec::new()),
             event_loop_started: AtomicBool::new(false),
         }
     }
@@ -172,6 +185,10 @@ pub fn parse_track_list_json(raw: &str) -> (Vec<MpvMediaTrack>, Vec<MpvMediaTrac
             .get("selected")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let external = item
+            .get("external")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
 
         let entry = MpvMediaTrack {
             id,
@@ -180,6 +197,7 @@ pub fn parse_track_list_json(raw: &str) -> (Vec<MpvMediaTrack>, Vec<MpvMediaTrac
             lang,
             codec,
             selected,
+            external,
         };
         if track_type == "audio" {
             audio.push(entry);
@@ -909,6 +927,7 @@ impl MpvState {
             "reconnect=1,reconnect_streamed=1,reconnect_delay_max=3",
         );
         let _ = lib.set_option_string(handle, "sub-auto", "fuzzy");
+        let _ = lib.set_option_string(handle, "sub-codepage", "utf-8:gb18030:big5");
         let _ = lib.set_option_string(handle, "audio-client-name", "地道影视");
         let _ = lib.request_log_messages(handle, "warn");
 
@@ -938,6 +957,7 @@ impl MpvState {
                             st.file_loaded.store(true, Ordering::SeqCst);
                             st.eof_reached.store(false, Ordering::SeqCst);
                             *st.last_error.lock().unwrap() = None;
+                            st.flush_pending_subtitles(&lib_clone, h);
                             st.sync_video_window(&app_clone);
                         }
                         MpvPolledEvent::EndFile { reason, error } => {
@@ -1151,6 +1171,22 @@ impl MpvState {
         }
     }
 
+    fn flush_pending_subtitles(&self, lib: &MpvLib, h: *mut MpvHandle) {
+        let pending: Vec<MpvExternalSubtitle> = {
+            let mut guard = self.pending_external_subs.lock().unwrap();
+            std::mem::take(&mut *guard)
+        };
+        for sub in pending {
+            let url = sub.url.trim();
+            if url.is_empty() {
+                continue;
+            }
+            let title = sub.title.as_deref().unwrap_or("").trim();
+            let lang = sub.lang.as_deref().unwrap_or("").trim();
+            let _ = lib.command(h, &["sub-add", url, "auto", title, lang]);
+        }
+    }
+
     pub fn open(
         &self,
         app: &AppHandle,
@@ -1159,6 +1195,7 @@ impl MpvState {
         start_sec: f64,
         speed: f64,
         aspect_mode: &str,
+        subtitles: Vec<MpvExternalSubtitle>,
     ) -> Result<(), String> {
         let (lib, h) = self.ensure_initialized(app, hdr_passthrough)?;
         self.active.store(true, Ordering::SeqCst);
@@ -1166,6 +1203,10 @@ impl MpvState {
         self.eof_reached.store(false, Ordering::SeqCst);
         self.edr_nudge_done.store(false, Ordering::SeqCst);
         *self.last_error.lock().unwrap() = None;
+        *self.pending_external_subs.lock().unwrap() = subtitles
+            .into_iter()
+            .filter(|s| !s.url.trim().is_empty())
+            .collect();
 
         self.apply_hdr_mode_inner(&lib, h, hdr_passthrough)?;
         let (panscan, keepaspect) = aspect_mode_to_mpv_props(aspect_mode);
@@ -1194,6 +1235,7 @@ impl MpvState {
         start_sec: f64,
         speed: f64,
         aspect_mode: &str,
+        subtitles: Vec<MpvExternalSubtitle>,
     ) -> Result<(), String> {
         let cache_dir = app
             .path()
@@ -1204,7 +1246,15 @@ impl MpvState {
         std::fs::write(&playlist_path, m3u8_content.as_bytes())
             .map_err(|e| format!("写入本地播放列表失败: {}", e))?;
         let path_str = playlist_path.to_string_lossy().into_owned();
-        self.open(app, &path_str, hdr_passthrough, start_sec, speed, aspect_mode)
+        self.open(
+            app,
+            &path_str,
+            hdr_passthrough,
+            start_sec,
+            speed,
+            aspect_mode,
+            subtitles,
+        )
     }
 
     pub fn stop_and_hide(&self, app: &AppHandle) -> Result<(), String> {
@@ -1213,6 +1263,7 @@ impl MpvState {
         self.file_loaded.store(false, Ordering::SeqCst);
         self.eof_reached.store(false, Ordering::SeqCst);
         *self.last_error.lock().unwrap() = None;
+        self.pending_external_subs.lock().unwrap().clear();
 
         if let (Ok(lib), Some(h)) = (self.ensure_lib(), self.handle_ptr()) {
             let _ = lib.command(h, &["stop"]);
@@ -1321,6 +1372,71 @@ impl MpvState {
             track_id.to_string()
         };
         lib.set_property_string(h, "sid", &val)
+    }
+
+    pub fn add_sub_track(
+        &self,
+        url: &str,
+        title: Option<&str>,
+        lang: Option<&str>,
+        select: bool,
+    ) -> Result<(), String> {
+        let clean = url.trim();
+        if clean.is_empty() {
+            return Err("字幕地址为空".into());
+        }
+        let lib = self.ensure_lib()?;
+        let h = self.handle_ptr().ok_or("mpv 未初始化")?;
+        let mode = if select { "select" } else { "auto" };
+        let t = title.unwrap_or("").trim();
+        let l = lang.unwrap_or("").trim();
+        lib.command(h, &["sub-add", clean, mode, t, l])
+    }
+
+    pub fn add_sub_content(
+        &self,
+        app: &AppHandle,
+        bytes: &[u8],
+        filename: &str,
+        title: Option<&str>,
+        select: bool,
+    ) -> Result<(), String> {
+        if bytes.is_empty() {
+            return Err("字幕文件为空".into());
+        }
+        let cache_dir = app
+            .path()
+            .app_cache_dir()
+            .unwrap_or_else(|_| std::env::temp_dir())
+            .join("auv-mpv-subs");
+        let _ = std::fs::create_dir_all(&cache_dir);
+        let safe_name: String = filename
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let fname = if safe_name.trim_matches('_').is_empty() {
+            format!("sub-{}.srt", stamp)
+        } else {
+            format!("{}-{}", stamp, safe_name)
+        };
+        let path = cache_dir.join(fname);
+        std::fs::write(&path, bytes).map_err(|e| format!("写入外挂字幕临时文件失败: {}", e))?;
+        let path_str = path.to_string_lossy().into_owned();
+        let display = title
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| filename.trim());
+        self.add_sub_track(&path_str, Some(display), None, select)
     }
 
     pub fn get_state(&self, app: &AppHandle) -> MpvPlaybackState {
@@ -1703,8 +1819,8 @@ mod tests {
             {"id":1,"type":"video","codec":"hevc","selected":true},
             {"id":1,"type":"audio","title":"国语 TrueHD Atmos","lang":"chi","codec":"truehd","selected":true},
             {"id":2,"type":"audio","title":"English EAC3","lang":"eng","codec":"eac3","selected":false},
-            {"id":1,"type":"sub","title":"简英双语 ASS","lang":"chi","codec":"ass","selected":true},
-            {"id":2,"type":"sub","title":"繁体 PGS","lang":"chi","codec":"hdmv_pgs_subtitle","selected":false}
+            {"id":1,"type":"sub","title":"简英双语 ASS","lang":"chi","codec":"ass","selected":true,"external":true},
+            {"id":2,"type":"sub","title":"繁体 PGS","lang":"chi","codec":"hdmv_pgs_subtitle","selected":false,"external":false}
         ]"#;
         let (audio, subs) = parse_track_list_json(sample);
         assert_eq!(audio.len(), 2);
@@ -1713,6 +1829,8 @@ mod tests {
         assert_eq!(audio[1].codec, "eac3");
         assert_eq!(subs.len(), 2);
         assert_eq!(subs[0].title, "简英双语 ASS");
+        assert!(subs[0].external);
+        assert!(!subs[1].external);
         assert_eq!(subs[1].id, 2);
     }
 }

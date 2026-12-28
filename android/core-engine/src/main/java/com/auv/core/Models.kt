@@ -201,6 +201,14 @@ data class CustomLiveResolveResult(
 )
 
 @Serializable
+data class ExternalSubtitle(
+    val url: String = "",
+    val name: String = "",
+    val lang: String? = null,
+    val format: String? = null,
+)
+
+@Serializable
 data class ResolvedStream(
     val streamUrl: String = "",
     val rawUrl: String = "",
@@ -208,6 +216,7 @@ data class ResolvedStream(
     val format: String = "hls",
     val resolutionLabel: String? = null,
     val headers: Map<String, String> = emptyMap(),
+    val subtitles: List<ExternalSubtitle> = emptyList(),
 )
 
 @Serializable

@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.os.Build
+import android.provider.OpenableColumns
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
@@ -114,6 +115,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import com.auv.core.AuvAnalytics
@@ -123,6 +125,7 @@ import com.auv.core.DanmakuEpisodeSession
 import com.auv.core.DanmakuQuery
 import com.auv.core.DanmakuRepository
 import com.auv.core.DanmakuStageEngine
+import com.auv.core.ExternalSubtitle
 import com.auv.core.MediaTitleNormalizer
 import com.auv.core.NetdiskProviderResolver
 import com.auv.core.StreamProbeResult
@@ -214,6 +217,34 @@ fun MobilePlayerScreen(
     val playbackState by player.state.collectAsState()
     var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
     val lifecycleOwner = LocalLifecycleOwner.current
+
+    val localSubtitlePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        var displayName = uri.lastPathSegment?.substringAfterLast('/')?.trim().orEmpty()
+        runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (nameIdx >= 0) {
+                        val n = c.getString(nameIdx)?.trim().orEmpty()
+                        if (n.isNotEmpty()) displayName = n
+                    }
+                }
+            }
+        }
+        val cleanName = displayName.ifBlank { "本地字幕" }
+        val ext = cleanName.substringAfterLast('.', "").lowercase().takeIf { it in listOf("srt", "ass", "ssa", "vtt", "ttml") }
+        player.addExternalSubtitle(
+            ExternalSubtitle(
+                url = uri.toString(),
+                name = cleanName,
+                format = ext,
+            ),
+        )
+        vm.showToast("已加载外挂字幕：$cleanName")
+    }
 
     val currentLine = activeDetail.playLines.getOrNull(lineIndex)
     val currentEp = currentLine?.episodes?.getOrNull(episodeIndex)
@@ -406,10 +437,17 @@ fun MobilePlayerScreen(
     }
 
     LaunchedEffect(resolveState.resolveSeq, resolveState.stream?.streamUrl) {
-        val url = resolveState.stream?.streamUrl ?: return@LaunchedEffect
+        val stream = resolveState.stream ?: return@LaunchedEffect
+        val url = stream.streamUrl
+        if (url.isBlank()) return@LaunchedEffect
         val resumeMs = pendingResumeMs
         pendingResumeMs = 0L
-        player.open(url, resumeMs)
+        player.open(
+            url = url,
+            startPositionMs = resumeMs,
+            headers = stream.headers,
+            externalSubtitles = stream.subtitles,
+        )
     }
 
     // Progress polling & throughput telemetry (strictly honors user-selected line; NEVER auto-switches lines)
@@ -505,6 +543,22 @@ fun MobilePlayerScreen(
                             )
                             this.player = player.exoPlayer
                             this.resizeMode = resizeMode
+                            subtitleView?.apply {
+                                setApplyEmbeddedStyles(true)
+                                setApplyEmbeddedFontSizes(false)
+                                setFractionalTextSize(0.056f)
+                                setBottomPaddingFraction(0.07f)
+                                setStyle(
+                                    CaptionStyleCompat(
+                                        android.graphics.Color.WHITE,
+                                        android.graphics.Color.TRANSPARENT,
+                                        android.graphics.Color.TRANSPARENT,
+                                        CaptionStyleCompat.EDGE_TYPE_OUTLINE,
+                                        android.graphics.Color.argb(220, 0, 0, 0),
+                                        null,
+                                    ),
+                                )
+                            }
                         }.also { playerViewRef = it }
                     },
                     update = { pv ->
@@ -1247,6 +1301,15 @@ fun MobilePlayerScreen(
                             }
                             Spacer(Modifier.height(8.dp))
                             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                item {
+                                    CinemaFilterPill(
+                                        "关闭字幕",
+                                        playbackState.subtitlesDisabled || playbackState.subtitleTracks.none { it.selected },
+                                    ) {
+                                        player.disableSubtitles()
+                                        activeSheet = PlayerSheet.NONE
+                                    }
+                                }
                                 items(playbackState.subtitleTracks) { sub ->
                                     CinemaFilterPill(sub.label, sub.selected) {
                                         player.selectTrack(C.TRACK_TYPE_TEXT, sub)
@@ -1319,18 +1382,32 @@ fun MobilePlayerScreen(
                                 }
                             }
 
-                            if (playbackState.subtitleTracks.isNotEmpty()) {
-                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Icon(Icons.Rounded.Subtitles, null, tint = CinemaTheme.AccentCyan, modifier = Modifier.size(16.dp))
-                                        Spacer(Modifier.width(6.dp))
-                                        Text("字幕", color = CinemaTheme.TextSecondary, fontSize = 13.sp)
-                                    }
-                                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(Icons.Rounded.Subtitles, null, tint = CinemaTheme.AccentCyan, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("字幕", color = CinemaTheme.TextSecondary, fontSize = 13.sp)
+                                }
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    if (playbackState.subtitleTracks.isNotEmpty()) {
+                                        item {
+                                            CinemaFilterPill(
+                                                "关闭字幕",
+                                                playbackState.subtitlesDisabled || playbackState.subtitleTracks.none { it.selected },
+                                            ) {
+                                                player.disableSubtitles()
+                                            }
+                                        }
                                         items(playbackState.subtitleTracks) { sub ->
                                             CinemaFilterPill(sub.label, sub.selected) {
                                                 player.selectTrack(C.TRACK_TYPE_TEXT, sub)
                                             }
+                                        }
+                                    }
+                                    item {
+                                        CinemaFilterPill("本地字幕", false) {
+                                            activeSheet = PlayerSheet.NONE
+                                            localSubtitlePicker.launch(arrayOf("*/*"))
                                         }
                                     }
                                 }

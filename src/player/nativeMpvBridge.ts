@@ -8,6 +8,12 @@ export interface MpvAvailability {
   reason: string;
 }
 
+export interface MpvExternalSubtitle {
+  url: string;
+  title?: string;
+  lang?: string;
+}
+
 export interface MpvMediaTrack {
   id: number;
   trackType: 'audio' | 'sub' | string;
@@ -15,6 +21,7 @@ export interface MpvMediaTrack {
   lang: string;
   codec: string;
   selected: boolean;
+  external?: boolean;
 }
 
 export interface MpvPlaybackState {
@@ -87,6 +94,7 @@ export interface NativeMpvOpenOptions {
   startSec?: number;
   speed?: number;
   aspectMode?: 'contain' | 'cover' | 'fill';
+  subtitles?: MpvExternalSubtitle[];
 }
 
 export async function openNativeMpv(url: string, opts: NativeMpvOpenOptions): Promise<void> {
@@ -96,6 +104,7 @@ export async function openNativeMpv(url: string, opts: NativeMpvOpenOptions): Pr
     startSec: opts.startSec ?? 0,
     speed: opts.speed ?? 1.0,
     aspectMode: opts.aspectMode ?? 'contain',
+    subtitles: opts.subtitles ?? [],
   });
 }
 
@@ -109,6 +118,7 @@ export async function openNativeMpvPlaylist(
     startSec: opts.startSec ?? 0,
     speed: opts.speed ?? 1.0,
     aspectMode: opts.aspectMode ?? 'contain',
+    subtitles: opts.subtitles ?? [],
   });
 }
 
@@ -166,6 +176,31 @@ export async function selectNativeMpvSubTrack(trackId: number): Promise<void> {
   await invokeTauri<void>('mpv_select_sub_track', { trackId });
 }
 
+export async function addNativeMpvSubTrack(
+  url: string,
+  title?: string,
+  lang?: string,
+  select = true
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invokeTauri<void>('mpv_add_sub_track', { url, title, lang, select });
+}
+
+export async function addNativeMpvSubContent(
+  bytes: Uint8Array,
+  filename: string,
+  title?: string,
+  select = true
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invokeTauri<void>('mpv_add_sub_content', {
+    bytes: Array.from(bytes),
+    filename,
+    title,
+    select,
+  });
+}
+
 export async function getNativeMpvState(): Promise<MpvPlaybackState | null> {
   if (!isTauriRuntime()) return null;
   try {
@@ -194,20 +229,30 @@ export async function getDesktopWindowFullscreen(): Promise<boolean> {
 }
 
 export function formatMpvTrackLabel(track: MpvMediaTrack, fallbackPrefix: string): string {
-  const parts: string[] = [];
+  let main = '';
   if (track.title) {
-    parts.push(track.title);
+    main = track.title;
   } else if (track.lang) {
-    parts.push(track.lang.toUpperCase());
+    main = track.lang.toUpperCase();
   } else {
-    parts.push(`${fallbackPrefix} ${track.id}`);
+    main = `${fallbackPrefix} ${track.id}`;
+  }
+  if (track.external && track.trackType === 'sub' && !main.startsWith('外挂')) {
+    main = `外挂 · ${main}`;
   }
   const meta: string[] = [];
   if (track.lang && track.title && !track.title.toLowerCase().includes(track.lang.toLowerCase())) {
     meta.push(track.lang.toUpperCase());
   }
   if (track.codec) {
-    meta.push(track.codec.replace(/^hdmv_pgs_subtitle$/i, 'PGS').toUpperCase());
+    const c = track.codec
+      .replace(/^hdmv_pgs_subtitle$/i, 'PGS')
+      .replace(/^subrip$/i, 'SRT')
+      .replace(/^webvtt$/i, 'VTT')
+      .toUpperCase();
+    if (!main.toUpperCase().includes(c)) {
+      meta.push(c);
+    }
   }
-  return meta.length > 0 ? `${parts[0]} (${meta.join(' · ')})` : parts[0];
+  return meta.length > 0 ? `${main} (${meta.join(' · ')})` : main;
 }

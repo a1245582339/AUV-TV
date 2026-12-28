@@ -1,11 +1,13 @@
 use super::{
-    cleanup, compact_cookie_for_url, extras_dir_re, extract_baidu_surl, format_episode_label,
-    is_quota_error, sort_share_files, url_dec, url_enc, video_ext_re, NetdiskRuntime,
-    ShareListOutcome, TrackedTempFile, BAIDU_PAN_REF_URL, BROWSER_HTML_UA, CLOUD_TEMP_DIR_NAME,
+    cleanup, compact_cookie_for_url, dedupe_external_subtitles, extras_dir_re, extract_baidu_surl,
+    format_episode_label, format_subtitle_display_name, infer_subtitle_format, infer_subtitle_lang,
+    is_quota_error, match_subtitles_for_video, sort_share_files, subtitle_ext_re, url_dec, url_enc,
+    video_ext_re, NetdiskRuntime, ShareListOutcome, ShareSubtitleEntry, TrackedTempFile,
+    BAIDU_PAN_REF_URL, BROWSER_HTML_UA, CLOUD_TEMP_DIR_NAME,
 };
 use crate::error::{AuvError, AuvResult};
 use crate::http::{merge_cookies, strip_cookie_key, HttpRequest};
-use crate::model::{CloudFileItem, CloudProvider, ResolvedStream, VodEpisode};
+use crate::model::{CloudFileItem, CloudProvider, ExternalSubtitle, ResolvedStream, VodEpisode};
 use auv_proxy::ProxyUrlOptions;
 use regex::Regex;
 use serde_json::Value;
@@ -762,6 +764,7 @@ pub async fn list_share_episodes_outcome(
 
     // Collect root videos + recursively traverse subfolders (up to depth 4, max 16 folders)
     let mut collected: HashMap<String, BaiduShareEntry> = HashMap::new();
+    let mut subtitles_collected: HashMap<String, ShareSubtitleEntry> = HashMap::new();
     let mut sub_dirs: Vec<(String, String)> = Vec::new();
     let mut visited_paths: HashSet<String> = HashSet::new();
 
@@ -775,6 +778,20 @@ pub async fn list_share_episodes_outcome(
             }
         } else if video_ext_re().is_match(&entry.server_filename) {
             collected.insert(entry.fs_id.clone(), entry);
+        } else if subtitle_ext_re().is_match(&entry.server_filename) {
+            subtitles_collected.insert(
+                entry.fs_id.clone(),
+                ShareSubtitleEntry {
+                    file_id: entry.fs_id,
+                    file_name: entry.server_filename,
+                    fid_token: None,
+                    pdir_fid: Some(entry.path),
+                    folder_label: entry.folder_label,
+                    extra_s3: None,
+                    extra_etag: None,
+                    size: entry.size,
+                },
+            );
         }
     }
 
@@ -835,6 +852,20 @@ pub async fn list_share_episodes_outcome(
                     }
                 } else if video_ext_re().is_match(&item.server_filename) {
                     collected.insert(item.fs_id.clone(), item);
+                } else if subtitle_ext_re().is_match(&item.server_filename) {
+                    subtitles_collected.insert(
+                        item.fs_id.clone(),
+                        ShareSubtitleEntry {
+                            file_id: item.fs_id,
+                            file_name: item.server_filename,
+                            fid_token: None,
+                            pdir_fid: Some(item.path),
+                            folder_label: item.folder_label,
+                            extra_s3: None,
+                            extra_etag: None,
+                            size: item.size,
+                        },
+                    );
                 }
             }
         }
@@ -844,6 +875,12 @@ pub async fn list_share_episodes_outcome(
     let mut files: Vec<BaiduShareEntry> = collected.into_values().collect();
     sort_share_files(&mut files, |f| f.server_filename.as_str());
     let total = files.len();
+    rt.set_share_subtitles(
+        CloudProvider::Baidu,
+        &surl_no1,
+        total,
+        subtitles_collected.into_values().collect(),
+    );
     let episodes: Vec<VodEpisode> = files
         .into_iter()
         .enumerate()
@@ -1116,6 +1153,7 @@ async fn try_baidu_raw_download(
                     },
                     resolution_label: Some("原画".to_string()),
                     headers,
+                    subtitles: Vec::new(),
                 }));
             }
             RawProbeStatus::AuthExpired => saw_auth = true,
@@ -1244,6 +1282,7 @@ async fn try_baidu_cloud_hls(
                 format: "hls".to_string(),
                 resolution_label: Some(label),
                 headers,
+                subtitles: Vec::new(),
             }));
         }
     }
@@ -1417,7 +1456,7 @@ pub async fn resolve_play_playback(
             )
             .await
             {
-                Ok(stream) => {
+                Ok(mut stream) => {
                     rt.track_temp_file(TrackedTempFile {
                         provider: CloudProvider::Baidu,
                         item_id: hit.path.clone(),
@@ -1425,6 +1464,21 @@ pub async fn resolve_play_playback(
                         extra_drive_id: None,
                         episode_url: proto_url.to_string(),
                     });
+                    if let Some((surl_no1, _, _)) = extract_baidu_surl(&share_url) {
+                        stream.subtitles = resolve_baidu_share_subtitles(
+                            rt,
+                            &boot.cookie,
+                            &boot.referer,
+                            &boot.share_id,
+                            &boot.uk,
+                            &bdstoken,
+                            &surl_no1,
+                            &temp_dir,
+                            &file_name,
+                            proto_url,
+                        )
+                        .await;
+                    }
                     return Ok(stream);
                 }
                 Err(err @ AuvError::AuthRequired { .. }) => return Err(err),
@@ -1532,5 +1586,158 @@ pub async fn resolve_play_playback(
         episode_url: proto_url.to_string(),
     });
 
-    resolve_owned_path(rt, &saved_path, &file_name, &boot.cookie, &bdstoken, prefer_raw).await
+    let mut stream =
+        resolve_owned_path(rt, &saved_path, &file_name, &boot.cookie, &bdstoken, prefer_raw).await?;
+    if let Some((surl_no1, _, _)) = extract_baidu_surl(&share_url) {
+        stream.subtitles = resolve_baidu_share_subtitles(
+            rt,
+            &boot.cookie,
+            &boot.referer,
+            &boot.share_id,
+            &boot.uk,
+            &bdstoken,
+            &surl_no1,
+            &temp_dir,
+            &file_name,
+            proto_url,
+        )
+        .await;
+    }
+    Ok(stream)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_baidu_share_subtitles(
+    rt: &NetdiskRuntime,
+    cookie: &str,
+    referer: &str,
+    share_id: &str,
+    uk: &str,
+    bdstoken: &str,
+    surl_no1: &str,
+    temp_dir: &str,
+    video_file_name: &str,
+    episode_url: &str,
+) -> Vec<ExternalSubtitle> {
+    let Some((video_count, candidates)) = rt.get_share_subtitles(CloudProvider::Baidu, surl_no1)
+    else {
+        return Vec::new();
+    };
+    let matched = match_subtitles_for_video(&candidates, video_file_name, video_count);
+    if matched.is_empty() {
+        return Vec::new();
+    }
+
+    let existing = list_temp_dir_items(rt, temp_dir, cookie)
+        .await
+        .unwrap_or_default();
+    let mut ready_paths: Vec<(String, String)> = Vec::new();
+    let mut to_transfer: Vec<&ShareSubtitleEntry> = Vec::new();
+    for entry in matched {
+        if let Some(hit) = existing.iter().find(|it| {
+            !it.is_dir
+                && it.server_filename == entry.file_name
+                && !rt.is_temp_recently_deleted(CloudProvider::Baidu, &it.path)
+        }) {
+            ready_paths.push((hit.path.clone(), entry.file_name.clone()));
+            rt.track_temp_file(TrackedTempFile {
+                provider: CloudProvider::Baidu,
+                item_id: hit.path.clone(),
+                file_name: entry.file_name.clone(),
+                extra_drive_id: None,
+                episode_url: episode_url.to_string(),
+            });
+        } else {
+            to_transfer.push(entry);
+        }
+    }
+
+    if !to_transfer.is_empty() && !share_id.is_empty() && !uk.is_empty() {
+        let fsid_csv: String = to_transfer
+            .iter()
+            .map(|e| e.file_id.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut tf_u = Url::parse(BAIDU_PAN_REF_URL)
+            .unwrap()
+            .join("/share/transfer")
+            .unwrap();
+        tf_u.query_pairs_mut()
+            .append_pair("shareid", share_id)
+            .append_pair("from", uk)
+            .append_pair("channel", "chunlei")
+            .append_pair("web", "1")
+            .append_pair("clienttype", "0")
+            .append_pair("app_id", "250528")
+            .append_pair("ondup", "overwrite");
+        if !bdstoken.is_empty() {
+            tf_u.query_pairs_mut().append_pair("bdstoken", bdstoken);
+        }
+        let mut tf_req = HttpRequest::post_form(
+            tf_u.to_string(),
+            format!("fsidlist=%5B{}%5D&path={}", fsid_csv, url_enc(temp_dir)),
+        );
+        tf_req.ua = Some(BROWSER_HTML_UA.to_string());
+        tf_req.referer = Some(referer.to_string());
+        tf_req.cookie = Some(cookie.to_string());
+        tf_req.timeout_ms = Some(4_500);
+        if let Ok(tf_res) = rt.transport.send(tf_req).await {
+            let tv: Value = tf_res.json().unwrap_or(Value::Null);
+            let list = tv.pointer("/extra/list").and_then(|v| v.as_array());
+            for (idx, entry) in to_transfer.iter().enumerate() {
+                let p = list
+                    .and_then(|arr| arr.get(idx))
+                    .and_then(|x| x.get("to"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("{}/{}", temp_dir, entry.file_name));
+                rt.clear_temp_deleted(CloudProvider::Baidu, &p);
+                rt.track_temp_file(TrackedTempFile {
+                    provider: CloudProvider::Baidu,
+                    item_id: p.clone(),
+                    file_name: entry.file_name.clone(),
+                    extra_drive_id: None,
+                    episode_url: episode_url.to_string(),
+                });
+                ready_paths.push((p, entry.file_name.clone()));
+            }
+        }
+    }
+
+    if ready_paths.is_empty() {
+        return Vec::new();
+    }
+
+    let ck = compact_cookie_for_url(cookie);
+    let mut out = Vec::new();
+    for (saved_path, fname) in ready_paths {
+        if let Ok(Some(sub_stream)) = try_baidu_raw_download(rt, &saved_path, &fname, cookie).await
+        {
+            let ua = sub_stream
+                .headers
+                .get("User-Agent")
+                .cloned()
+                .unwrap_or_else(|| BAIDU_DL_UAS[0].to_string());
+            let format = infer_subtitle_format(&fname, None);
+            let lang = infer_subtitle_lang(&fname);
+            let proxied = rt.proxied_media_url(
+                &sub_stream.raw_url,
+                &ProxyUrlOptions {
+                    ua: Some(ua),
+                    referer: None,
+                    cookie: Some(ck.clone()),
+                    is_media_stream: false,
+                    is_cloud_netdisk: true,
+                    ..Default::default()
+                },
+            );
+            out.push(ExternalSubtitle {
+                url: proxied,
+                name: format_subtitle_display_name(&fname, lang.as_deref(), format.as_deref()),
+                lang,
+                format,
+            });
+        }
+    }
+    dedupe_external_subtitles(out)
 }

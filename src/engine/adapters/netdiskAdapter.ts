@@ -19,6 +19,7 @@ import type {
   AggregatePanDriveGroup,
   AggregatePanResourceItem,
   CloudProviderKey,
+  ExternalSubtitle,
   NetdiskCloudType,
   TvBoxSite,
   VodCategory,
@@ -80,7 +81,8 @@ const BROWSER_HTML_UA =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 const VIDEO_EXT_RE = /\.(mkv|mp4|ts|m3u8|flv|avi|mov|webm|m4v|mpg|mpeg|rmvb|wmv|iso)$/i;
-const EXTRAS_DIR_RE = /^(?:花絮|预告|预告片|片花|海报|封面|壁纸|字幕|外挂字幕|字体|sample|extras|featurettes|ost|原声)$/i;
+const SUBTITLE_EXT_RE = /\.(srt|ass|ssa|vtt)$/i;
+const EXTRAS_DIR_RE = /^(?:花絮|预告|预告片|片花|海报|封面|壁纸|字体|sample|extras|featurettes|ost|原声)$/i;
 const TRAILER_FILE_RE = /(?:预告|花絮|片花|彩蛋|sample|trailer)/i;
 const NON_VIDEO_SHARE_NOTE_RE =
   /\.(?:epub|mobi|azw3|pdf|txt|doc|docx|xls|xlsx|ppt|pptx|zip|rar|7z|apk|exe|dmg)(?:\b|$)|(?:电子书|实体书|原著小说|小说全集|有声(?:书|小说)|广播剧|漫画全集)/i;
@@ -246,6 +248,188 @@ export interface CloudResolvedStream {
   rawUrl: string;
   format: 'hls' | 'mp4' | 'mkv';
   resolutionLabel?: string;
+  subtitles?: ExternalSubtitle[];
+}
+
+export interface ShareSubtitleEntry {
+  fileId: string;
+  fileName: string;
+  fidToken?: string;
+  pdirFid?: string;
+  folderLabel?: string;
+  s3KeyFlag?: string;
+  etag?: string;
+  size?: number;
+}
+
+const shareSubtitlesCache = new Map<
+  string,
+  { videoCount: number; entries: ShareSubtitleEntry[] }
+>();
+
+function setShareSubtitlesCache(
+  provider: NetdiskCloudType,
+  shareKey: string,
+  videoCount: number,
+  entries: ShareSubtitleEntry[]
+): void {
+  const key = `${provider}:${shareKey.trim()}`;
+  if (entries.length === 0) {
+    shareSubtitlesCache.delete(key);
+    return;
+  }
+  if (shareSubtitlesCache.size > 64) {
+    shareSubtitlesCache.clear();
+  }
+  shareSubtitlesCache.set(key, { videoCount, entries });
+}
+
+function getShareSubtitlesCache(
+  provider: NetdiskCloudType,
+  shareKey: string
+): { videoCount: number; entries: ShareSubtitleEntry[] } | null {
+  return shareSubtitlesCache.get(`${provider}:${shareKey.trim()}`) || null;
+}
+
+export function inferSubtitleFormat(
+  nameOrUrl: string,
+  explicitFormat?: string
+): string | undefined {
+  const rawFmt = (explicitFormat || '').trim().toLowerCase();
+  if (rawFmt.includes('vtt')) return 'vtt';
+  if (rawFmt.includes('ass')) return 'ass';
+  if (rawFmt.includes('ssa')) return 'ssa';
+  if (rawFmt.includes('subrip') || rawFmt.includes('srt')) return 'srt';
+  if (rawFmt.includes('ttml')) return 'ttml';
+  const clean = (nameOrUrl || '').split('?')[0].split('#')[0].trim().toLowerCase();
+  if (clean.endsWith('.vtt')) return 'vtt';
+  if (clean.endsWith('.ass')) return 'ass';
+  if (clean.endsWith('.ssa')) return 'ssa';
+  if (clean.endsWith('.srt')) return 'srt';
+  if (clean.endsWith('.ttml')) return 'ttml';
+  return undefined;
+}
+
+export function inferSubtitleLang(text: string): string | undefined {
+  const lower = (text || '').toLowerCase();
+  if (
+    /简英|中英|双语|简体|简中/.test(text) ||
+    /chs|zh[-_]cn|\.sc(?:\.|$)/.test(lower)
+  ) {
+    return 'zh-Hans';
+  }
+  if (/繁英|繁体|繁中/.test(text) || /cht|zh[-_](?:tw|hk)|\.tc(?:\.|$)/.test(lower)) {
+    return 'zh-Hant';
+  }
+  if (/中文|国语/.test(text) || /\.zh(?:\.|$)|chi/.test(lower)) return 'zh';
+  if (/英文|英语/.test(text) || /\.eng(?:\.|$)|\.en(?:\.|$)/.test(lower)) return 'en';
+  if (/日文|日语/.test(text) || /\.jpn(?:\.|$)|\.ja(?:\.|$)/.test(lower)) return 'ja';
+  if (/韩文|韩语/.test(text) || /\.kor(?:\.|$)|\.ko(?:\.|$)/.test(lower)) return 'ko';
+  return undefined;
+}
+
+export function formatSubtitleDisplayName(
+  rawName?: string,
+  lang?: string,
+  format?: string
+): string {
+  const clean = (rawName || '').trim();
+  if (clean) return clean;
+  const langMap: Record<string, string> = {
+    'zh-hans': '中文',
+    'zh-cn': '中文',
+    chs: '中文',
+    chi: '中文',
+    zho: '中文',
+    zh: '中文',
+    'zh-hant': '繁体中文',
+    'zh-tw': '繁体中文',
+    'zh-hk': '繁体中文',
+    cht: '繁体中文',
+    en: '英文',
+    eng: '英文',
+    ja: '日文',
+    jpn: '日文',
+    ko: '韩文',
+    kor: '韩文',
+  };
+  const label = langMap[(lang || '').toLowerCase()] || (lang || '外挂字幕');
+  return format ? `${label} (${format.toUpperCase()})` : label;
+}
+
+function stripExtForSubMatch(name: string): string {
+  const trimmed = (name || '').trim();
+  const dot = trimmed.lastIndexOf('.');
+  if (dot > 0 && trimmed.length - dot <= 6) {
+    return trimmed.slice(0, dot).toLowerCase();
+  }
+  return trimmed.toLowerCase();
+}
+
+function extractSeasonEpForSubMatch(name: string): [number, number] | null {
+  const se = name.match(/S(\d{1,2})\s*[.\-_ ]*E(\d{1,4})/i);
+  if (se) return [Number(se[1]), Number(se[2])];
+  const ep = name.match(/第\s*(\d{1,4})\s*[集话期]|(?:^|[^a-z0-9])(?:EP?|SP)\s*0*(\d{1,4})(?:[^0-9]|$)/i);
+  if (ep) return [0, Number(ep[1] || ep[2])];
+  return null;
+}
+
+export function matchSubtitlesForVideo(
+  candidates: ShareSubtitleEntry[],
+  videoFileName: string,
+  videoCountInShare: number
+): ShareSubtitleEntry[] {
+  if (!candidates.length) return [];
+  const vStem = stripExtForSubMatch(videoFileName);
+  const vEp = extractSeasonEpForSubMatch(videoFileName);
+
+  const scored: Array<{ score: number; idx: number; entry: ShareSubtitleEntry }> = [];
+  candidates.forEach((entry, idx) => {
+    const sStem = stripExtForSubMatch(entry.fileName);
+    let score = 0;
+    if (vStem && sStem) {
+      if (sStem === vStem) {
+        score = 100;
+      } else if (
+        sStem.startsWith(vStem) &&
+        sStem.length > vStem.length &&
+        /[._\- [\](]/.test(sStem[vStem.length])
+      ) {
+        score = 95;
+      } else if (vStem.startsWith(sStem) && sStem.length >= 6) {
+        score = 80;
+      }
+    }
+    if (score === 0 && vEp) {
+      const sEp = extractSeasonEpForSubMatch(entry.fileName);
+      if (sEp && sEp[1] === vEp[1] && (sEp[0] === vEp[0] || sEp[0] === 0 || vEp[0] === 0)) {
+        score = sEp[0] === vEp[0] ? 75 : 68;
+      }
+    }
+    if (score === 0 && videoCountInShare <= 1) {
+      score = 40;
+    }
+    if (score > 0) {
+      const lang = inferSubtitleLang(entry.fileName);
+      const bonus =
+        lang === 'zh-Hans' ? 8 : lang === 'zh' ? 6 : lang === 'zh-Hant' ? 5 : lang === 'en' ? 2 : 0;
+      scored.push({ score: score + bonus, idx, entry });
+    }
+  });
+  scored.sort((a, b) => (b.score !== a.score ? b.score - a.score : a.idx - b.idx));
+  return scored.slice(0, 6).map((x) => x.entry);
+}
+
+export function dedupeExternalSubtitles(list: ExternalSubtitle[]): ExternalSubtitle[] {
+  const seen = new Set<string>();
+  const out: ExternalSubtitle[] = [];
+  for (const item of list) {
+    const u = (item.url || '').trim();
+    if (!u || seen.has(u)) continue;
+    seen.add(u);
+    out.push(item);
+  }
+  return out;
 }
 
 export class CloudAuthRequiredError extends Error {
@@ -1289,6 +1473,7 @@ export async function listQuarkShareEpisodes(shareUrl: string): Promise<VodEpiso
 
   let isOwner = false;
   const collectedMap = new Map<string, ClouddriveShareEntry>();
+  const subtitlesMap = new Map<string, ShareSubtitleEntry>();
   let currentLevel: Array<{ fid: string; label: string }> = [{ fid: '0', label: '' }];
   let visitedDirs = 0;
   const MAX_DIRS = 18;
@@ -1318,6 +1503,15 @@ export async function listQuarkShareEpisodes(shareUrl: string): Promise<VodEpiso
           }
         } else if (VIDEO_EXT_RE.test(entry.file_name)) {
           collectedMap.set(entry.fid, entry);
+        } else if (SUBTITLE_EXT_RE.test(entry.file_name)) {
+          subtitlesMap.set(entry.fid, {
+            fileId: entry.fid,
+            fileName: entry.file_name,
+            fidToken: entry.share_fid_token,
+            pdirFid: entry.parentFid || '0',
+            folderLabel: entry.folderLabel,
+            size: Number(entry.size || 0),
+          });
         }
       }
     }
@@ -1328,6 +1522,11 @@ export async function listQuarkShareEpisodes(shareUrl: string): Promise<VodEpiso
   for (const entry of collectedMap.values()) {
     if (entry.fid && entry.share_fid_token) {
       fidTokenMap.set(entry.fid, entry.share_fid_token);
+    }
+  }
+  for (const sub of subtitlesMap.values()) {
+    if (sub.fileId && sub.fidToken) {
+      fidTokenMap.set(sub.fileId, sub.fidToken);
     }
   }
   setFreshShareSession('quark', parsed.pwdId, stoken, fidTokenMap);
@@ -1343,6 +1542,7 @@ export async function listQuarkShareEpisodes(shareUrl: string): Promise<VodEpiso
   );
 
   const sorted = sortGenericVideoFiles(normalized);
+  setShareSubtitlesCache('quark', parsed.pwdId, sorted.length, Array.from(subtitlesMap.values()));
 
   return sorted.map((item, idx) => {
     const f = item.entry;
@@ -1563,6 +1763,7 @@ export async function listUcShareEpisodes(shareUrl: string): Promise<VodEpisode[
   if (!stoken) return [];
 
   const collectedMap = new Map<string, ClouddriveShareEntry>();
+  const subtitlesMap = new Map<string, ShareSubtitleEntry>();
   let currentLevel: Array<{ fid: string; label: string }> = [{ fid: '0', label: '' }];
   let visitedDirs = 0;
   const MAX_DIRS = 16;
@@ -1590,6 +1791,15 @@ export async function listUcShareEpisodes(shareUrl: string): Promise<VodEpisode[
           }
         } else if (VIDEO_EXT_RE.test(entry.file_name)) {
           collectedMap.set(entry.fid, entry);
+        } else if (SUBTITLE_EXT_RE.test(entry.file_name)) {
+          subtitlesMap.set(entry.fid, {
+            fileId: entry.fid,
+            fileName: entry.file_name,
+            fidToken: entry.share_fid_token,
+            pdirFid: entry.parentFid || '0',
+            folderLabel: entry.folderLabel,
+            size: Number(entry.size || 0),
+          });
         }
       }
     }
@@ -1600,6 +1810,11 @@ export async function listUcShareEpisodes(shareUrl: string): Promise<VodEpisode[
   for (const entry of collectedMap.values()) {
     if (entry.fid && entry.share_fid_token) {
       fidTokenMap.set(entry.fid, entry.share_fid_token);
+    }
+  }
+  for (const sub of subtitlesMap.values()) {
+    if (sub.fileId && sub.fidToken) {
+      fidTokenMap.set(sub.fileId, sub.fidToken);
     }
   }
   setFreshShareSession('uc', parsed.pwdId, stoken, fidTokenMap);
@@ -1615,6 +1830,7 @@ export async function listUcShareEpisodes(shareUrl: string): Promise<VodEpisode[
   );
 
   const sorted = sortGenericVideoFiles(normalized);
+  setShareSubtitlesCache('uc', parsed.pwdId, sorted.length, Array.from(subtitlesMap.values()));
 
   return sorted.map((item, idx) => {
     const f = item.entry;
@@ -2108,10 +2324,19 @@ async function probeBaiduShareWithAuthStatus(
 
   const isDir = (e: BaiduShareEntry) => Number(e.isdir) === 1;
   const collectedMap = new Map<string, BaiduShareEntry>();
+  const subtitlesMap = new Map<string, ShareSubtitleEntry>();
   const visitedPaths = new Set<string>();
   for (const f of rootRes.list) {
     if (!isDir(f) && VIDEO_EXT_RE.test(f.server_filename)) {
       collectedMap.set(String(f.fs_id), f);
+    } else if (!isDir(f) && SUBTITLE_EXT_RE.test(f.server_filename)) {
+      subtitlesMap.set(String(f.fs_id), {
+        fileId: String(f.fs_id),
+        fileName: f.server_filename,
+        pdirFid: f.path,
+        folderLabel: f.folderLabel,
+        size: Number(f.size || 0),
+      });
     }
   }
 
@@ -2187,6 +2412,14 @@ async function probeBaiduShareWithAuthStatus(
           }
         } else if (!isDir(item) && VIDEO_EXT_RE.test(item.server_filename)) {
           collectedMap.set(String(item.fs_id), { ...item, folderLabel: r.folderLabel });
+        } else if (!isDir(item) && SUBTITLE_EXT_RE.test(item.server_filename)) {
+          subtitlesMap.set(String(item.fs_id), {
+            fileId: String(item.fs_id),
+            fileName: item.server_filename,
+            pdirFid: item.path,
+            folderLabel: r.folderLabel,
+            size: Number(item.size || 0),
+          });
         }
       }
     }
@@ -2204,6 +2437,7 @@ async function probeBaiduShareWithAuthStatus(
   );
 
   const sorted = sortGenericVideoFiles(normalized);
+  setShareSubtitlesCache('baidu', parsed.surlNo1, sorted.length, Array.from(subtitlesMap.values()));
 
   const episodes: VodEpisode[] = sorted.map((item, idx) => {
     const f = item.entry;
@@ -2329,6 +2563,7 @@ export async function listAliShareEpisodes(shareUrl: string): Promise<VodEpisode
   };
 
   const collectedMap = new Map<string, AliEntry>();
+  const subtitlesMap = new Map<string, ShareSubtitleEntry>();
   let currentParents: Array<{ id: string; label: string }> = [{ id: 'root', label: '' }];
   for (let depth = 0; depth < 4 && currentParents.length > 0; depth++) {
     const lists = await Promise.all(
@@ -2343,6 +2578,13 @@ export async function listAliShareEpisodes(shareUrl: string): Promise<VodEpisode
           nextParents.push({ id: item.file_id, label: item.name.trim() });
         } else if (item.type === 'file' && VIDEO_EXT_RE.test(item.name)) {
           collectedMap.set(item.file_id, item);
+        } else if (item.type === 'file' && SUBTITLE_EXT_RE.test(item.name)) {
+          subtitlesMap.set(item.file_id, {
+            fileId: item.file_id,
+            fileName: item.name,
+            folderLabel: item.folderLabel,
+            size: Number(item.size || 0),
+          });
         }
       }
     }
@@ -2360,6 +2602,7 @@ export async function listAliShareEpisodes(shareUrl: string): Promise<VodEpisode
   );
 
   const sorted = sortGenericVideoFiles(normalized);
+  setShareSubtitlesCache('ali', parsed.shareId, sorted.length, Array.from(subtitlesMap.values()));
 
   return sorted.map((item, idx) => {
     const f = item.entry;
@@ -2456,6 +2699,7 @@ export async function listPan123ShareEpisodes(shareUrl: string): Promise<VodEpis
   };
 
   const collectedMap = new Map<string, Pan123ShareEntry>();
+  const subtitlesMap = new Map<string, ShareSubtitleEntry>();
   let currentParents: Array<{ id: string; label: string }> = [{ id: '0', label: '' }];
 
   for (let depth = 0; depth < 4 && currentParents.length > 0; depth++) {
@@ -2474,6 +2718,15 @@ export async function listPan123ShareEpisodes(shareUrl: string): Promise<VodEpis
           }
         } else if (VIDEO_EXT_RE.test(item.FileName)) {
           collectedMap.set(String(item.FileId), item);
+        } else if (SUBTITLE_EXT_RE.test(item.FileName)) {
+          subtitlesMap.set(String(item.FileId), {
+            fileId: String(item.FileId),
+            fileName: item.FileName,
+            folderLabel: item.folderLabel,
+            s3KeyFlag: item.S3KeyFlag,
+            etag: item.Etag,
+            size: Number(item.Size || 0),
+          });
         }
       }
     }
@@ -2491,6 +2744,7 @@ export async function listPan123ShareEpisodes(shareUrl: string): Promise<VodEpis
   );
 
   const sorted = sortGenericVideoFiles(normalized);
+  setShareSubtitlesCache('pan123', parsed.shareKey, sorted.length, Array.from(subtitlesMap.values()));
 
   return sorted.map((item, idx) => {
     const f = item.entry;
@@ -3451,6 +3705,14 @@ export async function resolveQuarkPlayPlayback(protoUrl: string): Promise<CloudR
             containerId: tempDirFid,
             trackedAt: Date.now(),
           });
+          const subs = await resolveQuarkShareSubtitlesTs(
+            pwdId,
+            stoken,
+            tempDirFid,
+            fileName,
+            cookie
+          );
+          if (subs.length > 0) stream.subtitles = subs;
           return stream;
         } catch (err) {
           const msg = err instanceof Error ? err.message : '';
@@ -3680,17 +3942,172 @@ export async function resolveQuarkPlayPlayback(protoUrl: string): Promise<CloudR
       });
     }
 
+    let stream: CloudResolvedStream;
     try {
-      return await resolveQuarkOwnedFilePlayback(saveOutcome.savedFid, fileName, preferMode);
+      stream = await resolveQuarkOwnedFilePlayback(saveOutcome.savedFid, fileName, preferMode);
     } catch (err) {
       const msg = err instanceof Error ? err.message : '';
       if (!isCloudAuthRequiredError(msg) && isFileNotFoundError(undefined, msg)) {
         await new Promise((r) => setTimeout(r, 300));
-        return resolveQuarkOwnedFilePlayback(saveOutcome.savedFid, fileName, preferMode);
+        stream = await resolveQuarkOwnedFilePlayback(saveOutcome.savedFid, fileName, preferMode);
+      } else {
+        throw err;
       }
-      throw err;
     }
+    const subs = await resolveQuarkShareSubtitlesTs(pwdId, stoken, tempDirFid, fileName, cookie);
+    if (subs.length > 0) stream.subtitles = subs;
+    return stream;
   });
+}
+
+async function resolveQuarkShareSubtitlesTs(
+  pwdId: string,
+  stoken: string,
+  tempDirFid: string,
+  videoFileName: string,
+  cookie: string
+): Promise<ExternalSubtitle[]> {
+  if (!pwdId || !stoken || !tempDirFid || tempDirFid === '0') return [];
+  const cached = getShareSubtitlesCache('quark', pwdId);
+  if (!cached) return [];
+  const matched = matchSubtitlesForVideo(cached.entries, videoFileName, cached.videoCount);
+  if (matched.length === 0) return [];
+
+  try {
+    const existing = await listQuarkUserDir(tempDirFid, cookie).catch(() => [] as DriveSortEntry[]);
+    const ready: Array<{ fid: string; fileName: string }> = [];
+    const toSave: ShareSubtitleEntry[] = [];
+    for (const entry of matched) {
+      const hit = existing.find(
+        (it) =>
+          !it.dir &&
+          it.file_name === entry.fileName &&
+          !isTempRecentlyDeleted('quark', it.fid)
+      );
+      if (hit?.fid) {
+        ready.push({ fid: hit.fid, fileName: entry.fileName });
+        trackedNetdiskTempEntries.set(`quark::${hit.fid}`, {
+          provider: 'quark',
+          itemId: hit.fid,
+          fileName: entry.fileName,
+          containerId: tempDirFid,
+          trackedAt: Date.now(),
+        });
+      } else {
+        toSave.push(entry);
+      }
+    }
+
+    if (toSave.length > 0) {
+      const saveUrl = new URL('share/sharepage/save', QUARK_DRIVE_BASE);
+      saveUrl.searchParams.set('pr', 'ucpro');
+      saveUrl.searchParams.set('fr', 'pc');
+      const saveRes = await proxyFetch(saveUrl.toString(), {
+        method: 'POST',
+        ua: QUARK_CLIENT_UA,
+        origin: QUARK_ORIGIN,
+        referer: QUARK_REFERER,
+        cookie,
+        contentType: 'application/json',
+        signal: createTimeoutSignal(undefined, 4500),
+        body: JSON.stringify({
+          fid_list: toSave.map((e) => e.fileId),
+          fid_token_list: toSave.map((e) => e.fidToken || ''),
+          to_pdir_fid: tempDirFid,
+          pwd_id: pwdId,
+          stoken,
+          pdir_fid: toSave[0].pdirFid || '0',
+          scene: 'link',
+        }),
+      }).catch(() => null);
+      if (saveRes?.ok) {
+        const sj = (await saveRes.json().catch(() => ({}))) as { data?: { task_id?: string } };
+        const taskId = sj.data?.task_id;
+        if (taskId) {
+          for (let retry = 0; retry < 5; retry++) {
+            await new Promise((r) => setTimeout(r, [80, 150, 250, 350, 450][retry]));
+            const tUrl = new URL('task', QUARK_DRIVE_BASE);
+            tUrl.searchParams.set('pr', 'ucpro');
+            tUrl.searchParams.set('fr', 'pc');
+            tUrl.searchParams.set('task_id', taskId);
+            tUrl.searchParams.set('retry_index', String(retry));
+            const tRes = await proxyFetch(tUrl.toString(), {
+              ua: QUARK_CLIENT_UA,
+              origin: QUARK_ORIGIN,
+              referer: QUARK_REFERER,
+              cookie,
+              signal: createTimeoutSignal(undefined, 3000),
+            }).catch(() => null);
+            if (!tRes?.ok) break;
+            const tj = (await tRes.json().catch(() => ({}))) as {
+              data?: { status?: number; save_as?: { save_as_top_fids?: string[] } };
+            };
+            if (tj.data?.status === 2) {
+              const fids = tj.data.save_as?.save_as_top_fids || [];
+              fids.forEach((fid, idx) => {
+                const ent = toSave[idx];
+                if (fid && ent) {
+                  clearTempDeleted('quark', fid);
+                  trackedNetdiskTempEntries.set(`quark::${fid}`, {
+                    provider: 'quark',
+                    itemId: fid,
+                    fileName: ent.fileName,
+                    containerId: tempDirFid,
+                    trackedAt: Date.now(),
+                  });
+                  ready.push({ fid, fileName: ent.fileName });
+                }
+              });
+              break;
+            }
+            if (tj.data?.status === 3) break;
+          }
+        }
+      }
+    }
+
+    if (ready.length === 0) return [];
+    const dlUrl = new URL('file/download', QUARK_DRIVE_BASE);
+    dlUrl.searchParams.set('pr', 'ucpro');
+    dlUrl.searchParams.set('fr', 'pc');
+    const dlRes = await proxyFetch(dlUrl.toString(), {
+      method: 'POST',
+      ua: QUARK_CLIENT_UA_2520,
+      origin: QUARK_ORIGIN,
+      referer: QUARK_REFERER,
+      cookie,
+      contentType: 'application/json',
+      signal: createTimeoutSignal(undefined, 4500),
+      body: JSON.stringify({ fids: ready.map((r) => r.fid) }),
+    }).catch(() => null);
+    if (!dlRes?.ok) return [];
+    const dj = (await dlRes.json().catch(() => ({}))) as {
+      data?: Array<{ fid?: string; file_name?: string; download_url?: string }>;
+    };
+    const nameMap = new Map(ready.map((r) => [r.fid, r.fileName]));
+    const out: ExternalSubtitle[] = [];
+    for (const item of dj.data || []) {
+      if (!item.download_url) continue;
+      const fname = item.file_name || (item.fid ? nameMap.get(item.fid) : '') || '';
+      const format = inferSubtitleFormat(fname) || inferSubtitleFormat(item.download_url);
+      const lang = inferSubtitleLang(fname);
+      out.push({
+        url: buildProxiedUrl(item.download_url, {
+          ua: QUARK_CLIENT_UA_2520,
+          referer: QUARK_REFERER,
+          cookie,
+          isMediaStream: false,
+          isCloudNetdisk: true,
+        }),
+        name: formatSubtitleDisplayName(fname, lang, format),
+        lang,
+        format,
+      });
+    }
+    return dedupeExternalSubtitles(out);
+  } catch {
+    return [];
+  }
 }
 
 export async function resolveQuarkPlayStream(protoUrl: string): Promise<string> {
@@ -4474,10 +4891,18 @@ export async function resolveUcPlayPlayback(protoUrl: string): Promise<CloudReso
 
     if (preferMode === 'raw') {
       const raw = await tryUcRawDownload();
-      if (raw) return raw;
+      if (raw) {
+        const subs = await resolveUcShareSubtitlesTs(pwdId, stoken, fileName, cookie);
+        if (subs.length > 0) raw.subtitles = subs;
+        return raw;
+      }
     } else {
       const hls = await tryUcCloudHls();
-      if (hls) return hls;
+      if (hls) {
+        const subs = await resolveUcShareSubtitlesTs(pwdId, stoken, fileName, cookie);
+        if (subs.length > 0) hls.subtitles = subs;
+        return hls;
+      }
     }
 
     if (saveHitAuthFailure) {
@@ -4493,6 +4918,66 @@ export async function resolveUcPlayPlayback(protoUrl: string): Promise<CloudReso
         : '无法获取 UC 网盘普画播放流，请重试或手动切换线路'
     );
   });
+}
+
+async function resolveUcShareSubtitlesTs(
+  pwdId: string,
+  stoken: string,
+  videoFileName: string,
+  cookie: string
+): Promise<ExternalSubtitle[]> {
+  if (!pwdId || !stoken) return [];
+  const cached = getShareSubtitlesCache('uc', pwdId);
+  if (!cached) return [];
+  const matched = matchSubtitlesForVideo(cached.entries, videoFileName, cached.videoCount);
+  if (matched.length === 0) return [];
+  try {
+    const dlRes = await proxyFetch(
+      `${UC_PC_API_BASE}/1/clouddrive/file/download?pr=UCBrowser&fr=pc&entry=ft`,
+      {
+        method: 'POST',
+        ua: UC_PC_UA,
+        origin: UC_DRIVE_ORIGIN,
+        referer: UC_DRIVE_REFERER,
+        cookie: cookie || undefined,
+        contentType: 'application/json',
+        signal: createTimeoutSignal(undefined, 4000),
+        body: JSON.stringify({
+          fids: matched.map((e) => e.fileId),
+          pwd_id: pwdId,
+          stoken,
+          fids_token: matched.map((e) => e.fidToken || ''),
+        }),
+      }
+    ).catch(() => null);
+    if (!dlRes?.ok) return [];
+    const dj = (await dlRes.json().catch(() => ({}))) as {
+      data?: Array<{ fid?: string; file_name?: string; download_url?: string }>;
+    };
+    const nameMap = new Map(matched.map((m) => [m.fileId, m.fileName]));
+    const out: ExternalSubtitle[] = [];
+    for (const item of dj.data || []) {
+      if (!item.download_url) continue;
+      const fname = item.file_name || (item.fid ? nameMap.get(item.fid) : '') || '';
+      const format = inferSubtitleFormat(fname) || inferSubtitleFormat(item.download_url);
+      const lang = inferSubtitleLang(fname);
+      out.push({
+        url: buildProxiedUrl(item.download_url, {
+          ua: UC_PC_UA,
+          referer: UC_DRIVE_REFERER,
+          cookie: cookie || undefined,
+          isMediaStream: false,
+          isCloudNetdisk: true,
+        }),
+        name: formatSubtitleDisplayName(fname, lang, format),
+        lang,
+        format,
+      });
+    }
+    return dedupeExternalSubtitles(out);
+  } catch {
+    return [];
+  }
 }
 
 export async function resolveUcPlayStream(protoUrl: string): Promise<string> {
@@ -5173,8 +5658,147 @@ export async function resolveBaiduPlayPlayback(protoUrl: string): Promise<CloudR
       });
     }
 
-    return resolveBaiduOwnedPathPlayback(savedPath, fileName, cookie, diskReferer, bdstoken, mode);
+    const stream = await resolveBaiduOwnedPathPlayback(
+      savedPath,
+      fileName,
+      cookie,
+      diskReferer,
+      bdstoken,
+      mode
+    );
+    const parsedBaidu = extractBaiduSurl(shareUrl);
+    if (parsedBaidu?.surlNo1) {
+      const subs = await resolveBaiduShareSubtitlesTs(
+        parsedBaidu.surlNo1,
+        String(shareId),
+        String(uk),
+        tempDirPath,
+        fileName,
+        cookie,
+        referer,
+        diskReferer,
+        bdstoken
+      );
+      if (subs.length > 0) stream.subtitles = subs;
+    }
+    return stream;
   });
+}
+
+async function resolveBaiduShareSubtitlesTs(
+  surlNo1: string,
+  shareId: string,
+  uk: string,
+  tempDirPath: string,
+  videoFileName: string,
+  cookie: string,
+  referer: string,
+  diskReferer: string,
+  bdstoken: string
+): Promise<ExternalSubtitle[]> {
+  const cached = getShareSubtitlesCache('baidu', surlNo1);
+  if (!cached || !shareId || !uk) return [];
+  const matched = matchSubtitlesForVideo(cached.entries, videoFileName, cached.videoCount);
+  if (matched.length === 0) return [];
+  try {
+    const existing = await listBaiduUserDir(tempDirPath, cookie, diskReferer).catch(
+      () => [] as BaiduUserDirItem[]
+    );
+    const ready: Array<{ path: string; fileName: string }> = [];
+    const toTransfer: ShareSubtitleEntry[] = [];
+    for (const entry of matched) {
+      const hit = existing.find(
+        (it) =>
+          !it.isdir &&
+          it.server_filename === entry.fileName &&
+          !isTempRecentlyDeleted('baidu', it.path)
+      );
+      if (hit?.path) {
+        ready.push({ path: hit.path, fileName: entry.fileName });
+        trackedNetdiskTempEntries.set(`baidu::${hit.path}`, {
+          provider: 'baidu',
+          itemId: hit.path,
+          fileName: entry.fileName,
+          containerId: tempDirPath,
+          trackedAt: Date.now(),
+        });
+      } else {
+        toTransfer.push(entry);
+      }
+    }
+
+    if (toTransfer.length > 0) {
+      const transferUrl = new URL('/share/transfer', BAIDU_PAN_REF_URL);
+      transferUrl.searchParams.set('shareid', shareId);
+      transferUrl.searchParams.set('from', uk);
+      if (bdstoken) transferUrl.searchParams.set('bdstoken', bdstoken);
+      transferUrl.searchParams.set('channel', 'chunlei');
+      transferUrl.searchParams.set('web', '1');
+      transferUrl.searchParams.set('clienttype', '0');
+      transferUrl.searchParams.set('app_id', '250528');
+      transferUrl.searchParams.set('ondup', 'overwrite');
+
+      const tfBody = new URLSearchParams();
+      tfBody.set('fsidlist', `[${toTransfer.map((e) => e.fileId).join(',')}]`);
+      tfBody.set('path', tempDirPath);
+      const tfRes = await proxyFetch(transferUrl.toString(), {
+        method: 'POST',
+        ua: BROWSER_HTML_UA,
+        referer,
+        cookie,
+        contentType: 'application/x-www-form-urlencoded',
+        signal: createTimeoutSignal(undefined, 4500),
+        body: tfBody.toString(),
+      }).catch(() => null);
+      if (tfRes?.ok) {
+        const tj = (await tfRes.json().catch(() => ({}))) as {
+          extra?: { list?: Array<{ to?: string }> };
+        };
+        const prefix = tempDirPath === '/' ? '' : tempDirPath;
+        toTransfer.forEach((entry, idx) => {
+          const p = tj.extra?.list?.[idx]?.to || `${prefix}/${entry.fileName}`;
+          clearTempDeleted('baidu', p);
+          trackedNetdiskTempEntries.set(`baidu::${p}`, {
+            provider: 'baidu',
+            itemId: p,
+            fileName: entry.fileName,
+            containerId: tempDirPath,
+            trackedAt: Date.now(),
+          });
+          ready.push({ path: p, fileName: entry.fileName });
+        });
+      }
+    }
+
+    const out: ExternalSubtitle[] = [];
+    for (const item of ready) {
+      const subRes = await resolveBaiduOwnedPathPlayback(
+        item.path,
+        item.fileName,
+        cookie,
+        diskReferer,
+        bdstoken,
+        'raw'
+      ).catch(() => null);
+      if (!subRes?.rawUrl) continue;
+      const format = inferSubtitleFormat(item.fileName);
+      const lang = inferSubtitleLang(item.fileName);
+      out.push({
+        url: buildProxiedUrl(subRes.rawUrl, {
+          ua: 'pan.baidu.com',
+          cookie,
+          isMediaStream: false,
+          isCloudNetdisk: true,
+        }),
+        name: formatSubtitleDisplayName(item.fileName, lang, format),
+        lang,
+        format,
+      });
+    }
+    return dedupeExternalSubtitles(out);
+  } catch {
+    return [];
+  }
 }
 
 export async function resolveBaiduPlayStream(protoUrl: string): Promise<string> {
@@ -5659,6 +6283,11 @@ export async function resolveAliPlayPlayback(protoUrl: string): Promise<CloudRes
         const prevJson = prevOut.json as {
           video_preview_play_info?: {
             live_transcoding_task_list?: AliTranscodingTask[];
+            live_transcoding_subtitle_task_list?: Array<{
+              language?: string;
+              status?: string;
+              url?: string;
+            }>;
           };
         };
         const picked = pickBestAliTranscodeTask(
@@ -5672,11 +6301,17 @@ export async function resolveAliPlayPlayback(protoUrl: string): Promise<CloudRes
             cookie: '',
           });
           if (hlsBlobUrl) {
+            const previewSubs = extractAliPreviewSubtitles(
+              prevJson.video_preview_play_info?.live_transcoding_subtitle_task_list
+            );
+            const shareSubs = await resolveAliShareSubtitlesTs();
+            const mergedSubs = dedupeExternalSubtitles([...previewSubs, ...shareSubs]);
             return {
               streamUrl: hlsBlobUrl,
               rawUrl: picked.url,
               format: 'hls',
               resolutionLabel: picked.label,
+              ...(mergedSubs.length > 0 ? { subtitles: mergedSubs } : {}),
             };
           }
         }
@@ -5775,6 +6410,39 @@ export async function resolveAliPlayPlayback(protoUrl: string): Promise<CloudRes
     return tryAliOwnedHls(targetDriveId, savedFileId);
   };
 
+  const resolveAliShareSubtitlesTs = async (): Promise<ExternalSubtitle[]> => {
+    const cached = getShareSubtitlesCache('ali', shareId);
+    if (!cached) return [];
+    const matched = matchSubtitlesForVideo(cached.entries, fileName, cached.videoCount);
+    if (matched.length === 0) return [];
+    const out: ExternalSubtitle[] = [];
+    for (const entry of matched) {
+      const subDl = await aliSharePost(`${ALI_API_HOSTS[0]}/v2/file/get_share_link_download_url`, {
+        share_id: shareId,
+        file_id: entry.fileId,
+        expire_sec: 14400,
+      }).catch(() => null);
+      if (!subDl?.ok) continue;
+      const dlJson = subDl.json as { download_url?: string; url?: string };
+      const u = (dlJson.download_url || dlJson.url || '').trim();
+      if (!u) continue;
+      const format = inferSubtitleFormat(entry.fileName);
+      const lang = inferSubtitleLang(entry.fileName);
+      out.push({
+        url: buildProxiedUrl(u, {
+          ua: BROWSER_HTML_UA,
+          referer: `${ALI_ORIGIN}/`,
+          isMediaStream: false,
+          isCloudNetdisk: true,
+        }),
+        name: formatSubtitleDisplayName(entry.fileName, lang, format),
+        lang,
+        format,
+      });
+    }
+    return dedupeExternalSubtitles(out);
+  };
+
   const tryAliShareRaw = async (): Promise<CloudResolvedStream | null> => {
     const dlOut = await aliSharePost(`${ALI_API_HOSTS[0]}/v2/file/get_share_link_download_url`, {
       share_id: shareId,
@@ -5788,6 +6456,7 @@ export async function resolveAliPlayPlayback(protoUrl: string): Promise<CloudRes
     };
     const directUrl = (dlJson.download_url || dlJson.url || '').trim();
     if (!directUrl) return null;
+    const shareSubs = await resolveAliShareSubtitlesTs();
     return {
       streamUrl: buildProxiedUrl(directUrl, {
         ua: BROWSER_HTML_UA,
@@ -5798,6 +6467,7 @@ export async function resolveAliPlayPlayback(protoUrl: string): Promise<CloudRes
       rawUrl: directUrl,
       format: /\.mkv$/i.test(fileName) ? 'mkv' : 'mp4',
       resolutionLabel: '原画',
+      ...(shareSubs.length > 0 ? { subtitles: shareSubs } : {}),
     };
   };
 
@@ -5821,12 +6491,38 @@ export async function resolveAliPlayPlayback(protoUrl: string): Promise<CloudRes
   throw new Error('无法获取阿里云盘播放流，请重试或手动切换线路');
 }
 
+export function extractAliPreviewSubtitles(
+  list: Array<{ language?: string; status?: string; url?: string }> | undefined
+): ExternalSubtitle[] {
+  if (!Array.isArray(list) || list.length === 0) return [];
+  const out: ExternalSubtitle[] = [];
+  for (const item of list) {
+    if (item.status && item.status.toLowerCase() !== 'finished') continue;
+    const u = (item.url || '').trim();
+    if (!u) continue;
+    const lang = (item.language || '').trim() || undefined;
+    const format = inferSubtitleFormat(u, 'vtt') || 'vtt';
+    out.push({
+      url: buildProxiedUrl(u, {
+        ua: BROWSER_HTML_UA,
+        referer: `${ALI_ORIGIN}/`,
+        isMediaStream: false,
+        isCloudNetdisk: true,
+      }),
+      name: formatSubtitleDisplayName('', lang, format),
+      lang,
+      format,
+    });
+  }
+  return dedupeExternalSubtitles(out);
+}
+
 export async function resolveAliPlayStream(protoUrl: string): Promise<string> {
   const res = await resolveAliPlayPlayback(protoUrl);
   return res.streamUrl;
 }
 
-export async function resolvePan123PlayStream(protoUrl: string): Promise<string> {
+export async function resolvePan123PlayPlayback(protoUrl: string): Promise<CloudResolvedStream> {
   const token = getCloudCredentials().pan123Token.trim();
 
   if (protoUrl.startsWith('nd:pan123:search:')) {
@@ -5835,7 +6531,7 @@ export async function resolvePan123PlayStream(protoUrl: string): Promise<string>
     for (const candidate of shares.filter((s) => s.provider === 'pan123').slice(0, 5)) {
       const eps = await listPan123ShareEpisodes(candidate.url);
       if (eps.length > 0) {
-        return resolvePan123PlayStream(eps[0].url);
+        return resolvePan123PlayPlayback(eps[0].url);
       }
     }
     if (!token) {
@@ -5853,7 +6549,7 @@ export async function resolvePan123PlayStream(protoUrl: string): Promise<string>
       }
       throw new Error('该 123 云盘分享链接已失效，请切换其他线路');
     }
-    return resolvePan123PlayStream(episodes[0].url);
+    return resolvePan123PlayPlayback(episodes[0].url);
   }
 
   const tokens = protoUrl.slice('nd:pan123:file:'.length).split(':');
@@ -5863,6 +6559,7 @@ export async function resolvePan123PlayStream(protoUrl: string): Promise<string>
   const s3KeyFlag = decodeURIComponent(tokens[3] || '');
   const size = Number(tokens[4] || 0);
   const etag = decodeURIComponent(tokens[5] || '');
+  const fileName = decodeURIComponent(tokens[6] || 'video.mp4');
 
   const extraHeaders: Record<string, string> = {
     platform: 'web',
@@ -5872,79 +6569,121 @@ export async function resolvePan123PlayStream(protoUrl: string): Promise<string>
     extraHeaders.Authorization = token.startsWith('Bearer ') ? token : `Bearer ${token}`;
   }
 
-  const dlEndpoint = `${PAN123_ORIGIN}/b/api/share/download/info`;
-  const dlRes = await proxyFetch(dlEndpoint, {
-    method: 'POST',
-    ua: BROWSER_HTML_UA,
-    origin: PAN123_ORIGIN,
-    referer: `${PAN123_ORIGIN}/s/${shareKey}`,
-    contentType: 'application/json',
-    extraHeaders,
-    body: JSON.stringify({
-      ShareKey: shareKey,
-      FileID: Number(fileId),
-      S3keyFlag: s3KeyFlag,
-      Size: size,
-      Etag: etag,
-      ...(sharePwd ? { SharePwd: sharePwd } : {}),
-    }),
-  });
-
-  const dlJson = (await dlRes.json().catch(() => ({}))) as {
-    code?: number;
-    message?: string;
-    data?: { DownloadURL?: string; DownloadUrl?: string };
+  const fetchPan123DownloadUrl = async (
+    fid: string,
+    s3: string,
+    sz: number,
+    et: string
+  ): Promise<{ downloadUrl: string; status: number; code?: number; message?: string }> => {
+    const dlEndpoint = `${PAN123_ORIGIN}/b/api/share/download/info`;
+    const dlRes = await proxyFetch(dlEndpoint, {
+      method: 'POST',
+      ua: BROWSER_HTML_UA,
+      origin: PAN123_ORIGIN,
+      referer: `${PAN123_ORIGIN}/s/${shareKey}`,
+      contentType: 'application/json',
+      extraHeaders,
+      body: JSON.stringify({
+        ShareKey: shareKey,
+        FileID: Number(fid),
+        S3keyFlag: s3,
+        Size: sz,
+        Etag: et,
+        ...(sharePwd ? { SharePwd: sharePwd } : {}),
+      }),
+    });
+    const dlJson = (await dlRes.json().catch(() => ({}))) as {
+      code?: number;
+      message?: string;
+      data?: { DownloadURL?: string; DownloadUrl?: string };
+    };
+    let downloadUrl = dlJson.data?.DownloadURL || dlJson.data?.DownloadUrl || '';
+    if (downloadUrl) {
+      try {
+        const parsedUrl = new URL(downloadUrl);
+        const b64Params = parsedUrl.searchParams.get('params');
+        if (b64Params) {
+          const decoded = atob(b64Params);
+          if (decoded.startsWith('http://') || decoded.startsWith('https://')) {
+            const redirRes = await proxyFetch(downloadUrl, {
+              ua: BROWSER_HTML_UA,
+              referer: `${PAN123_ORIGIN}/`,
+            });
+            const redirJson = (await redirRes.json().catch(() => null)) as {
+              data?: { redirect_url?: string };
+            } | null;
+            downloadUrl = redirJson?.data?.redirect_url || decoded;
+          }
+        }
+      } catch {
+        // Keep direct downloadUrl
+      }
+    }
+    return { downloadUrl, status: dlRes.status, code: dlJson.code, message: dlJson.message };
   };
 
+  const mainRes = await fetchPan123DownloadUrl(fileId, s3KeyFlag, size, etag);
   if (
-    dlRes.status === 401 ||
-    (dlRes.status === 403 && !token) ||
-    dlJson.code === 401 ||
-    dlJson.code === 5113 ||
-    /登录/i.test(dlJson.message || '')
+    mainRes.status === 401 ||
+    (mainRes.status === 403 && !token) ||
+    mainRes.code === 401 ||
+    mainRes.code === 5113 ||
+    /登录/i.test(mainRes.message || '')
   ) {
     throw makeCloudAuthError('pan123', '请先登录 123 云盘账号');
   }
-
-  let downloadUrl = dlJson.data?.DownloadURL || dlJson.data?.DownloadUrl || '';
-  if (!downloadUrl) {
+  if (!mainRes.downloadUrl) {
     if (!token) {
       throw makeCloudAuthError('pan123', '请先登录 123 云盘账号');
     }
-    throw new Error(dlJson.message || '无法获取 123 云盘播放流，请切换其他线路');
+    throw new Error(mainRes.message || '无法获取 123 云盘播放流，请切换其他线路');
   }
 
-  // Unwrap 123pan base64 `params` redirect URL if present
-  try {
-    const parsedUrl = new URL(downloadUrl);
-    const b64Params = parsedUrl.searchParams.get('params');
-    if (b64Params) {
-      const decoded = atob(b64Params);
-      if (decoded.startsWith('http://') || decoded.startsWith('https://')) {
-        const redirRes = await proxyFetch(downloadUrl, {
+  const subtitles: ExternalSubtitle[] = [];
+  const cached = getShareSubtitlesCache('pan123', shareKey);
+  if (cached) {
+    const matched = matchSubtitlesForVideo(cached.entries, fileName, cached.videoCount);
+    for (const entry of matched) {
+      const subRes = await fetchPan123DownloadUrl(
+        entry.fileId,
+        entry.s3KeyFlag || '',
+        entry.size || 0,
+        entry.etag || ''
+      ).catch(() => null);
+      if (!subRes?.downloadUrl) continue;
+      const format = inferSubtitleFormat(entry.fileName);
+      const lang = inferSubtitleLang(entry.fileName);
+      subtitles.push({
+        url: buildProxiedUrl(subRes.downloadUrl, {
           ua: BROWSER_HTML_UA,
           referer: `${PAN123_ORIGIN}/`,
-        });
-        const redirJson = (await redirRes.json().catch(() => null)) as {
-          data?: { redirect_url?: string };
-        } | null;
-        if (redirJson?.data?.redirect_url) {
-          downloadUrl = redirJson.data.redirect_url;
-        } else {
-          downloadUrl = decoded;
-        }
-      }
+          isMediaStream: false,
+          isCloudNetdisk: true,
+        }),
+        name: formatSubtitleDisplayName(entry.fileName, lang, format),
+        lang,
+        format,
+      });
     }
-  } catch {
-    // Keep direct downloadUrl
   }
 
-  return buildProxiedUrl(downloadUrl, {
-    ua: BROWSER_HTML_UA,
-    referer: `${PAN123_ORIGIN}/`,
-    isMediaStream: true,
-    isCloudNetdisk: true,
-  });
+  return {
+    streamUrl: buildProxiedUrl(mainRes.downloadUrl, {
+      ua: BROWSER_HTML_UA,
+      referer: `${PAN123_ORIGIN}/`,
+      isMediaStream: true,
+      isCloudNetdisk: true,
+    }),
+    rawUrl: mainRes.downloadUrl,
+    format: /\.mkv$/i.test(fileName) ? 'mkv' : 'mp4',
+    resolutionLabel: '原画',
+    ...(subtitles.length > 0 ? { subtitles: dedupeExternalSubtitles(subtitles) } : {}),
+  };
+}
+
+export async function resolvePan123PlayStream(protoUrl: string): Promise<string> {
+  const res = await resolvePan123PlayPlayback(protoUrl);
+  return res.streamUrl;
 }
 
 async function cleanupSingleProviderTempCache(
