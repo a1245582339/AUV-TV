@@ -1420,6 +1420,7 @@ export async function handleProxyRequest(
   const captureCookies = readHeader(req, 'x-tvbox-capture-cookies') === '1';
   const netdiskFlag = readHeader(req, 'x-tvbox-netdisk') || searchParams.get('netdisk');
   const stripTs = searchParams.get('strip_ts') === '1';
+  const rewriteM3u8 = searchParams.get('rewrite_m3u8') === '1';
   const isLive = searchParams.get('live') === '1';
   const isMedia = searchParams.get('media') === '1' || stripTs;
   const hlsSeqParam = searchParams.get('hls_seq');
@@ -1667,6 +1668,75 @@ export async function handleProxyRequest(
       }
       res.writeHead(upstreamRes.status, outHeaders);
       res.end();
+      return;
+    }
+
+    if (rewriteM3u8 && upstreamRes.status === 200) {
+      const playlistText = await upstreamRes.text();
+      if (playlistText.trimStart().startsWith('#EXTM3U')) {
+        const isMaster = playlistText.includes('#EXT-X-STREAM-INF');
+        const hostHdr = readHeader(req, 'host');
+        const proxyPrefix = hostHdr ? `http://${hostHdr}/api/proxy` : '/api/proxy';
+        const forwardCookie =
+          cookieJar.size > 0 ? serializeCookieJar(cookieJar) : customCookie || undefined;
+        const buildProxyLink = (
+          rawUri: string,
+          isTagUri: boolean,
+          isPlaylistHint: boolean
+        ): string => {
+          const clean = rawUri.trim();
+          if (!clean || clean.startsWith('data:') || clean.startsWith('blob:')) return clean;
+          let absUrl = clean;
+          try {
+            absUrl = new URL(clean, currentUrl).toString();
+          } catch {
+            return clean;
+          }
+          const isChildPlaylist = isPlaylistHint || /\.m3u8(?:\?|#|$)/i.test(absUrl);
+          const isSubtitleSeg = /\.(?:vtt|webvtt|srt|ass|ssa)(?:\?|#|$)/i.test(absUrl);
+          const params = new URLSearchParams();
+          params.set('url', absUrl);
+          if (customUa) params.set('ua', customUa);
+          if (customReferer) params.set('referer', customReferer);
+          if (customOrigin) params.set('origin', customOrigin);
+          if (forwardCookie) params.set('cookie', forwardCookie);
+          if (hostsRule) params.set('hosts', hostsRule);
+          if (searchParams.get('cloud') === '1') params.set('cloud', '1');
+          if (netdiskFlag) params.set('netdisk', netdiskFlag);
+          if (isChildPlaylist) {
+            params.set('rewrite_m3u8', '1');
+          } else if (!isTagUri) {
+            params.set('media', '1');
+            if (!isSubtitleSeg) params.set('strip_ts', '1');
+          }
+          return `${proxyPrefix}?${params.toString()}`;
+        };
+        const rewritten = playlistText
+          .split(/\r?\n/)
+          .map((line) => {
+            const trimmed = line.trim();
+            if (!trimmed) return line;
+            if (trimmed.startsWith('#')) {
+              if (!trimmed.includes('URI="')) return line;
+              const isMediaTag = trimmed.startsWith('#EXT-X-MEDIA:');
+              return line.replace(/URI="([^"]+)"/g, (_m, uriVal: string) => {
+                return `URI="${buildProxyLink(uriVal, true, isMediaTag)}"`;
+              });
+            }
+            return buildProxyLink(trimmed, false, isMaster);
+          })
+          .join('\n');
+        const buf = Buffer.from(rewritten, 'utf-8');
+        outHeaders['content-type'] = 'application/vnd.apple.mpegurl; charset=utf-8';
+        outHeaders['content-length'] = String(buf.length);
+        res.writeHead(200, outHeaders);
+        res.end(buf);
+        return;
+      }
+      const rawBuf = Buffer.from(playlistText, 'utf-8');
+      outHeaders['content-length'] = String(rawBuf.length);
+      res.writeHead(200, outHeaders);
+      res.end(rawBuf);
       return;
     }
 

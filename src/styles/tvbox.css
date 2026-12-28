@@ -1461,15 +1461,36 @@ html.tv-native-mpv-active .tv-app-shell > .tv-mobile-bottom-nav {
 
 .tv-subtitle-overlay {
   position: absolute;
-  bottom: 96px;
-  left: 10%;
-  right: 10%;
+  z-index: 6;
+  bottom: 52px;
+  left: 8%;
+  right: 8%;
+  display: flex;
+  justify-content: center;
   text-align: center;
-  font-size: 23px;
-  font-weight: 600;
-  color: #F4F7FC;
-  text-shadow: 0 2px 6px rgba(4, 8, 18, 0.95), 0 0 2px rgba(4, 8, 18, 0.95);
   pointer-events: none;
+  transition: bottom 0.2s ease;
+}
+
+.tv-subtitle-overlay.is-osd-visible {
+  bottom: 132px;
+}
+
+.tv-subtitle-overlay.is-drawer-open {
+  bottom: 274px;
+}
+
+.tv-subtitle-overlay-text {
+  display: inline-block;
+  max-width: 100%;
+  padding: 6px 16px;
+  border-radius: 10px;
+  background: rgba(6, 10, 20, 0.72);
+  font-size: 22px;
+  line-height: 1.45;
+  font-weight: 600;
+  color: #F8FAFC;
+  text-shadow: 0 2px 6px rgba(4, 8, 18, 0.96), 0 0 2px rgba(4, 8, 18, 0.96);
   white-space: pre-line;
 }
 
@@ -6747,6 +6768,7 @@ body,
 }
 
 .tv-cinema-hero-art {
+  position: relative;
   width: 176px;
   aspect-ratio: 2 / 3;
   border-radius: 16px;

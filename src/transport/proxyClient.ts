@@ -110,6 +110,7 @@ export function buildProxiedUrl(
     isLiveStream?: boolean;
     isCloudNetdisk?: boolean;
     stripTs?: boolean;
+    rewriteM3u8?: boolean;
     hlsPlanId?: string;
     hlsSeq?: number;
     netdisk?: boolean;
@@ -148,6 +149,9 @@ export function buildProxiedUrl(
   }
   if (opts.stripTs) {
     params.set('strip_ts', '1');
+  }
+  if (opts.rewriteM3u8) {
+    params.set('rewrite_m3u8', '1');
   }
   if (opts.hlsPlanId && typeof opts.hlsSeq === 'number') {
     params.set('hls_plan', opts.hlsPlanId);

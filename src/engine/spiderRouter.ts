@@ -893,6 +893,11 @@ export async function resolveCrossSourceRelayPlayback(params: {
 
 export function pickBestHlsVariantUrl(manifestText: string, baseUrl: string): string | null {
   if (!manifestText.includes('#EXT-X-STREAM-INF')) return null;
+  // Preserve master playlists declaring alternate AUDIO or SUBTITLES renditions so
+  // hls.js / libmpv / ExoPlayer can expose multi-audio and HLS subtitle track switching.
+  if (/#EXT-X-MEDIA:[^\r\n]*TYPE=(?:AUDIO|SUBTITLES)\b/i.test(manifestText)) {
+    return null;
+  }
   const lines = manifestText.split(/\r?\n/).map((l) => l.trim());
   let bestH264Uri: string | null = null;
   let bestH264Score = -1;
@@ -1408,6 +1413,7 @@ export async function resolveEpisodePlayback(
           rawUrl: raw,
           upstreamHost: finalHost,
           format: 'mp4',
+          subtitles: mergeWithSpiderSubtitles(),
         };
       }
 

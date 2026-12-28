@@ -157,11 +157,20 @@ function formatWebTrackLabel(
     meta.push(langLabel);
   }
   if (codec) {
-    const cleanCodec = codec
+    const rawCodec = codec
       .replace(/^A_/, '')
       .replace(/^S_TEXT\//, '')
       .replace(/^UTF8$/i, 'SRT')
-      .toUpperCase();
+      .trim();
+    const cleanCodec = /^mp4a\.40\./i.test(rawCodec)
+      ? 'AAC'
+      : /^ec-?3$/i.test(rawCodec)
+        ? 'EAC3'
+        : /^ac-?3$/i.test(rawCodec)
+          ? 'AC3'
+          : /^dts[cehl]?$/i.test(rawCodec)
+            ? 'DTS'
+            : rawCodec.toUpperCase();
     if (cleanCodec && !base.toUpperCase().includes(cleanCodec)) {
       meta.push(cleanCodec);
     }
@@ -983,7 +992,10 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
           let retriedWithProxy = false;
           let triedMediaRecovery = false;
           const isPreRewrittenBlob = resolved.streamUrl.startsWith('blob:');
-          const useWebConcurrentPrefetch = !isTauriRuntime();
+          const isMasterHlsManifest = Boolean(
+            resolved.manifestText?.includes('#EXT-X-STREAM-INF')
+          );
+          const useWebConcurrentPrefetch = !isTauriRuntime() && !isMasterHlsManifest;
 
           const readBufferedAheadSec = (): number => {
             const v = videoRef.current;
@@ -1077,9 +1089,9 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
               if (aTracks.length > 0) {
                 setWebAudioTracks(
                   aTracks.map((t, idx) => ({
-                    id: t.id ?? idx,
+                    id: idx,
                     label: formatWebTrackLabel(t.name, t.lang, t.audioCodec, '音轨', idx),
-                    selected: hls.audioTrack === (t.id ?? idx),
+                    selected: hls.audioTrack === idx,
                     source: 'hls',
                   }))
                 );
@@ -1088,9 +1100,9 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
               if (sTracks.length > 0) {
                 setWebSubTracks(
                   sTracks.map((t, idx) => ({
-                    id: t.id ?? idx,
+                    id: idx,
                     label: formatWebTrackLabel(t.name, t.lang, undefined, '字幕', idx),
-                    selected: hls.subtitleTrack === (t.id ?? idx),
+                    selected: hls.subtitleTrack === idx,
                     source: 'hls',
                   }))
                 );
@@ -2097,7 +2109,13 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
         resetKey={`${detail.vod_id}::${safeEpIdx}::${danmakuEpisodeLabel}`}
       />
 
-      {subtitleCue && <div className="tv-subtitle-overlay">{subtitleCue}</div>}
+      {subtitleCue && (
+        <div
+          className={`tv-subtitle-overlay ${osdVisible ? (activeSubPanel !== 'none' ? 'is-drawer-open' : 'is-osd-visible') : ''}`}
+        >
+          <span className="tv-subtitle-overlay-text">{subtitleCue}</span>
+        </div>
+      )}
 
       {(loading || relayResolving) && !displayErrorMsg && (
         <div className="tv-player-center-status" data-testid="player-loading-indicator">

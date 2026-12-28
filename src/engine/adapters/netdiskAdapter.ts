@@ -1044,9 +1044,10 @@ export function rewriteHlsManifestWithProxy(
   };
 
   const lines = manifestText.split(/\r?\n/);
-  const effectiveStripTs = Boolean(proxyOpts.stripTs);
+  const isMasterPlaylist = manifestText.includes('#EXT-X-STREAM-INF');
+  const effectiveStripTs = Boolean(proxyOpts.stripTs) && !isMasterPlaylist;
   const mediaSegments: string[] = [];
-  if (proxyOpts.enablePrefetchPlan) {
+  if (proxyOpts.enablePrefetchPlan && !isMasterPlaylist) {
     for (const line of lines) {
       const trimmed = line.trim();
       if (!trimmed || trimmed.startsWith('#')) continue;
@@ -1058,7 +1059,7 @@ export function rewriteHlsManifestWithProxy(
   }
 
   const planId =
-    proxyOpts.enablePrefetchPlan && mediaSegments.length >= 2
+    proxyOpts.enablePrefetchPlan && !isMasterPlaylist && mediaSegments.length >= 2
       ? registerHlsSegmentPrefetchPlan(mediaSegments, {
           ua: proxyOpts.ua,
           referer: proxyOpts.referer,
@@ -1069,7 +1070,12 @@ export function rewriteHlsManifestWithProxy(
         })
       : null;
 
-  const toProxied = (rawUri: string, seqIdx?: number, isTagUri = false): string => {
+  const toProxied = (
+    rawUri: string,
+    seqIdx?: number,
+    isTagUri = false,
+    isPlaylistHint = false
+  ): string => {
     const clean = rawUri.trim();
     if (!clean || clean.startsWith('data:') || clean.startsWith('blob:')) return clean;
     const absUrl = resolveAbs(clean);
@@ -1079,16 +1085,19 @@ export function rewriteHlsManifestWithProxy(
     ) {
       return absUrl;
     }
+    const isChildPlaylist = isPlaylistHint || /\.m3u8(?:\?|#|$)/i.test(absUrl);
+    const isSubtitleSeg = /\.(?:vtt|webvtt|srt|ass|ssa)(?:\?|#|$)/i.test(absUrl);
     const proxied = buildProxiedUrl(absUrl, {
       ua: proxyOpts.ua,
       referer: proxyOpts.referer,
       origin: proxyOpts.origin,
       cookie: safeCookie,
-      isMediaStream: !isTagUri,
+      isMediaStream: !isTagUri && !isChildPlaylist,
       isCloudNetdisk: Boolean(proxyOpts.isCloud),
-      stripTs: isTagUri ? false : effectiveStripTs,
-      hlsPlanId: !isTagUri && planId && typeof seqIdx === 'number' ? planId : undefined,
-      hlsSeq: !isTagUri && planId && typeof seqIdx === 'number' ? seqIdx : undefined,
+      stripTs: isTagUri || isChildPlaylist || isSubtitleSeg ? false : effectiveStripTs,
+      rewriteM3u8: isChildPlaylist,
+      hlsPlanId: !isTagUri && !isChildPlaylist && planId && typeof seqIdx === 'number' ? planId : undefined,
+      hlsSeq: !isTagUri && !isChildPlaylist && planId && typeof seqIdx === 'number' ? seqIdx : undefined,
     });
     return toAbsoluteProxyUrl(proxied);
   };
@@ -1100,12 +1109,13 @@ export function rewriteHlsManifestWithProxy(
       if (!trimmed) return line;
       if (trimmed.startsWith('#')) {
         if (!trimmed.includes('URI="')) return line;
+        const isMediaRenditionTag = trimmed.startsWith('#EXT-X-MEDIA:');
         return line.replace(/URI="([^"]+)"/g, (_full, uriVal: string) => {
-          return `URI="${toProxied(uriVal, undefined, true)}"`;
+          return `URI="${toProxied(uriVal, undefined, true, isMediaRenditionTag)}"`;
         });
       }
       const idx = mediaSeqCursor++;
-      return toProxied(trimmed, idx, false);
+      return toProxied(trimmed, idx, false, isMasterPlaylist);
     })
     .join('\n');
 }

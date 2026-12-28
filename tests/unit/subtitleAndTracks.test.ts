@@ -8,8 +8,11 @@ import { parseSpiderSubtitles } from '../../src/engine/javaSpiderBridge';
 import {
   extractAliPreviewSubtitles,
   matchSubtitlesForVideo,
+  rewriteHlsManifestWithProxy,
   type ShareSubtitleEntry,
 } from '../../src/engine/adapters/netdiskAdapter';
+import { pickBestHlsVariantUrl } from '../../src/engine/spiderRouter';
+import { rewriteProxiedM3u8Manifest } from '../../functions/api/proxy';
 import { formatMpvTrackLabel } from '../../src/player/nativeMpvBridge';
 
 describe('subtitleParser', () => {
@@ -188,5 +191,70 @@ describe('spider & netdisk external subtitle discovery', () => {
         '音轨'
       )
     ).toBe('ENG (EAC3)');
+  });
+
+  it('preserves HLS master playlists with alternate AUDIO/SUBTITLES renditions while selecting best plain bitrate variant', () => {
+    const multiAudioMaster = [
+      '#EXTM3U',
+      '#EXT-X-VERSION:4',
+      '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="国语配音",LANGUAGE="zh-CN",DEFAULT=YES,AUTOSELECT=YES,URI="audio_zh.m3u8"',
+      '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",LANGUAGE="en",DEFAULT=NO,AUTOSELECT=YES,URI="audio_en.m3u8"',
+      '#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720,AUDIO="aud"',
+      'video.m3u8',
+    ].join('\n');
+
+    expect(pickBestHlsVariantUrl(multiAudioMaster, 'https://cdn.example.com/hls/master.m3u8')).toBeNull();
+
+    const plainMaster = [
+      '#EXTM3U',
+      '#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,CODECS="avc1.64001f"',
+      'low.m3u8',
+      '#EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=1920x1080,CODECS="avc1.640028"',
+      'hd.m3u8',
+    ].join('\n');
+
+    expect(pickBestHlsVariantUrl(plainMaster, 'https://cdn.example.com/hls/master.m3u8')).toBe(
+      'https://cdn.example.com/hls/hd.m3u8'
+    );
+  });
+
+  it('rewrites multi-audio master playlists with rewrite_m3u8=1 and recursively rewrites child playlists', () => {
+    const multiAudioMaster = [
+      '#EXTM3U',
+      '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="国语",LANGUAGE="zh",URI="audio_zh.m3u8"',
+      '#EXT-X-STREAM-INF:BANDWIDTH=2400000,AUDIO="aud"',
+      'video.m3u8',
+    ].join('\n');
+
+    const rewrittenMaster = rewriteHlsManifestWithProxy(
+      multiAudioMaster,
+      'https://cdn.example.com/hls/master.m3u8',
+      { stripTs: true, enablePrefetchPlan: true }
+    );
+    expect(rewrittenMaster).toContain('audio_zh.m3u8');
+    expect(rewrittenMaster).toContain('rewrite_m3u8=1');
+    expect(rewrittenMaster).not.toContain('strip_ts=1');
+    expect(rewrittenMaster).not.toContain('hls_plan=');
+
+    const childPlaylist = [
+      '#EXTM3U',
+      '#EXT-X-TARGETDURATION:4',
+      '#EXTINF:4.0,',
+      'seg_000.ts',
+      '#EXTINF:4.0,',
+      'sub_000.vtt',
+    ].join('\n');
+    const rewrittenChild = rewriteProxiedM3u8Manifest(
+      childPlaylist,
+      'https://cdn.example.com/hls/video.m3u8',
+      'https://auvtv.bbroot.com'
+    );
+    expect(rewrittenChild).toContain(
+      'https://auvtv.bbroot.com/api/proxy?url=https%3A%2F%2Fcdn.example.com%2Fhls%2Fseg_000.ts&media=1&strip_ts=1'
+    );
+    expect(rewrittenChild).toContain(
+      'https://auvtv.bbroot.com/api/proxy?url=https%3A%2F%2Fcdn.example.com%2Fhls%2Fsub_000.vtt&media=1'
+    );
+    expect(rewrittenChild).not.toContain('sub_000.vtt&media=1&strip_ts=1');
   });
 });

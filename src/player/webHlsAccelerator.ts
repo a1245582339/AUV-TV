@@ -237,6 +237,10 @@ export async function tryResolveDirectWebHlsManifest(
   if (profile.cookie || (profile.extraHeaders && Object.keys(profile.extraHeaders).length > 0)) {
     return null;
   }
+  // Multi-variant / multi-audio / subtitle master playlists stay on the recursive M3U8 proxy path
+  if (purifiedManifest.includes('#EXT-X-STREAM-INF')) {
+    return null;
+  }
 
   const segUrls = extractHlsMediaSegmentUrls(purifiedManifest, manifestUrl);
   if (segUrls.length === 0) return null;

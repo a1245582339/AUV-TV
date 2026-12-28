@@ -387,6 +387,70 @@ export function serializeCookieJar(jar: Map<string, string>): string {
  * segments by Chinese MacCMS VOD CDNs (such as ffzy / jisu / bfzy / lzi).
  * Preserves standard MPEG-TS, fMP4 (`ftyp`/`styp`/`moof`), and text playlists untouched.
  */
+export function rewriteProxiedM3u8Manifest(
+  playlistText: string,
+  baseUrl: string,
+  proxyOrigin: string,
+  opts: {
+    ua?: string;
+    referer?: string;
+    origin?: string;
+    cookie?: string;
+    hosts?: string;
+    cloud?: boolean;
+    netdisk?: string;
+  } = {}
+): string {
+  const isMaster = playlistText.includes('#EXT-X-STREAM-INF');
+  const buildProxyLink = (rawUri: string, isTagUri: boolean, isPlaylistHint: boolean): string => {
+    const clean = rawUri.trim();
+    if (!clean || clean.startsWith('data:') || clean.startsWith('blob:')) return clean;
+    let absUrl = clean;
+    try {
+      absUrl = new URL(clean, baseUrl).toString();
+    } catch {
+      return clean;
+    }
+    const isChildPlaylist = isPlaylistHint || /\.m3u8(?:\?|#|$)/i.test(absUrl);
+    const isSubtitleSeg = /\.(?:vtt|webvtt|srt|ass|ssa)(?:\?|#|$)/i.test(absUrl);
+    const params = new URLSearchParams();
+    params.set('url', absUrl);
+    if (opts.ua) params.set('ua', opts.ua);
+    if (opts.referer) params.set('referer', opts.referer);
+    if (opts.origin) params.set('origin', opts.origin);
+    if (opts.cookie) params.set('cookie', opts.cookie);
+    if (opts.hosts) params.set('hosts', opts.hosts);
+    if (opts.cloud) params.set('cloud', '1');
+    if (opts.netdisk) params.set('netdisk', opts.netdisk);
+    if (isChildPlaylist) {
+      params.set('rewrite_m3u8', '1');
+    } else if (!isTagUri) {
+      params.set('media', '1');
+      if (!isSubtitleSeg) {
+        params.set('strip_ts', '1');
+      }
+    }
+    const prefix = proxyOrigin ? `${proxyOrigin.replace(/\/$/, '')}/api/proxy` : '/api/proxy';
+    return `${prefix}?${params.toString()}`;
+  };
+
+  return playlistText
+    .split(/\r?\n/)
+    .map((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return line;
+      if (trimmed.startsWith('#')) {
+        if (!trimmed.includes('URI="')) return line;
+        const isMediaTag = trimmed.startsWith('#EXT-X-MEDIA:');
+        return line.replace(/URI="([^"]+)"/g, (_m, uriVal: string) => {
+          return `URI="${buildProxyLink(uriVal, true, isMediaTag)}"`;
+        });
+      }
+      return buildProxyLink(trimmed, false, isMaster);
+    })
+    .join('\n');
+}
+
 export function stripDisguisedTsHeader(chunk: Uint8Array): {
   stripped: Uint8Array;
   didStrip: boolean;
@@ -501,6 +565,7 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
   const captureCookies = request.headers.get('X-TVBox-Capture-Cookies') === '1';
   const netdiskFlag = request.headers.get('X-TVBox-Netdisk') || reqUrl.searchParams.get('netdisk');
   const stripTs = reqUrl.searchParams.get('strip_ts') === '1';
+  const rewriteM3u8 = reqUrl.searchParams.get('rewrite_m3u8') === '1';
   const isLive = reqUrl.searchParams.get('live') === '1';
   const isMedia = reqUrl.searchParams.get('media') === '1';
 
@@ -784,6 +849,36 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
       }
       return res;
     };
+
+    if (rewriteM3u8 && upstreamRes.status === 200) {
+      const playlistText = await upstreamRes.text();
+      if (playlistText.trimStart().startsWith('#EXTM3U')) {
+        const rewritten = rewriteProxiedM3u8Manifest(playlistText, finalResolvedUrl, reqUrl.origin, {
+          ua: customUa || undefined,
+          referer: customReferer || undefined,
+          origin: customOrigin || undefined,
+          cookie: cookieJar.size > 0 ? serializeCookieJar(cookieJar) : customCookie || undefined,
+          hosts: hostsRule || undefined,
+          cloud: reqUrl.searchParams.get('cloud') === '1',
+          netdisk: netdiskFlag || undefined,
+        });
+        outHeaders.delete('content-length');
+        outHeaders.set('content-type', 'application/vnd.apple.mpegurl; charset=utf-8');
+        return finalizeResponse(
+          new Response(rewritten, {
+            status: 200,
+            headers: outHeaders,
+          })
+        );
+      }
+      outHeaders.delete('content-length');
+      return finalizeResponse(
+        new Response(playlistText, {
+          status: 200,
+          headers: outHeaders,
+        })
+      );
+    }
 
     if (stripTs && upstreamRes.body && (upstreamRes.status === 200 || upstreamRes.status === 206)) {
       const reader = upstreamRes.body.getReader();
