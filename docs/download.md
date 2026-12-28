@@ -1,5 +1,6 @@
 ---
 layout: page
+sidebar: false
 title: 全平台客户端下载 — 安卓手机/平板、电视盒子、macOS、Windows 与 Linux
 description: 地道影视 · AUV 官方全平台客户端下载页：选择你的设备（macOS、Windows、Android 手机/平板、Android 电视/盒子、Linux 或在线网页版），前往夸克网盘免费下载最新版安装包。
 ---
