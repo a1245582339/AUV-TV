@@ -135,6 +135,15 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     private val _focusedPreviewItem = MutableStateFlow<VodItem?>(null)
     val focusedPreviewItem: StateFlow<VodItem?> = _focusedPreviewItem.asStateFlow()
 
+    private val _danmakuEnabled = MutableStateFlow(repo.store.danmakuEnabled)
+    val danmakuEnabled: StateFlow<Boolean> = _danmakuEnabled.asStateFlow()
+
+    fun toggleDanmakuEnabled() {
+        val next = !_danmakuEnabled.value
+        repo.store.danmakuEnabled = next
+        _danmakuEnabled.value = next
+    }
+
     // --- Dedicated "分类" (Category Hub) State ---
     private val _categorySiteKey = MutableStateFlow("")
     val categorySiteKey: StateFlow<String> = _categorySiteKey.asStateFlow()

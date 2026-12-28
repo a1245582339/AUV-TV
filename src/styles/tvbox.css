@@ -1403,6 +1403,15 @@ a:focus-visible {
   background: transparent;
 }
 
+.tv-danmaku-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 3;
+  pointer-events: none;
+}
+
 /* Transparent video overlay mode while desktop native libmpv + libplacebo HDR engine is active */
 html.tv-native-mpv-active,
 html.tv-native-mpv-active body,

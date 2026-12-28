@@ -11,6 +11,7 @@ import com.auv.core.AggregatePanDriveGroup
 import com.auv.core.ApkUpdater
 import com.auv.core.AuvAnalytics
 import com.auv.core.AuvRepository
+import com.auv.core.DanmakuRepository
 import com.auv.core.NetdiskSyncErrorFormatter
 import com.auv.core.AvailableApkUpdate
 import com.auv.core.CategoryCatalog
@@ -133,6 +134,15 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _homeError = MutableStateFlow<String?>(null)
     val homeError: StateFlow<String?> = _homeError.asStateFlow()
+
+    private val _danmakuEnabled = MutableStateFlow(repo.store.danmakuEnabled)
+    val danmakuEnabled: StateFlow<Boolean> = _danmakuEnabled.asStateFlow()
+
+    fun toggleDanmakuEnabled() {
+        val next = !_danmakuEnabled.value
+        repo.store.danmakuEnabled = next
+        _danmakuEnabled.value = next
+    }
 
     // --- Dedicated "分类" (Category Hub) State ---
     private val _categorySiteKey = MutableStateFlow("")

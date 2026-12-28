@@ -210,6 +210,7 @@ export interface PlayerSettings {
   preferredCore: PlayerCoreMode;
   dvToneMap: boolean;
   hdrPassthrough?: boolean;
+  danmakuEnabled?: boolean;
   skipIntroSec: number;
   skipOutroSec: number;
   adFilter: boolean;

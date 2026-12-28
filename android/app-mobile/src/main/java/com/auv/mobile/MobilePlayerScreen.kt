@@ -16,6 +16,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -47,6 +48,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.SpeakerNotes
 import androidx.compose.material.icons.automirrored.rounded.ViewList
 import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.Audiotrack
@@ -57,6 +59,7 @@ import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Replay10
 import androidx.compose.material.icons.rounded.SkipNext
+import androidx.compose.material.icons.rounded.SpeakerNotesOff
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material.icons.rounded.SwapHoriz
@@ -78,18 +81,23 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -106,6 +114,11 @@ import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import com.auv.core.AuvAnalytics
 import com.auv.core.AuvMediaPlayer
+import com.auv.core.DanmakuComment
+import com.auv.core.DanmakuEpisodeSession
+import com.auv.core.DanmakuQuery
+import com.auv.core.DanmakuRepository
+import com.auv.core.DanmakuStageEngine
 import com.auv.core.MediaTitleNormalizer
 import com.auv.core.NetdiskProviderResolver
 import com.auv.core.StreamProbeResult
@@ -137,6 +150,7 @@ fun MobilePlayerScreen(
     val liveDetail by vm.currentDetail.collectAsState()
     val lineProbes by vm.lineProbes.collectAsState()
     val follows by vm.follows.collectAsState()
+    val danmakuEnabled by vm.danmakuEnabled.collectAsState()
     val notifPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { _ -> }
@@ -200,6 +214,54 @@ fun MobilePlayerScreen(
     val currentLine = activeDetail.playLines.getOrNull(lineIndex)
     val currentEp = currentLine?.episodes?.getOrNull(episodeIndex)
     val isCurrentLinePlaying = playbackState.isPlaying || playbackState.videoWidth > 0
+
+    var danmakuSession by remember { mutableStateOf<DanmakuEpisodeSession?>(null) }
+    var danmakuComments by remember { mutableStateOf<List<DanmakuComment>>(emptyList()) }
+
+    val danmakuEpisodeName = currentEp?.name?.takeIf { it.isNotBlank() } ?: pendingEpisodeName
+    val danmakuTotalRealEps = remember(currentLine?.episodes) {
+        currentLine?.episodes?.count { MediaTitleNormalizer.isRealEpisodeName(it.name) } ?: 0
+    }
+
+    LaunchedEffect(
+        danmakuEnabled,
+        activeDetail.vodName,
+        danmakuEpisodeName,
+        episodeIndex,
+        activeDetail.vodYear,
+    ) {
+        danmakuSession = null
+        danmakuComments = emptyList()
+        if (!danmakuEnabled || activeDetail.vodName.isBlank()) return@LaunchedEffect
+        val initPos = player.exoPlayer.currentPosition.coerceAtLeast(pendingResumeMs).coerceAtLeast(0L)
+        val durSec = (player.exoPlayer.duration.takeIf { it > 0L } ?: 0L) / 1000L
+        val session = DanmakuRepository.shared.resolveSession(
+            query = DanmakuQuery(
+                title = activeDetail.vodName,
+                episodeName = danmakuEpisodeName,
+                episodeIndex = episodeIndex,
+                totalRealEpisodes = danmakuTotalRealEps,
+                year = activeDetail.vodYear.orEmpty(),
+                durationSec = durSec.toInt(),
+            ),
+            initialPositionMs = initPos,
+        )
+        danmakuSession = session
+        danmakuComments = session?.comments.orEmpty()
+    }
+
+    LaunchedEffect(danmakuEnabled, danmakuSession) {
+        val session = danmakuSession ?: return@LaunchedEffect
+        if (!danmakuEnabled) return@LaunchedEffect
+        while (true) {
+            val pos = player.exoPlayer.currentPosition.coerceAtLeast(0L)
+            val updated = session.ensureWindowLoaded(pos)
+            if (updated !== danmakuComments || updated.size != danmakuComments.size) {
+                danmakuComments = updated
+            }
+            delay(3500)
+        }
+    }
     val resolutionBadge = remember(
         playbackState.videoWidth,
         playbackState.videoHeight,
@@ -454,6 +516,16 @@ fun MobilePlayerScreen(
                     },
                     modifier = Modifier.fillMaxSize(),
                 )
+
+                if (danmakuEnabled) {
+                    MobileDanmakuOverlay(
+                        comments = danmakuComments,
+                        player = player,
+                        isFullscreen = isFullscreen,
+                        episodeResetKey = "${activeDetail.vodId}::$episodeIndex::$danmakuEpisodeName",
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
 
                 val errMsg = resolveState.error ?: playbackState.errorMessage
                 val isLoadingOrBuffering = resolveState.loading || (playbackState.isBuffering && errMsg == null)
@@ -752,8 +824,16 @@ fun MobilePlayerScreen(
                                 }
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                                     CompactPlayerAction(
+                                        if (danmakuEnabled) Icons.AutoMirrored.Rounded.SpeakerNotes else Icons.Rounded.SpeakerNotesOff,
+                                        "弹幕",
+                                        highlighted = danmakuEnabled,
+                                        muted = !danmakuEnabled,
+                                    ) {
+                                        vm.toggleDanmakuEnabled()
+                                    }
+                                    CompactPlayerAction(
                                         Icons.Rounded.SwapHoriz,
-                                        currentLine?.name?.take(5) ?: "线路",
+                                        currentLine?.name?.take(4) ?: "线路",
                                         highlighted = activeSheet == PlayerSheet.LINES,
                                     ) {
                                         activeSheet = PlayerSheet.LINES
@@ -1157,13 +1237,118 @@ internal fun formatLineSpeedLabel(lineName: String, probe: StreamProbeResult?): 
     AuvMediaPlayer.formatLinePillLabel(lineName = lineName, probe = probe)
 
 @Composable
+private fun MobileDanmakuOverlay(
+    comments: List<DanmakuComment>,
+    player: AuvMediaPlayer,
+    isFullscreen: Boolean,
+    episodeResetKey: String,
+    modifier: Modifier = Modifier,
+) {
+    val density = LocalDensity.current
+    val stageEngine = remember(episodeResetKey, isFullscreen) {
+        DanmakuStageEngine(
+            topAreaRatio = if (isFullscreen) 0.50f else 0.52f,
+            maxLanes = if (isFullscreen) 6 else 5,
+        )
+    }
+    val latestComments by rememberUpdatedState(comments)
+    var frameTick by remember { mutableLongStateOf(0L) }
+    var renderPosMs by remember(episodeResetKey) { mutableLongStateOf(0L) }
+
+    val textSizePx = with(density) { (if (isFullscreen) 15.sp else 12.sp).toPx() }
+    val strokeWidthPx = with(density) { (if (isFullscreen) 2.4.dp else 1.9.dp).toPx() }
+    val laneHeightPx = textSizePx * 1.56f
+    val topPaddingPx = with(density) { (if (isFullscreen) 16.dp else 10.dp).toPx() }
+
+    val fillPaint = remember(textSizePx) {
+        android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            textSize = textSizePx
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            style = android.graphics.Paint.Style.FILL
+        }
+    }
+    val strokePaint = remember(textSizePx, strokeWidthPx) {
+        android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            textSize = textSizePx
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            style = android.graphics.Paint.Style.STROKE
+            strokeWidth = strokeWidthPx
+            strokeJoin = android.graphics.Paint.Join.ROUND
+            color = 0xAA000000.toInt()
+        }
+    }
+    val widthCache = remember(textSizePx) { HashMap<String, Float>(256) }
+
+    LaunchedEffect(episodeResetKey) {
+        stageEngine.reset()
+        var lastFrameNs = 0L
+        var smoothPosMs = player.exoPlayer.currentPosition.coerceAtLeast(0L)
+        while (true) {
+            withFrameNanos { frameNs ->
+                val exoPos = player.exoPlayer.currentPosition.coerceAtLeast(0L)
+                val playing = player.exoPlayer.isPlaying
+                if (lastFrameNs != 0L && playing) {
+                    val deltaMs = ((frameNs - lastFrameNs) / 1_000_000L).coerceIn(0L, 100L)
+                    smoothPosMs += deltaMs
+                    if (kotlin.math.abs(smoothPosMs - exoPos) > 280L) {
+                        smoothPosMs = exoPos
+                    }
+                } else {
+                    smoothPosMs = exoPos
+                }
+                lastFrameNs = frameNs
+                renderPosMs = smoothPosMs
+                frameTick = frameNs
+            }
+        }
+    }
+
+    Canvas(modifier = modifier.clipToBounds()) {
+        // Read frameTick to drive smooth 60fps redraw
+        if (frameTick == -1L) return@Canvas
+        val activeComments = latestComments
+        if (activeComments.isEmpty()) return@Canvas
+
+        val bullets = stageEngine.step(
+            positionMs = renderPosMs,
+            comments = activeComments,
+            canvasWidthPx = size.width,
+            canvasHeightPx = size.height,
+            laneHeightPx = laneHeightPx,
+            measureTextWidth = { txt ->
+                if (widthCache.size > 600) widthCache.clear()
+                widthCache.getOrPut(txt) { fillPaint.measureText(txt) }
+            },
+        )
+        if (bullets.isEmpty()) return@Canvas
+
+        val fontMetrics = fillPaint.fontMetrics
+        val baselineOffset = -fontMetrics.ascent
+        drawIntoCanvas { canvas ->
+            val native = canvas.nativeCanvas
+            for (b in bullets) {
+                val y = topPaddingPx + b.lane * laneHeightPx + baselineOffset
+                fillPaint.color = (b.comment.color and 0x00FFFFFF) or (0xCC shl 24)
+                native.drawText(b.comment.text, b.xPx, y, strokePaint)
+                native.drawText(b.comment.text, b.xPx, y, fillPaint)
+            }
+        }
+    }
+}
+
+@Composable
 private fun CompactPlayerAction(
     icon: ImageVector,
     label: String,
     highlighted: Boolean = false,
+    muted: Boolean = false,
     onClick: () -> Unit,
 ) {
-    val contentColor = if (highlighted) CinemaTheme.AccentCyan else CinemaTheme.TextPrimary
+    val contentColor = when {
+        highlighted -> CinemaTheme.AccentCyan
+        muted -> CinemaTheme.TextMuted
+        else -> CinemaTheme.TextPrimary
+    }
     Row(
         modifier = Modifier
             .clip(RoundedCornerShape(999.dp))
@@ -1175,16 +1360,18 @@ private fun CompactPlayerAction(
                 },
             )
             .clickable(onClick = onClick)
-            .padding(horizontal = 7.dp, vertical = 5.dp),
+            .padding(horizontal = 6.dp, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(icon, label, tint = contentColor, modifier = Modifier.size(16.dp))
+        Icon(icon, label, tint = contentColor, modifier = Modifier.size(15.dp))
         Spacer(Modifier.width(3.dp))
         Text(
             label,
             color = contentColor,
             fontSize = 11.sp,
             fontWeight = if (highlighted) FontWeight.SemiBold else FontWeight.Normal,
+            maxLines = 1,
+            softWrap = false,
         )
     }
 }

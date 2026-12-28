@@ -49,6 +49,7 @@ const DEFAULT_SETTINGS: PlayerSettings = {
   preferredCore: 'auto',
   dvToneMap: true,
   hdrPassthrough: true,
+  danmakuEnabled: true,
   skipIntroSec: 0,
   skipOutroSec: 0,
   adFilter: true,
@@ -506,6 +507,9 @@ export function getPlayerSettings(): PlayerSettings {
 
 export function savePlayerSettings(settings: PlayerSettings): void {
   writeJson(KEYS.PLAYER_SETTINGS, settings);
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('tvbox-player-settings-updated'));
+  }
 }
 
 export function getSearchHistory(): string[] {

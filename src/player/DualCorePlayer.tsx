@@ -7,6 +7,8 @@ import {
   Gauge,
   ListVideo,
   Maximize2,
+  MessageSquareOff,
+  MessageSquareText,
   Minimize2,
   Pause,
   Play,
@@ -32,6 +34,11 @@ import {
   stripCloudAuthTag,
 } from '../engine/adapters/netdiskAdapter';
 import { CLOUD_PROVIDER_META } from '../engine/cloudQrAuth';
+import {
+  type DanmakuComment,
+  type DanmakuEpisodeSession,
+  resolveDanmakuSession,
+} from '../engine/danmaku';
 import { resolveEpisodePlayback } from '../engine/spiderRouter';
 import {
   getFollowRecordByTitle,
@@ -61,6 +68,8 @@ import type {
   VodPlayLine,
 } from '../types/tvbox';
 import { isMobilePlaybackDevice } from '../utils/deviceEnv';
+import { countRealEpisodesFromEpisodes } from '../utils/mediaTitle';
+import { DanmakuCanvas } from './DanmakuCanvas';
 import { MkvWebCodecsSession } from './mkvWebCodecsCore';
 import {
   createWebPrefetchHlsLoader,
@@ -246,6 +255,10 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
   }, [initialLineIndex, initialEpisodeIndex, detailHydrationKey]);
 
   const [settings, setSettings] = useState(getPlayerSettings);
+  const danmakuEnabled = settings.danmakuEnabled !== false;
+  const [danmakuComments, setDanmakuComments] = useState<DanmakuComment[]>([]);
+  const danmakuSessionRef = useRef<DanmakuEpisodeSession | null>(null);
+  const currentTimeRef = useRef<number>(0);
   const [activeCore, setActiveCore] = useState<'hls-native' | 'wasm-webcodecs' | 'native-mpv'>('hls-native');
 
   const [loading, setLoading] = useState(true);
@@ -365,6 +378,81 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
       : Math.max(0, (currentLine?.episodes.length || 1) - 1);
   const currentEpisode = currentLine?.episodes[safeEpIdx];
   const effectiveEpisodeUrl = currentEpisode?.url || '';
+  currentTimeRef.current = currentTime;
+
+  const danmakuEpisodeLabel = currentEpisode?.name || pendingEpisodeName || '';
+  const danmakuTotalRealEps = currentLine
+    ? countRealEpisodesFromEpisodes(currentLine.episodes).realCount
+    : 0;
+
+  useEffect(() => {
+    const syncSettings = () => setSettings(getPlayerSettings());
+    window.addEventListener('tvbox-player-settings-updated', syncSettings);
+    return () => window.removeEventListener('tvbox-player-settings-updated', syncSettings);
+  }, []);
+
+  useEffect(() => {
+    danmakuSessionRef.current = null;
+    setDanmakuComments([]);
+    if (!danmakuEnabled || !detail.vod_name) return;
+
+    const controller = new AbortController();
+    let active = true;
+    const initPosMs = Math.max(0, Math.round((currentTimeRef.current || pendingSeekSecRef.current || 0) * 1000));
+
+    void resolveDanmakuSession(
+      {
+        title: detail.vod_name,
+        episodeName: danmakuEpisodeLabel,
+        episodeIndex: safeEpIdx,
+        totalRealEpisodes: danmakuTotalRealEps,
+        year: detail.vod_year || '',
+        durationSec: Math.round(duration || 0),
+      },
+      initPosMs,
+      controller.signal
+    ).then((session) => {
+      if (!active || controller.signal.aborted || !session) return;
+      danmakuSessionRef.current = session;
+      setDanmakuComments(session.comments);
+    });
+
+    const timer = window.setInterval(() => {
+      const s = danmakuSessionRef.current;
+      if (!s || controller.signal.aborted) return;
+      const liveMs = Math.max(
+        0,
+        Math.round((activeCore === 'native-mpv' ? currentTimeRef.current : videoRef.current?.currentTime || currentTimeRef.current) * 1000)
+      );
+      void s.ensureWindowLoaded(liveMs, controller.signal).then((updated) => {
+        if (!active || controller.signal.aborted) return;
+        setDanmakuComments((prev) =>
+          prev === updated && prev.length === updated.length ? prev : updated
+        );
+      });
+    }, 3500);
+
+    return () => {
+      active = false;
+      controller.abort();
+      window.clearInterval(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [danmakuEnabled, detail.vod_name, detail.vod_year, danmakuEpisodeLabel, safeEpIdx]);
+
+  const getDanmakuTimeMs = useCallback(() => {
+    if (activeCore === 'native-mpv' || activeCore === 'wasm-webcodecs') {
+      return Math.max(0, currentTimeRef.current * 1000);
+    }
+    return Math.max(0, (videoRef.current?.currentTime ?? currentTimeRef.current) * 1000);
+  }, [activeCore]);
+
+  const toggleDanmaku = useCallback(() => {
+    const next = !(settings.danmakuEnabled !== false);
+    const updated = { ...settings, danmakuEnabled: next };
+    setSettings(updated);
+    savePlayerSettings(updated);
+  }, [settings]);
 
   useEffect(() => {
     if (!effectiveEpisodeUrl && initialPositionSec > 0) {
@@ -1623,6 +1711,14 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
         />
       )}
 
+      <DanmakuCanvas
+        enabled={danmakuEnabled}
+        comments={danmakuComments}
+        isPlaying={isPlaying}
+        getCurrentTimeMs={getDanmakuTimeMs}
+        resetKey={`${detail.vod_id}::${safeEpIdx}::${danmakuEpisodeLabel}`}
+      />
+
       {subtitleCue && <div className="tv-subtitle-overlay">{subtitleCue}</div>}
 
       {(loading || relayResolving) && !displayErrorMsg && (
@@ -1858,6 +1954,17 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
               </div>
 
               <div className="tv-osd-controls-right">
+                <button
+                  type="button"
+                  className={`tv-pill-btn tv-player-ctrl-btn ${danmakuEnabled ? 'is-active' : ''}`}
+                  data-testid="player-danmaku-toggle"
+                  aria-pressed={danmakuEnabled}
+                  aria-label="弹幕"
+                  onClick={toggleDanmaku}
+                >
+                  {danmakuEnabled ? <MessageSquareText size={15} /> : <MessageSquareOff size={15} />}
+                  <span>弹幕</span>
+                </button>
                 {currentLine && currentLine.episodes.length > 1 && (
                   <button
                     type="button"
