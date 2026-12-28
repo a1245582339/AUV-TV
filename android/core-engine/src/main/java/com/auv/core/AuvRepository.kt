@@ -1657,12 +1657,12 @@ class AuvRepository(
 
     /**
      * Releases and deletes the temporary `TVBox缓存` file(s) transferred for [episodeUrl]
-     * (or all tracked session temp files if [episodeUrl] is null/blank) on player exit or
-     * episode switch. Non-blocking; no-ops immediately for non-netdisk URLs.
+     * (including `nd:*:share:*`, raw share URLs, and DEX spider URLs that resolved to a netdisk
+     * transfer — or all tracked session temp files if [episodeUrl] is null/blank) on player exit
+     * or episode switch. Non-blocking; O(1) zero-I/O no-op in Rust when nothing is tracked.
      */
     fun releaseNetdiskTempForEpisode(episodeUrl: String?) {
         val clean = episodeUrl?.trim().orEmpty()
-        if (clean.isNotEmpty() && !isNetdiskEpisodeUrl(clean)) return
         repoScope.launch {
             runCatching { core.cloudReleaseTempForEpisodeJson(clean) }
         }
@@ -1672,14 +1672,6 @@ class AuvRepository(
         withContext(Dispatchers.IO) {
             core.cloudCleanupTempJson(provider, keepIds)
         }
-
-    private fun isNetdiskEpisodeUrl(url: String): Boolean {
-        val lower = url.lowercase()
-        return lower.startsWith("nd:") ||
-            lower.startsWith("quark:") ||
-            lower.startsWith("quark-direct:") ||
-            lower.startsWith("quark-share:")
-    }
 
     suspend fun startLanConfigPush(
         deviceName: String,

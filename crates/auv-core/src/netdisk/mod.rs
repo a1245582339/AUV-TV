@@ -155,10 +155,37 @@ impl NetdiskRuntime {
         }
     }
 
+    pub fn alias_tracked_temp_episode(&self, from_url: &str, to_url: &str) {
+        let from_key = normalize_temp_episode_key(from_url);
+        let to_key = normalize_temp_episode_key(to_url);
+        if from_key.is_empty() || to_key.is_empty() || from_key == to_key {
+            return;
+        }
+        if let Ok(mut g) = self.active_temp_files.lock() {
+            if let Some(mut items) = g.remove(&from_key) {
+                for it in &mut items {
+                    it.episode_url = to_url.trim().to_string();
+                }
+                let target = g.entry(to_key).or_default();
+                for it in items {
+                    if !target
+                        .iter()
+                        .any(|x| x.provider == it.provider && x.item_id == it.item_id)
+                    {
+                        target.push(it);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn take_tracked_temp_for_episode(&self, episode_url: &str) -> Vec<TrackedTempFile> {
         let Ok(mut g) = self.active_temp_files.lock() else {
             return Vec::new();
         };
+        if g.is_empty() {
+            return Vec::new();
+        }
         let trimmed = episode_url.trim();
         if trimmed.is_empty() {
             return g.drain().flat_map(|(_, v)| v).collect();
@@ -169,6 +196,32 @@ impl NetdiskRuntime {
         }
         if let Some(items) = g.remove(trimmed) {
             return items;
+        }
+        // Fallback for raw share URLs (`https://pan.*.com/s/...`, `push://...`), `nd:<p>:share:...`,
+        // or opaque DEX spider episode IDs whose playback resolved internally into a netdisk transfer:
+        // match by inferred provider first, otherwise drain the active playback session's temp files.
+        if let Some(prov) = detect_provider_from_line_or_url("", trimmed) {
+            let mut matched = Vec::new();
+            g.retain(|_, list| {
+                let mut keep_list = Vec::new();
+                for it in list.drain(..) {
+                    if it.provider == prov {
+                        matched.push(it);
+                    } else {
+                        keep_list.push(it);
+                    }
+                }
+                *list = keep_list;
+                !list.is_empty()
+            });
+            if !matched.is_empty() {
+                return matched;
+            }
+        }
+        // Opaque spider URL (or unmatched single-player exit): release tracked session temp files
+        // when the caller is not explicitly passing an unrelated `nd:<other_provider>:...` key.
+        if !trimmed.to_ascii_lowercase().starts_with("nd:") {
+            return g.drain().flat_map(|(_, v)| v).collect();
         }
         Vec::new()
     }

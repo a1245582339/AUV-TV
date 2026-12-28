@@ -125,15 +125,14 @@ pub async fn purge_all_temp(rt: &NetdiskRuntime, keep_active: bool) -> Vec<Cloud
 }
 
 /// Immediately deletes the tracked `TVBox缓存` temp file(s) transferred for `episode_url`
-/// (or all tracked session temp files if `episode_url` is empty) when the player exits or switches.
+/// (including `nd:<p>:share:...`, raw share URLs, and DEX spider episode URLs — or all tracked
+/// session temp files if `episode_url` is empty) when the player exits or switches.
+/// O(1) zero-I/O no-op when `active_temp_files` is empty.
 pub async fn release_temp_for_episode(
     rt: &NetdiskRuntime,
     episode_url: &str,
 ) -> AuvResult<Vec<CloudTempCleanupResult>> {
     let trimmed = episode_url.trim();
-    if !trimmed.is_empty() && !looks_like_netdisk_episode_url(trimmed) {
-        return Ok(Vec::new());
-    }
     let tracked = rt.take_tracked_temp_for_episode(trimmed);
     if tracked.is_empty() {
         return Ok(Vec::new());
@@ -1646,5 +1645,138 @@ mod tests {
             rt.active_tracked_ids_for_provider(CloudProvider::Quark),
             vec!["q_new_fid".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn test_release_temp_works_for_share_url_raw_share_and_spider_episode_exit() {
+        let transport = Arc::new(ScriptedTransport::new(|req, _| {
+            let u = req.url.as_str();
+            if u.contains("pan.baidu.com/s/1shExit") {
+                return HttpResponse {
+                    status: 200,
+                    body: b"<html>ok</html>".to_vec(),
+                    ..Default::default()
+                };
+            }
+            if u.contains("/api/shorturlinfo") {
+                return json_resp(
+                    200,
+                    json!({
+                        "errno": 0,
+                        "shareid": "777",
+                        "uk": "888",
+                        "file_list": [
+                            {"fs_id": 42, "server_filename": "EP01.mkv", "isdir": 0, "size": 1000, "path": "/EP01.mkv"}
+                        ]
+                    }),
+                );
+            }
+            if u.contains("/api/gettemplatevariable") {
+                return json_resp(200, json!({"errno": 0, "result": {"bdstoken": "bt1"}}));
+            }
+            if u.contains("/api/create") {
+                return json_resp(200, json!({"errno": 0}));
+            }
+            if u.contains("/api/list") {
+                return json_resp(200, json!({"errno": 0, "list": []}));
+            }
+            if u.contains("/share/transfer") {
+                return json_resp(
+                    200,
+                    json!({"errno": 0, "extra": {"list": [{"to": "/TVBox缓存/EP01.mkv"}]}}),
+                );
+            }
+            if u.contains("/api/filemetas") {
+                return json_resp(
+                    200,
+                    json!({"errno": 0, "info": [{"dlink": "https://d.pcs.baidu.com/file/ep01"}]}),
+                );
+            }
+            if u.contains("d.pcs.baidu.com/file/ep01") {
+                return HttpResponse {
+                    status: 206,
+                    body: vec![0x1A, 0x45, 0xDF, 0xA3],
+                    ..Default::default()
+                };
+            }
+            if u.contains("/api/recycle/list") {
+                return json_resp(
+                    200,
+                    json!({"errno": 0, "list": [{"fs_id": 42, "path": "/TVBox缓存/EP01.mkv", "server_filename": "EP01.mkv"}]}),
+                );
+            }
+            if u.contains("drive-pc.quark.cn/1/clouddrive/file/recycle/list") {
+                return json_resp(
+                    200,
+                    json!({"code": 0, "data": {"list": [{"record_id": "rec_sp1", "fid": "q_sp1", "file_name": "sp.mkv"}]}}),
+                );
+            }
+            json_resp(200, json!({"code": 0, "errno": 0}))
+        }));
+
+        let rt = make_runtime(
+            transport.clone(),
+            CloudCredentials {
+                quark_cookie: "__pus=1; __puus=1".into(),
+                baidu_cookie: "BDUSS=b_exit".into(),
+                ..Default::default()
+            },
+        );
+
+        // 1) Resolve `nd:baidu:share:...` (recursively resolves `nd:baidu:file:...`), then exit
+        //    passing the outer `nd:baidu:share:...` URL — must delete `/TVBox缓存/EP01.mkv`!
+        let outer_share_proto = format!(
+            "nd:baidu:share:{}",
+            crate::netdisk::url_enc("https://pan.baidu.com/s/1shExit")
+        );
+        let _ = baidu::resolve_play_playback(&rt, &outer_share_proto, true)
+            .await
+            .expect("resolve outer nd:baidu:share");
+        let rel1 = release_temp_for_episode(&rt, &outer_share_proto)
+            .await
+            .unwrap();
+        assert_eq!(rel1.len(), 1);
+        assert_eq!(rel1[0].provider, "baidu");
+        assert_eq!(rel1[0].deleted_count, 1);
+        assert_eq!(rel1[0].recycle_purged_count, 1);
+        assert!(rt.active_tracked_ids_for_provider(CloudProvider::Baidu).is_empty());
+
+        // 2) Exit passing raw share URL (`https://pan.quark.cn/s/...`) when Quark file is tracked
+        rt.track_temp_file(TrackedTempFile {
+            provider: CloudProvider::Quark,
+            item_id: "q_sp1".into(),
+            file_name: "sp.mkv".into(),
+            extra_drive_id: None,
+            episode_url: "nd:quark:file:pwd1:stk1:f1:tk1:0:sp.mkv".into(),
+        });
+        let rel2 = release_temp_for_episode(&rt, "https://pan.quark.cn/s/pwd1")
+            .await
+            .unwrap();
+        assert_eq!(rel2.len(), 1);
+        assert_eq!(rel2[0].provider, "quark");
+        assert_eq!(rel2[0].deleted_count, 1);
+        assert_eq!(rel2[0].recycle_purged_count, 1);
+
+        // 3) Exit passing opaque DEX spider episode URL (e.g. 玩偶哥哥) when Quark file is tracked
+        rt.track_temp_file(TrackedTempFile {
+            provider: CloudProvider::Quark,
+            item_id: "q_sp1".into(),
+            file_name: "sp.mkv".into(),
+            extra_drive_id: None,
+            episode_url: "nd:quark:file:pwd1:stk1:f1:tk1:0:sp.mkv".into(),
+        });
+        let rel3 = release_temp_for_episode(&rt, "wogg_spider_ep_id_01")
+            .await
+            .unwrap();
+        assert_eq!(rel3.len(), 1);
+        assert_eq!(rel3[0].deleted_count, 1);
+
+        // 4) Subsequent exit on normal non-netdisk URL when tracker is empty makes ZERO HTTP calls
+        let req_count_before = transport.recorded().len();
+        let rel4 = release_temp_for_episode(&rt, "https://cdn.example.com/normal.m3u8")
+            .await
+            .unwrap();
+        assert!(rel4.is_empty());
+        assert_eq!(transport.recorded().len(), req_count_before);
     }
 }

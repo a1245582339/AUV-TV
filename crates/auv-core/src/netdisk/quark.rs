@@ -905,7 +905,9 @@ pub async fn resolve_play_playback(
             return Err(AuvError::ShareDead("该分享链接已失效，请切换其他线路".into()));
         }
         if let Some(first) = outcome.episodes.first() {
-            return Box::pin(resolve_play_playback(rt, &first.url, prefer_raw)).await;
+            let resolved = Box::pin(resolve_play_playback(rt, &first.url, prefer_raw)).await?;
+            rt.alias_tracked_temp_episode(&first.url, proto_url);
+            return Ok(resolved);
         }
         if outcome.auth_required {
             return Err(AuvError::auth_required(

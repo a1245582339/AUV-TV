@@ -1314,7 +1314,9 @@ pub async fn resolve_play_playback(
             ));
         }
         if let Some(first) = outcome.episodes.first() {
-            return Box::pin(resolve_play_playback(rt, &first.url, prefer_raw)).await;
+            let resolved = Box::pin(resolve_play_playback(rt, &first.url, prefer_raw)).await?;
+            rt.alias_tracked_temp_episode(&first.url, proto_url);
+            return Ok(resolved);
         }
         if outcome.auth_required {
             return Err(AuvError::auth_required(
