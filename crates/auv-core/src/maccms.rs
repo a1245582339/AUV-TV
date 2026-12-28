@@ -31,8 +31,135 @@ fn html_tag_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"<[^>]+>").unwrap())
 }
 
+pub const SPIDER_FLAG_PREFIX: &str = "spiderflag::";
+pub const AUV_PLAY_FLAG_HEADER: &str = "X-Auv-Play-Flag";
+
+pub fn encode_spider_flag_url(flag: &str, raw_id: &str) -> String {
+    let enc_flag: String = url::form_urlencoded::byte_serialize(flag.trim().as_bytes()).collect();
+    format!("{}{}::{}", SPIDER_FLAG_PREFIX, enc_flag, raw_id.trim())
+}
+
+pub fn decode_spider_flag_url(raw_url: &str) -> Option<(String, String)> {
+    let rest = raw_url.trim().strip_prefix(SPIDER_FLAG_PREFIX)?;
+    let (enc_flag, raw_id) = rest.split_once("::")?;
+    let flag: String = url::form_urlencoded::parse(format!("f={}", enc_flag).as_bytes())
+        .next()
+        .map(|(_, v)| v.into_owned())
+        .unwrap_or_else(|| enc_flag.to_string());
+    Some((flag, raw_id.to_string()))
+}
+
+pub fn detect_netdisk_provider_from_text(url: &str, line_flag: &str) -> Option<CloudProvider> {
+    let unwrapped = decode_spider_flag_url(url)
+        .map(|(_, inner)| inner)
+        .unwrap_or_else(|| url.trim().to_string());
+    let cleaned = unwrapped
+        .trim()
+        .strip_prefix("push://")
+        .or_else(|| unwrapped.trim().strip_prefix("push:"))
+        .unwrap_or(unwrapped.trim());
+    let lower = cleaned.to_ascii_lowercase();
+
+    if lower.starts_with("nd:quark:")
+        || lower.starts_with("quark:")
+        || lower.starts_with("quark-direct:")
+        || lower.starts_with("quark-share:")
+        || lower.contains("pan.quark.cn")
+        || lower.contains("quark.cn/s/")
+    {
+        return Some(CloudProvider::Quark);
+    }
+    if lower.starts_with("nd:uc:")
+        || lower.contains("drive.uc.cn")
+        || lower.contains("fast.uc.cn")
+        || (lower.contains("uc.cn") && lower.contains("/s/"))
+    {
+        return Some(CloudProvider::Uc);
+    }
+    if lower.starts_with("nd:baidu:")
+        || lower.contains("pan.baidu.com")
+        || lower.contains("yun.baidu.com")
+    {
+        return Some(CloudProvider::Baidu);
+    }
+    if lower.starts_with("nd:ali:")
+        || lower.contains("alipan.com")
+        || lower.contains("aliyundrive.com")
+    {
+        return Some(CloudProvider::Ali);
+    }
+    if lower.starts_with("nd:pan123:")
+        || lower.contains("123pan.")
+        || lower.contains("123684.com")
+        || lower.contains("123865.com")
+        || lower.contains("123912.com")
+        || lower.contains("123684.cn")
+        || lower.contains("123865.cn")
+    {
+        return Some(CloudProvider::Pan123);
+    }
+
+    // Only infer provider from play flag when the URL is NOT already a direct HTTP media stream.
+    let is_direct_http_media =
+        (lower.starts_with("http://") || lower.starts_with("https://")) && direct_media_re().is_match(&lower);
+    if is_direct_http_media {
+        return None;
+    }
+
+    let flag_lower = line_flag.trim().to_ascii_lowercase();
+    if flag_lower.is_empty() {
+        return None;
+    }
+    if flag_lower.contains("夸父") || flag_lower.contains("夸克") || flag_lower.contains("quark") {
+        return Some(CloudProvider::Quark);
+    }
+    if flag_lower.contains("优汐")
+        || flag_lower.contains("uc网盘")
+        || flag_lower.contains("uc盘")
+        || flag_lower.contains("uc云盘")
+        || flag_lower == "uc"
+        || flag_lower.starts_with("uc-")
+        || flag_lower.starts_with("uc_")
+        || flag_lower.starts_with("uc ")
+        || flag_lower.starts_with("uc·")
+    {
+        return Some(CloudProvider::Uc);
+    }
+    if flag_lower.contains("嘟嘟")
+        || flag_lower.contains("百度网盘")
+        || flag_lower.contains("百度盘")
+        || flag_lower.contains("百度云")
+        || flag_lower.contains("度盘")
+        || flag_lower.contains("bdpan")
+        || flag_lower == "baidu"
+    {
+        return Some(CloudProvider::Baidu);
+    }
+    if flag_lower.contains("阿狸")
+        || flag_lower.contains("阿里云")
+        || flag_lower.contains("阿里盘")
+        || flag_lower.contains("alipan")
+        || flag_lower.contains("aliyundrive")
+        || flag_lower == "ali"
+    {
+        return Some(CloudProvider::Ali);
+    }
+    if flag_lower.contains("123盘")
+        || flag_lower.contains("123云盘")
+        || flag_lower.contains("123pan")
+        || flag_lower.contains("pan123")
+    {
+        return Some(CloudProvider::Pan123);
+    }
+    None
+}
+
 pub fn is_direct_playable_stream_url(raw_url: &str) -> bool {
-    let lower = raw_url.trim().to_ascii_lowercase();
+    let trimmed = raw_url.trim();
+    if let Some((_, inner)) = decode_spider_flag_url(trimmed) {
+        return is_direct_playable_stream_url(&inner);
+    }
+    let lower = trimmed.to_ascii_lowercase();
     if lower.is_empty() {
         return false;
     }
@@ -50,7 +177,11 @@ pub fn is_direct_playable_stream_url(raw_url: &str) -> bool {
 }
 
 pub fn extract_stream_hostname(raw_url: &str) -> Option<String> {
-    let lower = raw_url.trim().to_ascii_lowercase();
+    let trimmed = raw_url.trim();
+    if let Some((_, inner)) = decode_spider_flag_url(trimmed) {
+        return extract_stream_hostname(&inner).or_else(|| Some("爬虫线路".to_string()));
+    }
+    let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("nd:quark:")
         || lower.starts_with("quark:")
         || lower.starts_with("quark-direct:")
@@ -76,7 +207,7 @@ pub fn extract_stream_hostname(raw_url: &str) -> Option<String> {
     if lower.starts_with("javaspider:") {
         return Some("爬虫直连".to_string());
     }
-    Url::parse(raw_url.trim())
+    Url::parse(trimmed)
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
 }
@@ -85,6 +216,13 @@ pub fn compute_stream_fingerprint(raw_url: &str) -> String {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
         return String::new();
+    }
+    if let Some((flag, inner)) = decode_spider_flag_url(trimmed) {
+        return format!(
+            "spiderflag::{}::{}",
+            flag.to_ascii_lowercase(),
+            compute_stream_fingerprint(&inner)
+        );
     }
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("nd:")
@@ -111,6 +249,30 @@ pub fn parse_vod_play_matrix(
     site_key: &str,
     site_name: &str,
 ) -> Vec<VodPlayLine> {
+    parse_vod_play_matrix_impl(play_from_raw, play_url_raw, site_key, site_name, false)
+}
+
+/// Parses `vod_play_from` + `vod_play_url` returned by a `csp_*` TVBox spider.
+/// Unlike MacCMS matrix parsing, this preserves every line (never discarding non-direct
+/// spider IDs when another line happens to be `.m3u8`), deduplicates by `(flag, first_ep)`
+/// so distinct flags sharing the same play ID stay intact, and preserves the exact `flag`
+/// in both episode headers and `spiderflag::` encoding when needed.
+pub fn parse_spider_play_matrix(
+    play_from_raw: &str,
+    play_url_raw: &str,
+    site_key: &str,
+    site_name: &str,
+) -> Vec<VodPlayLine> {
+    parse_vod_play_matrix_impl(play_from_raw, play_url_raw, site_key, site_name, true)
+}
+
+fn parse_vod_play_matrix_impl(
+    play_from_raw: &str,
+    play_url_raw: &str,
+    site_key: &str,
+    site_name: &str,
+    is_spider: bool,
+) -> Vec<VodPlayLine> {
     let from_arr: Vec<&str> = if play_from_raw.trim().is_empty() {
         vec!["默认线路"]
     } else {
@@ -123,6 +285,35 @@ pub fn parse_vod_play_matrix(
             .collect()
     };
     let url_groups: Vec<&str> = play_url_raw.split("$$$").collect();
+
+    // Pre-scan episode URL collisions across distinct flags so spider lines that reuse the
+    // same raw episode URL/ID under different flags never overwrite each other's flag mapping.
+    let mut url_flags: HashMap<String, HashSet<String>> = HashMap::new();
+    if is_spider {
+        for (i, group_str) in url_groups.iter().enumerate() {
+            let g = group_str.trim();
+            if g.is_empty() {
+                continue;
+            }
+            let raw_line_name = from_arr
+                .get(i)
+                .copied()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("线路 {}", i + 1));
+            for part in g.split('#').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                let ep_url = match part.find('$') {
+                    Some(pos) => part[pos + 1..].trim(),
+                    None => part,
+                };
+                if !ep_url.is_empty() {
+                    url_flags
+                        .entry(ep_url.to_string())
+                        .or_default()
+                        .insert(raw_line_name.clone());
+                }
+            }
+        }
+    }
 
     let mut candidates: Vec<(VodPlayLine, bool)> = Vec::new();
     for (i, group_str) in url_groups.iter().enumerate() {
@@ -137,8 +328,9 @@ pub fn parse_vod_play_matrix(
             .unwrap_or_else(|| format!("线路 {}", i + 1));
 
         let mut episodes = Vec::new();
+        let mut first_raw_ep_url: Option<String> = None;
         for (idx, part) in g.split('#').map(|s| s.trim()).filter(|s| !s.is_empty()).enumerate() {
-            let (ep_name, ep_url) = match part.find('$') {
+            let (ep_name, raw_ep_url) = match part.find('$') {
                 Some(pos) => {
                     let n = part[..pos].trim();
                     let u = part[pos + 1..].trim();
@@ -153,29 +345,58 @@ pub fn parse_vod_play_matrix(
                 }
                 None => (format!("第 {} 集", idx + 1), part.to_string()),
             };
-            if ep_url.is_empty() || spam_ep_re().is_match(&ep_name) {
+            if raw_ep_url.is_empty() || spam_ep_re().is_match(&ep_name) {
                 continue;
             }
-            let lower = ep_url.to_ascii_lowercase();
-            let netdisk_type = if lower.contains("quark") {
-                Some(CloudProvider::Quark)
-            } else if lower.contains("/s/") && lower.contains("uc") {
-                Some(CloudProvider::Uc)
-            } else if lower.contains("alipan") || lower.contains("aliyun") {
-                Some(CloudProvider::Ali)
-            } else if lower.contains("baidu") {
-                Some(CloudProvider::Baidu)
-            } else if lower.contains("123pan") || lower.contains("123684") || lower.contains("123865") {
-                Some(CloudProvider::Pan123)
+            if first_raw_ep_url.is_none() {
+                first_raw_ep_url = Some(raw_ep_url.clone());
+            }
+            let lower = raw_ep_url.to_ascii_lowercase();
+            let netdisk_type = detect_netdisk_provider_from_text(&raw_ep_url, &raw_line_name);
+            let is_magnet = lower.starts_with("magnet:") || lower.ends_with(".torrent");
+            let is_http_direct_media =
+                (lower.starts_with("http://") || lower.starts_with("https://"))
+                    && direct_media_re().is_match(&lower);
+            let is_share_url = crate::netdisk::detect_provider_from_share_url(
+                raw_ep_url
+                    .trim()
+                    .strip_prefix("push://")
+                    .or_else(|| raw_ep_url.trim().strip_prefix("push:"))
+                    .unwrap_or(raw_ep_url.trim()),
+            )
+            .is_some();
+            let has_flag_collision = is_spider
+                && url_flags
+                    .get(&raw_ep_url)
+                    .map(|set| set.len() > 1)
+                    .unwrap_or(false);
+
+            let stored_url = if is_spider
+                && !is_magnet
+                && !is_share_url
+                && !raw_ep_url.starts_with("nd:")
+                && !raw_ep_url.starts_with("quark:")
+                && !raw_ep_url.starts_with("quark-direct:")
+                && !raw_ep_url.starts_with("quark-share:")
+                && !raw_ep_url.starts_with(SPIDER_FLAG_PREFIX)
+                && (!is_http_direct_media || has_flag_collision)
+            {
+                encode_spider_flag_url(&raw_line_name, &raw_ep_url)
             } else {
-                None
+                raw_ep_url.clone()
             };
+
+            let mut headers = HashMap::new();
+            if !raw_line_name.is_empty() {
+                headers.insert(AUV_PLAY_FLAG_HEADER.to_string(), raw_line_name.clone());
+            }
+
             let ep_lower = ep_name.to_ascii_lowercase();
             let line_lower = raw_line_name.to_ascii_lowercase();
             episodes.push(VodEpisode {
                 name: ep_name,
                 sub_label: None,
-                url: ep_url,
+                url: stored_url,
                 is_4k: ep_lower.contains("4k")
                     || ep_lower.contains("2160p")
                     || ep_lower.contains("uhd")
@@ -183,18 +404,27 @@ pub fn parse_vod_play_matrix(
                     || line_lower.contains("4k")
                     || line_lower.contains("2160p"),
                 is_mkv: lower.contains(".mkv"),
-                is_magnet: lower.starts_with("magnet:") || lower.ends_with(".torrent"),
+                is_magnet,
                 netdisk_type,
                 requires_auth: false,
-                headers: HashMap::new(),
+                headers,
             });
         }
 
         if let Some(first) = episodes.first() {
+            let first_raw = first_raw_ep_url.as_deref().unwrap_or(&first.url);
             let is_direct =
-                is_direct_playable_stream_url(&first.url) || first.netdisk_type.is_some();
+                is_spider || is_direct_playable_stream_url(first_raw) || first.netdisk_type.is_some();
             let upstream_host = extract_stream_hostname(&first.url);
-            let fp = compute_stream_fingerprint(&first.url);
+            let fp = if is_spider {
+                format!(
+                    "{}::{}",
+                    raw_line_name.to_ascii_lowercase(),
+                    compute_stream_fingerprint(first_raw)
+                )
+            } else {
+                compute_stream_fingerprint(first_raw)
+            };
             let display_name = if raw_line_name.starts_with(site_name) {
                 raw_line_name
             } else {
@@ -216,7 +446,7 @@ pub fn parse_vod_play_matrix(
         }
     }
 
-    let has_direct = candidates.iter().any(|(_, d)| *d);
+    let has_direct = !is_spider && candidates.iter().any(|(_, d)| *d);
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for (line, is_direct) in candidates {
@@ -699,4 +929,78 @@ pub async fn maccms_search(
     }
 
     Ok(Vec::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spider_flag_url_roundtrips_unicode_and_special_chars() {
+        let encoded = encode_spider_flag_url("专线 4K/蓝光", "{id=123, url=a/b?c=1&d=2}");
+        assert!(encoded.starts_with(SPIDER_FLAG_PREFIX));
+        let (flag, id) = decode_spider_flag_url(&encoded).expect("should decode");
+        assert_eq!(flag, "专线 4K/蓝光");
+        assert_eq!(id, "{id=123, url=a/b?c=1&d=2}");
+    }
+
+    #[test]
+    fn parse_spider_play_matrix_preserves_all_lines_and_distinct_flags_with_same_id() {
+        let play_from = "播放$$$备用专线$$$高码率";
+        let play_url = concat!(
+            "第1集$https://cdn.example.com/a.m3u8#第2集$https://cdn.example.com/b.m3u8",
+            "$$$",
+            "第1集$opaque_id_1#第2集$opaque_id_2",
+            "$$$",
+            "第1集$opaque_id_1#第2集$opaque_id_2"
+        );
+        let lines = parse_spider_play_matrix(play_from, play_url, "site1", "测试站");
+        assert_eq!(lines.len(), 3, "must keep non-direct lines and distinct flags sharing same ID");
+
+        // Unique direct HTTP .m3u8 keeps raw URL while preserving X-Auv-Play-Flag in headers
+        assert_eq!(lines[0].episodes[0].url, "https://cdn.example.com/a.m3u8");
+        assert_eq!(
+            lines[0].episodes[0].headers.get(AUV_PLAY_FLAG_HEADER).map(String::as_str),
+            Some("播放")
+        );
+
+        // Non-direct / colliding spider IDs encode their flag directly in ep.url
+        let (f1, id1) = decode_spider_flag_url(&lines[1].episodes[0].url).unwrap();
+        let (f2, id2) = decode_spider_flag_url(&lines[2].episodes[0].url).unwrap();
+        assert_eq!((f1.as_str(), id1.as_str()), ("备用专线", "opaque_id_1"));
+        assert_eq!((f2.as_str(), id2.as_str()), ("高码率", "opaque_id_1"));
+    }
+
+    #[test]
+    fn detect_netdisk_provider_covers_all_five_drives_and_ignores_direct_vod_streams() {
+        assert_eq!(
+            detect_netdisk_provider_from_text("https://pan.quark.cn/s/abc123", "夸父"),
+            Some(CloudProvider::Quark)
+        );
+        assert_eq!(
+            detect_netdisk_provider_from_text("https://drive.uc.cn/s/xyz", "优汐"),
+            Some(CloudProvider::Uc)
+        );
+        assert_eq!(
+            detect_netdisk_provider_from_text("push://https://pan.baidu.com/s/1abc", "嘟嘟"),
+            Some(CloudProvider::Baidu)
+        );
+        assert_eq!(
+            detect_netdisk_provider_from_text("https://www.alipan.com/s/def", "阿狸"),
+            Some(CloudProvider::Ali)
+        );
+        assert_eq!(
+            detect_netdisk_provider_from_text("https://www.123912.com/s/ghi", "123盘"),
+            Some(CloudProvider::Pan123)
+        );
+        assert_eq!(
+            detect_netdisk_provider_from_text("opaque_spider_id", "嘟嘟4K"),
+            Some(CloudProvider::Baidu)
+        );
+        // Direct HTTP .m3u8 must NOT be misclassified as netdisk solely by flag name
+        assert_eq!(
+            detect_netdisk_provider_from_text("https://cdn.example.com/v.m3u8", "uc"),
+            None
+        );
+    }
 }
