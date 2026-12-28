@@ -11,6 +11,7 @@ const LOCAL_HOSTNAMES = new Set<string>(['localhost', '127.0.0.1', '0.0.0.0', ':
 export interface PostHogEnableOptions {
   isDesktopClient?: boolean;
   hostname?: string;
+  locationOrigin?: string;
   mode?: string;
   forceEnable?: boolean;
 }
@@ -19,9 +20,15 @@ export interface InitPostHogOptions extends PostHogEnableOptions {
   isDesktopClient: boolean;
   appVersion: string;
   locationOrigin?: string;
+  desktopOs?: string;
 }
 
+export type SearchSubmitTrigger = 'manual' | 'home_card' | 'history' | 'hot';
+
 export interface AnalyticsEventMap {
+  app_opened: {
+    has_subscription: boolean;
+  };
   tab_switched: { tab: string };
   vod_source_configured: {
     status: 'success' | 'error';
@@ -36,6 +43,7 @@ export interface AnalyticsEventMap {
   search_submitted: {
     has_subscription: boolean;
     query_length: number;
+    trigger?: SearchSubmitTrigger;
   };
   vod_play_started: {
     source_kind: string;
@@ -52,6 +60,13 @@ export interface AnalyticsEventMap {
   live_channel_failed: {
     stream_kind: string;
     error_kind?: string;
+  };
+  netdisk_login_completed: {
+    provider: string;
+  };
+  sync_device_paired: {
+    provider: string;
+    mode: 'create' | 'claim';
   };
   backup_domains_opened: Record<string, never>;
   backup_domain_clicked: { target_host: string };
@@ -99,6 +114,38 @@ function isLocalHostname(hostname: string): boolean {
   );
 }
 
+function isTauriDesktopLocation(hostname?: string, locationOrigin?: string): boolean {
+  const host = (hostname || '').trim().toLowerCase();
+  const origin = (locationOrigin || '').trim().toLowerCase();
+  if (host === 'tauri.localhost') return true;
+  if (
+    origin.startsWith('tauri://') ||
+    origin.startsWith('ipc://') ||
+    origin.startsWith('http://tauri.localhost') ||
+    origin.startsWith('https://tauri.localhost')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function detectDesktopOs(
+  userAgent?: string,
+  platform?: string
+): 'macOS' | 'Windows' | 'Linux' | 'unknown' {
+  const ua = (
+    userAgent ?? (typeof navigator !== 'undefined' ? navigator.userAgent || '' : '')
+  ).toLowerCase();
+  const plat = (
+    platform ?? (typeof navigator !== 'undefined' ? navigator.platform || '' : '')
+  ).toLowerCase();
+  const combined = `${plat} ${ua}`;
+  if (/mac|darwin|os x/.test(combined)) return 'macOS';
+  if (/win/.test(combined)) return 'Windows';
+  if (/linux|x11/.test(combined)) return 'Linux';
+  return 'unknown';
+}
+
 export function shouldEnablePostHog(opts: PostHogEnableOptions = {}): boolean {
   const mode = opts.mode ?? getRuntimeMode();
   if (mode === 'test') {
@@ -110,12 +157,14 @@ export function shouldEnablePostHog(opts: PostHogEnableOptions = {}): boolean {
     return true;
   }
 
-  if (opts.isDesktopClient) {
-    return true;
-  }
-
   const hostname =
     opts.hostname ?? (typeof window !== 'undefined' ? window.location?.hostname || '' : '');
+  const locationOrigin =
+    opts.locationOrigin ?? (typeof window !== 'undefined' ? window.location?.origin || '' : '');
+
+  if (opts.isDesktopClient || isTauriDesktopLocation(hostname, locationOrigin)) {
+    return true;
+  }
 
   return !isLocalHostname(hostname);
 }
@@ -204,7 +253,12 @@ export function classifyAnalyticsErrorKind(err: unknown): string {
   if (lower.includes('netdisk_client_only') || /客户端\s*app/.test(lower)) {
     return 'client_only';
   }
-  if (lower.includes('cloud_auth') || lower.includes('cookie') || /登录|鉴权|授权/.test(lower)) {
+  if (
+    lower.includes('auth_required') ||
+    lower.includes('cloud_auth') ||
+    lower.includes('cookie') ||
+    /登录|鉴权|授权/.test(lower)
+  ) {
     return 'auth_required';
   }
   if (lower.includes('timeout') || lower.includes('abort') || /超时/.test(lower)) {
@@ -248,10 +302,18 @@ export function initPostHog(options: InitPostHogOptions): boolean {
     return false;
   }
 
+  const resolvedHostname =
+    options.hostname ?? (typeof window !== 'undefined' ? window.location?.hostname || '' : '');
+  const resolvedOrigin =
+    options.locationOrigin ?? (typeof window !== 'undefined' ? window.location?.origin || '' : '');
+  const effectiveDesktop =
+    Boolean(options.isDesktopClient) || isTauriDesktopLocation(resolvedHostname, resolvedOrigin);
+
   if (
     !shouldEnablePostHog({
-      isDesktopClient: options.isDesktopClient,
-      hostname: options.hostname,
+      isDesktopClient: effectiveDesktop,
+      hostname: resolvedHostname,
+      locationOrigin: resolvedOrigin,
       mode: options.mode,
       forceEnable: options.forceEnable,
     })
@@ -259,7 +321,7 @@ export function initPostHog(options: InitPostHogOptions): boolean {
     return false;
   }
 
-  const apiHost = resolvePostHogApiHost(options.isDesktopClient, options.locationOrigin);
+  const apiHost = resolvePostHogApiHost(effectiveDesktop, resolvedOrigin);
 
   try {
     posthog.init(POSTHOG_PROJECT_KEY, {
@@ -269,19 +331,24 @@ export function initPostHog(options: InitPostHogOptions): boolean {
       capture_pageview: true,
       capture_pageleave: true,
       autocapture: true,
-      disable_session_recording: options.isDesktopClient,
+      disable_session_recording: effectiveDesktop,
       session_recording: {
         maskAllInputs: true,
         maskTextSelector: '.ph-no-capture, [data-ph-no-capture]',
       },
       respect_dnt: false,
-      persistence: options.isDesktopClient ? 'localStorage' : 'localStorage+cookie',
+      persistence: effectiveDesktop ? 'localStorage' : 'localStorage+cookie',
     });
 
-    posthog.register({
-      app_surface: options.isDesktopClient ? 'desktop' : 'web',
+    const superProps: Record<string, string> = {
+      app_surface: effectiveDesktop ? 'desktop' : 'web',
+      app_platform: effectiveDesktop ? 'desktop' : 'web',
       app_version: options.appVersion,
-    });
+    };
+    if (effectiveDesktop) {
+      superProps.desktop_os = options.desktopOs || detectDesktopOs();
+    }
+    posthog.register(superProps);
 
     initialized = true;
     return true;

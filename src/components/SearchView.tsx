@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { trackEvent } from '../analytics/posthog';
+import { type SearchSubmitTrigger, trackEvent } from '../analytics/posthog';
 import {
   buildLiveHotSearchKeywords,
   fetchDoubanHotKeywords,
@@ -167,6 +167,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
   const activeSearchKwRef = useRef<string>(bootState.query);
   const pendingResumeRef = useRef<boolean>(bootState.shouldResume);
   const prevScopeRef = useRef<string>(`${subscriptionScope}::${canUseNetdisk ? '1' : '0'}`);
+  const lastTrackedInitQueryRef = useRef<string>('');
   const siteFilterRef = useRef<string>(bootState.siteFilter);
   siteFilterRef.current = siteFilter;
 
@@ -217,10 +218,16 @@ export const SearchView: React.FC<SearchViewProps> = ({
 
   const runSearch = async (
     kw: string,
-    options: { maxSites?: number; syncUrl?: boolean; forceRefresh?: boolean } = {}
+    options: {
+      maxSites?: number;
+      syncUrl?: boolean;
+      forceRefresh?: boolean;
+      trigger?: SearchSubmitTrigger;
+    } = {}
   ) => {
     const clean = kw.trim();
     if (!clean) return;
+    const trigger: SearchSubmitTrigger = options.trigger ?? 'manual';
 
     const cachedHit = readSearchCache(subscriptionScope, canUseNetdisk, clean);
     const hasCachedResults = Boolean(cachedHit && cachedHit.data.results.length > 0);
@@ -231,6 +238,12 @@ export const SearchView: React.FC<SearchViewProps> = ({
       onQueryChange?.(clean);
     }
     setHistory(addSearchKeyword(clean));
+
+    trackEvent('search_submitted', {
+      has_subscription: hasSubscription ?? sites.length > 0,
+      query_length: clean.length,
+      trigger,
+    });
 
     if (hasCachedResults && cachedHit) {
       activeSearchKwRef.current = clean;
@@ -250,11 +263,6 @@ export const SearchView: React.FC<SearchViewProps> = ({
         return;
       }
     }
-
-    trackEvent('search_submitted', {
-      has_subscription: hasSubscription ?? sites.length > 0,
-      query_length: clean.length,
-    });
 
     abortRef.current?.abort();
     const ac = new AbortController();
@@ -369,6 +377,18 @@ export const SearchView: React.FC<SearchViewProps> = ({
       return;
     }
 
+    const initTrigger: SearchSubmitTrigger = canGoBack ? 'home_card' : 'manual';
+    const trackInitialSearchOnce = () => {
+      const trackKey = `${subscriptionScope}::${initTrigger}::${cleanInit}`;
+      if (lastTrackedInitQueryRef.current === trackKey) return;
+      lastTrackedInitQueryRef.current = trackKey;
+      trackEvent('search_submitted', {
+        has_subscription: hasSubscription ?? sites.length > 0,
+        query_length: cleanInit.length,
+        trigger: initTrigger,
+      });
+    };
+
     const cachedHit = readSearchCache(subscriptionScope, canUseNetdisk, cleanInit);
     if (cachedHit && cachedHit.data.results.length > 0) {
       activeSearchKwRef.current = cleanInit;
@@ -384,6 +404,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
         incomplete: false,
       };
       if (cachedHit.isFresh) {
+        trackInitialSearchOnce();
         setSearching(false);
         return;
       }
@@ -397,9 +418,11 @@ export const SearchView: React.FC<SearchViewProps> = ({
       activeSearchKwRef.current === cleanInit &&
       (!cachedHit || cachedHit.isFresh)
     ) {
+      trackInitialSearchOnce();
       return;
     }
-    void runSearch(cleanInit, { syncUrl: false });
+    lastTrackedInitQueryRef.current = `${subscriptionScope}::${initTrigger}::${cleanInit}`;
+    void runSearch(cleanInit, { syncUrl: false, trigger: initTrigger });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialQuery, sites.length, subscriptionScope, canUseNetdisk]);
 
@@ -437,7 +460,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
           onSubmit={(e) => {
             e.preventDefault();
             const isSameQuery = query.trim() === activeSearchKwRef.current && results.length > 0;
-            void runSearch(query, { forceRefresh: isSameQuery });
+            void runSearch(query, { forceRefresh: isSameQuery, trigger: 'manual' });
           }}
         >
           {canGoBack && onBack && (
@@ -500,7 +523,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
                     <button
                       type="button"
                       className="tv-history-chip-text"
-                      onClick={() => void runSearch(kw)}
+                      onClick={() => void runSearch(kw, { trigger: 'history' })}
                     >
                       {kw}
                     </button>
@@ -536,7 +559,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
                     type="button"
                     className="tv-mini-chip"
                     data-testid="search-hot-chip"
-                    onClick={() => void runSearch(kw)}
+                    onClick={() => void runSearch(kw, { trigger: 'hot' })}
                   >
                     {kw}
                   </button>
@@ -658,7 +681,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
                         type="button"
                         className="tv-mini-chip"
                         data-testid="search-hot-chip"
-                        onClick={() => void runSearch(kw)}
+                        onClick={() => void runSearch(kw, { trigger: 'hot' })}
                       >
                         {kw}
                       </button>

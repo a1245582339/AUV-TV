@@ -275,6 +275,7 @@ export const App: React.FC = () => {
   });
   const [syncErrorToast, setSyncErrorToast] = useState<ClassifiedNetdiskSyncError | null>(null);
   const syncErrorToastTimerRef = useRef<number | null>(null);
+  const appOpenedTrackedRef = useRef(false);
 
   useEffect(() => {
     let appVersion = '';
@@ -287,7 +288,13 @@ export const App: React.FC = () => {
       isDesktopClient: webAccess.isDesktopClient,
       appVersion: appVersion || getBuildAppVersion(),
     });
-  }, [webAccess.isDesktopClient]);
+    if (!appOpenedTrackedRef.current) {
+      appOpenedTrackedRef.current = true;
+      trackEvent('app_opened', {
+        has_subscription: Boolean(bootHydration.subscription || getActiveSubUrl()),
+      });
+    }
+  }, [bootHydration.subscription, webAccess.isDesktopClient]);
 
   // Never auto-open ConfigModal on cold start — show cached content or Douban trending home immediately
   const [configModalOpen, setConfigModalOpen] = useState<boolean>(false);
@@ -2572,6 +2579,7 @@ export const App: React.FC = () => {
           initialProvider={qrLoginReq.provider}
           singleProvider={true}
           onSuccess={(loggedProvider) => {
+            trackEvent('netdisk_login_completed', { provider: loggedProvider });
             const pending = qrLoginReq.pendingPlay;
             setQrLoginReq(null);
 

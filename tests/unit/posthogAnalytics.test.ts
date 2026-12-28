@@ -20,6 +20,7 @@ import {
   __resetPostHogForTest,
   classifyAnalyticsErrorKind,
   DESKTOP_POSTHOG_API_HOST,
+  detectDesktopOs,
   initPostHog,
   isPostHogInitialized,
   POSTHOG_PROJECT_KEY,
@@ -35,7 +36,10 @@ import { AppDownloadGateModal } from '../../src/components/AppDownloadGateModal'
 import { CloudSettingsView } from '../../src/components/CloudSettingsView';
 import { ConfigModal } from '../../src/components/ConfigModal';
 import { QrLoginModal } from '../../src/components/QrLoginModal';
+import { resetSearchViewMemorySnapshot, SearchView } from '../../src/components/SearchView';
 import { TopNavBar } from '../../src/components/TopNavBar';
+import { addSearchKeyword, clearSearchHistory } from '../../src/storage/localStore';
+import { clearAllPageCaches } from '../../src/storage/pageCache';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -88,7 +92,9 @@ describe('PostHog Analytics Core', () => {
       );
       expect(resolvePostHogApiHost(true, 'tauri://localhost')).toBe(DESKTOP_POSTHOG_API_HOST);
       expect(resolvePostHogApiHost(true, 'http://tauri.localhost')).toBe(DESKTOP_POSTHOG_API_HOST);
+      expect(resolvePostHogApiHost(true, 'ipc://localhost')).toBe(DESKTOP_POSTHOG_API_HOST);
       expect(resolvePostHogApiHost(false, 'tauri://localhost')).toBe(DESKTOP_POSTHOG_API_HOST);
+      expect(resolvePostHogApiHost(false, 'ipc://localhost')).toBe(DESKTOP_POSTHOG_API_HOST);
       expect(resolvePostHogApiHost(false, 'http://tauri.localhost')).toBe(
         DESKTOP_POSTHOG_API_HOST
       );
@@ -163,6 +169,22 @@ describe('PostHog Analytics Core', () => {
           mode: 'production',
           hostname: 'tauri.localhost',
           isDesktopClient: true,
+        })
+      ).toBe(true);
+      expect(
+        shouldEnablePostHog({
+          mode: 'production',
+          hostname: 'tauri.localhost',
+          locationOrigin: 'http://tauri.localhost',
+          isDesktopClient: false,
+        })
+      ).toBe(true);
+      expect(
+        shouldEnablePostHog({
+          mode: 'production',
+          hostname: 'localhost',
+          locationOrigin: 'ipc://localhost',
+          isDesktopClient: false,
         })
       ).toBe(true);
       expect(
@@ -265,6 +287,7 @@ describe('PostHog Analytics Core', () => {
       });
       expect(registerMock).toHaveBeenCalledWith({
         app_surface: 'web',
+        app_platform: 'web',
         app_version: '1.1.1',
       });
 
@@ -280,13 +303,20 @@ describe('PostHog Analytics Core', () => {
       expect(initMock).toHaveBeenCalledTimes(1);
     });
 
-    it('initializes Desktop config with disable_session_recording: true, localStorage persistence, and fixed api_host', () => {
+    it('initializes Desktop config on tauri.localhost / ipc:// with app_platform=desktop, desktop_os, disable_session_recording: true, localStorage persistence, and fixed api_host', () => {
+      expect(detectDesktopOs('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)', 'MacIntel')).toBe(
+        'macOS'
+      );
+      expect(detectDesktopOs('Mozilla/5.0 (Windows NT 10.0; Win64; x64)', 'Win32')).toBe('Windows');
+      expect(detectDesktopOs('Mozilla/5.0 (X11; Linux x86_64)', 'Linux x86_64')).toBe('Linux');
+
       const ok = initPostHog({
         isDesktopClient: true,
         appVersion: '1.2.0',
         mode: 'production',
-        hostname: 'localhost',
+        hostname: 'tauri.localhost',
         locationOrigin: 'tauri://localhost',
+        desktopOs: 'macOS',
       });
 
       expect(ok).toBe(true);
@@ -308,7 +338,30 @@ describe('PostHog Analytics Core', () => {
       });
       expect(registerMock).toHaveBeenCalledWith({
         app_surface: 'desktop',
+        app_platform: 'desktop',
         app_version: '1.2.0',
+        desktop_os: 'macOS',
+      });
+
+      // Also auto-detects desktop mode on ipc:// even if isDesktopClient was not yet hydrated
+      __resetPostHogForTest();
+      initMock.mockReset();
+      registerMock.mockReset();
+      expect(
+        initPostHog({
+          isDesktopClient: false,
+          appVersion: '1.5.13',
+          mode: 'production',
+          hostname: 'localhost',
+          locationOrigin: 'ipc://localhost',
+          desktopOs: 'Windows',
+        })
+      ).toBe(true);
+      expect(registerMock).toHaveBeenCalledWith({
+        app_surface: 'desktop',
+        app_platform: 'desktop',
+        app_version: '1.5.13',
+        desktop_os: 'Windows',
       });
     });
 
@@ -558,5 +611,111 @@ describe('Privacy Masking (ph-no-capture) & UI Product Events', () => {
     expect(captureMock).toHaveBeenCalledWith('desktop_download_clicked', {
       placement: 'app_download_gate_modal',
     });
+  });
+
+  it('tracks app_opened, netdisk_login_completed, sync_device_paired, and search_submitted triggers without leaking sensitive props', () => {
+    localStorage.clear();
+    clearAllPageCaches();
+    clearSearchHistory();
+    resetSearchViewMemorySnapshot();
+
+    initPostHog({
+      isDesktopClient: true,
+      appVersion: '1.5.13',
+      mode: 'production',
+      hostname: 'tauri.localhost',
+      locationOrigin: 'http://tauri.localhost',
+      desktopOs: 'macOS',
+    });
+
+    trackEvent('app_opened', { has_subscription: true });
+    expect(captureMock).toHaveBeenCalledWith('app_opened', { has_subscription: true });
+
+    trackEvent('netdisk_login_completed', {
+      provider: 'baidu',
+      cookie: 'BDUSS=must_be_stripped',
+    } as unknown as { provider: string });
+    expect(captureMock).toHaveBeenCalledWith('netdisk_login_completed', { provider: 'baidu' });
+
+    trackEvent('sync_device_paired', {
+      provider: 'quark',
+      mode: 'create',
+      token: 'secret_tok',
+    } as unknown as { provider: string; mode: 'create' });
+    expect(captureMock).toHaveBeenCalledWith('sync_device_paired', {
+      provider: 'quark',
+      mode: 'create',
+    });
+
+    trackEvent('sync_device_paired', { provider: 'uc', mode: 'claim' });
+    expect(captureMock).toHaveBeenCalledWith('sync_device_paired', {
+      provider: 'uc',
+      mode: 'claim',
+    });
+
+    // Verify SearchView emits search_submitted with trigger = home_card / history / hot / manual
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')));
+    addSearchKeyword('历史词');
+
+    // 1) Home-card jump (`canGoBack: true` + `initialQuery`)
+    act(() => {
+      root.render(
+        React.createElement(SearchView, {
+          sites: [{ key: 's1', name: '源1', type: 1, api: 'https://a.example', capability: 'ready' }],
+          subscriptionScope: 'sub_ph',
+          hasSubscription: true,
+          initialQuery: '首页片名',
+          trendingTitles: ['热搜片名'],
+          canGoBack: true,
+          canUseNetdisk: false,
+          onBack: vi.fn(),
+          onSelectVod: vi.fn(),
+        })
+      );
+    });
+    expect(captureMock).toHaveBeenCalledWith('search_submitted', {
+      has_subscription: true,
+      query_length: 4,
+      trigger: 'home_card',
+    });
+
+    // 2) History chip click
+    const histBtn = Array.from(container.querySelectorAll('.tv-history-chip-text')).find(
+      (el) => el.textContent?.trim() === '历史词'
+    ) as HTMLButtonElement;
+    expect(histBtn).toBeDefined();
+    act(() => histBtn.click());
+    expect(captureMock).toHaveBeenCalledWith('search_submitted', {
+      has_subscription: true,
+      query_length: 3,
+      trigger: 'history',
+    });
+
+    // 3) Clear search + clear history -> click live hot chip
+    const clearHistBtn = container.querySelector(
+      '[data-testid="search-history-clear-btn"]'
+    ) as HTMLButtonElement;
+    act(() => clearHistBtn.click());
+    const hotChip = container.querySelector('[data-testid="search-hot-chip"]') as HTMLButtonElement;
+    expect(hotChip).not.toBeNull();
+    act(() => hotChip.click());
+    expect(captureMock).toHaveBeenCalledWith('search_submitted', {
+      has_subscription: true,
+      query_length: 4,
+      trigger: 'hot',
+    });
+
+    // 4) Manual form submit
+    const form = container.querySelector('form') as HTMLFormElement;
+    act(() => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(captureMock).toHaveBeenCalledWith('search_submitted', {
+      has_subscription: true,
+      query_length: 4,
+      trigger: 'manual',
+    });
+
+    vi.unstubAllGlobals();
   });
 });

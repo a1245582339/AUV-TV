@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { trackEvent } from '../analytics/posthog';
 import {
   Check,
   ChevronDown,
@@ -733,6 +734,11 @@ export const ShowPairingCodeModal: React.FC<ShowPairingCodeModalProps> = ({
         if (cancelled || controller.signal.aborted || pairedDoneRef.current) return;
         if (res.paired) {
           pairedDoneRef.current = true;
+          trackEvent('sync_device_paired', {
+            provider:
+              provider ?? session.provider ?? getNetdiskSyncConfig().syncDriveProvider ?? 'unknown',
+            mode: 'create',
+          });
           onPairedRef.current();
           onCloseRef.current();
         }
@@ -1004,6 +1010,10 @@ export const EnterPairingCodeModal: React.FC<EnterPairingCodeModalProps> = ({
           setPendingConflict(res.conflict);
           return;
         }
+        trackEvent('sync_device_paired', {
+          provider: provider ?? getNetdiskSyncConfig().syncDriveProvider ?? 'unknown',
+          mode: 'claim',
+        });
         onPairedRef.current();
         onCloseRef.current();
       } catch (err) {
@@ -1137,6 +1147,10 @@ export const EnterPairingCodeModal: React.FC<EnterPairingCodeModalProps> = ({
         return;
       }
       setPendingConflict(null);
+      trackEvent('sync_device_paired', {
+        provider: provider ?? getNetdiskSyncConfig().syncDriveProvider ?? 'unknown',
+        mode: 'claim',
+      });
       onPairedRef.current();
       onCloseRef.current();
     } catch (err) {

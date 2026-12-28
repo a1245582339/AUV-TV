@@ -491,7 +491,21 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
 
   const handleSaveManualCreds = (e: React.FormEvent) => {
     e.preventDefault();
+    const prev = getCloudCredentials();
     saveCloudCredentials(creds);
+    const providerFieldPairs: Array<[CloudProviderKey, string, string]> = [
+      ['quark', prev.quarkCookie, creds.quarkCookie],
+      ['uc', prev.ucCookie, creds.ucCookie],
+      ['baidu', prev.baiduCookie, creds.baiduCookie],
+      ['ali', prev.aliRefreshToken, creds.aliRefreshToken],
+      ['pan123', prev.pan123Token, creds.pan123Token],
+      ['bili', prev.biliCookie, creds.biliCookie],
+    ];
+    for (const [prov, beforeVal, afterVal] of providerFieldPairs) {
+      if (afterVal.trim() && afterVal.trim() !== beforeVal.trim()) {
+        trackEvent('netdisk_login_completed', { provider: prov });
+      }
+    }
     showToast('已保存');
   };
 
