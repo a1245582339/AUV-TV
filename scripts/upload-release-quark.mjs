@@ -643,8 +643,8 @@ export function createQuarkClient(rawCookie, { fetchImpl = fetch } = {}) {
           let etagQuoted = '';
           let lastErr;
           const partTimeoutMs = Math.max(
-            180_000,
-            Math.ceil((partBytes.length / (1024 * 1024)) * 30_000)
+            290_000,
+            Math.ceil((partBytes.length / (1024 * 1024)) * 60_000)
           );
           for (let attempt = 1; attempt <= 5; attempt += 1) {
             try {
@@ -669,15 +669,19 @@ export function createQuarkClient(rawCookie, { fetchImpl = fetch } = {}) {
               }
 
               const partPutUrl = `${ossBaseUrl}?partNumber=${partNumber}&uploadId=${encodeURIComponent(pre.upload_id)}`;
+              const putHeaders = {
+                'User-Agent': QUARK_PC_UA,
+                'Content-Type': mimeType,
+                Authorization: putAuthKey,
+                'x-oss-date': putDate,
+                'x-oss-user-agent': OSS_SDK_UA,
+              };
+              if (attempt > 1) {
+                putHeaders.Connection = 'close';
+              }
               const putRes = await fetchImpl(partPutUrl, {
                 method: 'PUT',
-                headers: {
-                  'User-Agent': QUARK_PC_UA,
-                  'Content-Type': mimeType,
-                  Authorization: putAuthKey,
-                  'x-oss-date': putDate,
-                  'x-oss-user-agent': OSS_SDK_UA,
-                },
+                headers: putHeaders,
                 body: partBytes,
                 signal: AbortSignal.timeout(partTimeoutMs),
               });
