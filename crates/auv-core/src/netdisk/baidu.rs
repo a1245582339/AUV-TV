@@ -1374,6 +1374,10 @@ pub async fn resolve_play_playback(
     let bdstoken = fetch_bdstoken_public(rt, &boot.cookie, &boot.referer).await;
     let temp_dir = format!("/{}", CLOUD_TEMP_DIR_NAME);
 
+    // Serialize TVBox缓存 lookup + transfer against concurrent exit-cleanup deletions.
+    let temp_lock = rt.temp_op_lock(CloudProvider::Baidu);
+    let _temp_guard = temp_lock.lock().await;
+
     // Ensure temp folder exists
     let mut create_u = Url::parse("https://pan.baidu.com/api/create").unwrap();
     create_u
@@ -1395,20 +1399,15 @@ pub async fn resolve_play_playback(
     c_req.cookie = Some(boot.cookie.clone());
     let _ = rt.transport.send(c_req).await;
 
-    // Reuse cached file in `/TVBox缓存` if already present
+    // Reuse cached file in `/TVBox缓存` if present & not recently deleted; fall through to fresh
+    // transfer if the cached entry fails (e.g. just deleted by async cleanup).
     if let Ok(cached) = list_temp_dir_items(rt, &temp_dir, &boot.cookie).await {
-        if let Some(hit) = cached
-            .iter()
-            .find(|it| !it.is_dir && it.server_filename == file_name)
-        {
-            rt.track_temp_file(TrackedTempFile {
-                provider: CloudProvider::Baidu,
-                item_id: hit.path.clone(),
-                file_name: file_name.clone(),
-                extra_drive_id: None,
-                episode_url: proto_url.to_string(),
-            });
-            return resolve_owned_path(
+        if let Some(hit) = cached.iter().find(|it| {
+            !it.is_dir
+                && it.server_filename == file_name
+                && !rt.is_temp_recently_deleted(CloudProvider::Baidu, &it.path)
+        }) {
+            match resolve_owned_path(
                 rt,
                 &hit.path,
                 &file_name,
@@ -1416,7 +1415,24 @@ pub async fn resolve_play_playback(
                 &bdstoken,
                 prefer_raw,
             )
-            .await;
+            .await
+            {
+                Ok(stream) => {
+                    rt.track_temp_file(TrackedTempFile {
+                        provider: CloudProvider::Baidu,
+                        item_id: hit.path.clone(),
+                        file_name: file_name.clone(),
+                        extra_drive_id: None,
+                        episode_url: proto_url.to_string(),
+                    });
+                    return Ok(stream);
+                }
+                Err(err @ AuvError::AuthRequired { .. }) => return Err(err),
+                Err(_) => {
+                    rt.mark_temp_deleted(CloudProvider::Baidu, &hit.path);
+                    rt.untrack_temp_item(CloudProvider::Baidu, &hit.path);
+                }
+            }
         }
     }
 
@@ -1476,7 +1492,7 @@ pub async fn resolve_play_playback(
     if errno != 0
         && (errno == -30 || errno == 111 || is_quota_error(Some(errno), show_msg))
     {
-        let _ = cleanup::cleanup_provider_temp(rt, CloudProvider::Baidu, &[]).await;
+        let _ = cleanup::cleanup_baidu_temp_unlocked(rt, &HashSet::new()).await;
         if let Ok(retry_res) = do_transfer(
             boot.cookie.clone(),
             boot.referer.clone(),
@@ -1507,6 +1523,7 @@ pub async fn resolve_play_playback(
         ));
     }
 
+    rt.clear_temp_deleted(CloudProvider::Baidu, &saved_path);
     rt.track_temp_file(TrackedTempFile {
         provider: CloudProvider::Baidu,
         item_id: saved_path.clone(),

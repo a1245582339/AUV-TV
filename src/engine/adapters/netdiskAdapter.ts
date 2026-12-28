@@ -133,6 +133,69 @@ export interface CleanupNetdiskTempResult {
 
 let activePlaybackNetdiskTemp: TrackedNetdiskTempEntry | null = null;
 const trackedNetdiskTempEntries = new Map<string, TrackedNetdiskTempEntry>();
+const RECENTLY_DELETED_TEMP_TTL_MS = 90_000;
+const recentlyDeletedTempIds = new Map<string, number>();
+const providerTempOpTail = new Map<string, Promise<void>>();
+
+async function withProviderTempLock<T>(
+  provider: NetdiskCloudType,
+  fn: () => Promise<T>
+): Promise<T> {
+  const prev = providerTempOpTail.get(provider) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.catch(() => {}).then(() => current);
+  providerTempOpTail.set(provider, chained);
+  await prev.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (providerTempOpTail.get(provider) === chained) {
+      providerTempOpTail.delete(provider);
+    }
+  }
+}
+
+function markTempDeleted(provider: NetdiskCloudType, itemId: string): void {
+  const id = (itemId || '').trim();
+  if (!id || id === '0' || id === '/') return;
+  const now = Date.now();
+  for (const [k, ts] of recentlyDeletedTempIds.entries()) {
+    if (now - ts >= RECENTLY_DELETED_TEMP_TTL_MS) {
+      recentlyDeletedTempIds.delete(k);
+    }
+  }
+  recentlyDeletedTempIds.set(`${provider}::${id}`, now);
+}
+
+function clearTempDeleted(provider: NetdiskCloudType, itemId: string): void {
+  const id = (itemId || '').trim();
+  if (!id) return;
+  recentlyDeletedTempIds.delete(`${provider}::${id}`);
+}
+
+function isTempRecentlyDeleted(provider: NetdiskCloudType, itemId: string): boolean {
+  const id = (itemId || '').trim();
+  if (!id) return false;
+  const key = `${provider}::${id}`;
+  const ts = recentlyDeletedTempIds.get(key);
+  if (ts == null) return false;
+  if (Date.now() - ts < RECENTLY_DELETED_TEMP_TTL_MS) return true;
+  recentlyDeletedTempIds.delete(key);
+  return false;
+}
+
+function isFileNotFoundError(code?: number, message?: string): boolean {
+  if (code === 404 || code === -9) return true;
+  const msg = (message || '').trim();
+  if (!msg) return false;
+  return /file\s*not\s*found|notfound\.file|no\s*such\s*file|object\s*not\s*exist|文件不存在|文件已删除|已被删除/i.test(
+    msg
+  );
+}
 
 function isProtectedSyncPathOrName(value: string | undefined | null): boolean {
   return Boolean(value && SYNC_PROTECTED_NAME_RE.test(value));
@@ -592,6 +655,8 @@ export function clearNetdiskPerfCaches(): void {
   cachedTempDirFidByProvider.clear();
   activePlaybackNetdiskTemp = null;
   trackedNetdiskTempEntries.clear();
+  recentlyDeletedTempIds.clear();
+  providerTempOpTail.clear();
   baiduVipTierCache.clear();
   aliSessionCache.clear();
   freshShareSessionCache.clear();
@@ -2755,8 +2820,10 @@ async function deleteQuarkFiles(
     new Set(fids.map((f) => f.trim()).filter((f) => f && f !== '0' && f !== opts.tempDirFid))
   );
   if (safeFids.length === 0) return;
+  for (const f of safeFids) markTempDeleted('quark', f);
+
   const delUrl = new URL('file/delete?pr=ucpro&fr=pc', QUARK_DRIVE_BASE).toString();
-  await proxyFetch(delUrl, {
+  const delRes = await proxyFetch(delUrl, {
     method: 'POST',
     ua: QUARK_CLIENT_UA,
     origin: QUARK_ORIGIN,
@@ -2768,7 +2835,41 @@ async function deleteQuarkFiles(
       filelist: safeFids,
       exclude_fids: [],
     }),
-  }).catch(() => {});
+  }).catch(() => null);
+
+  // Quark `file/delete` executes asynchronously via `data.task_id`; briefly poll until done so
+  // subsequent `file/sort` / `file/recycle/list` sees consistent state.
+  if (delRes && delRes.ok) {
+    const delJson = (await delRes.json().catch(() => ({}))) as {
+      data?: { task_id?: string };
+    };
+    const taskId = delJson.data?.task_id;
+    if (taskId) {
+      const delays = [80, 140, 220, 320, 420];
+      for (let retry = 0; retry < delays.length; retry++) {
+        await new Promise((r) => setTimeout(r, delays[retry]));
+        const tUrl = new URL('task', QUARK_DRIVE_BASE);
+        tUrl.searchParams.set('pr', 'ucpro');
+        tUrl.searchParams.set('fr', 'pc');
+        tUrl.searchParams.set('task_id', taskId);
+        tUrl.searchParams.set('retry_index', String(retry));
+        const tRes = await proxyFetch(tUrl.toString(), {
+          ua: QUARK_CLIENT_UA,
+          origin: QUARK_ORIGIN,
+          referer: QUARK_REFERER,
+          cookie,
+        }).catch(() => null);
+        if (!tRes) break;
+        const tJson = (await tRes.json().catch(() => ({}))) as {
+          code?: number;
+          data?: { status?: number };
+        };
+        if ((tJson.code && tJson.code !== 0) || tJson.data?.status === 2 || tJson.data?.status === 3) {
+          break;
+        }
+      }
+    }
+  }
 
   if (opts.purgeRecycle !== false) {
     await purgeQuarkRecycleEntries(cookie, {
@@ -3045,9 +3146,10 @@ export async function resolveQuarkOwnedFilePlayback(
   let rawAuthRejected = false;
 
   const tryRawDownload = async (): Promise<CloudResolvedStream | null> => {
-    // Match OpenList / LinkSwift / quarkdownloaderpro full-speed endpoint + Electron 2.5.20 UA first,
+    // Match QuarkLite / OpenList full-speed `drive.quark.cn` + 2.5.56 / 2.5.20 UA first,
     // then fall back to drive-pc.quark.cn 2.5.56 / 3.20.0 if 23018 or empty.
     const uaVariants: Array<{ base: string; ua: string; ve?: string }> = [
+      { base: QUARK_DOWNLOAD_BASE, ua: QUARK_CLIENT_UA },
       { base: QUARK_DOWNLOAD_BASE, ua: QUARK_CLIENT_UA_2520 },
       { base: QUARK_DRIVE_BASE, ua: QUARK_CLIENT_UA, ve: '2.5.56' },
       { base: QUARK_DRIVE_BASE, ua: QUARK_CLIENT_UA_V3, ve: '3.20.0' },
@@ -3090,6 +3192,10 @@ export async function resolveQuarkOwnedFilePlayback(
 
       lastDlCode = dlJson.code;
       lastDlMsg = dlJson.message;
+
+      if (isFileNotFoundError(dlJson.code, dlJson.message)) {
+        break;
+      }
 
       const directUrl = dlJson.data?.[0]?.download_url;
       if (directUrl) {
@@ -3324,229 +3430,267 @@ export async function resolveQuarkPlayPlayback(protoUrl: string): Promise<CloudR
     }
   }
 
-  const tempDirFid = await ensureQuarkTempDir(cookie);
+  return withProviderTempLock('quark', async () => {
+    const tempDirFid = await ensureQuarkTempDir(cookie);
 
-  if (tempDirFid !== '0') {
-    const cachedItems = await listQuarkUserDir(tempDirFid, cookie);
-    const hit = cachedItems.find((item) => !item.dir && item.file_name === fileName);
-    if (hit?.fid) {
-      trackActiveNetdiskTemp({
-        provider: 'quark',
-        itemId: hit.fid,
-        fileName,
-        containerId: tempDirFid,
-        trackedAt: Date.now(),
-      });
-      return resolveQuarkOwnedFilePlayback(hit.fid, fileName, preferMode);
-    }
-    const cachedFiles = cachedItems.filter((item) => !item.dir && !isProtectedSyncPathOrName(item.file_name));
-    if (cachedFiles.length >= 20) {
-      const oldest = cachedFiles.slice(12);
-      void deleteQuarkFiles(
-        oldest.map((x) => x.fid),
-        cookie,
-        { tempDirFid, fileNames: oldest.map((x) => x.file_name) }
+    if (tempDirFid !== '0') {
+      const cachedItems = await listQuarkUserDir(tempDirFid, cookie);
+      const hit = cachedItems.find(
+        (item) =>
+          !item.dir &&
+          item.file_name === fileName &&
+          !isTempRecentlyDeleted('quark', item.fid)
       );
-    }
-  }
-
-  if (!stoken && pwdId) {
-    const initialTokenRes = await requestQuarkStokenDetailed(
-      pwdId,
-      getSharePasscode('quark', pwdId),
-      cookie
-    );
-    if (initialTokenRes.stoken) {
-      stoken = initialTokenRes.stoken;
-      setFreshShareSession('quark', pwdId, stoken);
-    } else if (isCloudShareDead(initialTokenRes.code, initialTokenRes.message)) {
-      throw new Error('该分享链接已失效，请切换其他线路');
-    }
-  }
-
-  const executeSaveAndWait = async (
-    activeStoken: string,
-    activeFid: string,
-    activeFidToken: string,
-    activeSharePdirFid: string
-  ): Promise<{ savedFid: string; code?: number; message?: string }> => {
-    const saveUrl = new URL('share/sharepage/save', QUARK_DRIVE_BASE);
-    saveUrl.searchParams.set('pr', 'ucpro');
-    saveUrl.searchParams.set('fr', 'pc');
-
-    const saveRes = await proxyFetch(saveUrl.toString(), {
-      method: 'POST',
-      ua: QUARK_CLIENT_UA,
-      origin: QUARK_ORIGIN,
-      referer: QUARK_REFERER,
-      cookie,
-      captureCookies: true,
-      contentType: 'application/json',
-      body: JSON.stringify({
-        fid_list: [activeFid],
-        fid_token_list: [activeFidToken],
-        to_pdir_fid: tempDirFid,
-        pwd_id: pwdId,
-        stoken: activeStoken,
-        pdir_fid: activeSharePdirFid || '0',
-        scene: 'link',
-      }),
-    });
-    cookie = syncRotatedDriveCookie('quark', cookie, saveRes);
-    const saveJson = (await saveRes.json().catch(() => ({}))) as {
-      status?: number;
-      code?: number;
-      message?: string;
-      data?: { task_id?: string };
-    };
-
-    if (isUpstreamAuthFailure(saveRes.status, saveJson.code, saveJson.status, saveJson.message)) {
-      throw makeCloudAuthError('quark', '夸克网盘登录已失效，请重新扫码登录');
+      if (hit?.fid) {
+        try {
+          const stream = await resolveQuarkOwnedFilePlayback(hit.fid, fileName, preferMode);
+          trackActiveNetdiskTemp({
+            provider: 'quark',
+            itemId: hit.fid,
+            fileName,
+            containerId: tempDirFid,
+            trackedAt: Date.now(),
+          });
+          return stream;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : '';
+          if (isCloudAuthRequiredError(msg)) {
+            throw err;
+          }
+          // Ghost / deleted cached entry (`file not found [...]`): mark deleted and fall through to fresh save!
+          markTempDeleted('quark', hit.fid);
+          if (activePlaybackNetdiskTemp?.provider === 'quark' && activePlaybackNetdiskTemp.itemId === hit.fid) {
+            activePlaybackNetdiskTemp = null;
+          }
+          trackedNetdiskTempEntries.delete(`quark::${hit.fid}`);
+        }
+      }
+      const cachedFiles = cachedItems.filter(
+        (item) =>
+          !item.dir &&
+          !isProtectedSyncPathOrName(item.file_name) &&
+          !isTempRecentlyDeleted('quark', item.fid)
+      );
+      if (cachedFiles.length >= 20) {
+        const oldest = cachedFiles.slice(12);
+        void deleteQuarkFiles(
+          oldest.map((x) => x.fid),
+          cookie,
+          { tempDirFid, fileNames: oldest.map((x) => x.file_name) }
+        );
+      }
     }
 
-    const taskId = saveJson.data?.task_id;
-    if (!taskId) {
-      return { savedFid: '', code: saveJson.code, message: saveJson.message };
+    if (!stoken && pwdId) {
+      const initialTokenRes = await requestQuarkStokenDetailed(
+        pwdId,
+        getSharePasscode('quark', pwdId),
+        cookie
+      );
+      if (initialTokenRes.stoken) {
+        stoken = initialTokenRes.stoken;
+        setFreshShareSession('quark', pwdId, stoken);
+      } else if (isCloudShareDead(initialTokenRes.code, initialTokenRes.message)) {
+        throw new Error('该分享链接已失效，请切换其他线路');
+      }
     }
 
-    const taskEndpoint = new URL('task', QUARK_DRIVE_BASE);
-    const pollDelays = [60, 120, 180, 260, 340, 420, 420, 420, 420, 420, 420, 420];
-    for (let retry = 0; retry < pollDelays.length; retry++) {
-      await new Promise((r) => setTimeout(r, pollDelays[retry]));
-      const tUrl = new URL(taskEndpoint.toString());
-      tUrl.searchParams.set('pr', 'ucpro');
-      tUrl.searchParams.set('fr', 'pc');
-      tUrl.searchParams.set('task_id', taskId);
-      tUrl.searchParams.set('retry_index', String(retry));
+    const executeSaveAndWait = async (
+      activeStoken: string,
+      activeFid: string,
+      activeFidToken: string,
+      activeSharePdirFid: string
+    ): Promise<{ savedFid: string; code?: number; message?: string }> => {
+      const saveUrl = new URL('share/sharepage/save', QUARK_DRIVE_BASE);
+      saveUrl.searchParams.set('pr', 'ucpro');
+      saveUrl.searchParams.set('fr', 'pc');
 
-      const tRes = await proxyFetch(tUrl.toString(), {
+      const saveRes = await proxyFetch(saveUrl.toString(), {
+        method: 'POST',
         ua: QUARK_CLIENT_UA,
         origin: QUARK_ORIGIN,
         referer: QUARK_REFERER,
         cookie,
         captureCookies: true,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          fid_list: [activeFid],
+          fid_token_list: [activeFidToken],
+          to_pdir_fid: tempDirFid,
+          pwd_id: pwdId,
+          stoken: activeStoken,
+          pdir_fid: activeSharePdirFid || '0',
+          scene: 'link',
+        }),
       });
-      cookie = syncRotatedDriveCookie('quark', cookie, tRes);
-      const tJson = (await tRes.json().catch(() => ({}))) as {
+      cookie = syncRotatedDriveCookie('quark', cookie, saveRes);
+      const saveJson = (await saveRes.json().catch(() => ({}))) as {
         status?: number;
         code?: number;
         message?: string;
-        data?: {
-          status?: number;
-          task_title?: string;
-          save_as?: { save_as_top_fids?: string[] };
-        };
+        data?: { task_id?: string };
       };
 
-      if (isUpstreamAuthFailure(tRes.status, tJson.code, tJson.status, tJson.message)) {
+      if (isUpstreamAuthFailure(saveRes.status, saveJson.code, saveJson.status, saveJson.message)) {
         throw makeCloudAuthError('quark', '夸克网盘登录已失效，请重新扫码登录');
       }
-      if (tJson.code && tJson.code !== 0) {
-        return { savedFid: '', code: tJson.code, message: tJson.message };
+
+      const taskId = saveJson.data?.task_id;
+      if (!taskId) {
+        return { savedFid: '', code: saveJson.code, message: saveJson.message };
       }
-      if (tJson.data?.status === 2) {
-        const topFid = tJson.data.save_as?.save_as_top_fids?.[0] || '';
-        if (topFid) return { savedFid: topFid };
-        if (tempDirFid !== '0') {
-          const refreshed = await listQuarkUserDir(tempDirFid, cookie);
-          const byName = refreshed.find((x) => !x.dir && x.file_name === fileName);
-          if (byName?.fid) return { savedFid: byName.fid };
+
+      const taskEndpoint = new URL('task', QUARK_DRIVE_BASE);
+      const pollDelays = [60, 120, 180, 260, 340, 420, 420, 420, 420, 420, 420, 420];
+      for (let retry = 0; retry < pollDelays.length; retry++) {
+        await new Promise((r) => setTimeout(r, pollDelays[retry]));
+        const tUrl = new URL(taskEndpoint.toString());
+        tUrl.searchParams.set('pr', 'ucpro');
+        tUrl.searchParams.set('fr', 'pc');
+        tUrl.searchParams.set('task_id', taskId);
+        tUrl.searchParams.set('retry_index', String(retry));
+
+        const tRes = await proxyFetch(tUrl.toString(), {
+          ua: QUARK_CLIENT_UA,
+          origin: QUARK_ORIGIN,
+          referer: QUARK_REFERER,
+          cookie,
+          captureCookies: true,
+        });
+        cookie = syncRotatedDriveCookie('quark', cookie, tRes);
+        const tJson = (await tRes.json().catch(() => ({}))) as {
+          status?: number;
+          code?: number;
+          message?: string;
+          data?: {
+            status?: number;
+            task_title?: string;
+            save_as?: { save_as_top_fids?: string[] };
+          };
+        };
+
+        if (isUpstreamAuthFailure(tRes.status, tJson.code, tJson.status, tJson.message)) {
+          throw makeCloudAuthError('quark', '夸克网盘登录已失效，请重新扫码登录');
         }
-        break;
-      }
-      if (tJson.data?.status === 3) {
-        return { savedFid: '', code: tJson.code, message: tJson.message || '转存失败' };
-      }
-    }
-    return { savedFid: '', message: '转存等待超时' };
-  };
-
-  const isQuarkQuotaFailure = (outcome: { code?: number; message?: string }) =>
-    outcome.code === 32003 ||
-    outcome.code === 31004 ||
-    /空间不足|容量不足|空间已满|容量已满|超出容量|超出空间|quota|space\s*not\s*enough/i.test(
-      outcome.message || ''
-    );
-
-  let saveOutcome = await executeSaveAndWait(stoken, fid, fidToken, sharePdirFid);
-
-  if (!saveOutcome.savedFid && pwdId && isCloudShareTokenExpired(saveOutcome.code, saveOutcome.message)) {
-    const tokenRes = await requestQuarkStokenDetailed(
-      pwdId,
-      getSharePasscode('quark', pwdId),
-      cookie
-    );
-    if (tokenRes.stoken) {
-      const stokenChanged = tokenRes.stoken !== stoken;
-      stoken = tokenRes.stoken;
-      setFreshShareSession('quark', pwdId, stoken);
-      if (stokenChanged) {
-        saveOutcome = await executeSaveAndWait(stoken, fid, fidToken, sharePdirFid);
-      }
-      if (
-        !saveOutcome.savedFid &&
-        !isQuarkQuotaFailure(saveOutcome) &&
-        !isCloudShareDead(saveOutcome.code, saveOutcome.message)
-      ) {
-        const refreshedFile = await refreshQuarkShareFileToken(
-          pwdId,
-          stoken,
-          fid,
-          sharePdirFid,
-          fileName,
-          cookie
-        );
-        if (refreshedFile?.isOwner) {
-          return resolveQuarkOwnedFilePlayback(refreshedFile.fid, fileName, preferMode);
+        if (tJson.code && tJson.code !== 0) {
+          return { savedFid: '', code: tJson.code, message: tJson.message };
         }
-        if (
-          refreshedFile &&
-          (refreshedFile.fidToken !== fidToken ||
-            refreshedFile.fid !== fid ||
-            refreshedFile.parentFid !== sharePdirFid)
-        ) {
-          fid = refreshedFile.fid;
-          fidToken = refreshedFile.fidToken;
-          sharePdirFid = refreshedFile.parentFid;
+        if (tJson.data?.status === 2) {
+          const topFid = tJson.data.save_as?.save_as_top_fids?.[0] || '';
+          if (topFid) return { savedFid: topFid };
+          if (tempDirFid !== '0') {
+            const refreshed = await listQuarkUserDir(tempDirFid, cookie);
+            const byName = refreshed.find(
+              (x) => !x.dir && x.file_name === fileName && !isTempRecentlyDeleted('quark', x.fid)
+            );
+            if (byName?.fid) return { savedFid: byName.fid };
+          }
+          break;
+        }
+        if (tJson.data?.status === 3) {
+          return { savedFid: '', code: tJson.code, message: tJson.message || '转存失败' };
+        }
+      }
+      return { savedFid: '', message: '转存等待超时' };
+    };
+
+    const isQuarkQuotaFailure = (outcome: { code?: number; message?: string }) =>
+      outcome.code === 32003 ||
+      outcome.code === 31004 ||
+      /空间不足|容量不足|空间已满|容量已满|超出容量|超出空间|quota|space\s*not\s*enough/i.test(
+        outcome.message || ''
+      );
+
+    let saveOutcome = await executeSaveAndWait(stoken, fid, fidToken, sharePdirFid);
+
+    if (!saveOutcome.savedFid && pwdId && isCloudShareTokenExpired(saveOutcome.code, saveOutcome.message)) {
+      const tokenRes = await requestQuarkStokenDetailed(
+        pwdId,
+        getSharePasscode('quark', pwdId),
+        cookie
+      );
+      if (tokenRes.stoken) {
+        const stokenChanged = tokenRes.stoken !== stoken;
+        stoken = tokenRes.stoken;
+        setFreshShareSession('quark', pwdId, stoken);
+        if (stokenChanged) {
           saveOutcome = await executeSaveAndWait(stoken, fid, fidToken, sharePdirFid);
         }
+        if (
+          !saveOutcome.savedFid &&
+          !isQuarkQuotaFailure(saveOutcome) &&
+          !isCloudShareDead(saveOutcome.code, saveOutcome.message)
+        ) {
+          const refreshedFile = await refreshQuarkShareFileToken(
+            pwdId,
+            stoken,
+            fid,
+            sharePdirFid,
+            fileName,
+            cookie
+          );
+          if (refreshedFile?.isOwner) {
+            return resolveQuarkOwnedFilePlayback(refreshedFile.fid, fileName, preferMode);
+          }
+          if (
+            refreshedFile &&
+            (refreshedFile.fidToken !== fidToken ||
+              refreshedFile.fid !== fid ||
+              refreshedFile.parentFid !== sharePdirFid)
+          ) {
+            fid = refreshedFile.fid;
+            fidToken = refreshedFile.fidToken;
+            sharePdirFid = refreshedFile.parentFid;
+            saveOutcome = await executeSaveAndWait(stoken, fid, fidToken, sharePdirFid);
+          }
+        }
+      } else if (isCloudShareDead(tokenRes.code, tokenRes.message)) {
+        throw new Error('该分享链接已失效，请切换其他线路');
       }
-    } else if (isCloudShareDead(tokenRes.code, tokenRes.message)) {
-      throw new Error('该分享链接已失效，请切换其他线路');
     }
-  }
 
-  const isQuotaError = isQuarkQuotaFailure(saveOutcome);
-  if (!saveOutcome.savedFid && isQuotaError && tempDirFid !== '0') {
-    await cleanupNetdiskTempCache({ provider: 'quark', keepActive: false });
-    saveOutcome = await executeSaveAndWait(stoken, fid, fidToken, sharePdirFid);
-  }
-
-  if (!saveOutcome.savedFid) {
-    if (isQuarkQuotaFailure(saveOutcome)) {
-      throw new Error('夸克网盘剩余空间不足，请清理空间或切换其他线路');
+    const isQuotaError = isQuarkQuotaFailure(saveOutcome);
+    if (!saveOutcome.savedFid && isQuotaError && tempDirFid !== '0') {
+      await cleanupSingleProviderTempCache('quark', false);
+      saveOutcome = await executeSaveAndWait(stoken, fid, fidToken, sharePdirFid);
     }
-    if (isCloudShareDead(saveOutcome.code, saveOutcome.message)) {
-      throw new Error('该分享链接已失效，请切换其他线路');
+
+    if (!saveOutcome.savedFid) {
+      if (isQuarkQuotaFailure(saveOutcome)) {
+        throw new Error('夸克网盘剩余空间不足，请清理空间或切换其他线路');
+      }
+      if (isCloudShareDead(saveOutcome.code, saveOutcome.message)) {
+        throw new Error('该分享链接已失效，请切换其他线路');
+      }
+      throw new Error(
+        saveOutcome.message
+          ? `转存失败：${saveOutcome.message}`
+          : '转存未成功，请检查网盘剩余空间或切换其他线路'
+      );
     }
-    throw new Error(
-      saveOutcome.message
-        ? `转存失败：${saveOutcome.message}`
-        : '转存未成功，请检查网盘剩余空间或切换其他线路'
-    );
-  }
 
-  if (tempDirFid !== '0') {
-    trackActiveNetdiskTemp({
-      provider: 'quark',
-      itemId: saveOutcome.savedFid,
-      fileName,
-      containerId: tempDirFid,
-      trackedAt: Date.now(),
-    });
-  }
+    clearTempDeleted('quark', saveOutcome.savedFid);
+    if (tempDirFid !== '0') {
+      trackActiveNetdiskTemp({
+        provider: 'quark',
+        itemId: saveOutcome.savedFid,
+        fileName,
+        containerId: tempDirFid,
+        trackedAt: Date.now(),
+      });
+    }
 
-  return resolveQuarkOwnedFilePlayback(saveOutcome.savedFid, fileName, preferMode);
+    try {
+      return await resolveQuarkOwnedFilePlayback(saveOutcome.savedFid, fileName, preferMode);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (!isCloudAuthRequiredError(msg) && isFileNotFoundError(undefined, msg)) {
+        await new Promise((r) => setTimeout(r, 300));
+        return resolveQuarkOwnedFilePlayback(saveOutcome.savedFid, fileName, preferMode);
+      }
+      throw err;
+    }
+  });
 }
 
 export async function resolveQuarkPlayStream(protoUrl: string): Promise<string> {
@@ -3697,8 +3841,10 @@ async function deleteUcFiles(
     new Set(fids.map((f) => f.trim()).filter((f) => f && f !== '0' && f !== opts.tempDirFid))
   );
   if (safeFids.length === 0) return;
+  for (const f of safeFids) markTempDeleted('uc', f);
+
   const delUrl = new URL('/1/clouddrive/file/delete?pr=UCBrowser&fr=pc', UC_PC_API_BASE).toString();
-  await proxyFetch(delUrl, {
+  const delRes = await proxyFetch(delUrl, {
     method: 'POST',
     ua: UC_PC_UA,
     origin: UC_DRIVE_ORIGIN,
@@ -3710,7 +3856,39 @@ async function deleteUcFiles(
       filelist: safeFids,
       exclude_fids: [],
     }),
-  }).catch(() => {});
+  }).catch(() => null);
+
+  if (delRes && delRes.ok) {
+    const delJson = (await delRes.json().catch(() => ({}))) as {
+      data?: { task_id?: string };
+    };
+    const taskId = delJson.data?.task_id;
+    if (taskId) {
+      const delays = [80, 140, 220, 320, 420];
+      for (let retry = 0; retry < delays.length; retry++) {
+        await new Promise((r) => setTimeout(r, delays[retry]));
+        const tUrl = new URL('/1/clouddrive/task', UC_PC_API_BASE);
+        tUrl.searchParams.set('pr', 'UCBrowser');
+        tUrl.searchParams.set('fr', 'pc');
+        tUrl.searchParams.set('task_id', taskId);
+        tUrl.searchParams.set('retry_index', String(retry));
+        const tRes = await proxyFetch(tUrl.toString(), {
+          ua: UC_PC_UA,
+          origin: UC_DRIVE_ORIGIN,
+          referer: UC_DRIVE_REFERER,
+          cookie,
+        }).catch(() => null);
+        if (!tRes) break;
+        const tJson = (await tRes.json().catch(() => ({}))) as {
+          code?: number;
+          data?: { status?: number };
+        };
+        if ((tJson.code && tJson.code !== 0) || tJson.data?.status === 2 || tJson.data?.status === 3) {
+          break;
+        }
+      }
+    }
+  }
 
   if (opts.purgeRecycle !== false) {
     await purgeUcRecycleEntries(cookie, {
@@ -3861,13 +4039,20 @@ export async function resolveUcPlayPlayback(protoUrl: string): Promise<CloudReso
     }
   }
 
-  const runAuthenticatedUcSave = async (): Promise<string> => {
+  let reusedCachedFid = false;
+  const runAuthenticatedUcSave = async (skipCachedLookup = false): Promise<string> => {
     const tempDirFid = await ensureUcTempDir(cookie);
-    if (tempDirFid !== '0') {
+    if (!skipCachedLookup && tempDirFid !== '0') {
       const cachedItems = await listUcUserDir(tempDirFid, cookie);
       cookie = getCloudCredentials().ucCookie.trim() || cookie;
-      const hit = cachedItems.find((item) => !item.dir && item.file_name === fileName);
+      const hit = cachedItems.find(
+        (item) =>
+          !item.dir &&
+          item.file_name === fileName &&
+          !isTempRecentlyDeleted('uc', item.fid)
+      );
       if (hit?.fid) {
+        reusedCachedFid = true;
         trackActiveNetdiskTemp({
           provider: 'uc',
           itemId: hit.fid,
@@ -3878,7 +4063,10 @@ export async function resolveUcPlayPlayback(protoUrl: string): Promise<CloudReso
         return hit.fid;
       }
       const cachedFiles = cachedItems.filter(
-        (item) => !item.dir && !isProtectedSyncPathOrName(item.file_name)
+        (item) =>
+          !item.dir &&
+          !isProtectedSyncPathOrName(item.file_name) &&
+          !isTempRecentlyDeleted('uc', item.fid)
       );
       if (cachedFiles.length >= 20) {
         const oldest = cachedFiles.slice(12);
@@ -4005,13 +4193,15 @@ export async function resolveUcPlayPlayback(protoUrl: string): Promise<CloudReso
       }
     }
     if (!ucSave.fid && isUcQuotaFailure(ucSave) && tempDirFid !== '0') {
-      await cleanupNetdiskTempCache({ provider: 'uc', keepActive: false });
+      await cleanupSingleProviderTempCache('uc', false);
       ucSave = await attemptUcSaveWithUaFallback();
     }
     if (!ucSave.fid && isCloudShareDead(ucSave.code, ucSave.message)) {
       ucShareDead = true;
     }
     if (ucSave.fid && tempDirFid !== '0') {
+      reusedCachedFid = false;
+      clearTempDeleted('uc', ucSave.fid);
       trackActiveNetdiskTemp({
         provider: 'uc',
         itemId: ucSave.fid,
@@ -4023,271 +4213,286 @@ export async function resolveUcPlayPlayback(protoUrl: string): Promise<CloudReso
     return ucSave.fid;
   };
 
-  for (let saveTry = 0; saveTry < 2; saveTry++) {
-    try {
-      savedFid = await runAuthenticatedUcSave();
-      saveHitAuthFailure = false;
-      break;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
-      if (isCloudAuthRequiredError(msg)) {
-        saveHitAuthFailure = true;
-        cachedTempDirFidByProvider.clear();
-        if (saveTry === 0) {
-          cookie = await ensureFreshUcSessionCookie(cookie, true);
-          continue;
-        }
-      }
-      break;
-    }
-  }
-
-  const requestUcDownloadStream = async (
-    dlBody: Record<string, unknown>,
-    activeCookie: string | undefined
-  ): Promise<{
-    stream: CloudResolvedStream | null;
-    authFailed: boolean;
-    code?: number;
-    message?: string;
-  }> => {
-    const dlUrl = new URL('/1/clouddrive/file/download', UC_PC_API_BASE);
-    dlUrl.searchParams.set('entry', 'ft');
-    dlUrl.searchParams.set('pr', 'UCBrowser');
-    dlUrl.searchParams.set('fr', 'pc');
-
-    const directRes = await proxyFetch(dlUrl.toString(), {
-      method: 'POST',
-      ua: UC_PC_UA,
-      origin: UC_DRIVE_ORIGIN,
-      referer: UC_DRIVE_REFERER,
-      cookie: activeCookie,
-      captureCookies: true,
-      contentType: 'application/json',
-      body: JSON.stringify(dlBody),
-    });
-    const setCk = directRes.headers.get('X-TVBox-Set-Cookie') || '';
-    let mergedStreamCookie = activeCookie || '';
-    if (setCk) {
-      mergedStreamCookie = mergeCookies(mergedStreamCookie, setCk);
-      if (activeCookie) {
-        cookie = syncRotatedDriveCookie('uc', cookie, directRes);
-      }
-    }
-
-    const directJson = (await directRes.json().catch(() => ({}))) as {
-      status?: number;
-      code?: number;
-      data?: Array<{ download_url?: string }>;
-      message?: string;
-    };
-    if (
-      isUpstreamAuthFailure(
-        directRes.status,
-        directJson.code,
-        directJson.status,
-        directJson.message
-      )
-    ) {
-      return {
-        stream: null,
-        authFailed: true,
-        code: directJson.code,
-        message: directJson.message,
-      };
-    }
-
-    const downloadUrl = directJson.data?.[0]?.download_url || '';
-    if (!downloadUrl) {
-      return {
-        stream: null,
-        authFailed: false,
-        code: directJson.code,
-        message: directJson.message,
-      };
-    }
-
-    const compactedCk = compactCloudCookieForUrl(mergedStreamCookie);
-    const liveness = await probeRawStreamPlayable(downloadUrl, {
-      ua: UC_PC_UA,
-      referer: UC_DRIVE_REFERER,
-      cookie: compactedCk,
-    });
-    if (liveness === 'ok') {
-      return {
-        stream: {
-          streamUrl: buildProxiedUrl(downloadUrl, {
-            ua: UC_PC_UA,
-            referer: UC_DRIVE_REFERER,
-            cookie: compactedCk,
-            isMediaStream: true,
-            isCloudNetdisk: true,
-          }),
-          rawUrl: downloadUrl,
-          format: /\.mkv$/i.test(fileName) ? 'mkv' : 'mp4',
-          resolutionLabel: '原画',
-        },
-        authFailed: false,
-      };
-    }
-    return { stream: null, authFailed: liveness === 'auth_rejected' };
-  };
-
-  const tryUcRawDownload = async (): Promise<CloudResolvedStream | null> => {
-    if (savedFid) {
-      for (let attempt = 0; attempt < 2; attempt++) {
-        const ownedOut = await requestUcDownloadStream({ fids: [savedFid] }, cookie);
-        if (ownedOut.stream) return ownedOut.stream;
-        if (ownedOut.authFailed && attempt === 0) {
-          cookie = await ensureFreshUcSessionCookie(cookie, true);
-          continue;
-        }
-        if (ownedOut.authFailed) {
+  return withProviderTempLock('uc', async () => {
+    for (let saveTry = 0; saveTry < 2; saveTry++) {
+      try {
+        savedFid = await runAuthenticatedUcSave(false);
+        saveHitAuthFailure = false;
+        break;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '';
+        if (isCloudAuthRequiredError(msg)) {
           saveHitAuthFailure = true;
+          cachedTempDirFidByProvider.clear();
+          if (saveTry === 0) {
+            cookie = await ensureFreshUcSessionCookie(cookie, true);
+            continue;
+          }
         }
         break;
       }
     }
 
-    // Fallback: direct share download via `entry=ft` (`__pugs` capture + 32x parallel Range engine)
-    if (fid && pwdId && stoken) {
-      for (let shareAttempt = 0; shareAttempt < 3; shareAttempt++) {
-        const sharePayload = {
-          fids: [fid],
-          pwd_id: pwdId,
-          stoken,
-          fids_token: [fidToken],
-        };
-        const withCookieOut = await requestUcDownloadStream(sharePayload, cookie || undefined);
-        if (withCookieOut.stream) return withCookieOut.stream;
+    const requestUcDownloadStream = async (
+      dlBody: Record<string, unknown>,
+      activeCookie: string | undefined
+    ): Promise<{
+      stream: CloudResolvedStream | null;
+      authFailed: boolean;
+      code?: number;
+      message?: string;
+    }> => {
+      const dlUrl = new URL('/1/clouddrive/file/download', UC_PC_API_BASE);
+      dlUrl.searchParams.set('entry', 'ft');
+      dlUrl.searchParams.set('pr', 'UCBrowser');
+      dlUrl.searchParams.set('fr', 'pc');
 
-        if (isCloudShareTokenExpired(withCookieOut.code, withCookieOut.message)) {
-          if (await refreshUcShareSession(shareAttempt > 0)) {
-            continue;
+      const directRes = await proxyFetch(dlUrl.toString(), {
+        method: 'POST',
+        ua: UC_PC_UA,
+        origin: UC_DRIVE_ORIGIN,
+        referer: UC_DRIVE_REFERER,
+        cookie: activeCookie,
+        captureCookies: true,
+        contentType: 'application/json',
+        body: JSON.stringify(dlBody),
+      });
+      const setCk = directRes.headers.get('X-TVBox-Set-Cookie') || '';
+      let mergedStreamCookie = activeCookie || '';
+      if (setCk) {
+        mergedStreamCookie = mergeCookies(mergedStreamCookie, setCk);
+        if (activeCookie) {
+          cookie = syncRotatedDriveCookie('uc', cookie, directRes);
+        }
+      }
+
+      const directJson = (await directRes.json().catch(() => ({}))) as {
+        status?: number;
+        code?: number;
+        data?: Array<{ download_url?: string }>;
+        message?: string;
+      };
+      if (
+        isUpstreamAuthFailure(
+          directRes.status,
+          directJson.code,
+          directJson.status,
+          directJson.message
+        )
+      ) {
+        return {
+          stream: null,
+          authFailed: true,
+          code: directJson.code,
+          message: directJson.message,
+        };
+      }
+
+      const downloadUrl = directJson.data?.[0]?.download_url || '';
+      if (!downloadUrl) {
+        return {
+          stream: null,
+          authFailed: false,
+          code: directJson.code,
+          message: directJson.message,
+        };
+      }
+
+      const compactedCk = compactCloudCookieForUrl(mergedStreamCookie);
+      const liveness = await probeRawStreamPlayable(downloadUrl, {
+        ua: UC_PC_UA,
+        referer: UC_DRIVE_REFERER,
+        cookie: compactedCk,
+      });
+      if (liveness === 'ok') {
+        return {
+          stream: {
+            streamUrl: buildProxiedUrl(downloadUrl, {
+              ua: UC_PC_UA,
+              referer: UC_DRIVE_REFERER,
+              cookie: compactedCk,
+              isMediaStream: true,
+              isCloudNetdisk: true,
+            }),
+            rawUrl: downloadUrl,
+            format: /\.mkv$/i.test(fileName) ? 'mkv' : 'mp4',
+            resolutionLabel: '原画',
+          },
+          authFailed: false,
+        };
+      }
+      return { stream: null, authFailed: liveness === 'auth_rejected' };
+    };
+
+    const tryUcRawDownload = async (): Promise<CloudResolvedStream | null> => {
+      for (let round = 0; round < 2; round++) {
+        if (savedFid) {
+          for (let attempt = 0; attempt < 2; attempt++) {
+            const ownedOut = await requestUcDownloadStream({ fids: [savedFid] }, cookie);
+            if (ownedOut.stream) return ownedOut.stream;
+            if (ownedOut.authFailed && attempt === 0) {
+              cookie = await ensureFreshUcSessionCookie(cookie, true);
+              continue;
+            }
+            if (ownedOut.authFailed) {
+              saveHitAuthFailure = true;
+            }
+            break;
+          }
+          if (round === 0 && reusedCachedFid && !saveHitAuthFailure) {
+            markTempDeleted('uc', savedFid);
+            if (activePlaybackNetdiskTemp?.provider === 'uc' && activePlaybackNetdiskTemp.itemId === savedFid) {
+              activePlaybackNetdiskTemp = null;
+            }
+            trackedNetdiskTempEntries.delete(`uc::${savedFid}`);
+            reusedCachedFid = false;
+            savedFid = await runAuthenticatedUcSave(true).catch(() => '');
+            if (savedFid) continue;
           }
         }
+        break;
+      }
 
-        if (cookie) {
-          const cleanAnonOut = await requestUcDownloadStream(sharePayload, undefined);
-          if (cleanAnonOut.stream) return cleanAnonOut.stream;
-          if (isCloudShareTokenExpired(cleanAnonOut.code, cleanAnonOut.message)) {
+      // Fallback: direct share download via `entry=ft` (`__pugs` capture + parallel Range engine)
+      if (fid && pwdId && stoken) {
+        for (let shareAttempt = 0; shareAttempt < 3; shareAttempt++) {
+          const sharePayload = {
+            fids: [fid],
+            pwd_id: pwdId,
+            stoken,
+            fids_token: [fidToken],
+          };
+          const withCookieOut = await requestUcDownloadStream(sharePayload, cookie || undefined);
+          if (withCookieOut.stream) return withCookieOut.stream;
+
+          if (isCloudShareTokenExpired(withCookieOut.code, withCookieOut.message)) {
             if (await refreshUcShareSession(shareAttempt > 0)) {
               continue;
             }
           }
-          if (cleanAnonOut.authFailed) saveHitAuthFailure = true;
-        } else if (withCookieOut.authFailed) {
-          saveHitAuthFailure = true;
+
+          if (cookie) {
+            const cleanAnonOut = await requestUcDownloadStream(sharePayload, undefined);
+            if (cleanAnonOut.stream) return cleanAnonOut.stream;
+            if (isCloudShareTokenExpired(cleanAnonOut.code, cleanAnonOut.message)) {
+              if (await refreshUcShareSession(shareAttempt > 0)) {
+                continue;
+              }
+            }
+            if (cleanAnonOut.authFailed) saveHitAuthFailure = true;
+          } else if (withCookieOut.authFailed) {
+            saveHitAuthFailure = true;
+          }
+          break;
         }
-        break;
       }
-    }
 
-    return null;
-  };
-
-  const tryUcCloudHls = async (): Promise<CloudResolvedStream | null> => {
-    if (!savedFid) return null;
-    const callUcVideoPlay = async (resolutions: string, activeUa = UC_PC_UA) => {
-      const playUrl = new URL('/1/clouddrive/file/v2/play', UC_PC_API_BASE);
-      playUrl.searchParams.set('pr', 'UCBrowser');
-      playUrl.searchParams.set('fr', 'pc');
-      const pRes = await proxyFetch(playUrl.toString(), {
-        method: 'POST',
-        ua: activeUa,
-        origin: UC_DRIVE_ORIGIN,
-        referer: UC_DRIVE_REFERER,
-        cookie,
-        captureCookies: true,
-        contentType: 'application/json',
-        body: JSON.stringify({
-          fid: savedFid,
-          resolutions,
-          supports: 'fmp4,m3u8',
-        }),
-      });
-      cookie = syncRotatedDriveCookie('uc', cookie, pRes);
-      const pJson = (await pRes.json().catch(() => ({}))) as {
-        status?: number;
-        code?: number;
-        message?: string;
-        data?: { video_list?: ClouddriveVideoPlayItem[] };
-      };
-      return { httpStatus: pRes.status, json: pJson, usedUa: activeUa };
+      return null;
     };
 
-    let playAttempt = await callUcVideoPlay('normal,low,high,super,2k,4k', UC_PC_UA);
-    if (
-      isUpstreamAuthFailure(
-        playAttempt.httpStatus,
-        playAttempt.json.code,
-        playAttempt.json.status,
-        playAttempt.json.message
-      )
-    ) {
-      playAttempt = await callUcVideoPlay('normal,low,high,super,2k,4k', BROWSER_HTML_UA);
-    }
-    if (
-      isUpstreamAuthFailure(
-        playAttempt.httpStatus,
-        playAttempt.json.code,
-        playAttempt.json.status,
-        playAttempt.json.message
-      )
-    ) {
-      saveHitAuthFailure = true;
-      return null;
-    }
-    const winningPlayUa = playAttempt.usedUa;
-    if (playAttempt.json.code === 21111) {
-      playAttempt = await callUcVideoPlay('', winningPlayUa);
-    }
-    const transcodeDelays = [1500, 2200, 3000];
-    for (let i = 0; i < transcodeDelays.length && playAttempt.json.code === 21002; i++) {
-      await new Promise((r) => setTimeout(r, transcodeDelays[i]));
-      playAttempt = await callUcVideoPlay('', winningPlayUa);
-    }
-
-    const picked = pickBestCloudHlsVariant(playAttempt.json.data?.video_list || []);
-    if (picked) {
-      const blobUrl = await fetchAndRewriteCloudHlsManifest(picked.url, {
-        ua: winningPlayUa,
-        origin: UC_DRIVE_ORIGIN,
-        referer: UC_DRIVE_REFERER,
-        cookie,
-      });
-      if (blobUrl) {
-        return {
-          streamUrl: blobUrl,
-          rawUrl: picked.url,
-          format: 'hls',
-          resolutionLabel: picked.label,
+    const tryUcCloudHls = async (): Promise<CloudResolvedStream | null> => {
+      if (!savedFid) return null;
+      const callUcVideoPlay = async (resolutions: string, activeUa = UC_PC_UA) => {
+        const playUrl = new URL('/1/clouddrive/file/v2/play', UC_PC_API_BASE);
+        playUrl.searchParams.set('pr', 'UCBrowser');
+        playUrl.searchParams.set('fr', 'pc');
+        const pRes = await proxyFetch(playUrl.toString(), {
+          method: 'POST',
+          ua: activeUa,
+          origin: UC_DRIVE_ORIGIN,
+          referer: UC_DRIVE_REFERER,
+          cookie,
+          captureCookies: true,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            fid: savedFid,
+            resolutions,
+            supports: 'fmp4,m3u8',
+          }),
+        });
+        cookie = syncRotatedDriveCookie('uc', cookie, pRes);
+        const pJson = (await pRes.json().catch(() => ({}))) as {
+          status?: number;
+          code?: number;
+          message?: string;
+          data?: { video_list?: ClouddriveVideoPlayItem[] };
         };
+        return { httpStatus: pRes.status, json: pJson, usedUa: activeUa };
+      };
+
+      let playAttempt = await callUcVideoPlay('normal,low,high,super,2k,4k', UC_PC_UA);
+      if (
+        isUpstreamAuthFailure(
+          playAttempt.httpStatus,
+          playAttempt.json.code,
+          playAttempt.json.status,
+          playAttempt.json.message
+        )
+      ) {
+        playAttempt = await callUcVideoPlay('normal,low,high,super,2k,4k', BROWSER_HTML_UA);
       }
+      if (
+        isUpstreamAuthFailure(
+          playAttempt.httpStatus,
+          playAttempt.json.code,
+          playAttempt.json.status,
+          playAttempt.json.message
+        )
+      ) {
+        saveHitAuthFailure = true;
+        return null;
+      }
+      const winningPlayUa = playAttempt.usedUa;
+      if (playAttempt.json.code === 21111) {
+        playAttempt = await callUcVideoPlay('', winningPlayUa);
+      }
+      const transcodeDelays = [1500, 2200, 3000];
+      for (let i = 0; i < transcodeDelays.length && playAttempt.json.code === 21002; i++) {
+        await new Promise((r) => setTimeout(r, transcodeDelays[i]));
+        playAttempt = await callUcVideoPlay('', winningPlayUa);
+      }
+
+      const picked = pickBestCloudHlsVariant(playAttempt.json.data?.video_list || []);
+      if (picked) {
+        const blobUrl = await fetchAndRewriteCloudHlsManifest(picked.url, {
+          ua: winningPlayUa,
+          origin: UC_DRIVE_ORIGIN,
+          referer: UC_DRIVE_REFERER,
+          cookie,
+        });
+        if (blobUrl) {
+          return {
+            streamUrl: blobUrl,
+            rawUrl: picked.url,
+            format: 'hls',
+            resolutionLabel: picked.label,
+          };
+        }
+      }
+      return null;
+    };
+
+    if (preferMode === 'raw') {
+      const raw = await tryUcRawDownload();
+      if (raw) return raw;
+    } else {
+      const hls = await tryUcCloudHls();
+      if (hls) return hls;
     }
-    return null;
-  };
 
-  if (preferMode === 'raw') {
-    const raw = await tryUcRawDownload();
-    if (raw) return raw;
-  } else {
-    const hls = await tryUcCloudHls();
-    if (hls) return hls;
-  }
+    if (saveHitAuthFailure) {
+      throw makeCloudAuthError('uc', 'UC 网盘登录已失效，请重新扫码登录');
+    }
+    if (ucShareDead) {
+      throw new Error('该分享链接已失效，请切换其他线路');
+    }
 
-  if (saveHitAuthFailure) {
-    throw makeCloudAuthError('uc', 'UC 网盘登录已失效，请重新扫码登录');
-  }
-  if (ucShareDead) {
-    throw new Error('该分享链接已失效，请切换其他线路');
-  }
-
-  throw new Error(
-    preferMode === 'raw'
-      ? '无法获取 UC 网盘原画直链，请重试、使用外部播放器或手动切换线路'
-      : '无法获取 UC 网盘普画播放流，请重试或手动切换线路'
-  );
+    throw new Error(
+      preferMode === 'raw'
+        ? '无法获取 UC 网盘原画直链，请重试、使用外部播放器或手动切换线路'
+        : '无法获取 UC 网盘普画播放流，请重试或手动切换线路'
+    );
+  });
 }
 
 export async function resolveUcPlayStream(protoUrl: string): Promise<string> {
@@ -4826,119 +5031,150 @@ export async function resolveBaiduPlayPlayback(protoUrl: string): Promise<CloudR
     throw new Error('该百度网盘分享已失效，请切换其他线路');
   }
 
-  const tempDirPath = await ensureBaiduTempDir(cookie, referer, bdstoken);
-  const diskReferer = `${new URL('/', BAIDU_PAN_REF_URL).origin}/disk/main`;
-  if (tempDirPath !== '/') {
-    const cachedItems = await listBaiduUserDir(tempDirPath, cookie, diskReferer);
-    const hit = cachedItems.find((item) => item.isdir === 0 && item.server_filename === fileName);
-    if (hit?.path) {
+  return withProviderTempLock('baidu', async () => {
+    const tempDirPath = await ensureBaiduTempDir(cookie, referer, bdstoken);
+    const diskReferer = `${new URL('/', BAIDU_PAN_REF_URL).origin}/disk/main`;
+    if (tempDirPath !== '/') {
+      const cachedItems = await listBaiduUserDir(tempDirPath, cookie, diskReferer);
+      const hit = cachedItems.find(
+        (item) =>
+          item.isdir === 0 &&
+          item.server_filename === fileName &&
+          !isTempRecentlyDeleted('baidu', item.path)
+      );
+      if (hit?.path) {
+        try {
+          const stream = await resolveBaiduOwnedPathPlayback(
+            hit.path,
+            fileName,
+            cookie,
+            diskReferer,
+            bdstoken,
+            mode
+          );
+          trackActiveNetdiskTemp({
+            provider: 'baidu',
+            itemId: hit.path,
+            fileName,
+            containerId: tempDirPath,
+            trackedAt: Date.now(),
+          });
+          return stream;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : '';
+          if (isCloudAuthRequiredError(msg)) {
+            throw err;
+          }
+          markTempDeleted('baidu', hit.path);
+          if (activePlaybackNetdiskTemp?.provider === 'baidu' && activePlaybackNetdiskTemp.itemId === hit.path) {
+            activePlaybackNetdiskTemp = null;
+          }
+          trackedNetdiskTempEntries.delete(`baidu::${hit.path}`);
+        }
+      }
+      const cachedFiles = cachedItems.filter(
+        (item) =>
+          item.isdir === 0 &&
+          !isProtectedSyncPathOrName(item.path) &&
+          !isTempRecentlyDeleted('baidu', item.path)
+      );
+      if (cachedFiles.length >= 16) {
+        const oldest = cachedFiles.slice(10);
+        void deleteBaiduFiles(
+          oldest.map((f) => f.path),
+          cookie,
+          diskReferer,
+          bdstoken,
+          { fsIds: oldest.map((f) => f.fs_id) }
+        );
+      }
+    }
+
+    const executeBaiduTransfer = async () => {
+      const transferUrl = new URL('/share/transfer', BAIDU_PAN_REF_URL);
+      transferUrl.searchParams.set('shareid', String(shareId));
+      transferUrl.searchParams.set('from', String(uk));
+      if (bdstoken) transferUrl.searchParams.set('bdstoken', bdstoken);
+      transferUrl.searchParams.set('channel', 'chunlei');
+      transferUrl.searchParams.set('web', '1');
+      transferUrl.searchParams.set('clienttype', '0');
+      transferUrl.searchParams.set('app_id', '250528');
+      transferUrl.searchParams.set('ondup', 'overwrite');
+
+      const tfBody = new URLSearchParams();
+      tfBody.set('fsidlist', `[${fsId}]`);
+      tfBody.set('path', tempDirPath);
+
+      const tfRes = await proxyFetch(transferUrl.toString(), {
+        method: 'POST',
+        ua: BROWSER_HTML_UA,
+        referer,
+        cookie,
+        contentType: 'application/x-www-form-urlencoded',
+        body: tfBody.toString(),
+      });
+      return (await tfRes.json().catch(() => ({}))) as {
+        errno?: number;
+        show_msg?: string;
+        errmsg?: string;
+        extra?: { list?: Array<{ to?: string }> };
+      };
+    };
+
+    const isBaiduQuotaFailure = (res: { errno?: number; show_msg?: string; errmsg?: string }) =>
+      res.errno === -10 ||
+      res.errno === -32 ||
+      res.errno === 114 ||
+      res.errno === 31075 ||
+      res.errno === 31080 ||
+      res.errno === 31112 ||
+      /空间不足|容量不足|空间已满|容量已满|超出.*(?:容量|空间|上限)|quota|space/i.test(
+        `${res.show_msg || ''} ${res.errmsg || ''}`
+      );
+
+    let tfJson = await executeBaiduTransfer();
+
+    if (tfJson.errno === -4 || tfJson.errno === -6) {
+      throw makeCloudAuthError('baidu', '百度网盘登录已失效，请重新扫码登录');
+    }
+
+    if (
+      tfJson.errno &&
+      tfJson.errno !== 0 &&
+      tfJson.errno !== 12 &&
+      !tfJson.extra?.list?.[0]?.to &&
+      isBaiduQuotaFailure(tfJson) &&
+      tempDirPath !== '/'
+    ) {
+      await cleanupSingleProviderTempCache('baidu', false);
+      tfJson = await executeBaiduTransfer();
+      if (tfJson.errno === -4 || tfJson.errno === -6) {
+        throw makeCloudAuthError('baidu', '百度网盘登录已失效，请重新扫码登录');
+      }
+    }
+
+    const fallbackDirPrefix = tempDirPath === '/' ? '' : tempDirPath;
+    const savedPath = tfJson.extra?.list?.[0]?.to || `${fallbackDirPrefix}/${fileName}`;
+    if (tfJson.errno && tfJson.errno !== 0 && tfJson.errno !== 12 && !tfJson.extra?.list?.[0]?.to) {
+      if (isBaiduQuotaFailure(tfJson)) {
+        throw new Error('百度网盘剩余空间不足，请清理空间或切换其他线路');
+      }
+      throw new Error(tfJson.show_msg || '百度网盘转存失败，请检查剩余空间或切换其他线路');
+    }
+
+    clearTempDeleted('baidu', savedPath);
+    if (savedPath.startsWith(`/${CLOUD_TEMP_DIR_NAME}/`)) {
       trackActiveNetdiskTemp({
         provider: 'baidu',
-        itemId: hit.path,
+        itemId: savedPath,
         fileName,
         containerId: tempDirPath,
         trackedAt: Date.now(),
       });
-      return resolveBaiduOwnedPathPlayback(hit.path, fileName, cookie, diskReferer, bdstoken, mode);
     }
-    const cachedFiles = cachedItems.filter(
-      (item) => item.isdir === 0 && !isProtectedSyncPathOrName(item.path)
-    );
-    if (cachedFiles.length >= 16) {
-      const oldest = cachedFiles.slice(10);
-      void deleteBaiduFiles(
-        oldest.map((f) => f.path),
-        cookie,
-        diskReferer,
-        bdstoken,
-        { fsIds: oldest.map((f) => f.fs_id) }
-      );
-    }
-  }
 
-  const executeBaiduTransfer = async () => {
-    const transferUrl = new URL('/share/transfer', BAIDU_PAN_REF_URL);
-    transferUrl.searchParams.set('shareid', String(shareId));
-    transferUrl.searchParams.set('from', String(uk));
-    if (bdstoken) transferUrl.searchParams.set('bdstoken', bdstoken);
-    transferUrl.searchParams.set('channel', 'chunlei');
-    transferUrl.searchParams.set('web', '1');
-    transferUrl.searchParams.set('clienttype', '0');
-    transferUrl.searchParams.set('app_id', '250528');
-    transferUrl.searchParams.set('ondup', 'overwrite');
-
-    const tfBody = new URLSearchParams();
-    tfBody.set('fsidlist', `[${fsId}]`);
-    tfBody.set('path', tempDirPath);
-
-    const tfRes = await proxyFetch(transferUrl.toString(), {
-      method: 'POST',
-      ua: BROWSER_HTML_UA,
-      referer,
-      cookie,
-      contentType: 'application/x-www-form-urlencoded',
-      body: tfBody.toString(),
-    });
-    return (await tfRes.json().catch(() => ({}))) as {
-      errno?: number;
-      show_msg?: string;
-      errmsg?: string;
-      extra?: { list?: Array<{ to?: string }> };
-    };
-  };
-
-  const isBaiduQuotaFailure = (res: { errno?: number; show_msg?: string; errmsg?: string }) =>
-    res.errno === -10 ||
-    res.errno === -32 ||
-    res.errno === 114 ||
-    res.errno === 31075 ||
-    res.errno === 31080 ||
-    res.errno === 31112 ||
-    /空间不足|容量不足|空间已满|容量已满|超出.*(?:容量|空间|上限)|quota|space/i.test(
-      `${res.show_msg || ''} ${res.errmsg || ''}`
-    );
-
-  let tfJson = await executeBaiduTransfer();
-
-  if (tfJson.errno === -4 || tfJson.errno === -6) {
-    throw makeCloudAuthError('baidu', '百度网盘登录已失效，请重新扫码登录');
-  }
-
-  if (
-    tfJson.errno &&
-    tfJson.errno !== 0 &&
-    tfJson.errno !== 12 &&
-    !tfJson.extra?.list?.[0]?.to &&
-    isBaiduQuotaFailure(tfJson) &&
-    tempDirPath !== '/'
-  ) {
-    await cleanupNetdiskTempCache({ provider: 'baidu', keepActive: false });
-    tfJson = await executeBaiduTransfer();
-    if (tfJson.errno === -4 || tfJson.errno === -6) {
-      throw makeCloudAuthError('baidu', '百度网盘登录已失效，请重新扫码登录');
-    }
-  }
-
-  const fallbackDirPrefix = tempDirPath === '/' ? '' : tempDirPath;
-  const savedPath = tfJson.extra?.list?.[0]?.to || `${fallbackDirPrefix}/${fileName}`;
-  if (tfJson.errno && tfJson.errno !== 0 && tfJson.errno !== 12 && !tfJson.extra?.list?.[0]?.to) {
-    if (isBaiduQuotaFailure(tfJson)) {
-      throw new Error('百度网盘剩余空间不足，请清理空间或切换其他线路');
-    }
-    throw new Error(tfJson.show_msg || '百度网盘转存失败，请检查剩余空间或切换其他线路');
-  }
-
-  if (savedPath.startsWith(`/${CLOUD_TEMP_DIR_NAME}/`)) {
-    trackActiveNetdiskTemp({
-      provider: 'baidu',
-      itemId: savedPath,
-      fileName,
-      containerId: tempDirPath,
-      trackedAt: Date.now(),
-    });
-  }
-
-  return resolveBaiduOwnedPathPlayback(savedPath, fileName, cookie, diskReferer, bdstoken, mode);
+    return resolveBaiduOwnedPathPlayback(savedPath, fileName, cookie, diskReferer, bdstoken, mode);
+  });
 }
 
 export async function resolveBaiduPlayStream(protoUrl: string): Promise<string> {
@@ -5955,7 +6191,9 @@ export async function cleanupNetdiskTempCache(
   await Promise.allSettled(
     targetProviders.map(async (provider) => {
       if (!hasCloudCredential(provider)) return;
-      const count = await cleanupSingleProviderTempCache(provider, keepActive);
+      const count = await withProviderTempLock(provider, () =>
+        cleanupSingleProviderTempCache(provider, keepActive)
+      );
       deletedCount += count;
       cleanedProviders.push(provider);
     })
@@ -5977,15 +6215,32 @@ export async function releaseActiveNetdiskTempForPlayback(): Promise<boolean> {
 
   if (!isSafeNetdiskTempTarget(entry)) return false;
 
+  // Immediately mark as deleted before awaiting the provider lock so an instant re-enter skips it.
+  markTempDeleted(entry.provider, entry.itemId);
+
+  const stillActive = () =>
+    activePlaybackNetdiskTemp?.provider === entry.provider &&
+    activePlaybackNetdiskTemp?.itemId === entry.itemId;
+
   try {
     if (entry.provider === 'quark') {
       const rawCookie = getCloudCredentials().quarkCookie.trim();
       if (!rawCookie) return false;
       const cookie = await ensureFreshQuarkSessionCookie(rawCookie);
-      await deleteQuarkFiles([entry.itemId], cookie, {
-        purgeRecycle: true,
-        tempDirFid: entry.containerId,
-        fileNames: entry.fileName ? [entry.fileName] : undefined,
+      const didDelete = await withProviderTempLock('quark', async () => {
+        if (stillActive()) return false;
+        await deleteQuarkFiles([entry.itemId], cookie, {
+          purgeRecycle: false,
+          tempDirFid: entry.containerId,
+          fileNames: entry.fileName ? [entry.fileName] : undefined,
+        });
+        return true;
+      });
+      if (!didDelete) return false;
+      await purgeQuarkRecycleEntries(cookie, {
+        matchFids: new Set([entry.itemId]),
+        matchTempDirFid: entry.containerId,
+        matchNames: entry.fileName ? new Set([entry.fileName]) : undefined,
       });
       return true;
     }
@@ -5994,10 +6249,20 @@ export async function releaseActiveNetdiskTempForPlayback(): Promise<boolean> {
       const rawCookie = getCloudCredentials().ucCookie.trim();
       if (!isValidUcCookie(rawCookie)) return false;
       const cookie = await ensureFreshUcSessionCookie(rawCookie);
-      await deleteUcFiles([entry.itemId], cookie, {
-        purgeRecycle: true,
-        tempDirFid: entry.containerId,
-        fileNames: entry.fileName ? [entry.fileName] : undefined,
+      const didDelete = await withProviderTempLock('uc', async () => {
+        if (stillActive()) return false;
+        await deleteUcFiles([entry.itemId], cookie, {
+          purgeRecycle: false,
+          tempDirFid: entry.containerId,
+          fileNames: entry.fileName ? [entry.fileName] : undefined,
+        });
+        return true;
+      });
+      if (!didDelete) return false;
+      await purgeUcRecycleEntries(cookie, {
+        matchFids: new Set([entry.itemId]),
+        matchTempDirFid: entry.containerId,
+        matchNames: entry.fileName ? new Set([entry.fileName]) : undefined,
       });
       return true;
     }
@@ -6007,8 +6272,16 @@ export async function releaseActiveNetdiskTempForPlayback(): Promise<boolean> {
       if (!cookie) return false;
       const diskReferer = `${new URL('/', BAIDU_PAN_REF_URL).origin}/disk/main`;
       const bdstoken = await fetchBaiduBdstoken(cookie, diskReferer).catch(() => '');
-      await deleteBaiduFiles([entry.itemId], cookie, diskReferer, bdstoken, {
-        purgeRecycle: true,
+      const didDelete = await withProviderTempLock('baidu', async () => {
+        if (stillActive()) return false;
+        await deleteBaiduFiles([entry.itemId], cookie, diskReferer, bdstoken, {
+          purgeRecycle: false,
+        });
+        return true;
+      });
+      if (!didDelete) return false;
+      await purgeBaiduRecycleEntries(cookie, diskReferer, bdstoken, {
+        matchPaths: new Set([entry.itemId]),
       });
       return true;
     }
@@ -6017,12 +6290,15 @@ export async function releaseActiveNetdiskTempForPlayback(): Promise<boolean> {
       const refreshToken = getCloudCredentials().aliRefreshToken.trim();
       if (!refreshToken || !entry.containerId) return false;
       const session = await getAliAuthedSession(refreshToken);
-      const count = await deleteAliFilesPermanently(
-        session.accessToken,
-        entry.containerId,
-        [entry.itemId]
-      );
-      return count > 0;
+      return withProviderTempLock('ali', async () => {
+        if (stillActive()) return false;
+        const count = await deleteAliFilesPermanently(
+          session.accessToken,
+          entry.containerId!,
+          [entry.itemId]
+        );
+        return count > 0;
+      });
     }
   } catch {
     return false;

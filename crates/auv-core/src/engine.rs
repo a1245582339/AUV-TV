@@ -1494,6 +1494,25 @@ impl AuvEngine {
             self.record_spider_episode_flag(site_key, raw, f);
         }
 
+        // Never probe cloud netdisk lines in the background: probing would trigger `TVBox缓存`
+        // temp-file transfers (racing real playback & cleanup) and measure unaccelerated
+        // single-socket speed instead of our 256x local proxy throughput.
+        let is_netdisk_cand = crate::netdisk::cleanup::looks_like_netdisk_episode_url(raw)
+            || crate::netdisk::detect_provider_from_share_url(raw).is_some()
+            || crate::netdisk::detect_provider_from_line_or_url(
+                explicit_flag.as_deref().unwrap_or(""),
+                raw,
+            )
+            .is_some();
+        if is_netdisk_cand {
+            return StreamProbeResult::unavailable(
+                candidate_id,
+                site_key,
+                raw,
+                "网盘线路按需直连加速",
+            );
+        }
+
         let needs_resolve = raw.starts_with(crate::maccms::SPIDER_FLAG_PREFIX)
             || (!target_url.starts_with("http://") && !target_url.starts_with("https://"))
             || site.api.starts_with("csp_");

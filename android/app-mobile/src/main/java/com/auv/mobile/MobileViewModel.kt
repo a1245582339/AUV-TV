@@ -1852,9 +1852,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun releaseNetdiskTempAsync(episodeUrl: String?) {
-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-            runCatching { repo.releaseNetdiskTempForEpisode(episodeUrl) }
-        }
+        repo.releaseNetdiskTempForEpisode(episodeUrl)
     }
 
     private fun retryPlayerAfterCloudLogin(loggedInProvider: String?) {

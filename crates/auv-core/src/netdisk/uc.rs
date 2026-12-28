@@ -500,6 +500,9 @@ pub(crate) async fn delete_temp_fids(rt: &NetdiskRuntime, fids: &[String], cooki
     if fids.is_empty() {
         return;
     }
+    for fid in fids {
+        rt.mark_temp_deleted(CloudProvider::Uc, fid);
+    }
     let mut req = HttpRequest::post_json(
         format!("{}/1/clouddrive/file/delete?pr=UCBrowser&fr=pc", UC_PC_API_BASE),
         json!({ "action_type": 2, "filelist": fids, "exclude_fids": [] }).to_string(),
@@ -508,7 +511,41 @@ pub(crate) async fn delete_temp_fids(rt: &NetdiskRuntime, fids: &[String], cooki
     req.origin = Some(UC_DRIVE_ORIGIN.to_string());
     req.referer = Some(UC_DRIVE_REFERER.to_string());
     req.cookie = Some(cookie.to_string());
-    let _ = rt.transport.send(req).await;
+    let Ok(res) = rt.transport.send(req).await else {
+        return;
+    };
+    let val: Value = res.json().unwrap_or(Value::Null);
+    if let Some(task_id) = val
+        .pointer("/data/task_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        for (retry, ms) in [80u64, 140, 220, 320, 420].iter().enumerate() {
+            tokio::time::sleep(Duration::from_millis(*ms)).await;
+            let t_url = format!(
+                "{}/1/clouddrive/task?pr=UCBrowser&fr=pc&task_id={}&retry_index={}",
+                UC_PC_API_BASE, task_id, retry
+            );
+            let mut tr = HttpRequest::get(t_url);
+            tr.ua = Some(UC_PC_UA.to_string());
+            tr.origin = Some(UC_DRIVE_ORIGIN.to_string());
+            tr.referer = Some(UC_DRIVE_REFERER.to_string());
+            tr.cookie = Some(cookie.to_string());
+            let Ok(tres) = rt.transport.send(tr).await else {
+                break;
+            };
+            let tv: Value = tres.json().unwrap_or(Value::Null);
+            if tv.get("code").and_then(|v| v.as_i64()).unwrap_or(0) != 0 {
+                break;
+            }
+            if matches!(
+                tv.pointer("/data/status").and_then(|v| v.as_i64()),
+                Some(2) | Some(3)
+            ) {
+                break;
+            }
+        }
+    }
 }
 
 async fn ensure_temp_dir(rt: &NetdiskRuntime, cookie: &str) -> AuvResult<String> {
@@ -716,27 +753,55 @@ pub async fn resolve_play_playback(
     let mut quota_cleaned = false;
     let mut share_dead = false;
 
+    // Serialize TVBox缓存 lookup + save against concurrent exit-cleanup deletions.
+    let temp_lock = rt.temp_op_lock(CloudProvider::Uc);
+    let _temp_guard = temp_lock.lock().await;
+
     let temp_dir_fid = ensure_temp_dir(rt, &cookie).await.unwrap_or_else(|_| "0".into());
     let mut saved_fid = String::new();
+    let mut reused_cached_fid = false;
     if temp_dir_fid != "0" {
         if let Ok(items) = list_user_dir(rt, &temp_dir_fid, &cookie).await {
-            if let Some(hit) = items.iter().find(|it| !it.is_dir() && it.file_name == file_name) {
+            if let Some(hit) = items.iter().find(|it| {
+                !it.is_dir()
+                    && it.file_name == file_name
+                    && !rt.is_temp_recently_deleted(CloudProvider::Uc, &it.fid)
+            }) {
                 saved_fid = hit.fid.clone();
+                reused_cached_fid = true;
             }
         }
     }
 
-    if saved_fid.is_empty() {
+    async fn save_fresh_uc_temp(
+        rt: &NetdiskRuntime,
+        cookie: &mut String,
+        temp_dir_fid: &str,
+        pwd_id: &str,
+        stoken: &mut String,
+        fid: &mut String,
+        fid_token: &mut String,
+        share_pdir_fid: &mut String,
+        file_name: &str,
+        stoken_refreshed: &mut bool,
+        fid_refreshed: &mut bool,
+        quota_cleaned: &mut bool,
+        share_dead: &mut bool,
+    ) -> AuvResult<String> {
+        let mut out_fid = String::new();
         for attempt in 0..4 {
             let mut req = HttpRequest::post_json(
-                format!("{}/1/clouddrive/share/sharepage/save?pr=UCBrowser&fr=pc", UC_PC_API_BASE),
+                format!(
+                    "{}/1/clouddrive/share/sharepage/save?pr=UCBrowser&fr=pc",
+                    UC_PC_API_BASE
+                ),
                 json!({
-                    "fid_list": [fid],
-                    "fid_token_list": [fid_token],
+                    "fid_list": [fid.as_str()],
+                    "fid_token_list": [fid_token.as_str()],
                     "to_pdir_fid": temp_dir_fid,
                     "pwd_id": pwd_id,
-                    "stoken": stoken,
-                    "pdir_fid": if share_pdir_fid.is_empty() { "0" } else { &share_pdir_fid },
+                    "stoken": stoken.as_str(),
+                    "pdir_fid": if share_pdir_fid.is_empty() { "0" } else { share_pdir_fid.as_str() },
                     "scene": "link",
                 })
                 .to_string(),
@@ -749,11 +814,14 @@ pub async fn resolve_play_playback(
             let Ok(res) = rt.transport.send(req).await else {
                 break;
             };
-            cookie = rt.sync_rotated_cookie(CloudProvider::Uc, &cookie, &res.set_cookies);
+            *cookie = rt.sync_rotated_cookie(CloudProvider::Uc, cookie, &res.set_cookies);
             let val: Value = res.json().unwrap_or(Value::Null);
             let code = val.get("code").and_then(|v| v.as_i64());
             let status_f = val.get("status").and_then(|v| v.as_i64());
-            let msg = val.get("message").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let msg = val
+                .get("message")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
             if is_upstream_auth_failure(res.status, code, status_f, msg.as_deref()) {
                 return Err(AuvError::auth_required(
                     CloudProvider::Uc,
@@ -794,7 +862,7 @@ pub async fn resolve_play_playback(
                             .pointer("/data/save_as/save_as_top_fids/0")
                             .and_then(|v| v.as_str())
                         {
-                            saved_fid = top.to_string();
+                            out_fid = top.to_string();
                         }
                         break;
                     }
@@ -802,56 +870,79 @@ pub async fn resolve_play_playback(
                         break;
                     }
                 }
-                if !saved_fid.is_empty() {
+                if !out_fid.is_empty() {
                     break;
                 }
             }
 
             if is_cloud_share_dead(code, None, msg.as_deref()) {
-                share_dead = true;
+                *share_dead = true;
                 break;
             }
             if is_cloud_share_token_expired(code, None, msg.as_deref()) && attempt < 2 {
-                if !stoken_refreshed {
-                    stoken_refreshed = true;
-                    let pass = rt.get_passcode(CloudProvider::Uc, &pwd_id);
+                if !*stoken_refreshed {
+                    *stoken_refreshed = true;
+                    let pass = rt.get_passcode(CloudProvider::Uc, pwd_id);
                     let (ntok, tc, tm) =
-                        request_stoken_detailed(rt, &pwd_id, &pass, Some(&cookie)).await;
+                        request_stoken_detailed(rt, pwd_id, &pass, Some(cookie)).await;
                     if !ntok.is_empty() {
-                        stoken = ntok;
-                        rt.set_fresh_share_session(CloudProvider::Uc, &pwd_id, &stoken, None);
+                        *stoken = ntok;
+                        rt.set_fresh_share_session(CloudProvider::Uc, pwd_id, stoken, None);
                         continue;
                     } else if is_cloud_share_dead(tc, None, tm.as_deref()) {
-                        share_dead = true;
+                        *share_dead = true;
                         break;
                     }
                 }
-                if !fid_refreshed && !stoken.is_empty() {
-                    fid_refreshed = true;
+                if !*fid_refreshed && !stoken.is_empty() {
+                    *fid_refreshed = true;
                     if let Some((nf, ntk, np)) = refresh_share_file_token(
                         rt,
-                        &pwd_id,
-                        &stoken,
-                        &fid,
-                        &share_pdir_fid,
-                        &file_name,
-                        Some(&cookie),
+                        pwd_id,
+                        stoken,
+                        fid,
+                        share_pdir_fid,
+                        file_name,
+                        Some(cookie),
                     )
                     .await
                     {
-                        fid = nf;
-                        fid_token = ntk;
-                        share_pdir_fid = np;
+                        *fid = nf;
+                        *fid_token = ntk;
+                        *share_pdir_fid = np;
                         continue;
                     }
                 }
             }
-            if is_quota_error(code, msg.as_deref()) && !quota_cleaned && temp_dir_fid != "0" {
-                quota_cleaned = true;
-                let _ = cleanup::cleanup_provider_temp(rt, CloudProvider::Uc, &[]).await;
+            if is_quota_error(code, msg.as_deref()) && !*quota_cleaned && temp_dir_fid != "0" {
+                *quota_cleaned = true;
+                let _ = cleanup::cleanup_uc_temp_unlocked(rt, &HashSet::new()).await;
                 continue;
             }
             break;
+        }
+        Ok(out_fid)
+    }
+
+    if saved_fid.is_empty() {
+        saved_fid = save_fresh_uc_temp(
+            rt,
+            &mut cookie,
+            &temp_dir_fid,
+            &pwd_id,
+            &mut stoken,
+            &mut fid,
+            &mut fid_token,
+            &mut share_pdir_fid,
+            &file_name,
+            &mut stoken_refreshed,
+            &mut fid_refreshed,
+            &mut quota_cleaned,
+            &mut share_dead,
+        )
+        .await?;
+        if !saved_fid.is_empty() {
+            rt.clear_temp_deleted(CloudProvider::Uc, &saved_fid);
         }
     }
 
@@ -866,31 +957,74 @@ pub async fn resolve_play_playback(
     }
 
     if prefer_raw {
-        if !saved_fid.is_empty() {
-            let (mut s, mut auth_fail, _, _) =
-                request_download_stream(rt, json!({ "fids": [saved_fid] }), Some(&cookie), &file_name)
-                    .await;
-            if auth_fail {
-                cookie = ensure_fresh_session_cookie(rt, &cookie, true).await;
-                let retry = request_download_stream(
+        for raw_round in 0..2 {
+            if !saved_fid.is_empty() {
+                let (mut s, mut auth_fail, _, _) = request_download_stream(
                     rt,
                     json!({ "fids": [saved_fid] }),
                     Some(&cookie),
                     &file_name,
                 )
                 .await;
-                s = retry.0;
-                auth_fail = retry.1;
+                if auth_fail {
+                    cookie = ensure_fresh_session_cookie(rt, &cookie, true).await;
+                    let retry = request_download_stream(
+                        rt,
+                        json!({ "fids": [saved_fid] }),
+                        Some(&cookie),
+                        &file_name,
+                    )
+                    .await;
+                    s = retry.0;
+                    auth_fail = retry.1;
+                }
+                if let Some(stream) = s {
+                    return Ok(stream);
+                }
+                if auth_fail {
+                    return Err(AuvError::auth_required(
+                        CloudProvider::Uc,
+                        "UC 网盘登录已失效，请重新扫码登录",
+                    ));
+                }
+                // Cached TVBox缓存 entry vanished upstream (e.g. async delete completed): mark
+                // deleted and freshly re-transfer from the share once!
+                if raw_round == 0 && reused_cached_fid {
+                    rt.mark_temp_deleted(CloudProvider::Uc, &saved_fid);
+                    rt.untrack_temp_item(CloudProvider::Uc, &saved_fid);
+                    reused_cached_fid = false;
+                    saved_fid = save_fresh_uc_temp(
+                        rt,
+                        &mut cookie,
+                        &temp_dir_fid,
+                        &pwd_id,
+                        &mut stoken,
+                        &mut fid,
+                        &mut fid_token,
+                        &mut share_pdir_fid,
+                        &file_name,
+                        &mut stoken_refreshed,
+                        &mut fid_refreshed,
+                        &mut quota_cleaned,
+                        &mut share_dead,
+                    )
+                    .await?;
+                    if !saved_fid.is_empty() {
+                        rt.clear_temp_deleted(CloudProvider::Uc, &saved_fid);
+                        if temp_dir_fid != "0" {
+                            rt.track_temp_file(TrackedTempFile {
+                                provider: CloudProvider::Uc,
+                                item_id: saved_fid.clone(),
+                                file_name: file_name.clone(),
+                                extra_drive_id: None,
+                                episode_url: proto_url.to_string(),
+                            });
+                        }
+                        continue;
+                    }
+                }
             }
-            if let Some(stream) = s {
-                return Ok(stream);
-            }
-            if auth_fail {
-                return Err(AuvError::auth_required(
-                    CloudProvider::Uc,
-                    "UC 网盘登录已失效，请重新扫码登录",
-                ));
-            }
+            break;
         }
         // Fallback: direct `entry=ft` share download (with stoken refresh)
         if !fid.is_empty() && !pwd_id.is_empty() && !stoken.is_empty() {

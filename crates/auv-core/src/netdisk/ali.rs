@@ -724,6 +724,8 @@ pub async fn resolve_play_playback(
         session.resource_drive_id.clone()
     };
     if !drive_id.is_empty() {
+        let temp_lock = rt.temp_op_lock(CloudProvider::Ali);
+        let _temp_guard = temp_lock.lock().await;
         let mut temp_id = find_existing_temp_dir(rt, &session.access_token, &drive_id)
             .await
             .ok()
@@ -774,7 +776,7 @@ pub async fn resolve_play_playback(
         .await;
         if cp_opt.is_none() && !share_dead && temp_id != "root" {
             // If copy failed possibly due to quota exhaustion, purge TVBox缓存 and retry once
-            let _ = cleanup::cleanup_provider_temp(rt, CloudProvider::Ali, &[]).await;
+            let _ = cleanup::cleanup_ali_temp_unlocked(rt, &std::collections::HashSet::new()).await;
             cp_opt = share_post(
                 rt,
                 &format!("{}/adrive/v2/file/copy", ALI_API_HOSTS[1]),

@@ -23,4 +23,24 @@ object NetdiskProviderResolver {
     fun canonicalKey(raw: String?): String = resolve(raw)?.key ?: raw?.trim()?.lowercase().orEmpty()
 
     fun displayName(raw: String?): String = resolve(raw)?.displayName ?: "网盘"
+
+    fun inferFromLineOrUrl(lineName: String?, url: String?): SyncDriveProvider? {
+        val u = url?.trim()?.lowercase().orEmpty()
+        if (u.startsWith("nd:quark:") || u.startsWith("quark") || u.contains("pan.quark.cn") || u.contains("drive.quark.cn")) {
+            return SyncDriveProvider.QUARK
+        }
+        if (u.startsWith("nd:uc:") || u.contains("drive.uc.cn") || u.contains("fast.uc.cn")) {
+            return SyncDriveProvider.UC
+        }
+        if (u.startsWith("nd:baidu:") || u.contains("pan.baidu.com") || u.contains("yun.baidu.com")) {
+            return SyncDriveProvider.BAIDU
+        }
+        if (u.startsWith("nd:ali:") || u.contains("alipan.com") || u.contains("aliyundrive.com")) {
+            return SyncDriveProvider.ALI
+        }
+        if (u.startsWith("nd:pan123:") || u.contains("123pan.") || u.contains("123684.") || u.contains("123865.") || u.contains("123912.")) {
+            return SyncDriveProvider.PAN123
+        }
+        return resolve(lineName)
+    }
 }

@@ -60,6 +60,7 @@ pub const NETDISK_PRIORITY_ORDER: &[CloudProvider] = &[
 
 const SHARE_SESSION_TTL: Duration = Duration::from_secs(25 * 60);
 const PUUS_FLUSH_TTL: Duration = Duration::from_secs(12 * 60);
+const RECENTLY_DELETED_TEMP_TTL: Duration = Duration::from_secs(90);
 
 #[derive(Clone)]
 pub struct FreshShareSession {
@@ -104,6 +105,8 @@ pub struct NetdiskRuntime {
     pub ali_session_cache: Mutex<HashMap<String, AliSession>>,
     pub baidu_svip_cache: Mutex<HashMap<String, (bool, Instant)>>,
     pub active_temp_files: Mutex<HashMap<String, Vec<TrackedTempFile>>>,
+    pub temp_op_locks: Mutex<HashMap<CloudProvider, Arc<tokio::sync::Mutex<()>>>>,
+    pub recently_deleted_temp_ids: Mutex<HashMap<(CloudProvider, String), Instant>>,
 }
 
 impl NetdiskRuntime {
@@ -124,7 +127,87 @@ impl NetdiskRuntime {
             ali_session_cache: Mutex::new(HashMap::new()),
             baidu_svip_cache: Mutex::new(HashMap::new()),
             active_temp_files: Mutex::new(HashMap::new()),
+            temp_op_locks: Mutex::new(HashMap::new()),
+            recently_deleted_temp_ids: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Per-provider async mutex serializing `TVBox缓存` delete/cleanup vs re-enter lookup/save
+    /// so rapid exit -> re-enter never races an in-flight delete into `file not found`.
+    pub fn temp_op_lock(&self, provider: CloudProvider) -> Arc<tokio::sync::Mutex<()>> {
+        let mut g = self
+            .temp_op_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        g.entry(provider)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    pub fn mark_temp_deleted(&self, provider: CloudProvider, item_id: &str) {
+        let id = item_id.trim();
+        if id.is_empty() || id == "0" || id == "/" {
+            return;
+        }
+        if let Ok(mut g) = self.recently_deleted_temp_ids.lock() {
+            let now = Instant::now();
+            g.retain(|_, ts| now.duration_since(*ts) < RECENTLY_DELETED_TEMP_TTL);
+            g.insert((provider, id.to_string()), now);
+        }
+    }
+
+    pub fn clear_temp_deleted(&self, provider: CloudProvider, item_id: &str) {
+        let id = item_id.trim();
+        if id.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.recently_deleted_temp_ids.lock() {
+            g.remove(&(provider, id.to_string()));
+        }
+    }
+
+    pub fn is_temp_recently_deleted(&self, provider: CloudProvider, item_id: &str) -> bool {
+        let id = item_id.trim();
+        if id.is_empty() {
+            return false;
+        }
+        let Ok(mut g) = self.recently_deleted_temp_ids.lock() else {
+            return false;
+        };
+        let key = (provider, id.to_string());
+        if let Some(ts) = g.get(&key).copied() {
+            if ts.elapsed() < RECENTLY_DELETED_TEMP_TTL {
+                return true;
+            }
+            g.remove(&key);
+        }
+        false
+    }
+
+    pub fn untrack_temp_item(&self, provider: CloudProvider, item_id: &str) {
+        let id = item_id.trim();
+        if id.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.active_temp_files.lock() {
+            g.retain(|_, list| {
+                list.retain(|x| !(x.provider == provider && x.item_id == id));
+                !list.is_empty()
+            });
+        }
+    }
+
+    pub fn is_item_actively_tracked(&self, provider: CloudProvider, item_id: &str) -> bool {
+        let id = item_id.trim();
+        if id.is_empty() {
+            return false;
+        }
+        let Ok(g) = self.active_temp_files.lock() else {
+            return false;
+        };
+        g.values()
+            .flatten()
+            .any(|it| it.provider == provider && it.item_id == id)
     }
 
     pub fn has_credentials(&self, provider: CloudProvider) -> bool {
@@ -482,6 +565,24 @@ pub fn is_quota_error(code: Option<i64>, message: Option<&str>) -> bool {
     msg.contains("空间不足") || msg.contains("容量不足") || msg.contains("超出容量")
 }
 
+pub fn is_file_not_found_error(code: Option<i64>, message: Option<&str>) -> bool {
+    if matches!(code, Some(404) | Some(-9)) {
+        return true;
+    }
+    let msg = message.unwrap_or("").trim();
+    if msg.is_empty() {
+        return false;
+    }
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("file not found")
+        || lower.contains("notfound.file")
+        || lower.contains("no such file")
+        || lower.contains("object not exist")
+        || msg.contains("文件不存在")
+        || msg.contains("文件已删除")
+        || msg.contains("已被删除")
+}
+
 pub fn compact_cookie_for_url(raw: &str) -> String {
     let mut keep = Vec::new();
     for part in raw.split(';') {
@@ -490,8 +591,25 @@ pub fn compact_cookie_for_url(raw: &str) -> String {
             let key = k.trim();
             if matches!(
                 key,
-                "__pus" | "__puus" | "__kp" | "__uid" | "__pugs" | "_UP_A4A_11_" | "_UP_D_"
-                    | "BDUSS" | "BDUSS_BFESS" | "STOKEN" | "BDCLND" | "PANPSC" | "BAIDUID"
+                "__pus"
+                    | "__puus"
+                    | "__kp"
+                    | "__kps"
+                    | "__ktd"
+                    | "__uid"
+                    | "__pugs"
+                    | "_UP_A4A_11_"
+                    | "_UP_D_"
+                    | "_UP_F7E_8D_"
+                    | "Video-Auth"
+                    | "Ctoken"
+                    | "BDUSS"
+                    | "BDUSS_BFESS"
+                    | "STOKEN"
+                    | "BDCLND"
+                    | "PANPSC"
+                    | "BAIDUID"
+                    | "BAIDUID_BFESS"
             ) && !v.trim().is_empty()
             {
                 keep.push(format!("{}={}", key, v.trim()));

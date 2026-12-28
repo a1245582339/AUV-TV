@@ -621,6 +621,12 @@ class AuvRepository(
         val inputs = detail.playLines.mapIndexedNotNull { idx, line ->
             val ep = line.episodes.getOrNull(episodeIndex) ?: line.episodes.firstOrNull() ?: return@mapIndexedNotNull null
             if (ep.url.isBlank()) return@mapIndexedNotNull null
+            val isNetdiskLine = !line.cloudProvider.isNullOrBlank() ||
+                !ep.netdiskType.isNullOrBlank() ||
+                ep.url.startsWith("nd:", ignoreCase = true) ||
+                ep.url.startsWith("quark", ignoreCase = true) ||
+                NetdiskProviderResolver.inferFromLineOrUrl(line.name, ep.url) != null
+            if (isNetdiskLine) return@mapIndexedNotNull null
             PlayProbeCandidateInput(
                 candidateId = idx.toString(),
                 siteKey = line.siteKey.ifBlank { detail.siteKey },

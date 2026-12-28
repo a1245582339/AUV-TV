@@ -150,7 +150,7 @@ pub struct ReqwestTransport {
 
 impl ReqwestTransport {
     pub fn new() -> AuvResult<Self> {
-        let dns = Arc::new(Ipv4FirstDnsResolver);
+        let dns = Arc::new(Ipv4FirstDnsResolver::default());
         let follow_client = reqwest::Client::builder()
             .dns_resolver(dns.clone())
             .connect_timeout(Duration::from_secs(12))

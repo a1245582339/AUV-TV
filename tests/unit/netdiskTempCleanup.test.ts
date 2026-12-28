@@ -717,4 +717,125 @@ describe('Netdisk TVBox缓存 temp auto-cleanup & recycle bin purge', () => {
     root = null;
     container.remove();
   });
+
+  it('Quark: rapid exit + re-enter skips recently deleted ghost fid, polls delete task_id, and falls back to fresh save on file not found', async () => {
+    saveCloudCredentials({ quarkCookie: '__pus=q_pus; __puus=q_puus' });
+    let saveCount = 0;
+    let deleteTaskPolled = 0;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const target = extractTargetUrl(input);
+        const bodyText = typeof init?.body === 'string' ? init.body : '';
+        if (target.includes('auth/pc/flush')) {
+          return new Response(JSON.stringify({ status: 200, code: 0 }), {
+            status: 200,
+            headers: { 'X-TVBox-Set-Cookie': '__puus=q_puus_fresh' },
+          });
+        }
+        if (target.includes('file/sort') && target.includes('pdir_fid=0')) {
+          return new Response(
+            JSON.stringify({
+              status: 200,
+              code: 0,
+              data: { list: [{ fid: 'temp_dir_race', file_name: 'TVBox缓存', dir: true }] },
+            }),
+            { status: 200 }
+          );
+        }
+        if (target.includes('file/sort') && target.includes('pdir_fid=temp_dir_race')) {
+          const ghostFid =
+            saveCount === 0
+              ? 'd1642f6dff254454a94cea21db0c1d00'
+              : 'd1642f6dff254454a94cea21db0c1d01';
+          return new Response(
+            JSON.stringify({
+              status: 200,
+              code: 0,
+              data: { list: [{ fid: ghostFid, file_name: 'ep01_4k.mkv', dir: false }] },
+            }),
+            { status: 200 }
+          );
+        }
+        if (target.includes('file/delete')) {
+          return new Response(
+            JSON.stringify({ status: 200, code: 0, data: { task_id: 'del_task_99' } }),
+            { status: 200 }
+          );
+        }
+        if (target.includes('/task') && target.includes('del_task_99')) {
+          deleteTaskPolled += 1;
+          return new Response(JSON.stringify({ status: 200, code: 0, data: { status: 2 } }), {
+            status: 200,
+          });
+        }
+        if (target.includes('share/sharepage/save')) {
+          saveCount += 1;
+          return new Response(
+            JSON.stringify({ status: 200, code: 0, data: { task_id: `save_t_${saveCount}` } }),
+            { status: 200 }
+          );
+        }
+        if (target.includes('/task') && target.includes('save_t_')) {
+          const saved = target.includes('save_t_1')
+            ? 'd1642f6dff254454a94cea21db0c1d01'
+            : 'd1642f6dff254454a94cea21db0c1d02';
+          return new Response(
+            JSON.stringify({
+              status: 200,
+              code: 0,
+              data: { status: 2, save_as: { save_as_top_fids: [saved] } },
+            }),
+            { status: 200 }
+          );
+        }
+        if (target.includes('file/download')) {
+          if (bodyText.includes('d1642f6dff254454a94cea21db0c1d00')) {
+            return new Response(
+              JSON.stringify({
+                status: 404,
+                code: 404,
+                message: 'file not found [d1642f6dff254454a94cea21db0c1d00]',
+              }),
+              { status: 200 }
+            );
+          }
+          const dl = bodyText.includes('d1642f6dff254454a94cea21db0c1d02')
+            ? 'https://dl-pc.quark.cn/fresh_2.mkv'
+            : 'https://dl-pc.quark.cn/fresh_1.mkv';
+          return new Response(
+            JSON.stringify({ status: 200, code: 0, data: [{ download_url: dl }] }),
+            { status: 200 }
+          );
+        }
+        if (target.startsWith('https://dl-pc.quark.cn/')) {
+          return new Response('bytes', { status: 206 });
+        }
+        if (target.includes('file/recycle/list')) {
+          return new Response(JSON.stringify({ status: 200, code: 0, data: { list: [] } }), {
+            status: 200,
+          });
+        }
+        return new Response(JSON.stringify({ status: 200, code: 0 }), { status: 200 });
+      })
+    );
+
+    const epUrl = 'nd:quark:raw:pwd1:st1:orig:tk1:0:ep01_4k.mkv';
+    const s1 = await resolveQuarkPlayPlayback(epUrl);
+    expect(s1.rawUrl).toBe('https://dl-pc.quark.cn/fresh_1.mkv');
+    expect(saveCount).toBe(1);
+    expect(getActiveNetdiskTempEntry()?.itemId).toBe('d1642f6dff254454a94cea21db0c1d01');
+
+    // Concurrent exit + immediate re-enter
+    const [released, s2] = await Promise.all([
+      releaseActiveNetdiskTempForPlayback(),
+      new Promise((r) => setTimeout(r, 10)).then(() => resolveQuarkPlayPlayback(epUrl)),
+    ]);
+    expect(released).toBe(true);
+    expect(deleteTaskPolled).toBeGreaterThanOrEqual(1);
+    expect(s2.rawUrl).toBe('https://dl-pc.quark.cn/fresh_2.mkv');
+    expect(saveCount).toBe(2);
+    expect(getActiveNetdiskTempEntry()?.itemId).toBe('d1642f6dff254454a94cea21db0c1d02');
+  });
 });

@@ -1,8 +1,8 @@
 use super::{
     cleanup, compact_cookie_for_url, extras_dir_re, extract_quark_pwd_id, format_episode_label,
-    is_cloud_share_dead, is_cloud_share_token_expired, is_quota_error, is_upstream_auth_failure,
-    sort_share_files, url_dec, url_enc, video_ext_re, NetdiskRuntime, ShareListOutcome,
-    TrackedTempFile, CLOUD_TEMP_DIR_NAME, QUARK_CLIENT_UA, QUARK_CLIENT_UA_2520,
+    is_cloud_share_dead, is_cloud_share_token_expired, is_file_not_found_error, is_quota_error,
+    is_upstream_auth_failure, sort_share_files, url_dec, url_enc, video_ext_re, NetdiskRuntime,
+    ShareListOutcome, TrackedTempFile, CLOUD_TEMP_DIR_NAME, QUARK_CLIENT_UA, QUARK_CLIENT_UA_2520,
     QUARK_CLIENT_UA_V3, QUARK_DOWNLOAD_BASE, QUARK_DRIVE_BASE, QUARK_ORIGIN, QUARK_REFERER,
 };
 use crate::error::{AuvError, AuvResult};
@@ -611,6 +611,9 @@ async fn delete_files(rt: &NetdiskRuntime, fids: &[String], cookie: &str) {
     if fids.is_empty() {
         return;
     }
+    for fid in fids {
+        rt.mark_temp_deleted(CloudProvider::Quark, fid);
+    }
     let mut req = HttpRequest::post_json(
         format!("{}file/delete?pr=ucpro&fr=pc", QUARK_DRIVE_BASE),
         json!({ "action_type": 2, "filelist": fids, "exclude_fids": [] }).to_string(),
@@ -619,7 +622,47 @@ async fn delete_files(rt: &NetdiskRuntime, fids: &[String], cookie: &str) {
     req.origin = Some(QUARK_ORIGIN.to_string());
     req.referer = Some(QUARK_REFERER.to_string());
     req.cookie = Some(cookie.to_string());
-    let _ = rt.transport.send(req).await;
+    let Ok(res) = rt.transport.send(req).await else {
+        return;
+    };
+    // Quark `file/delete` executes asynchronously via `data.task_id`. Briefly poll until
+    // completion so subsequent `file/sort` / `file/recycle/list` sees consistent state.
+    let val: Value = res.json().unwrap_or(Value::Null);
+    if let Some(task_id) = val
+        .pointer("/data/task_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        for (retry, ms) in [80u64, 140, 220, 320, 420].iter().enumerate() {
+            tokio::time::sleep(Duration::from_millis(*ms)).await;
+            let Ok(mut u) = Url::parse(&format!("{}task", QUARK_DRIVE_BASE)) else {
+                break;
+            };
+            u.query_pairs_mut()
+                .append_pair("pr", "ucpro")
+                .append_pair("fr", "pc")
+                .append_pair("task_id", task_id)
+                .append_pair("retry_index", &retry.to_string());
+            let mut t_req = HttpRequest::get(u.to_string());
+            t_req.ua = Some(QUARK_CLIENT_UA.to_string());
+            t_req.origin = Some(QUARK_ORIGIN.to_string());
+            t_req.referer = Some(QUARK_REFERER.to_string());
+            t_req.cookie = Some(cookie.to_string());
+            let Ok(t_res) = rt.transport.send(t_req).await else {
+                break;
+            };
+            let tv: Value = t_res.json().unwrap_or(Value::Null);
+            if tv.get("code").and_then(|v| v.as_i64()).unwrap_or(0) != 0 {
+                break;
+            }
+            if matches!(
+                tv.pointer("/data/status").and_then(|v| v.as_i64()),
+                Some(2) | Some(3)
+            ) {
+                break;
+            }
+        }
+    }
 }
 
 async fn ensure_temp_dir(rt: &NetdiskRuntime, cookie: &str) -> AuvResult<String> {
@@ -682,7 +725,10 @@ pub async fn resolve_owned_file_playback(
         let mut last_code = None;
         let mut last_msg = None;
         let mut saw_cdn_auth_reject = false;
+        // Try `drive.quark.cn` with 2.5.56 UA (QuarkLite full-speed combo) + 2.5.20 first,
+        // then fall back to `drive-pc.quark.cn` 2.5.56 / 3.20.0.
         let variants: &[(&str, &str, Option<&str>)] = &[
+            (QUARK_DOWNLOAD_BASE, QUARK_CLIENT_UA, None),
             (QUARK_DOWNLOAD_BASE, QUARK_CLIENT_UA_2520, None),
             (QUARK_DRIVE_BASE, QUARK_CLIENT_UA, Some("2.5.56")),
             (QUARK_DRIVE_BASE, QUARK_CLIENT_UA_V3, Some("3.20.0")),
@@ -718,7 +764,10 @@ pub async fn resolve_owned_file_playback(
                 ));
             }
             last_code = code;
-            last_msg = msg;
+            last_msg = msg.clone();
+            if is_file_not_found_error(code, msg.as_deref()) {
+                break;
+            }
             if let Some(dl) = val.pointer("/data/0/download_url").and_then(|v| v.as_str()) {
                 if !dl.is_empty() {
                     let ck = compact_cookie_for_url(&cookie);
@@ -962,25 +1011,45 @@ pub async fn resolve_play_playback(
         }
     }
 
+    // Serialize TVBox缓存 lookup + save against concurrent exit-cleanup deletions so rapid
+    // back + re-enter NEVER reads a doomed ghost fid or collides with an in-flight delete.
+    let temp_lock = rt.temp_op_lock(CloudProvider::Quark);
+    let _temp_guard = temp_lock.lock().await;
+
     let temp_dir_fid = ensure_temp_dir(rt, &cookie).await?;
     if temp_dir_fid != "0" {
         let cached_items = list_user_dir(rt, &temp_dir_fid, &cookie).await?;
-        if let Some(hit) = cached_items
-            .iter()
-            .find(|it| !it.is_dir() && it.file_name == file_name)
-        {
-            rt.track_temp_file(TrackedTempFile {
-                provider: CloudProvider::Quark,
-                item_id: hit.fid.clone(),
-                file_name: file_name.clone(),
-                extra_drive_id: None,
-                episode_url: proto_url.to_string(),
-            });
-            return resolve_owned_file_playback(rt, &hit.fid, &file_name, prefer_raw).await;
+        if let Some(hit) = cached_items.iter().find(|it| {
+            !it.is_dir()
+                && it.file_name == file_name
+                && !rt.is_temp_recently_deleted(CloudProvider::Quark, &it.fid)
+        }) {
+            match resolve_owned_file_playback(rt, &hit.fid, &file_name, prefer_raw).await {
+                Ok(stream) => {
+                    rt.track_temp_file(TrackedTempFile {
+                        provider: CloudProvider::Quark,
+                        item_id: hit.fid.clone(),
+                        file_name: file_name.clone(),
+                        extra_drive_id: None,
+                        episode_url: proto_url.to_string(),
+                    });
+                    return Ok(stream);
+                }
+                Err(err @ AuvError::AuthRequired { .. }) => return Err(err),
+                Err(_) => {
+                    // Cached TVBox缓存 entry vanished upstream (e.g. async delete completed
+                    // between file/sort and file/download -> `file not found [...]`). Mark it
+                    // deleted and fall through to freshly re-transfer from the share!
+                    rt.mark_temp_deleted(CloudProvider::Quark, &hit.fid);
+                    rt.untrack_temp_item(CloudProvider::Quark, &hit.fid);
+                }
+            }
         }
         let files: Vec<String> = cached_items
             .iter()
-            .filter(|it| !it.is_dir())
+            .filter(|it| {
+                !it.is_dir() && !rt.is_temp_recently_deleted(CloudProvider::Quark, &it.fid)
+            })
             .map(|it| it.fid.clone())
             .collect();
         if files.len() >= 20 {
@@ -1224,7 +1293,7 @@ pub async fn resolve_play_playback(
         && is_quota_error(out.code, out.message.as_deref())
         && temp_dir_fid != "0"
     {
-        let _ = cleanup::cleanup_provider_temp(rt, CloudProvider::Quark, &[]).await;
+        let _ = cleanup::cleanup_quark_temp_unlocked(rt, &HashSet::new()).await;
         out = execute_save(
             rt,
             &mut cookie,
@@ -1254,6 +1323,7 @@ pub async fn resolve_play_playback(
         }));
     }
 
+    rt.clear_temp_deleted(CloudProvider::Quark, &out.saved_fid);
     if temp_dir_fid != "0" {
         rt.track_temp_file(TrackedTempFile {
             provider: CloudProvider::Quark,
@@ -1264,5 +1334,37 @@ pub async fn resolve_play_playback(
         });
     }
 
-    resolve_owned_file_playback(rt, &out.saved_fid, &file_name, prefer_raw).await
+    match resolve_owned_file_playback(rt, &out.saved_fid, &file_name, prefer_raw).await {
+        Ok(stream) => Ok(stream),
+        Err(err @ AuvError::AuthRequired { .. }) => Err(err),
+        Err(first_err) if is_file_not_found_error(None, Some(&first_err.to_string())) => {
+            // Brief upstream indexing delay immediately after fresh save: wait once and retry.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let mut retry_fid = out.saved_fid.clone();
+            if temp_dir_fid != "0" {
+                if let Ok(items) = list_user_dir(rt, &temp_dir_fid, &cookie).await {
+                    if let Some(hit) = items.iter().find(|it| {
+                        !it.is_dir()
+                            && it.file_name == file_name
+                            && !rt.is_temp_recently_deleted(CloudProvider::Quark, &it.fid)
+                    }) {
+                        retry_fid = hit.fid.clone();
+                    }
+                }
+            }
+            if retry_fid != out.saved_fid && temp_dir_fid != "0" {
+                rt.untrack_temp_item(CloudProvider::Quark, &out.saved_fid);
+                rt.clear_temp_deleted(CloudProvider::Quark, &retry_fid);
+                rt.track_temp_file(TrackedTempFile {
+                    provider: CloudProvider::Quark,
+                    item_id: retry_fid.clone(),
+                    file_name: file_name.clone(),
+                    extra_drive_id: None,
+                    episode_url: proto_url.to_string(),
+                });
+            }
+            resolve_owned_file_playback(rt, &retry_fid, &file_name, prefer_raw).await
+        }
+        Err(err) => Err(err),
+    }
 }

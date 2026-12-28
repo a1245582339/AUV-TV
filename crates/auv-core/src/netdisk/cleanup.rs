@@ -57,18 +57,28 @@ pub async fn cleanup_provider_temp(
             error: None,
         });
     }
-    let keep: HashSet<String> = keep_ids
+    let temp_lock = rt.temp_op_lock(provider);
+    let _temp_guard = temp_lock.lock().await;
+
+    let mut keep: HashSet<String> = keep_ids
         .iter()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
+    if !keep.is_empty() {
+        // Re-check actively tracked IDs after acquiring the lock so a concurrently started
+        // playback is never deleted by an in-flight startup/background cleanup.
+        for active_id in rt.active_tracked_ids_for_provider(provider) {
+            keep.insert(active_id);
+        }
+    }
 
     let (deleted_count, recycle_purged_count) = match provider {
-        CloudProvider::Quark => cleanup_quark_temp(rt, &keep).await?,
-        CloudProvider::Uc => cleanup_uc_temp(rt, &keep).await?,
-        CloudProvider::Baidu => cleanup_baidu_temp(rt, &keep).await?,
-        CloudProvider::Ali => cleanup_ali_temp(rt, &keep).await?,
-        CloudProvider::Pan123 => cleanup_pan123_temp(rt, &keep).await?,
+        CloudProvider::Quark => cleanup_quark_temp_unlocked(rt, &keep).await?,
+        CloudProvider::Uc => cleanup_uc_temp_unlocked(rt, &keep).await?,
+        CloudProvider::Baidu => cleanup_baidu_temp_unlocked(rt, &keep).await?,
+        CloudProvider::Ali => cleanup_ali_temp_unlocked(rt, &keep).await?,
+        CloudProvider::Pan123 => cleanup_pan123_temp_unlocked(rt, &keep).await?,
         CloudProvider::Bili => {
             return Ok(CloudTempCleanupResult {
                 provider: provider.as_str().to_string(),
@@ -144,23 +154,26 @@ pub async fn delete_tracked_temp_files(
     rt: &NetdiskRuntime,
     items: Vec<TrackedTempFile>,
 ) -> AuvResult<Vec<CloudTempCleanupResult>> {
+    // Mark all popped temp items as deleted IMMEDIATELY (before acquiring the per-provider lock)
+    // so an instantaneous re-enter sees them as doomed and never tries to reuse a ghost fid.
     let mut by_provider: std::collections::HashMap<CloudProvider, Vec<TrackedTempFile>> =
         std::collections::HashMap::new();
     for item in items {
+        rt.mark_temp_deleted(item.provider, &item.item_id);
         by_provider.entry(item.provider).or_default().push(item);
     }
 
     let mut out = Vec::new();
-    for (provider, list) in by_provider {
+    for (provider, raw_list) in by_provider {
         if !rt.has_credentials(provider) {
             continue;
         }
         let res = match provider {
-            CloudProvider::Quark => delete_quark_tracked(rt, &list).await,
-            CloudProvider::Uc => delete_uc_tracked(rt, &list).await,
-            CloudProvider::Baidu => delete_baidu_tracked(rt, &list).await,
-            CloudProvider::Ali => delete_ali_tracked(rt, &list).await,
-            CloudProvider::Pan123 => delete_pan123_tracked(rt, &list).await,
+            CloudProvider::Quark => delete_quark_tracked(rt, &raw_list).await,
+            CloudProvider::Uc => delete_uc_tracked(rt, &raw_list).await,
+            CloudProvider::Baidu => delete_baidu_tracked(rt, &raw_list).await,
+            CloudProvider::Ali => delete_ali_tracked(rt, &raw_list).await,
+            CloudProvider::Pan123 => delete_pan123_tracked(rt, &raw_list).await,
             CloudProvider::Bili => Ok((0, 0)),
         };
         match res {
@@ -313,7 +326,7 @@ pub(crate) async fn purge_uc_recycle_for_temp(
     .await
 }
 
-async fn cleanup_quark_temp(
+pub(crate) async fn cleanup_quark_temp_unlocked(
     rt: &NetdiskRuntime,
     keep: &HashSet<String>,
 ) -> AuvResult<(usize, usize)> {
@@ -359,30 +372,39 @@ async fn delete_quark_tracked(
         return Ok((0, 0));
     }
     let cookie = quark::ensure_fresh_session_cookie(rt, &raw, false).await;
-    let mut fids = Vec::new();
-    let mut fid_set = HashSet::new();
-    let mut name_set = HashSet::new();
-    for it in items {
-        if !it.item_id.is_empty() && it.item_id != "0" && it.file_name != SYNC_DIR_GUARD {
-            if fid_set.insert(it.item_id.clone()) {
-                fids.push(it.item_id.clone());
-            }
-            if !it.file_name.is_empty() {
-                name_set.insert(it.file_name.clone());
+    let temp_lock = rt.temp_op_lock(CloudProvider::Quark);
+    let (fids, fid_set, name_set) = {
+        let _guard = temp_lock.lock().await;
+        let mut fids = Vec::new();
+        let mut fid_set = HashSet::new();
+        let mut name_set = HashSet::new();
+        for it in items {
+            if !it.item_id.is_empty()
+                && it.item_id != "0"
+                && it.file_name != SYNC_DIR_GUARD
+                && !rt.is_item_actively_tracked(CloudProvider::Quark, &it.item_id)
+            {
+                if fid_set.insert(it.item_id.clone()) {
+                    fids.push(it.item_id.clone());
+                }
+                if !it.file_name.is_empty() {
+                    name_set.insert(it.file_name.clone());
+                }
             }
         }
-    }
-    if fids.is_empty() {
-        return Ok((0, 0));
-    }
-    for chunk in fids.chunks(50) {
-        quark::delete_temp_fids(rt, chunk, &cookie).await;
-    }
+        if fids.is_empty() {
+            return Ok((0, 0));
+        }
+        for chunk in fids.chunks(50) {
+            quark::delete_temp_fids(rt, chunk, &cookie).await;
+        }
+        (fids, fid_set, name_set)
+    };
     let purged = purge_quark_recycle_for_temp(rt, &cookie, None, &fid_set, &name_set).await;
     Ok((fids.len(), purged))
 }
 
-async fn cleanup_uc_temp(
+pub(crate) async fn cleanup_uc_temp_unlocked(
     rt: &NetdiskRuntime,
     keep: &HashSet<String>,
 ) -> AuvResult<(usize, usize)> {
@@ -428,25 +450,34 @@ async fn delete_uc_tracked(
         return Ok((0, 0));
     }
     let cookie = uc::ensure_fresh_session_cookie(rt, &raw, false).await;
-    let mut fids = Vec::new();
-    let mut fid_set = HashSet::new();
-    let mut name_set = HashSet::new();
-    for it in items {
-        if !it.item_id.is_empty() && it.item_id != "0" && it.file_name != SYNC_DIR_GUARD {
-            if fid_set.insert(it.item_id.clone()) {
-                fids.push(it.item_id.clone());
-            }
-            if !it.file_name.is_empty() {
-                name_set.insert(it.file_name.clone());
+    let temp_lock = rt.temp_op_lock(CloudProvider::Uc);
+    let (fids, fid_set, name_set) = {
+        let _guard = temp_lock.lock().await;
+        let mut fids = Vec::new();
+        let mut fid_set = HashSet::new();
+        let mut name_set = HashSet::new();
+        for it in items {
+            if !it.item_id.is_empty()
+                && it.item_id != "0"
+                && it.file_name != SYNC_DIR_GUARD
+                && !rt.is_item_actively_tracked(CloudProvider::Uc, &it.item_id)
+            {
+                if fid_set.insert(it.item_id.clone()) {
+                    fids.push(it.item_id.clone());
+                }
+                if !it.file_name.is_empty() {
+                    name_set.insert(it.file_name.clone());
+                }
             }
         }
-    }
-    if fids.is_empty() {
-        return Ok((0, 0));
-    }
-    for chunk in fids.chunks(50) {
-        uc::delete_temp_fids(rt, chunk, &cookie).await;
-    }
+        if fids.is_empty() {
+            return Ok((0, 0));
+        }
+        for chunk in fids.chunks(50) {
+            uc::delete_temp_fids(rt, chunk, &cookie).await;
+        }
+        (fids, fid_set, name_set)
+    };
     let purged = purge_uc_recycle_for_temp(rt, &cookie, None, &fid_set, &name_set).await;
     Ok((fids.len(), purged))
 }
@@ -542,7 +573,7 @@ pub(crate) async fn purge_baidu_recycle_for_temp(
     purged
 }
 
-async fn cleanup_baidu_temp(
+pub(crate) async fn cleanup_baidu_temp_unlocked(
     rt: &NetdiskRuntime,
     keep: &HashSet<String>,
 ) -> AuvResult<(usize, usize)> {
@@ -560,6 +591,7 @@ async fn cleanup_baidu_temp(
         if keep.contains(&item.path) || keep.contains(&item.fs_id) {
             continue;
         }
+        rt.mark_temp_deleted(CloudProvider::Baidu, &item.path);
         to_delete.push(item.path);
     }
     let bdstoken = baidu::fetch_bdstoken_public(rt, &cookie, "https://pan.baidu.com/disk/main").await;
@@ -580,20 +612,29 @@ async fn delete_baidu_tracked(
     if cookie.trim().is_empty() || items.is_empty() {
         return Ok((0, 0));
     }
-    let mut paths = Vec::new();
-    let mut path_set = HashSet::new();
-    for it in items {
-        if is_safe_baidu_temp_path(&it.item_id) && path_set.insert(it.item_id.clone()) {
-            paths.push(it.item_id.clone());
-        }
-    }
-    if paths.is_empty() {
-        return Ok((0, 0));
-    }
     let bdstoken = baidu::fetch_bdstoken_public(rt, &cookie, "https://pan.baidu.com/disk/main").await;
-    for chunk in paths.chunks(50) {
-        baidu::delete_paths(rt, chunk, &cookie, "https://pan.baidu.com/disk/main", &bdstoken).await;
-    }
+    let temp_lock = rt.temp_op_lock(CloudProvider::Baidu);
+    let (paths, path_set) = {
+        let _guard = temp_lock.lock().await;
+        let mut paths = Vec::new();
+        let mut path_set = HashSet::new();
+        for it in items {
+            if is_safe_baidu_temp_path(&it.item_id)
+                && !rt.is_item_actively_tracked(CloudProvider::Baidu, &it.item_id)
+                && path_set.insert(it.item_id.clone())
+            {
+                paths.push(it.item_id.clone());
+            }
+        }
+        if paths.is_empty() {
+            return Ok((0, 0));
+        }
+        for chunk in paths.chunks(50) {
+            baidu::delete_paths(rt, chunk, &cookie, "https://pan.baidu.com/disk/main", &bdstoken)
+                .await;
+        }
+        (paths, path_set)
+    };
     let purged = purge_baidu_recycle_for_temp(rt, &cookie, &bdstoken, &path_set).await;
     Ok((paths.len(), purged))
 }
@@ -655,7 +696,7 @@ async fn ali_delete_single(
     trashed
 }
 
-async fn cleanup_ali_temp(
+pub(crate) async fn cleanup_ali_temp_unlocked(
     rt: &NetdiskRuntime,
     keep: &HashSet<String>,
 ) -> AuvResult<(usize, usize)> {
@@ -706,9 +747,15 @@ async fn delete_ali_tracked(
     } else {
         session.resource_drive_id.clone()
     };
+    let temp_lock = rt.temp_op_lock(CloudProvider::Ali);
+    let _guard = temp_lock.lock().await;
     let mut deleted = 0usize;
     for it in items {
-        if it.item_id.is_empty() || it.item_id == "root" || it.file_name == SYNC_DIR_GUARD {
+        if it.item_id.is_empty()
+            || it.item_id == "root"
+            || it.file_name == SYNC_DIR_GUARD
+            || rt.is_item_actively_tracked(CloudProvider::Ali, &it.item_id)
+        {
             continue;
         }
         let drive = it
@@ -844,7 +891,7 @@ async fn pan123_trash_and_delete(
     (trashed_count, purged_count)
 }
 
-async fn cleanup_pan123_temp(
+pub(crate) async fn cleanup_pan123_temp_unlocked(
     rt: &NetdiskRuntime,
     keep: &HashSet<String>,
 ) -> AuvResult<(usize, usize)> {
@@ -891,10 +938,14 @@ async fn delete_pan123_tracked(
     let Some(auth) = pan123_auth_header(&rt.credentials().pan123_token) else {
         return Ok((0, 0));
     };
+    let temp_lock = rt.temp_op_lock(CloudProvider::Pan123);
+    let _guard = temp_lock.lock().await;
     let entries: Vec<Value> = items
         .iter()
         .filter_map(|it| {
-            if it.file_name == SYNC_DIR_GUARD {
+            if it.file_name == SYNC_DIR_GUARD
+                || rt.is_item_actively_tracked(CloudProvider::Pan123, &it.item_id)
+            {
                 return None;
             }
             let fid = it.item_id.parse::<i64>().ok()?;
@@ -922,6 +973,7 @@ mod tests {
         atomic::{AtomicU16, AtomicUsize, Ordering},
         Arc, Mutex,
     };
+    use std::time::Duration;
 
     #[derive(Clone)]
     struct RecordedReq {
@@ -1778,5 +1830,278 @@ mod tests {
             .unwrap();
         assert!(rel4.is_empty());
         assert_eq!(transport.recorded().len(), req_count_before);
+    }
+
+    #[tokio::test]
+    async fn test_quark_rapid_exit_reenter_recovers_from_ghost_fid_file_not_found() {
+        // Reproduces the exact user-reported bug on rapid exit + re-enter:
+        // 1) Playback #1 transfers episode into TVBox缓存 as `d1642f6dff254454a94cea21db0c1d01`.
+        // 2) User exits -> `release_temp_for_episode` triggers async Quark `file/delete` (returns task_id).
+        // 3) User immediately re-enters: even if Quark's `file/sort` STILL returns ghost fid
+        //    `d1642f6dff254454a94cea21db0c1d01` OR another externally deleted ghost fid `ghost_ext_fid`
+        //    whose `file/download` fails with `file not found [...]`, `resolve_play_playback` MUST
+        //    skip recently-deleted fids AND automatically fall back to fresh `share/sharepage/save`!
+        let save_count = Arc::new(AtomicUsize::new(0));
+        let delete_task_polled = Arc::new(AtomicUsize::new(0));
+        let sc = save_count.clone();
+        let dtp = delete_task_polled.clone();
+
+        let transport = Arc::new(ScriptedTransport::new(move |req, _| {
+            let u = req.url.as_str();
+            let body = String::from_utf8_lossy(req.body.as_deref().unwrap_or(&[]));
+            if u.contains("auth/pc/flush") || u.contains("config?pr=ucpro") {
+                return HttpResponse {
+                    status: 200,
+                    set_cookies: "__puus=fresh_puus".into(),
+                    body: b"{}".to_vec(),
+                    ..Default::default()
+                };
+            }
+            if u.contains("file/sort") && u.contains("pdir_fid=0") {
+                return json_resp(
+                    200,
+                    json!({"code": 0, "data": {"list": [{"fid": "q_temp_dir", "file_name": "TVBox缓存", "dir": true}]}}),
+                );
+            }
+            if u.contains("file/sort") && u.contains("pdir_fid=q_temp_dir") {
+                let n = sc.load(Ordering::SeqCst);
+                if n == 0 {
+                    // Case A: external ghost fid (not in recently_deleted yet) whose download returns `file not found`
+                    return json_resp(
+                        200,
+                        json!({"code": 0, "data": {"list": [{"fid": "d1642f6dff254454a94cea21db0c1d00", "file_name": "ep01_4k_hdr.mkv", "dir": false}]}}),
+                    );
+                }
+                // Case B: after exit delete of `d1642f6dff254454a94cea21db0c1d01`, upstream file/sort STILL returns it briefly
+                return json_resp(
+                    200,
+                    json!({"code": 0, "data": {"list": [{"fid": "d1642f6dff254454a94cea21db0c1d01", "file_name": "ep01_4k_hdr.mkv", "dir": false}]}}),
+                );
+            }
+            if u.contains("file/delete") {
+                return json_resp(200, json!({"code": 0, "data": {"task_id": "del_task_1"}}));
+            }
+            if u.contains("/task?") && u.contains("task_id=del_task_1") {
+                dtp.fetch_add(1, Ordering::SeqCst);
+                return json_resp(200, json!({"code": 0, "data": {"status": 2}}));
+            }
+            if u.contains("share/sharepage/save") {
+                let n = sc.fetch_add(1, Ordering::SeqCst) + 1;
+                return json_resp(200, json!({"code": 0, "data": {"task_id": format!("save_task_{}", n)}}));
+            }
+            if u.contains("/task?") && u.contains("task_id=save_task_") {
+                let saved = if u.contains("save_task_1") {
+                    "d1642f6dff254454a94cea21db0c1d01"
+                } else {
+                    "d1642f6dff254454a94cea21db0c1d02"
+                };
+                return json_resp(
+                    200,
+                    json!({"code": 0, "data": {"status": 2, "save_as": {"save_as_top_fids": [saved]}}}),
+                );
+            }
+            if u.contains("file/download") {
+                if body.contains("d1642f6dff254454a94cea21db0c1d00")
+                    || body.contains("d1642f6dff254454a94cea21db0c1d01") && sc.load(Ordering::SeqCst) >= 2
+                {
+                    return json_resp(
+                        200,
+                        json!({"code": 404, "message": "file not found [d1642f6dff254454a94cea21db0c1d00]"}),
+                    );
+                }
+                let url = if body.contains("d1642f6dff254454a94cea21db0c1d02") {
+                    "https://dl-pc.quark.cn/ep01_fresh_2.mkv"
+                } else {
+                    "https://dl-pc.quark.cn/ep01_fresh_1.mkv"
+                };
+                return json_resp(200, json!({"code": 0, "data": [{"download_url": url}]}));
+            }
+            if u.contains("dl-pc.quark.cn/") {
+                return HttpResponse {
+                    status: 206,
+                    body: vec![0x1A, 0x45, 0xDF, 0xA3],
+                    ..Default::default()
+                };
+            }
+            if u.contains("file/recycle/list") {
+                return json_resp(
+                    200,
+                    json!({"code": 0, "data": {"list": [{"record_id": "rec_d1", "fid": "d1642f6dff254454a94cea21db0c1d01", "file_name": "ep01_4k_hdr.mkv"}]}}),
+                );
+            }
+            json_resp(200, json!({"code": 0}))
+        }));
+
+        let rt = make_runtime(
+            transport.clone(),
+            CloudCredentials {
+                quark_cookie: "__pus=m1; __puus=p1".into(),
+                ..Default::default()
+            },
+        );
+        let ep_url = "nd:quark:raw:pwd1:stk1:src_f1:ftk1:0:ep01_4k_hdr.mkv";
+
+        // Playback #1: ghost fid `...00` returns `file not found` -> must recover by saving fresh `...01`!
+        let s1 = quark::resolve_play_playback(&rt, ep_url, true)
+            .await
+            .expect("should recover from stale cached fid file-not-found via fresh save");
+        assert_eq!(s1.raw_url, "https://dl-pc.quark.cn/ep01_fresh_1.mkv");
+        assert_eq!(save_count.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            rt.active_tracked_ids_for_provider(CloudProvider::Quark),
+            vec!["d1642f6dff254454a94cea21db0c1d01".to_string()]
+        );
+
+        // Rapid exit + concurrent immediate re-enter (race simulation!)
+        let (rel_res, s2_res) = tokio::join!(
+            release_temp_for_episode(&rt, ep_url),
+            async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                quark::resolve_play_playback(&rt, ep_url, true).await
+            }
+        );
+        let rel = rel_res.expect("exit cleanup succeeds");
+        assert_eq!(rel.len(), 1);
+        assert_eq!(rel[0].deleted_count, 1);
+        assert!(
+            delete_task_polled.load(Ordering::SeqCst) >= 1,
+            "Quark file/delete must poll async task_id"
+        );
+        let s2 = s2_res.expect("rapid re-enter must skip ghost fid and cleanly save fresh fid");
+        assert_eq!(s2.raw_url, "https://dl-pc.quark.cn/ep01_fresh_2.mkv");
+        assert_eq!(save_count.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            rt.active_tracked_ids_for_provider(CloudProvider::Quark),
+            vec!["d1642f6dff254454a94cea21db0c1d02".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_uc_and_baidu_rapid_exit_reenter_recovers_from_deleted_cached_temp() {
+        let uc_saves = Arc::new(AtomicUsize::new(0));
+        let bd_transfers = Arc::new(AtomicUsize::new(0));
+        let ucs = uc_saves.clone();
+        let bdt = bd_transfers.clone();
+
+        let transport = Arc::new(ScriptedTransport::new(move |req, _| {
+            let u = req.url.as_str();
+            let body = String::from_utf8_lossy(req.body.as_deref().unwrap_or(&[]));
+            // UC mocks
+            if u.contains("pc-api.uc.cn/1/clouddrive/auth/pc/flush") {
+                return HttpResponse {
+                    status: 200,
+                    set_cookies: "__puus=uc_fresh".into(),
+                    body: b"{}".to_vec(),
+                    ..Default::default()
+                };
+            }
+            if u.contains("pc-api.uc.cn/1/clouddrive/file/sort") && u.contains("pdir_fid=0") {
+                return json_resp(
+                    200,
+                    json!({"code": 0, "data": {"list": [{"fid": "uc_temp", "file_name": "TVBox缓存", "dir": true}]}}),
+                );
+            }
+            if u.contains("pc-api.uc.cn/1/clouddrive/file/sort") && u.contains("pdir_fid=uc_temp") {
+                return json_resp(
+                    200,
+                    json!({"code": 0, "data": {"list": [{"fid": "uc_ghost_fid", "file_name": "movie.mkv", "dir": false}]}}),
+                );
+            }
+            if u.contains("pc-api.uc.cn/1/clouddrive/share/sharepage/save") {
+                ucs.fetch_add(1, Ordering::SeqCst);
+                return json_resp(200, json!({"code": 0, "data": {"task_id": "uc_save_ok"}}));
+            }
+            if u.contains("pc-api.uc.cn/1/clouddrive/task") {
+                return json_resp(
+                    200,
+                    json!({"code": 0, "data": {"status": 2, "save_as": {"save_as_top_fids": ["uc_fresh_fid"]}}}),
+                );
+            }
+            if u.contains("pc-api.uc.cn/1/clouddrive/file/download") {
+                if body.contains("uc_ghost_fid") {
+                    return json_resp(200, json!({"code": 404, "message": "file not found [uc_ghost_fid]"}));
+                }
+                if body.contains("uc_fresh_fid") {
+                    return json_resp(
+                        200,
+                        json!({"code": 0, "data": [{"download_url": "https://dl.uc.cn/uc_fresh.mkv"}]}),
+                    );
+                }
+                return json_resp(200, json!({"code": 404, "message": "file not found"}));
+            }
+
+            // Baidu mocks
+            if u.contains("pan.baidu.com/s/1bdGhost") {
+                return HttpResponse { status: 200, body: b"<html>ok</html>".to_vec(), ..Default::default() };
+            }
+            if u.contains("/api/shorturlinfo") {
+                return json_resp(200, json!({"errno": 0, "shareid": "111", "uk": "222"}));
+            }
+            if u.contains("/api/gettemplatevariable") {
+                return json_resp(200, json!({"errno": 0, "result": {"bdstoken": "bd_tok"}}));
+            }
+            if u.contains("/api/create") {
+                return json_resp(200, json!({"errno": 0}));
+            }
+            if u.contains("/api/list") {
+                return json_resp(
+                    200,
+                    json!({"errno": 0, "list": [{"fs_id": 12, "server_filename": "bd_movie.mkv", "path": "/TVBox缓存/bd_movie.mkv", "isdir": 0}]}),
+                );
+            }
+            if u.contains("/api/filemetas") {
+                if bdt.load(Ordering::SeqCst) == 0 {
+                    // Cached entry vanished right before filemetas
+                    return json_resp(200, json!({"errno": -9, "info": []}));
+                }
+                return json_resp(
+                    200,
+                    json!({"errno": 0, "info": [{"dlink": "https://d.pcs.baidu.com/file/bd_fresh"}]}),
+                );
+            }
+            if u.contains("/api/streaming") {
+                return json_resp(404, json!({"errno": -9}));
+            }
+            if u.contains("/share/transfer") {
+                bdt.fetch_add(1, Ordering::SeqCst);
+                return json_resp(
+                    200,
+                    json!({"errno": 0, "extra": {"list": [{"to": "/TVBox缓存/bd_movie.mkv"}]}}),
+                );
+            }
+            if u.contains("d.pcs.baidu.com/file/bd_fresh") {
+                return HttpResponse { status: 206, body: vec![0x1A, 0x45, 0xDF, 0xA3], ..Default::default() };
+            }
+            if u.contains("d.pcs.baidu.com/rest/2.0/pcs/file") {
+                return HttpResponse { status: 404, body: b"not found".to_vec(), ..Default::default() };
+            }
+            json_resp(200, json!({"code": 0, "errno": 0}))
+        }));
+
+        let rt = make_runtime(
+            transport,
+            CloudCredentials {
+                uc_cookie: "__pus=u1; __puus=u2".into(),
+                baidu_cookie: "BDUSS=b1; STOKEN=s1".into(),
+                ..Default::default()
+            },
+        );
+
+        let uc_stream = uc::resolve_play_playback(&rt, "nd:uc:raw:pwd1:stk1:f1:tk1:0:movie.mkv", true)
+            .await
+            .expect("UC should recover from ghost fid via fresh save");
+        assert_eq!(uc_stream.raw_url, "https://dl.uc.cn/uc_fresh.mkv");
+        assert_eq!(uc_saves.load(Ordering::SeqCst), 1);
+
+        let bd_ep = format!(
+            "nd:baidu:raw:{}:555:{}",
+            crate::netdisk::url_enc("https://pan.baidu.com/s/1bdGhost"),
+            crate::netdisk::url_enc("bd_movie.mkv")
+        );
+        let bd_stream = baidu::resolve_play_playback(&rt, &bd_ep, true)
+            .await
+            .expect("Baidu should recover from deleted cached path via fresh transfer");
+        assert_eq!(bd_stream.raw_url, "https://d.pcs.baidu.com/file/bd_fresh");
+        assert_eq!(bd_transfers.load(Ordering::SeqCst), 1);
     }
 }
