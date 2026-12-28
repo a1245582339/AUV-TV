@@ -1351,7 +1351,8 @@
 
 .auv-dl-bypass-steps {
   margin: 0;
-  padding-left: 1.15rem;
+  padding-left: 1.25rem;
+  list-style: decimal;
   display: flex;
   flex-direction: column;
   gap: 6px;
