@@ -341,6 +341,81 @@ const directLinks = [
     </section>
 
     <section class="auv-dl-extras">
+      <details id="android-install-guide" class="auv-dl-fold" open>
+        <summary>安卓安装提示「来源不明 / 未经安全检测 / 纯净模式」放行步骤</summary>
+        <div class="auv-dl-fold-body">
+          <p class="auv-dl-bypass-intro">
+            地道影视为开源自签名安装包，未上架商业应用商店，安装时手机系统会触发常规安全提醒。按下方对应品牌放行一次即可完成安装：
+          </p>
+          <div class="auv-dl-bypass-grid">
+            <div class="auv-dl-bypass-card">
+              <div class="auv-dl-bypass-brand">华为 / 荣耀（HarmonyOS / MagicOS）</div>
+              <ol class="auv-dl-bypass-steps">
+                <li>打开 <strong>设置 → 系统和更新 → 纯净模式</strong>，关闭「增强防护」（旧版点退出纯净模式）。</li>
+                <li>重新点击 APK，在弹窗勾选「已了解风险」后点 <strong>继续安装</strong> 并验证锁屏密码（鸿蒙 4.2+ 也可点右上角选「单次安装授权」）。</li>
+              </ol>
+            </div>
+            <div class="auv-dl-bypass-card">
+              <div class="auv-dl-bypass-brand">小米 / 红米（HyperOS / MIUI）</div>
+              <ol class="auv-dl-bypass-steps">
+                <li>首次安装时先开启下载工具（夸克 / 浏览器 / 文件管理）的 <strong>允许安装未知应用</strong>。</li>
+                <li>遇到风险提示页点 <strong>继续安装</strong>；若没有继续按钮，前往安装页右上角设置或 <strong>手机管家 → 设置 → 安全守护</strong> 临时关闭安全守护，装完再开回。</li>
+              </ol>
+            </div>
+            <div class="auv-dl-bypass-card">
+              <div class="auv-dl-bypass-brand">OPPO / 一加 / 真我（ColorOS）</div>
+              <ol class="auv-dl-bypass-steps">
+                <li>前往 <strong>设置 → 应用 / 权限与隐私 → 安装未知应用</strong>，允许当前下载工具安装应用。</li>
+                <li>返回点击 APK，选择 <strong>仍要安装 / 继续安装</strong> 并输入锁屏密码确认即可。</li>
+              </ol>
+            </div>
+            <div class="auv-dl-bypass-card">
+              <div class="auv-dl-bypass-brand">vivo / iQOO（OriginOS）</div>
+              <ol class="auv-dl-bypass-steps">
+                <li>先在系统提示中开启下载工具的 <strong>允许安装未知应用</strong> 权限。</li>
+                <li>安装页提示未在应用商店上架或来源不明时，点击底部 <strong>继续安装 / 了解风险并继续</strong>，验证密码即可完成。</li>
+              </ol>
+            </div>
+            <div class="auv-dl-bypass-card">
+              <div class="auv-dl-bypass-brand">三星 / 原生 Android</div>
+              <ol class="auv-dl-bypass-steps">
+                <li>开启下载工具的 <strong>允许安装未知应用</strong>。</li>
+                <li>若弹出 Google Play Protect 提示，点击 <strong>更多详情 → 仍要安装</strong> 即可继续。</li>
+              </ol>
+            </div>
+            <div class="auv-dl-bypass-card">
+              <div class="auv-dl-bypass-brand">安卓电视 / 机顶盒</div>
+              <ol class="auv-dl-bypass-steps">
+                <li>进入电视 <strong>设置 → 账号与安全 / 通用</strong>，开启 <strong>允许安装未知来源应用</strong>。</li>
+                <li>用 U 盘拷贝带 <code>AndroidTV</code> 字样的 APK 安装；老盒子若 64 位提示解析失败，请改用 32 位版。</li>
+              </ol>
+            </div>
+          </div>
+        </div>
+      </details>
+
+      <details class="auv-dl-fold">
+        <summary>电脑端安全提示（Mac / Windows）与多端同步说明</summary>
+        <div class="auv-dl-fold-body auv-dl-tips-list">
+          <div class="auv-dl-tip-item">
+            <strong>如何确认 Mac 是 M 芯片还是 Intel？</strong>
+            <p>点击屏幕左上角 🍎 →「关于本机」，看「芯片 / 处理器」一行即可对应选择。</p>
+          </div>
+          <div class="auv-dl-tip-item">
+            <strong>Mac 首次打开提示安全拦截</strong>
+            <p>将图标拖入「应用程序」后，若系统拦截，前往「系统设置 → 隐私与安全性」点击「仍要打开」确认一次即可。</p>
+          </div>
+          <div class="auv-dl-tip-item">
+            <strong>Windows 提示「Windows 已保护你的电脑」</strong>
+            <p>点击弹窗里的「更多信息」，再点右下角「仍要运行」继续安装。</p>
+          </div>
+          <div class="auv-dl-tip-item">
+            <strong>手机 / 电脑 / 电视一键同步片源与历史</strong>
+            <p>在任意两台设备上登录同一个个人网盘，进入「设置 → 我的设备」输入 6 位匹配码即可自动同步片源、追更与观看进度。</p>
+          </div>
+        </div>
+      </details>
+
       <details class="auv-dl-fold">
         <summary>备用直连与开源仓库（无需夸克网盘）</summary>
         <div class="auv-dl-fold-body">
@@ -361,28 +436,6 @@ const directLinks = [
             >
               GitHub Releases 全部版本
             </a>
-          </div>
-        </div>
-      </details>
-
-      <details class="auv-dl-fold">
-        <summary>安装常见问题（Mac / Windows 安全提示、电视 U 盘安装）</summary>
-        <div class="auv-dl-fold-body auv-dl-tips-list">
-          <div class="auv-dl-tip-item">
-            <strong>如何确认 Mac 是 M 芯片还是 Intel？</strong>
-            <p>点击屏幕左上角 🍎 →「关于本机」，看「芯片 / 处理器」一行即可对应选择。</p>
-          </div>
-          <div class="auv-dl-tip-item">
-            <strong>Mac 首次打开提示安全拦截</strong>
-            <p>将图标拖入「应用程序」后，若系统拦截，前往「系统设置 → 隐私与安全性」点击「仍要打开」确认一次即可。</p>
-          </div>
-          <div class="auv-dl-tip-item">
-            <strong>Windows 提示「Windows 已保护你的电脑」</strong>
-            <p>点击弹窗里的「更多信息」，再点右下角「仍要运行」继续安装。</p>
-          </div>
-          <div class="auv-dl-tip-item">
-            <strong>安卓电视 / 盒子安装与同步</strong>
-            <p>U 盘拷贝带 <code>AndroidTV</code> 字样的 APK 安装；老盒子若 64 位版报解析失败请换 32 位版。装好后在「设置 → 我的设备」输入 6 位匹配码即可同步片源与历史。</p>
           </div>
         </div>
       </details>
