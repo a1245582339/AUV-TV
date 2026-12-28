@@ -100,6 +100,7 @@ import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import com.auv.core.AuvMediaPlayer
 import com.auv.core.MediaTitleNormalizer
+import com.auv.core.NetdiskProviderResolver
 import com.auv.core.StreamProbeResult
 import com.auv.core.VodDetail
 import kotlinx.coroutines.delay
@@ -232,6 +233,8 @@ fun MobilePlayerScreen(
             } else {
                 vm.onPlayerPausedOrSwitched()
             }
+            val leavingEpUrl = activeDetail.playLines.getOrNull(lineIndex)?.episodes?.getOrNull(episodeIndex)?.url
+            vm.onPlayerExited(leavingEpUrl)
             player.release()
             if (activity != null) {
                 activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
@@ -420,7 +423,8 @@ fun MobilePlayerScreen(
                             Spacer(Modifier.height(14.dp))
                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 if (resolveState.authProvider != null) {
-                                    WhitePrimaryPill("登录网盘") { onRequestDriveLogin(resolveState.authProvider!!) }
+                                    val loginLabel = "登录${NetdiskProviderResolver.displayName(resolveState.authProvider)}"
+                                    WhitePrimaryPill(loginLabel) { onRequestDriveLogin(resolveState.authProvider!!) }
                                 } else {
                                     WhitePrimaryPill("重试") {
                                         pendingResumeMs = player.state.value.positionMs

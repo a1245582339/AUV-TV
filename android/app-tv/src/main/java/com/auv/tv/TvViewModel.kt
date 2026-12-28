@@ -18,16 +18,19 @@ import com.auv.core.CloudFileItem
 import com.auv.core.CloudQrSession
 import com.auv.core.FollowedSeriesItem
 import com.auv.core.HomePayload
+import com.auv.core.HotSearchProvider
 import com.auv.core.LanPushPayload
 import com.auv.core.LiveChannel
 import com.auv.core.LiveGroup
 import com.auv.core.LiveSourceLoadPolicy
 import com.auv.core.LoggedInSyncDrive
 import com.auv.core.MultiRepoEntry
+import com.auv.core.NetdiskProviderResolver
 import com.auv.core.NetdiskSyncStatus
 import com.auv.core.PairingCodeSession
 import com.auv.core.PendingPairingOverwriteSession
 import com.auv.core.ResolvedStream
+import com.auv.core.SearchHistoryStore
 import com.auv.core.SearchSiteCandidatePlanner
 import com.auv.core.SiteWithHealth
 import com.auv.core.StreamProbeResult
@@ -42,8 +45,13 @@ import com.auv.core.VodCategory
 import com.auv.core.VodDetail
 import com.auv.core.VodItem
 import com.auv.core.WatchHistoryItem
+import com.auv.core.purgeNetdiskTempOnStartup
+import com.auv.core.releaseNetdiskTempForEpisode
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -268,11 +276,28 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     val lineProbing: StateFlow<Boolean> = _lineProbing.asStateFlow()
 
     // Search & Aggregate Pan
+    private val searchHistoryStore = SearchHistoryStore(repo.store::getString, repo.store::setString)
+    private val hotSearchProvider = HotSearchProvider(repo.store::getString, repo.store::setString)
+
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
     private val _searchResults = MutableStateFlow<List<VodItem>>(emptyList())
     val searchResults: StateFlow<List<VodItem>> = _searchResults.asStateFlow()
+
+    private val _searchHistory = MutableStateFlow(searchHistoryStore.load())
+    val searchHistory: StateFlow<List<String>> = _searchHistory.asStateFlow()
+
+    private val _hotSearchTerms = MutableStateFlow(
+        hotSearchProvider.peekCached(HotSearchProvider.subscriptionSourceKey(_subscription.value)),
+    )
+    val hotSearchTerms: StateFlow<List<String>> = _hotSearchTerms.asStateFlow()
+
+    private val _hotSearchLoading = MutableStateFlow(false)
+    val hotSearchLoading: StateFlow<Boolean> = _hotSearchLoading.asStateFlow()
+
+    private val _searchEnteredByJump = MutableStateFlow(false)
+    val searchEnteredByJump: StateFlow<Boolean> = _searchEnteredByJump.asStateFlow()
 
     private val _searchSiteFilter = MutableStateFlow(SearchSiteCandidatePlanner.ALL_SITES_KEY)
     val searchSiteFilter: StateFlow<String> = _searchSiteFilter.asStateFlow()
@@ -428,6 +453,10 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     private var relayResolveJob: Job? = null
     private var searchJob: Job? = null
     private var liveLoadJob: Job? = null
+    private var hotSearchJob: Job? = null
+    private var activePlayingEpisodeUrl: String? = null
+    private var activePlayerSessionSeq: Long = 0L
+    private var releasedPlayerSessionSeq: Long = 0L
     private var liveLoadSeq: Long = 0L
     private var activeLoadedLiveSourceUrl: String? = null
     private var pendingAutoSelectSyncDrive: String? = null
@@ -471,6 +500,14 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
                 refreshSyncFlows()
             }
 
+            // Silent netdisk temp cache purge once on startup (clears leftovers from crashes/kills)
+            launch(Dispatchers.IO) {
+                runCatching { repo.purgeNetdiskTempOnStartup() }
+            }
+
+            // Preload live hot search keywords in background (subscription first, then Douban)
+            refreshHotSearch(forceRefresh = false)
+
             if (cachedSub != null && cachedSub.sites.isNotEmpty()) {
                 triggerSiteHealthPatrol(forceRefresh = false, manual = false)
             }
@@ -489,6 +526,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        releaseNetdiskTempForActiveEpisode()
         cancelPairingOperations()
         repo.stopLanConfigPush()
         super.onCleared()
@@ -521,10 +559,14 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     fun selectTab(tab: TvTab) {
         val prevTab = _activeTab.value
         if (overlayStack.isNotEmpty() || _overlay.value != TvOverlay.None) {
+            if (_overlay.value is TvOverlay.Player) {
+                releaseNetdiskTempForActiveEpisode()
+            }
             detailProbeJob?.cancel()
             overlayStack.clear()
             _overlay.value = TvOverlay.None
         }
+        _searchEnteredByJump.value = false
         if (tab != prevTab) {
             if (tab == TvTab.HISTORY) {
                 if (tabBackStack.lastOrNull() != prevTab) {
@@ -539,6 +581,9 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
         if (tab == TvTab.CATEGORY) {
             ensureCategoryLoaded(forceRefresh = false)
         }
+        if (tab == TvTab.SEARCH) {
+            refreshHotSearch(forceRefresh = false)
+        }
         if (tab == TvTab.LIVE && _liveGroups.value.isEmpty() && _liveSources.value.isNotEmpty() && !_liveLoading.value) {
             loadLiveSource(0, allowFallback = true)
         }
@@ -552,9 +597,15 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun navigateBackTab(): Boolean {
+        val leavingTab = _activeTab.value
+        val wasJumpSearch = leavingTab == TvTab.SEARCH && _searchEnteredByJump.value
         if (tabBackStack.isNotEmpty()) {
             val prev = tabBackStack.removeLast()
+            _searchEnteredByJump.value = false
             _activeTab.value = prev
+            if (wasJumpSearch) {
+                clearSearch()
+            }
             if (prev == TvTab.HISTORY || prev == TvTab.HOME) {
                 refreshHistoryAndFollowFlows()
             } else if (prev == TvTab.SETTINGS) {
@@ -563,8 +614,12 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
             }
             return true
         }
-        if (_activeTab.value != TvTab.HOME) {
+        if (leavingTab != TvTab.HOME) {
+            _searchEnteredByJump.value = false
             _activeTab.value = TvTab.HOME
+            if (wasJumpSearch) {
+                clearSearch()
+            }
             refreshHistoryAndFollowFlows()
             return true
         }
@@ -582,6 +637,9 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
 
     fun dismissOverlay() {
         val leaving = _overlay.value
+        if (leaving is TvOverlay.Player) {
+            releaseNetdiskTempForActiveEpisode()
+        }
         if (leaving is TvOverlay.Detail) {
             detailProbeJob?.cancel()
         }
@@ -601,11 +659,48 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
         searchJob = null
         searchListStates.clear()
         searchFilterRowState.requestScrollToItem(0)
+        _searchEnteredByJump.value = false
         _searchQuery.value = ""
         _searchResults.value = emptyList()
         _searchSiteFilter.value = SearchSiteCandidatePlanner.ALL_SITES_KEY
         _searchProgress.value = 0 to 0
         _searchLoading.value = false
+    }
+
+    fun removeSearchHistoryItem(term: String) {
+        _searchHistory.value = searchHistoryStore.remove(term)
+    }
+
+    fun clearSearchHistory() {
+        _searchHistory.value = searchHistoryStore.clear()
+    }
+
+    fun refreshHotSearch(forceRefresh: Boolean = false) {
+        if (!forceRefresh && hotSearchJob?.isActive == true) return
+        hotSearchJob?.cancel()
+        val currentSub = _subscription.value
+        val sourceKey = HotSearchProvider.subscriptionSourceKey(currentSub)
+        if (!forceRefresh) {
+            val peeked = hotSearchProvider.peekCached(sourceKey)
+            if (peeked.isNotEmpty()) {
+                _hotSearchTerms.value = peeked
+            }
+        }
+        hotSearchJob = viewModelScope.launch {
+            _hotSearchLoading.value = _hotSearchTerms.value.isEmpty()
+            val terms = runCatching {
+                hotSearchProvider.loadHotKeywords(
+                    subscription = currentSub,
+                    peekSiteHome = { key -> repo.peekCachedHome(key) },
+                    fetchSiteHome = { key -> repo.vodHome(key, forceRefresh = false) },
+                    forceRefresh = forceRefresh,
+                )
+            }.getOrDefault(emptyList())
+            if (terms.isNotEmpty() || forceRefresh) {
+                _hotSearchTerms.value = terms
+            }
+            _hotSearchLoading.value = false
+        }
     }
 
     fun selectSearchSiteFilter(siteKey: String) {
@@ -990,6 +1085,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
             refreshHealthySiteFlows()
             selectSite("__douban__")
             resetCategoryHubForSubscriptionChange()
+            refreshHotSearch(forceRefresh = true)
             showBanner("已清空点播订阅源")
             return
         }
@@ -1017,6 +1113,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
                             ?: sub.sites.firstOrNull { it.capability != "config" && it.capability != "notice" }
                         selectSite(first?.key ?: "__douban__")
                         resetCategoryHubForSubscriptionChange()
+                        refreshHotSearch(forceRefresh = true)
                         if (!fromSync) {
                             showBanner("已同步点播源（${sub.sites.size} 个站点）")
                             if (repo.getSyncStatus().isLinked) {
@@ -1286,10 +1383,14 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
         _liveLineIdx.value = 0
     }
 
-    fun searchVod(query: String) {
+    fun searchVod(query: String, fromJump: Boolean = false) {
         val clean = query.trim()
+        if (!fromJump) {
+            _searchEnteredByJump.value = false
+        }
         _searchQuery.value = clean
         if (clean.isEmpty()) return
+        _searchHistory.value = searchHistoryStore.record(clean)
         if (_subscription.value?.sites.isNullOrEmpty()) {
             searchJob?.cancel()
             searchJob = null
@@ -1328,6 +1429,23 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun jumpToSearchFromCurrentTab(keyword: String) {
+        val prevTab = _activeTab.value
+        if (prevTab != TvTab.SEARCH) {
+            if (tabBackStack.lastOrNull() != prevTab) {
+                tabBackStack.addLast(prevTab)
+                if (tabBackStack.size > 8) tabBackStack.removeFirst()
+            }
+            _searchEnteredByJump.value = true
+        }
+        _activeTab.value = TvTab.SEARCH
+        if (_subscription.value?.sites.isNullOrEmpty()) {
+            showBanner("请先配置点播订阅源后再搜索播放")
+            return
+        }
+        searchVod(keyword, fromJump = true)
+    }
+
     fun openVodItem(item: VodItem) {
         if (item.vodTag == "folder" || item.vodId.startsWith("ndagg::")) {
             val kw = item.vodName.ifBlank { item.vodId.removePrefix("ndagg::") }
@@ -1335,12 +1453,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         if (item.isMetaSearch || item.vodId.startsWith("msearch::")) {
-            _activeTab.value = TvTab.SEARCH
-            if (_subscription.value?.sites.isNullOrEmpty()) {
-                showBanner("请先配置点播订阅源后再搜索播放")
-                return
-            }
-            searchVod(item.vodName)
+            jumpToSearchFromCurrentTab(item.vodName)
             return
         }
         openDetailById(item.siteKey, item.vodId, item.vodName)
@@ -1460,6 +1573,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun openPlayer(detail: VodDetail, lineIndex: Int, episodeIndex: Int, startPositionMs: Long = 0L) {
+        activePlayerSessionSeq += 1L
         pushOverlay(TvOverlay.Player(detail, lineIndex, episodeIndex, startPositionMs))
         val norm = repo.normalizeTitle(detail.vodName)
         repo.store.findFollow(detail.vodName, norm)?.let {
@@ -1560,6 +1674,11 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
         val ep = line.episodes.getOrNull(episodeIndex) ?: return
         val effectiveSiteKey = line.siteKey.ifBlank { detail.siteKey }
         val preferRaw = !line.name.contains("普画") && !ep.url.contains(":hls:")
+        val prevEpisodeUrl = activePlayingEpisodeUrl
+        if (!prevEpisodeUrl.isNullOrBlank() && prevEpisodeUrl != ep.url) {
+            releaseNetdiskTempAsync(prevEpisodeUrl)
+        }
+        activePlayingEpisodeUrl = ep.url
         lastTvResolveArgs = Triple(detail, lineIndex, episodeIndex)
         tvResolveJob?.cancel()
         val seq = ++tvResolveSeq
@@ -1590,15 +1709,42 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun onPlayerExited(episodeUrl: String? = null) {
+        val tracked = activePlayingEpisodeUrl
+        activePlayingEpisodeUrl = null
+        if (releasedPlayerSessionSeq == activePlayerSessionSeq && tracked == null) {
+            return
+        }
+        releasedPlayerSessionSeq = activePlayerSessionSeq
+        val targetUrl = episodeUrl?.takeIf { it.isNotBlank() } ?: tracked
+        releaseNetdiskTempAsync(targetUrl)
+    }
+
+    private fun releaseNetdiskTempForActiveEpisode() {
+        val tracked = activePlayingEpisodeUrl
+        activePlayingEpisodeUrl = null
+        if (releasedPlayerSessionSeq == activePlayerSessionSeq && tracked == null) {
+            return
+        }
+        releasedPlayerSessionSeq = activePlayerSessionSeq
+        releaseNetdiskTempAsync(tracked)
+    }
+
+    private fun releaseNetdiskTempAsync(episodeUrl: String?) {
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            runCatching { repo.releaseNetdiskTempForEpisode(episodeUrl) }
+        }
+    }
+
     private fun retryPlayerAfterCloudLogin(loggedInProvider: String?) {
         val playerOv = _overlay.value as? TvOverlay.Player ?: return
         val currentResolve = _resolveState.value
-        val neededProvider = currentResolve.authProvider?.trim()?.lowercase()
-        val gotProvider = loggedInProvider?.trim()?.lowercase()
-        if (currentResolve.stream != null && currentResolve.error == null && neededProvider == null) {
+        val neededProvider = NetdiskProviderResolver.canonicalKey(currentResolve.authProvider)
+        val gotProvider = NetdiskProviderResolver.canonicalKey(loggedInProvider)
+        if (currentResolve.stream != null && currentResolve.error == null && neededProvider.isBlank()) {
             return
         }
-        if (!neededProvider.isNullOrBlank() && !gotProvider.isNullOrBlank() && neededProvider != gotProvider) {
+        if (neededProvider.isNotBlank() && gotProvider.isNotBlank() && neededProvider != gotProvider) {
             return
         }
         val (detail, lineIdx, epIdx) = lastTvResolveArgs
@@ -1706,8 +1852,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
                 )
                 scheduleDebouncedSyncPush()
             } else {
-                _activeTab.value = TvTab.SEARCH
-                searchVod(follow.title)
+                jumpToSearchFromCurrentTab(follow.title)
             }
         }
     }

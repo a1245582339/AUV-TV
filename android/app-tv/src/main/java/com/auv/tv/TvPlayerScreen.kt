@@ -63,6 +63,7 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.auv.core.AuvMediaPlayer
 import com.auv.core.MediaTitleNormalizer
+import com.auv.core.NetdiskProviderResolver
 import com.auv.core.VodDetail
 import kotlinx.coroutines.delay
 
@@ -170,6 +171,8 @@ fun TvPlayerScreen(
             } else {
                 vm.onPlayerPausedOrSwitched()
             }
+            val leavingEpUrl = activeDetail.playLines.getOrNull(lineIndex)?.episodes?.getOrNull(episodeIndex)?.url
+            vm.onPlayerExited(leavingEpUrl)
             player.release()
         }
     }
@@ -333,13 +336,14 @@ fun TvPlayerScreen(
                     Spacer(Modifier.height(22.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                         if (resolve.authProvider != null) {
+                            val loginLabel = "登录${NetdiskProviderResolver.displayName(resolve.authProvider)}"
                             TvFocusCard(
                                 onClick = { onRequestDriveLogin(resolve.authProvider!!) },
                                 style = TvFocusStyle.PrimaryCta,
                                 cornerRadius = 999.dp,
                             ) {
                                 Text(
-                                    "登录网盘",
+                                    loginLabel,
                                     color = TvCinema.OnPrimaryCta,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 15.sp,

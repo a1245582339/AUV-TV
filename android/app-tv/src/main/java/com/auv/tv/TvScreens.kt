@@ -37,6 +37,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.HelpOutline
@@ -112,6 +114,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
@@ -133,6 +136,7 @@ import com.auv.core.AuvMediaPlayer
 import com.auv.core.CategoryCatalog
 import com.auv.core.FollowedSeriesItem
 import com.auv.core.LoggedInSyncDrive
+import com.auv.core.NetdiskProviderResolver
 import com.auv.core.NetdiskSyncStatus
 import com.auv.core.PairingCodeSession
 import com.auv.core.PosterFallbackKind
@@ -255,11 +259,11 @@ fun TvRootScreen(vm: TvViewModel) {
                     initialEpisodeIndex = ov.episodeIndex,
                     startPositionMs = ov.startPositionMs,
                     onRequestDriveLogin = { rawKey ->
-                        val syncProv = SyncDriveProvider.fromKey(rawKey)
+                        val syncProv = NetdiskProviderResolver.resolve(rawKey)
                         if (syncProv != null && syncProv.usesAccountPassword) {
                             openDriveLogin(syncProv, false)
                         } else {
-                            vm.startCloudQr(rawKey)
+                            vm.startCloudQr(syncProv?.key ?: rawKey)
                         }
                     },
                     onBack = { vm.dismissOverlay() },
@@ -3831,12 +3835,19 @@ private fun TvSearchStage(vm: TvViewModel) {
     val sub by vm.subscription.collectAsState()
     val query by vm.searchQuery.collectAsState()
     val results by vm.searchResults.collectAsState()
+    val searchHistory by vm.searchHistory.collectAsState()
+    val hotKeywords by vm.hotSearchTerms.collectAsState()
+    val hotLoading by vm.hotSearchLoading.collectAsState()
+    val searchEnteredByJump by vm.searchEnteredByJump.collectAsState()
     val siteFilter by vm.searchSiteFilter.collectAsState()
     val progress by vm.searchProgress.collectAsState()
     val loading by vm.searchLoading.collectAsState()
     var input by remember(query) { mutableStateOf(query) }
-    val hotTerms = listOf("庆余年", "洛基", "流浪地球", "鬼灭之刃", "漫威", "沙丘")
     val hasSubscription = !sub?.sites.isNullOrEmpty()
+
+    LaunchedEffect(Unit) {
+        vm.refreshHotSearch(forceRefresh = false)
+    }
 
     val siteOptions = remember(results) { SearchSiteCandidatePlanner.computeSiteHitCounts(results) }
     val effectiveFilter = remember(siteFilter, siteOptions) {
@@ -3852,7 +3863,10 @@ private fun TvSearchStage(vm: TvViewModel) {
         SearchSiteCandidatePlanner.filterResultsBySite(results, effectiveFilter)
     }
 
-    BackHandler(enabled = effectiveFilter != SearchSiteCandidatePlanner.ALL_SITES_KEY || results.isNotEmpty() || query.isNotBlank() || loading) {
+    BackHandler(
+        enabled = effectiveFilter != SearchSiteCandidatePlanner.ALL_SITES_KEY ||
+            (!searchEnteredByJump && (results.isNotEmpty() || query.isNotBlank() || loading)),
+    ) {
         if (effectiveFilter != SearchSiteCandidatePlanner.ALL_SITES_KEY) {
             vm.selectSearchSiteFilter(SearchSiteCandidatePlanner.ALL_SITES_KEY)
         } else {
@@ -3909,6 +3923,8 @@ private fun TvSearchStage(vm: TvViewModel) {
                     onValueChange = { input = it },
                     placeholder = { Text("输入片名关键词或使用遥控器语音", color = TvCinema.TextMuted) },
                     singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(onSearch = { vm.searchVod(input) }),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = TvCinema.AccentCyan,
                         unfocusedBorderColor = TvCinema.GlassBorder,
@@ -3928,18 +3944,7 @@ private fun TvSearchStage(vm: TvViewModel) {
                 }
             }
         }
-        Spacer(Modifier.height(8.dp))
-        LazyRow(
-            contentPadding = PaddingValues(horizontal = 44.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            items(hotTerms) { term ->
-                TvCategoryPill(term, false) {
-                    input = term
-                    vm.searchVod(term)
-                }
-            }
-        }
+        Spacer(Modifier.height(10.dp))
 
         if (results.isNotEmpty()) {
             Row(
@@ -4033,12 +4038,133 @@ private fun TvSearchStage(vm: TvViewModel) {
                 }
             }
         } else {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text(
-                    text = if (query.isBlank()) "输入片名关键词开始搜索" else "未找到与「$query」匹配的片源",
-                    color = TvCinema.TextMuted,
-                    fontSize = 15.sp,
-                )
+            LazyColumn(
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                contentPadding = PaddingValues(top = 8.dp, bottom = 36.dp),
+                verticalArrangement = Arrangement.spacedBy(18.dp),
+            ) {
+                if (query.isNotBlank()) {
+                    item(key = "tv_search_no_result") {
+                        Text(
+                            text = "未找到与「$query」匹配的片源",
+                            color = TvCinema.TextMuted,
+                            fontSize = 15.sp,
+                            modifier = Modifier.padding(horizontal = 44.dp),
+                        )
+                    }
+                }
+                if (searchHistory.isNotEmpty()) {
+                    item(key = "tv_search_history") {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 44.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    "搜索历史",
+                                    color = TvCinema.TextMuted,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                TvFocusCard(
+                                    onClick = { vm.clearSearchHistory() },
+                                    cornerRadius = 999.dp,
+                                    scaleOnFocus = 1.05f,
+                                    idleBg = TvCinema.GlassSubtle,
+                                ) { focused ->
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.DeleteOutline,
+                                            contentDescription = "清空搜索历史",
+                                            tint = if (focused) TvCinema.AccentCyan else TvCinema.TextMuted,
+                                            modifier = Modifier.size(15.dp),
+                                        )
+                                        Text(
+                                            "清空",
+                                            color = if (focused) TvCinema.TextPrimary else TvCinema.TextMuted,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Medium,
+                                        )
+                                    }
+                                }
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            LazyRow(
+                                contentPadding = PaddingValues(horizontal = 44.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                items(searchHistory, key = { term -> "tv_hist_$term" }) { term ->
+                                    TvCategoryPill(term, false) {
+                                        input = term
+                                        vm.searchVod(term)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (hotKeywords.isNotEmpty()) {
+                    item(key = "tv_search_hot") {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            Text(
+                                "热门搜索",
+                                color = TvCinema.TextMuted,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 44.dp),
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            LazyRow(
+                                contentPadding = PaddingValues(horizontal = 44.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                items(hotKeywords, key = { term -> "tv_hot_$term" }) { term ->
+                                    TvCategoryPill(term, false) {
+                                        input = term
+                                        vm.searchVod(term)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if (hotLoading && searchHistory.isEmpty() && query.isBlank()) {
+                    item(key = "tv_search_hot_loading") {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 48.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            CircularProgressIndicator(
+                                color = TvCinema.AccentCyan,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(24.dp),
+                            )
+                        }
+                    }
+                } else if (searchHistory.isEmpty() && query.isBlank()) {
+                    item(key = "tv_search_empty") {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 56.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "输入片名关键词开始搜索",
+                                color = TvCinema.TextMuted,
+                                fontSize = 15.sp,
+                            )
+                        }
+                    }
+                }
             }
         }
     }
