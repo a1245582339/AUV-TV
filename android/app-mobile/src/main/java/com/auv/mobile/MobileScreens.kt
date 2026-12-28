@@ -28,6 +28,8 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -169,10 +171,12 @@ import dev.chrisbanes.haze.hazeChild
 import com.auv.core.AmbientPalette
 import com.auv.core.ApkDownloadProgress
 import com.auv.core.ApkUpdater
+import com.auv.core.AuvAnalytics
 import com.auv.core.AuvMediaPlayer
 import com.auv.core.CategoryCatalog
 import com.auv.core.FollowedSeriesItem
 import com.auv.core.LoggedInSyncDrive
+import com.auv.core.NetdiskProviderResolver
 import com.auv.core.NetdiskSyncStatus
 import com.auv.core.PairingCodeSession
 import com.auv.core.PosterFallbackKind
@@ -302,11 +306,11 @@ fun MobileRootScreen(vm: MobileViewModel) {
                     initialEpisodeIndex = route.episodeIndex,
                     startPositionMs = route.startPositionMs,
                     onRequestDriveLogin = { rawKey ->
-                        val syncProv = SyncDriveProvider.fromKey(rawKey)
+                        val syncProv = NetdiskProviderResolver.resolve(rawKey)
                         if (syncProv != null && syncProv.usesAccountPassword) {
                             openDriveLogin(syncProv, false)
                         } else {
-                            vm.startCloudQr(rawKey)
+                            vm.startCloudQr(syncProv?.key ?: rawKey)
                         }
                     },
                     onBack = { vm.dismissOverlay() },
@@ -835,6 +839,10 @@ fun MobileRootScreen(vm: MobileViewModel) {
                         label = if (downloadState != null) "下载中" else "立即更新",
                         enabled = downloadState == null,
                         onClick = {
+                            AuvAnalytics.track(
+                                "app_update_install_started",
+                                mapOf("target_version" to upd.version),
+                            )
                             downloadJob?.cancel()
                             downloadJob = scope.launch {
                                 downloadState = ApkDownloadProgress(fraction = 0f, stageLabel = "正在优选最快通道…")
@@ -3217,6 +3225,8 @@ private fun MobileLiveScreen(vm: MobileViewModel) {
 
     var triedLinesForCh by remember(activeChannel?.id) { mutableIntStateOf(0) }
     var activeOpenToken by remember { mutableLongStateOf(-1L) }
+    var trackedLivePlayToken by remember { mutableLongStateOf(-1L) }
+    var trackedLiveFailToken by remember { mutableLongStateOf(-1L) }
 
     LaunchedEffect(activeChannel, activeLineIdx) {
         val ch = activeChannel ?: return@LaunchedEffect
@@ -3233,15 +3243,37 @@ private fun MobileLiveScreen(vm: MobileViewModel) {
         )
     }
 
+    LaunchedEffect(liveState.isPlaying, liveState.videoWidth, activeOpenToken) {
+        if ((liveState.isPlaying || liveState.videoWidth > 0) && activeOpenToken > 0L && trackedLivePlayToken != activeOpenToken) {
+            trackedLivePlayToken = activeOpenToken
+            val lineUrl = activeChannel?.lines?.getOrNull(activeLineIdx)?.url
+                ?: activeChannel?.lines?.firstOrNull()?.url
+            AuvAnalytics.track(
+                "live_channel_played",
+                mapOf("stream_kind" to AuvAnalytics.classifyLiveStreamKind(lineUrl)),
+            )
+        }
+    }
+
     LaunchedEffect(liveState.errorMessage, liveState.errorOpenToken, activeChannel?.id, activeLineIdx) {
         val ch = activeChannel ?: return@LaunchedEffect
-        if (liveState.errorMessage != null &&
-            liveState.errorOpenToken == activeOpenToken &&
-            ch.lines.size > 1 &&
-            triedLinesForCh + 1 < ch.lines.size
-        ) {
-            triedLinesForCh += 1
-            vm.selectLiveChannel(ch, (activeLineIdx + 1) % ch.lines.size)
+        val errMsg = liveState.errorMessage
+        if (errMsg != null && liveState.errorOpenToken == activeOpenToken) {
+            if (activeOpenToken > 0L && trackedLiveFailToken != activeOpenToken) {
+                trackedLiveFailToken = activeOpenToken
+                val lineUrl = ch.lines.getOrNull(activeLineIdx)?.url ?: ch.lines.firstOrNull()?.url
+                AuvAnalytics.track(
+                    "live_channel_failed",
+                    mapOf(
+                        "stream_kind" to AuvAnalytics.classifyLiveStreamKind(lineUrl),
+                        "error_kind" to AuvAnalytics.classifyErrorKind(errMsg),
+                    ),
+                )
+            }
+            if (ch.lines.size > 1 && triedLinesForCh + 1 < ch.lines.size) {
+                triedLinesForCh += 1
+                vm.selectLiveChannel(ch, (activeLineIdx + 1) % ch.lines.size)
+            }
         }
     }
 
@@ -3423,18 +3455,26 @@ private fun MobileLiveScreen(vm: MobileViewModel) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MobileSearchScreen(vm: MobileViewModel) {
     val sub by vm.subscription.collectAsState()
     val query by vm.searchQuery.collectAsState()
     val results by vm.searchResults.collectAsState()
+    val searchHistory by vm.searchHistory.collectAsState()
+    val hotKeywords by vm.hotSearchTerms.collectAsState()
+    val hotLoading by vm.hotSearchLoading.collectAsState()
+    val searchEnteredByJump by vm.searchEnteredByJump.collectAsState()
     val siteFilter by vm.searchSiteFilter.collectAsState()
     val progress by vm.searchProgress.collectAsState()
     val loading by vm.searchLoading.collectAsState()
     var input by remember(query) { mutableStateOf(query) }
     var searchFocused by remember { mutableStateOf(false) }
-    val hotKeywords = remember { listOf("洛基", "庆余年", "漫威", "黑神话", "鬼灭之刃", "沙丘") }
     val hasSubscription = !sub?.sites.isNullOrEmpty()
+
+    LaunchedEffect(Unit) {
+        vm.refreshHotSearch(forceRefresh = false)
+    }
 
     val siteOptions = remember(results) { SearchSiteCandidatePlanner.computeSiteHitCounts(results) }
     val effectiveFilter = remember(siteFilter, siteOptions) {
@@ -3450,7 +3490,10 @@ private fun MobileSearchScreen(vm: MobileViewModel) {
         SearchSiteCandidatePlanner.filterResultsBySite(results, effectiveFilter)
     }
 
-    BackHandler(enabled = effectiveFilter != SearchSiteCandidatePlanner.ALL_SITES_KEY || results.isNotEmpty() || query.isNotBlank() || loading) {
+    BackHandler(
+        enabled = effectiveFilter != SearchSiteCandidatePlanner.ALL_SITES_KEY ||
+            (!searchEnteredByJump && (results.isNotEmpty() || query.isNotBlank() || loading)),
+    ) {
         if (effectiveFilter != SearchSiteCandidatePlanner.ALL_SITES_KEY) {
             vm.selectSearchSiteFilter(SearchSiteCandidatePlanner.ALL_SITES_KEY)
         } else {
@@ -3669,24 +3712,148 @@ private fun MobileSearchScreen(vm: MobileViewModel) {
                 }
             }
         } else {
-            Column(modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
-                Text("热门搜索", color = CinemaTheme.TextMuted, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
-                Spacer(Modifier.height(10.dp))
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(hotKeywords) { kw ->
-                        CinemaFilterPill(kw, false) {
-                            input = kw
-                            vm.searchVod(kw)
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(top = 8.dp, bottom = 104.dp),
+            ) {
+                if (query.isNotBlank()) {
+                    Text(
+                        text = "未找到与「$query」匹配的片源",
+                        color = CinemaTheme.TextSubtle,
+                        fontSize = 13.sp,
+                        modifier = Modifier
+                            .align(Alignment.CenterHorizontally)
+                            .padding(vertical = 18.dp),
+                    )
+                }
+                if (searchHistory.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            "搜索历史",
+                            color = CinemaTheme.TextMuted,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable { vm.clearSearchHistory() }
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Icon(
+                                Icons.Rounded.DeleteOutline,
+                                contentDescription = "清空搜索历史",
+                                tint = CinemaTheme.TextMuted,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Text("清空", color = CinemaTheme.TextMuted, fontSize = 12.sp)
                         }
                     }
+                    Spacer(Modifier.height(10.dp))
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        searchHistory.forEach { term ->
+                            Row(
+                                modifier = Modifier
+                                    .frostedGlass(RoundedCornerShape(999.dp))
+                                    .clickable {
+                                        input = term
+                                        vm.searchVod(term, trigger = "history")
+                                    }
+                                    .padding(start = 13.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = term,
+                                    color = CinemaTheme.TextSecondary,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.widthIn(max = 180.dp),
+                                )
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "删除",
+                                    tint = CinemaTheme.TextMuted,
+                                    modifier = Modifier
+                                        .size(14.dp)
+                                        .clickable { vm.removeSearchHistoryItem(term) },
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(20.dp))
                 }
-                Spacer(Modifier.height(48.dp))
-                Text(
-                    text = if (query.isBlank()) "输入关键词搜索影片与网盘分享" else "未找到与「$query」匹配的片源",
-                    color = CinemaTheme.TextSubtle,
-                    fontSize = 13.sp,
-                    modifier = Modifier.align(Alignment.CenterHorizontally),
-                )
+                if (hotKeywords.isNotEmpty()) {
+                    Text(
+                        "热门搜索",
+                        color = CinemaTheme.TextMuted,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        hotKeywords.forEach { kw ->
+                            Box(
+                                modifier = Modifier
+                                    .frostedGlass(RoundedCornerShape(999.dp))
+                                    .clickable {
+                                        input = kw
+                                        vm.searchVod(kw, trigger = "hot")
+                                    }
+                                    .padding(horizontal = 14.dp, vertical = 7.dp),
+                            ) {
+                                Text(
+                                    text = kw,
+                                    color = CinemaTheme.TextSecondary,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.widthIn(max = 200.dp),
+                                )
+                            }
+                        }
+                    }
+                } else if (hotLoading && searchHistory.isEmpty() && query.isBlank()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 48.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        CircularProgressIndicator(
+                            color = CinemaTheme.AccentCyan,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                } else if (searchHistory.isEmpty() && query.isBlank()) {
+                    Spacer(Modifier.height(48.dp))
+                    Text(
+                        text = "输入关键词搜索影片与网盘分享",
+                        color = CinemaTheme.TextSubtle,
+                        fontSize = 13.sp,
+                        modifier = Modifier.align(Alignment.CenterHorizontally),
+                    )
+                }
             }
         }
     }

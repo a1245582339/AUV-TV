@@ -9,6 +9,7 @@ import androidx.lifecycle.viewModelScope
 import com.auv.core.TvBoxSite
 import com.auv.core.AggregatePanDriveGroup
 import com.auv.core.ApkUpdater
+import com.auv.core.AuvAnalytics
 import com.auv.core.AuvRepository
 import com.auv.core.NetdiskSyncErrorFormatter
 import com.auv.core.AvailableApkUpdate
@@ -20,15 +21,18 @@ import com.auv.core.CloudQrPollResult
 import com.auv.core.CloudQrSession
 import com.auv.core.FollowedSeriesItem
 import com.auv.core.HomePayload
+import com.auv.core.HotSearchProvider
 import com.auv.core.LiveChannel
 import com.auv.core.LiveGroup
 import com.auv.core.LiveSourceLoadPolicy
 import com.auv.core.LoggedInSyncDrive
 import com.auv.core.MultiRepoEntry
+import com.auv.core.NetdiskProviderResolver
 import com.auv.core.NetdiskSyncStatus
 import com.auv.core.PairingCodeSession
 import com.auv.core.PendingPairingOverwriteSession
 import com.auv.core.ResolvedStream
+import com.auv.core.SearchHistoryStore
 import com.auv.core.SearchSiteCandidatePlanner
 import com.auv.core.SiteWithHealth
 import com.auv.core.StreamProbeResult
@@ -43,8 +47,13 @@ import com.auv.core.VodCategory
 import com.auv.core.VodDetail
 import com.auv.core.VodItem
 import com.auv.core.WatchHistoryItem
+import com.auv.core.purgeNetdiskTempOnStartup
+import com.auv.core.releaseNetdiskTempForEpisode
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -278,11 +287,28 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     val lineProbing: StateFlow<Boolean> = _lineProbing.asStateFlow()
 
     // Search & Aggregate Pan
+    private val searchHistoryStore = SearchHistoryStore(repo.store::getString, repo.store::setString)
+    private val hotSearchProvider = HotSearchProvider(repo.store::getString, repo.store::setString)
+
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
     private val _searchResults = MutableStateFlow<List<VodItem>>(emptyList())
     val searchResults: StateFlow<List<VodItem>> = _searchResults.asStateFlow()
+
+    private val _searchHistory = MutableStateFlow(searchHistoryStore.load())
+    val searchHistory: StateFlow<List<String>> = _searchHistory.asStateFlow()
+
+    private val _hotSearchTerms = MutableStateFlow(
+        hotSearchProvider.peekCached(HotSearchProvider.subscriptionSourceKey(_subscription.value)),
+    )
+    val hotSearchTerms: StateFlow<List<String>> = _hotSearchTerms.asStateFlow()
+
+    private val _hotSearchLoading = MutableStateFlow(false)
+    val hotSearchLoading: StateFlow<Boolean> = _hotSearchLoading.asStateFlow()
+
+    private val _searchEnteredByJump = MutableStateFlow(false)
+    val searchEnteredByJump: StateFlow<Boolean> = _searchEnteredByJump.asStateFlow()
 
     private val _searchSiteFilter = MutableStateFlow(SearchSiteCandidatePlanner.ALL_SITES_KEY)
     val searchSiteFilter: StateFlow<String> = _searchSiteFilter.asStateFlow()
@@ -438,6 +464,10 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     private var qrAutoSelectForRefresh: Boolean = false
     private var relayResolveJob: Job? = null
     private var searchJob: Job? = null
+    private var hotSearchJob: Job? = null
+    private var activePlayingEpisodeUrl: String? = null
+    private var activePlayerSessionSeq: Long = 0L
+    private var releasedPlayerSessionSeq: Long = 0L
     private var liveLoadJob: Job? = null
     private var liveLoadSeq: Long = 0L
     private var activeLoadedLiveSourceUrl: String? = null
@@ -450,6 +480,12 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     private var claimPairJob: Job? = null
 
     init {
+        AuvAnalytics.init(
+            store = repo.store,
+            appPlatform = AuvAnalytics.PLATFORM_MOBILE,
+            appVersion = BuildConfig.VERSION_NAME,
+        )
+        AuvAnalytics.trackAppOpenedOnce(hasSubscription = !_subscription.value?.sites.isNullOrEmpty())
         viewModelScope.launch {
             repo.syncFailureEvents.collect { notice ->
                 showToast(notice.message)
@@ -482,6 +518,14 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                 refreshSyncFlows()
             }
 
+            // Silent netdisk temp cache purge once on startup (clears leftovers from crashes/kills)
+            launch(Dispatchers.IO) {
+                runCatching { repo.purgeNetdiskTempOnStartup() }
+            }
+
+            // Preload live hot search keywords in background (subscription first, then Douban)
+            refreshHotSearch(forceRefresh = false)
+
             // Idle background site health patrol when subscription exists
             if (cachedSub != null && cachedSub.sites.isNotEmpty()) {
                 triggerSiteHealthPatrol(forceRefresh = false, manual = false)
@@ -501,6 +545,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        releaseNetdiskTempForActiveEpisode()
         cancelPairingOperations()
         super.onCleared()
     }
@@ -532,11 +577,16 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     fun selectTab(tab: MobileTab) {
         val prevTab = _activeTab.value
         if (overlayStack.isNotEmpty() || _overlayRoute.value != MobileOverlayRoute.None) {
+            if (_overlayRoute.value is MobileOverlayRoute.Player) {
+                releaseNetdiskTempForActiveEpisode()
+            }
             detailProbeJob?.cancel()
             overlayStack.clear()
             _overlayRoute.value = MobileOverlayRoute.None
         }
+        _searchEnteredByJump.value = false
         if (tab != prevTab) {
+            AuvAnalytics.track("tab_switched", mapOf("tab" to tab.name.lowercase()))
             if (tab == MobileTab.HISTORY) {
                 if (tabBackStack.lastOrNull() != prevTab) {
                     tabBackStack.addLast(prevTab)
@@ -551,6 +601,9 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         if (tab == MobileTab.CATEGORY) {
             ensureCategoryLoaded(forceRefresh = false)
         }
+        if (tab == MobileTab.SEARCH) {
+            refreshHotSearch(forceRefresh = false)
+        }
         if (tab == MobileTab.LIVE && _liveGroups.value.isEmpty() && _liveSources.value.isNotEmpty() && !_liveLoading.value) {
             loadLiveSource(0, allowFallback = true)
         }
@@ -564,9 +617,15 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun navigateBackTab(): Boolean {
+        val leavingTab = _activeTab.value
+        val wasJumpSearch = leavingTab == MobileTab.SEARCH && _searchEnteredByJump.value
         if (tabBackStack.isNotEmpty()) {
             val prev = tabBackStack.removeLast()
+            _searchEnteredByJump.value = false
             _activeTab.value = prev
+            if (wasJumpSearch) {
+                clearSearch()
+            }
             if (prev == MobileTab.HISTORY || prev == MobileTab.HOME) {
                 refreshHistoryAndFollowFlows()
             } else if (prev == MobileTab.SETTINGS) {
@@ -575,8 +634,12 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
             }
             return true
         }
-        if (_activeTab.value != MobileTab.HOME) {
+        if (leavingTab != MobileTab.HOME) {
+            _searchEnteredByJump.value = false
             _activeTab.value = MobileTab.HOME
+            if (wasJumpSearch) {
+                clearSearch()
+            }
             refreshHistoryAndFollowFlows()
             return true
         }
@@ -594,6 +657,9 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
 
     fun dismissOverlay() {
         val leaving = _overlayRoute.value
+        if (leaving is MobileOverlayRoute.Player) {
+            releaseNetdiskTempForActiveEpisode()
+        }
         if (leaving is MobileOverlayRoute.Detail) {
             detailProbeJob?.cancel()
         }
@@ -613,11 +679,48 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         searchJob = null
         searchGridStates.clear()
         searchFilterRowState.requestScrollToItem(0)
+        _searchEnteredByJump.value = false
         _searchQuery.value = ""
         _searchResults.value = emptyList()
         _searchSiteFilter.value = SearchSiteCandidatePlanner.ALL_SITES_KEY
         _searchProgress.value = 0 to 0
         _searchLoading.value = false
+    }
+
+    fun removeSearchHistoryItem(term: String) {
+        _searchHistory.value = searchHistoryStore.remove(term)
+    }
+
+    fun clearSearchHistory() {
+        _searchHistory.value = searchHistoryStore.clear()
+    }
+
+    fun refreshHotSearch(forceRefresh: Boolean = false) {
+        if (!forceRefresh && hotSearchJob?.isActive == true) return
+        hotSearchJob?.cancel()
+        val currentSub = _subscription.value
+        val sourceKey = HotSearchProvider.subscriptionSourceKey(currentSub)
+        if (!forceRefresh) {
+            val peeked = hotSearchProvider.peekCached(sourceKey)
+            if (peeked.isNotEmpty()) {
+                _hotSearchTerms.value = peeked
+            }
+        }
+        hotSearchJob = viewModelScope.launch {
+            _hotSearchLoading.value = _hotSearchTerms.value.isEmpty()
+            val terms = runCatching {
+                hotSearchProvider.loadHotKeywords(
+                    subscription = currentSub,
+                    peekSiteHome = { key -> repo.peekCachedHome(key) },
+                    fetchSiteHome = { key -> repo.vodHome(key, forceRefresh = false) },
+                    forceRefresh = forceRefresh,
+                )
+            }.getOrDefault(emptyList())
+            if (terms.isNotEmpty() || forceRefresh) {
+                _hotSearchTerms.value = terms
+            }
+            _hotSearchLoading.value = false
+        }
     }
 
     fun selectSearchSiteFilter(siteKey: String) {
@@ -998,6 +1101,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
             refreshHealthySiteFlows()
             selectSite("__douban__")
             resetCategoryHubForSubscriptionChange()
+            refreshHotSearch(forceRefresh = true)
             showToast("已清空点播订阅源")
             return
         }
@@ -1027,7 +1131,12 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                         val nextKey = first?.key ?: "__douban__"
                         selectSite(nextKey)
                         resetCategoryHubForSubscriptionChange()
+                        refreshHotSearch(forceRefresh = true)
                         if (!fromSync) {
+                            AuvAnalytics.track(
+                                "vod_source_configured",
+                                mapOf("status" to "success", "site_count" to sub.sites.size),
+                            )
                             showToast("已加载点播源")
                             if (repo.getSyncStatus().isLinked) {
                                 scheduleDebouncedSyncPush()
@@ -1039,7 +1148,13 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                 .onFailure {
                     val err = friendlyError(it, "点播源加载失败")
                     _homeError.value = err
-                    if (!fromSync) showToast(err)
+                    if (!fromSync) {
+                        AuvAnalytics.track(
+                            "vod_source_configured",
+                            mapOf("status" to "error", "error_kind" to AuvAnalytics.classifyErrorKind(it.message ?: err)),
+                        )
+                        showToast(err)
+                    }
                 }
             _homeLoading.value = false
         }
@@ -1077,6 +1192,10 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
             if (fallbackLives.isNotEmpty()) {
                 loadLiveSource(0, forceRefresh = true, allowFallback = true)
             }
+            AuvAnalytics.track(
+                "live_source_configured",
+                mapOf("status" to "success", "mode" to "cleared"),
+            )
             showToast("已清空独立直播源")
             return
         }
@@ -1104,6 +1223,10 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                         )
                     }
                     if (!fromSync) {
+                        AuvAnalytics.track(
+                            "live_source_configured",
+                            mapOf("status" to "success", "mode" to "custom"),
+                        )
                         showToast("已加载直播源")
                         if (repo.getSyncStatus().isLinked) {
                             scheduleDebouncedSyncPush()
@@ -1113,7 +1236,17 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                 .onFailure {
                     val err = friendlyError(it, "直播源解析失败")
                     _liveError.value = err
-                    if (!fromSync) showToast(err)
+                    if (!fromSync) {
+                        AuvAnalytics.track(
+                            "live_source_configured",
+                            mapOf(
+                                "status" to "error",
+                                "mode" to "custom",
+                                "error_kind" to AuvAnalytics.classifyErrorKind(it.message ?: err),
+                            ),
+                        )
+                        showToast(err)
+                    }
                     _liveLoading.value = false
                 }
         }
@@ -1313,10 +1446,27 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         _activeLiveLineIdx.value = lineIdx.coerceIn(0, (ch.lines.size - 1).coerceAtLeast(0))
     }
 
-    fun searchVod(query: String) {
+    fun searchVod(
+        query: String,
+        fromJump: Boolean = false,
+        trigger: String = if (fromJump) "home_card" else "manual",
+    ) {
         val clean = query.trim()
+        if (!fromJump) {
+            _searchEnteredByJump.value = false
+        }
         _searchQuery.value = clean
         if (clean.isEmpty()) return
+        val hasSub = !_subscription.value?.sites.isNullOrEmpty()
+        AuvAnalytics.track(
+            "search_submitted",
+            mapOf(
+                "has_subscription" to hasSub,
+                "query_length" to clean.length,
+                "trigger" to trigger,
+            ),
+        )
+        _searchHistory.value = searchHistoryStore.record(clean)
         if (_subscription.value?.sites.isNullOrEmpty()) {
             searchJob?.cancel()
             searchJob = null
@@ -1355,6 +1505,23 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun jumpToSearchFromCurrentTab(keyword: String) {
+        val prevTab = _activeTab.value
+        if (prevTab != MobileTab.SEARCH) {
+            if (tabBackStack.lastOrNull() != prevTab) {
+                tabBackStack.addLast(prevTab)
+                if (tabBackStack.size > 8) tabBackStack.removeFirst()
+            }
+            _searchEnteredByJump.value = true
+        }
+        _activeTab.value = MobileTab.SEARCH
+        if (_subscription.value?.sites.isNullOrEmpty()) {
+            showToast("请先配置点播订阅源后再搜索播放")
+            return
+        }
+        searchVod(keyword, fromJump = true)
+    }
+
     fun openVodItem(item: VodItem) {
         if (item.vodTag == "folder" || item.vodId.startsWith("ndagg::")) {
             val kw = item.vodName.ifBlank { item.vodId.removePrefix("ndagg::") }
@@ -1362,17 +1529,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         if (item.isMetaSearch || item.vodId.startsWith("msearch::")) {
-            val prevTab = _activeTab.value
-            if (prevTab != MobileTab.SEARCH) {
-                tabBackStack.addLast(prevTab)
-                if (tabBackStack.size > 8) tabBackStack.removeFirst()
-            }
-            _activeTab.value = MobileTab.SEARCH
-            if (_subscription.value?.sites.isNullOrEmpty()) {
-                showToast("请先配置点播订阅源后再搜索播放")
-                return
-            }
-            searchVod(item.vodName)
+            jumpToSearchFromCurrentTab(item.vodName)
             return
         }
         pushOverlay(MobileOverlayRoute.Detail(item.siteKey, item.vodId, item.vodName))
@@ -1499,6 +1656,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun openPlayer(detail: VodDetail, lineIndex: Int, episodeIndex: Int, startPositionMs: Long = 0L) {
+        activePlayerSessionSeq += 1L
         pushOverlay(MobileOverlayRoute.Player(detail, lineIndex, episodeIndex, startPositionMs))
         // Mark followed series read if user starts watching it
         val norm = repo.normalizeTitle(detail.vodName)
@@ -1601,15 +1759,25 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         val ep = line.episodes.getOrNull(episodeIndex) ?: return
         val effectiveSiteKey = line.siteKey.ifBlank { detail.siteKey }
         val preferRaw = !line.name.contains("普画") && !ep.url.contains(":hls:")
+        val prevEpisodeUrl = activePlayingEpisodeUrl
+        if (!prevEpisodeUrl.isNullOrBlank() && prevEpisodeUrl != ep.url) {
+            releaseNetdiskTempAsync(prevEpisodeUrl)
+        }
+        activePlayingEpisodeUrl = ep.url
         lastPlayerResolveArgs = Triple(detail, lineIndex, episodeIndex)
         playerResolveJob?.cancel()
         val seq = ++playerResolveSeq
+        val sourceKind = AuvAnalytics.classifyVodSourceKind(ep.url, line.cloudProvider, ep.netdiskType)
         playerResolveJob = viewModelScope.launch {
             _playerResolve.value = PlayerResolveState(loading = true, resolveSeq = seq)
             try {
                 val stream = repo.resolvePlayableStream(ep.url, effectiveSiteKey, preferRaw)
                 _playerResolve.value = PlayerResolveState(loading = false, stream = stream, resolveSeq = seq)
             } catch (e: NativeCoreException.AuthRequired) {
+                AuvAnalytics.track(
+                    "vod_play_failed",
+                    mapOf("source_kind" to sourceKind, "core_mode" to "exoplayer", "error_kind" to "auth_required"),
+                )
                 _playerResolve.value = PlayerResolveState(
                     loading = false,
                     error = e.reason,
@@ -1617,12 +1785,28 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                     resolveSeq = seq,
                 )
             } catch (e: NativeCoreException.ShareDead) {
+                AuvAnalytics.track(
+                    "vod_play_failed",
+                    mapOf(
+                        "source_kind" to sourceKind,
+                        "core_mode" to "exoplayer",
+                        "error_kind" to AuvAnalytics.classifyErrorKind(e.reason),
+                    ),
+                )
                 _playerResolve.value = PlayerResolveState(
                     loading = false,
                     error = e.reason,
                     resolveSeq = seq,
                 )
             } catch (e: NativeCoreException.Failure) {
+                AuvAnalytics.track(
+                    "vod_play_failed",
+                    mapOf(
+                        "source_kind" to sourceKind,
+                        "core_mode" to "exoplayer",
+                        "error_kind" to AuvAnalytics.classifyErrorKind(e.reason),
+                    ),
+                )
                 _playerResolve.value = PlayerResolveState(
                     loading = false,
                     error = e.reason,
@@ -1630,24 +1814,60 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                 )
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
+                val msg = t.message ?: "解析播放流失败"
+                AuvAnalytics.track(
+                    "vod_play_failed",
+                    mapOf(
+                        "source_kind" to sourceKind,
+                        "core_mode" to "exoplayer",
+                        "error_kind" to AuvAnalytics.classifyErrorKind(msg),
+                    ),
+                )
                 _playerResolve.value = PlayerResolveState(
                     loading = false,
-                    error = t.message ?: "解析播放流失败",
+                    error = msg,
                     resolveSeq = seq,
                 )
             }
         }
     }
 
+    fun onPlayerExited(episodeUrl: String? = null) {
+        val tracked = activePlayingEpisodeUrl
+        activePlayingEpisodeUrl = null
+        if (releasedPlayerSessionSeq == activePlayerSessionSeq && tracked == null) {
+            return
+        }
+        releasedPlayerSessionSeq = activePlayerSessionSeq
+        val targetUrl = episodeUrl?.takeIf { it.isNotBlank() } ?: tracked
+        releaseNetdiskTempAsync(targetUrl)
+    }
+
+    private fun releaseNetdiskTempForActiveEpisode() {
+        val tracked = activePlayingEpisodeUrl
+        activePlayingEpisodeUrl = null
+        if (releasedPlayerSessionSeq == activePlayerSessionSeq && tracked == null) {
+            return
+        }
+        releasedPlayerSessionSeq = activePlayerSessionSeq
+        releaseNetdiskTempAsync(tracked)
+    }
+
+    private fun releaseNetdiskTempAsync(episodeUrl: String?) {
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            runCatching { repo.releaseNetdiskTempForEpisode(episodeUrl) }
+        }
+    }
+
     private fun retryPlayerAfterCloudLogin(loggedInProvider: String?) {
         val playerRoute = _overlayRoute.value as? MobileOverlayRoute.Player ?: return
         val currentResolve = _playerResolve.value
-        val neededProvider = currentResolve.authProvider?.trim()?.lowercase()
-        val gotProvider = loggedInProvider?.trim()?.lowercase()
-        if (currentResolve.stream != null && currentResolve.error == null && neededProvider == null) {
+        val neededProvider = NetdiskProviderResolver.canonicalKey(currentResolve.authProvider)
+        val gotProvider = NetdiskProviderResolver.canonicalKey(loggedInProvider)
+        if (currentResolve.stream != null && currentResolve.error == null && neededProvider.isBlank()) {
             return
         }
-        if (!neededProvider.isNullOrBlank() && !gotProvider.isNullOrBlank() && neededProvider != gotProvider) {
+        if (neededProvider.isNotBlank() && gotProvider.isNotBlank() && neededProvider != gotProvider) {
             return
         }
         val (detail, lineIdx, epIdx) = lastPlayerResolveArgs
@@ -1757,8 +1977,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                 )
                 scheduleDebouncedSyncPush()
             } else {
-                _activeTab.value = MobileTab.SEARCH
-                searchVod(follow.title)
+                jumpToSearchFromCurrentTab(follow.title)
             }
         }
     }
@@ -1871,6 +2090,10 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                 val (poll, summary) = outcome
                 if (poll.claimed) {
                     if (_pairingSession.value?.code == session.code) {
+                        AuvAnalytics.track(
+                            "sync_device_paired",
+                            mapOf("provider" to (repo.store.syncDriveProvider ?: "unknown"), "mode" to "create"),
+                        )
                         _pairingSession.value = null
                         _showCodeModalOpen.value = false
                         _createPairError.value = null
@@ -1928,6 +2151,10 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                 if (claimPairJob == thisJob) {
                     when (outcome) {
                         is ClaimPairingOutcome.Paired -> {
+                            AuvAnalytics.track(
+                                "sync_device_paired",
+                                mapOf("provider" to (repo.store.syncDriveProvider ?: "unknown"), "mode" to "claim"),
+                            )
                             refreshSyncFlows()
                             onCompleted?.invoke()
                             applySyncSummaryToUi(
@@ -1972,6 +2199,10 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
             runCatching { repo.claimPairingCode(pending.code, overwriteOnConflict = true) }
                 .onSuccess { outcome ->
                     if (outcome is ClaimPairingOutcome.Paired) {
+                        AuvAnalytics.track(
+                            "sync_device_paired",
+                            mapOf("provider" to (repo.store.syncDriveProvider ?: "unknown"), "mode" to "claim"),
+                        )
                         val summary = outcome.summary
                         cancelLiveLoad()
                         _subscription.value = null
@@ -2156,6 +2387,10 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                         val autoProv = pendingAutoSelectSyncDrive
                         pendingAutoSelectSyncDrive = null
                         val sessionProv = session.provider?.trim()?.lowercase()
+                        val loggedInProv = NetdiskProviderResolver.canonicalKey(
+                            sessionProv?.takeIf { it.isNotBlank() } ?: autoProv ?: _qrProvider.value,
+                        ).ifBlank { "unknown" }
+                        AuvAnalytics.track("netdisk_login_completed", mapOf("provider" to loggedInProv))
                         if (!autoProv.isNullOrBlank() && (sessionProv.isNullOrBlank() || sessionProv == autoProv)) {
                             repo.selectSyncDrive(autoProv)
                         }
@@ -2221,6 +2456,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
             _pan123LoginError.value = null
             runCatching { repo.cloudPan123Login(cleanPassport, password) }
                 .onSuccess {
+                    AuvAnalytics.track("netdisk_login_completed", mapOf("provider" to SyncDriveProvider.PAN123.key))
                     if (autoSelectAsSyncDrive) {
                         repo.selectSyncDrive(SyncDriveProvider.PAN123.key)
                     }
@@ -2325,16 +2561,29 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 when (val res = ApkUpdater.checkForUpdateDetailed(BuildConfig.VERSION_NAME, "mobile-arm64")) {
                     is UpdateCheckResult.Available -> {
-                        if (!silent || repo.store.skippedUpdateVersion != res.update.version) {
+                        val skipped = silent && repo.store.skippedUpdateVersion == res.update.version
+                        AuvAnalytics.track(
+                            "app_update_checked",
+                            mapOf("manual" to !silent, "outcome" to if (skipped) "skipped" else "available"),
+                        )
+                        if (!skipped) {
                             _availableUpdate.value = res.update
                         }
                     }
                     is UpdateCheckResult.UpToDate -> {
+                        AuvAnalytics.track(
+                            "app_update_checked",
+                            mapOf("manual" to !silent, "outcome" to "up_to_date"),
+                        )
                         if (!silent) {
                             showToast("当前已是最新版本 v${BuildConfig.VERSION_NAME}")
                         }
                     }
                     UpdateCheckResult.Failed -> {
+                        AuvAnalytics.track(
+                            "app_update_checked",
+                            mapOf("manual" to !silent, "outcome" to "error"),
+                        )
                         if (!silent) {
                             showToast("检查更新失败，请稍后重试")
                         }

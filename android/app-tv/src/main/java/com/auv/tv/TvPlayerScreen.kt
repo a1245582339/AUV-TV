@@ -61,8 +61,10 @@ import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import com.auv.core.AuvAnalytics
 import com.auv.core.AuvMediaPlayer
 import com.auv.core.MediaTitleNormalizer
+import com.auv.core.NetdiskProviderResolver
 import com.auv.core.VodDetail
 import kotlinx.coroutines.delay
 
@@ -119,11 +121,47 @@ fun TvPlayerScreen(
         )
     }
 
-    LaunchedEffect(isCurrentLinePlaying, lineIndex) {
+    var trackedStartedSeq by remember { mutableLongStateOf(-1L) }
+    var trackedFailedSeq by remember { mutableLongStateOf(-1L) }
+
+    LaunchedEffect(isCurrentLinePlaying, lineIndex, resolve.resolveSeq) {
         if (isCurrentLinePlaying) {
             failedLines.remove(lineIndex)
             val bps = vm.repo.getProxyStats().bps.toLong()
             vm.markLinePlaybackHealthy(lineIndex, bps)
+            if (resolve.resolveSeq > 0L && trackedStartedSeq != resolve.resolveSeq) {
+                trackedStartedSeq = resolve.resolveSeq
+                AuvAnalytics.track(
+                    "vod_play_started",
+                    mapOf(
+                        "source_kind" to AuvAnalytics.classifyVodSourceKind(
+                            currentEp?.url,
+                            currentLine?.cloudProvider,
+                            currentEp?.netdiskType,
+                        ),
+                        "core_mode" to "exoplayer",
+                    ),
+                )
+            }
+        }
+    }
+
+    LaunchedEffect(pState.errorMessage, resolve.resolveSeq, resolve.error) {
+        val playerErr = pState.errorMessage
+        if (playerErr != null && resolve.error == null && resolve.resolveSeq > 0L && trackedFailedSeq != resolve.resolveSeq) {
+            trackedFailedSeq = resolve.resolveSeq
+            AuvAnalytics.track(
+                "vod_play_failed",
+                mapOf(
+                    "source_kind" to AuvAnalytics.classifyVodSourceKind(
+                        currentEp?.url,
+                        currentLine?.cloudProvider,
+                        currentEp?.netdiskType,
+                    ),
+                    "core_mode" to "exoplayer",
+                    "error_kind" to AuvAnalytics.classifyErrorKind(playerErr),
+                ),
+            )
         }
     }
 
@@ -170,6 +208,8 @@ fun TvPlayerScreen(
             } else {
                 vm.onPlayerPausedOrSwitched()
             }
+            val leavingEpUrl = activeDetail.playLines.getOrNull(lineIndex)?.episodes?.getOrNull(episodeIndex)?.url
+            vm.onPlayerExited(leavingEpUrl)
             player.release()
         }
     }
@@ -333,13 +373,14 @@ fun TvPlayerScreen(
                     Spacer(Modifier.height(22.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                         if (resolve.authProvider != null) {
+                            val loginLabel = "登录${NetdiskProviderResolver.displayName(resolve.authProvider)}"
                             TvFocusCard(
                                 onClick = { onRequestDriveLogin(resolve.authProvider!!) },
                                 style = TvFocusStyle.PrimaryCta,
                                 cornerRadius = 999.dp,
                             ) {
                                 Text(
-                                    "登录网盘",
+                                    loginLabel,
                                     color = TvCinema.OnPrimaryCta,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 15.sp,
