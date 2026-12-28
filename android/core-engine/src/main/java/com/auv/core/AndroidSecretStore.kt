@@ -226,7 +226,23 @@ class AndroidSecretStore(context: Context) : NativeSecretStoreCallback {
                 (norm.isNotBlank() && (it.normKey.ifBlank { MediaTitleNormalizer.normalizeTitle(it.vodName) }) == norm)
         }
         val effectivePic = item.vodPic.ifBlank { existingMatch?.vodPic.orEmpty() }
-        val normalizedItem = item.copy(vodPic = effectivePic, normKey = norm, deleted = false)
+        val sameEpisodeAsExisting = existingMatch != null &&
+            existingMatch.siteKey == item.siteKey &&
+            existingMatch.vodId == item.vodId &&
+            existingMatch.episodeIndex == item.episodeIndex
+        val effectiveEpUrl = item.episodeUrl.ifBlank {
+            if (sameEpisodeAsExisting) existingMatch?.episodeUrl.orEmpty() else ""
+        }
+        val effectiveLineSiteKey = item.lineSiteKey.ifBlank {
+            if (sameEpisodeAsExisting) existingMatch?.lineSiteKey.orEmpty() else ""
+        }
+        val normalizedItem = item.copy(
+            vodPic = effectivePic,
+            episodeUrl = effectiveEpUrl,
+            lineSiteKey = effectiveLineSiteKey,
+            normKey = norm,
+            deleted = false,
+        )
         list.removeAll {
             it.id == normalizedItem.id ||
                 (it.siteKey == normalizedItem.siteKey && it.vodId == normalizedItem.vodId && normalizedItem.vodId.isNotBlank()) ||

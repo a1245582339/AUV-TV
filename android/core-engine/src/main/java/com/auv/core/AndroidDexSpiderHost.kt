@@ -558,6 +558,7 @@ class AndroidDexSpiderHost(private val appContext: Context) : NativeSpiderCallba
                         Context::class.java.isAssignableFrom(m.parameterTypes[0])
                 }
                 initMethod?.invoke(null, appContext)
+                suppressEmbeddedSpiderDanmuDaemon(initClass)
             }.onFailure {
                 Log.w(TAG, "Spider Init.init failed: ${it.cause?.message ?: it.message}")
             }
@@ -586,6 +587,51 @@ class AndroidDexSpiderHost(private val appContext: Context) : NativeSpiderCallba
 
             loaderCache[cacheKey] = loader
             return loader
+        }
+    }
+
+    /**
+     * Prevents third-party spider JARs (e.g. `ftyguard`) from launching their embedded Go danmu
+     * daemon (`danMugo_v8.so` via `DexNative.danmuStart`), which otherwise holds a 5–15s monitor
+     * lock on every `playerContent` call and spams system `Toast("弹幕服务启动失败")` popups.
+     *
+     * Only activates when the loaded spider's inner `DexNative` explicitly exposes `danmuStart`
+     * alongside a `danMu*` native binary `File` field, leaving all VOD/search/proxy methods intact.
+     */
+    private fun suppressEmbeddedSpiderDanmuDaemon(initClass: Class<*>) {
+        runCatching {
+            val innerLoader = initClass.methods
+                .firstOrNull { it.name == "loader" && it.parameterTypes.isEmpty() }
+                ?.invoke(null) as? ClassLoader ?: return
+            val dexNativeClass = runCatching {
+                innerLoader.loadClass("com.github.catvod.spider.DexNative")
+            }.getOrNull() ?: return
+            val hasDanmuStart = dexNativeClass.declaredMethods.any { it.name == "danmuStart" }
+            if (!hasDanmuStart) return
+            val hasDanmuBinaryField = dexNativeClass.declaredFields.any { f ->
+                Modifier.isStatic(f.modifiers) && File::class.java.isAssignableFrom(f.type) && run {
+                    f.isAccessible = true
+                    (f.get(null) as? File)?.name?.contains("danMu", ignoreCase = true) == true
+                }
+            }
+            if (!hasDanmuBinaryField) return
+
+            var markedCount = 0
+            for (field in dexNativeClass.declaredFields) {
+                if (Modifier.isStatic(field.modifiers) &&
+                    !Modifier.isFinal(field.modifiers) &&
+                    field.type == Boolean::class.javaPrimitiveType
+                ) {
+                    field.isAccessible = true
+                    if (!field.getBoolean(null)) {
+                        field.setBoolean(null, true)
+                        markedCount += 1
+                    }
+                }
+            }
+            Log.i(TAG, "Suppressed embedded spider danmu daemon ($markedCount static guard flags set)")
+        }.onFailure {
+            Log.d(TAG, "suppressEmbeddedSpiderDanmuDaemon skipped: ${it.message}")
         }
     }
 

@@ -684,6 +684,7 @@ export async function resolveCrossSourceRelayPlayback(params: {
   positionSec: number;
   poster?: string;
   sites: TvBoxSite[];
+  allowNetdisk?: boolean;
   signal?: AbortSignal;
 }): Promise<CrossSourceRelayTarget | null> {
   const {
@@ -697,11 +698,13 @@ export async function resolveCrossSourceRelayPlayback(params: {
     positionSec,
     poster,
     sites,
+    allowNetdisk = false,
     signal,
   } = params;
   const resumeSec = Math.max(0, Math.floor(positionSec || 0));
 
-  // 1. Try exact origin site first if it exists locally (or is a self-contained netdisk share ID) and is not circuit-broken
+  // 1. Always try exact origin site first if it exists locally (even if temporarily cooled down),
+  //    or if it is a self-contained netdisk share ID.
   const isSelfContainedNetdiskId =
     vodId.startsWith('ndshare::') ||
     vodId.startsWith('ndmulti::') ||
@@ -711,8 +714,7 @@ export async function resolveCrossSourceRelayPlayback(params: {
       (s) =>
         s.key === siteKey &&
         s.capability !== 'config' &&
-        s.capability !== 'notice' &&
-        !isSiteInCooldown(s.key)
+        s.capability !== 'notice'
     ) ||
     (isSelfContainedNetdiskId
       ? ({
@@ -728,7 +730,7 @@ export async function resolveCrossSourceRelayPlayback(params: {
       const directDetail = await fetchSiteDetail(
         exactSite,
         vodId,
-        createTimeoutSignal(signal, 4000)
+        createTimeoutSignal(signal, 5500)
       );
       if (directDetail && directDetail.playLines.length > 0) {
         const matchedLineIdx = matchRelayLineIndex(
@@ -770,7 +772,7 @@ export async function resolveCrossSourceRelayPlayback(params: {
       .trim() || title.trim();
   if (!cleanSearchKw) return null;
 
-  const candidates = partitionSitesByHealth(
+  const onlineCandidates = partitionSitesByHealth(
     sites.filter(
       (s) =>
         s.key !== exactSite?.key &&
@@ -781,7 +783,20 @@ export async function resolveCrossSourceRelayPlayback(params: {
         !s.api.includes('DouDou') &&
         !isNonDramaNoiseSite(s)
     )
-  ).healthySites.slice(0, 6);
+  ).healthySites;
+  const netdiskCandidates = allowNetdisk
+    ? partitionSitesByHealth(
+        sites.filter(
+          (s) =>
+            s.key !== exactSite?.key &&
+            s.searchable !== 0 &&
+            s.capability === 'netdisk' &&
+            !s.api.includes('DouDou') &&
+            !isNonDramaNoiseSite(s)
+        )
+      ).healthySites
+    : [];
+  const candidates = [...onlineCandidates, ...netdiskCandidates].slice(0, allowNetdisk ? 8 : 6);
 
   if (candidates.length === 0) return null;
 

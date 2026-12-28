@@ -423,11 +423,23 @@ class AuvRepository(
         accumulated
     }
 
-    fun peekCachedDetail(siteKey: String, vodId: String): VodDetail? {
-        if (siteKey.isBlank() || vodId.isBlank()) return null
-        val key = "detail::$siteKey::$vodId"
-        return store.readSwrCache<VodDetail>(key, AndroidSecretStore.DETAIL_FRESH_MS)?.data
-            ?.takeIf { it.playLines.isNotEmpty() }
+    fun peekCachedDetail(siteKey: String, vodId: String, titleHint: String = ""): VodDetail? {
+        if (siteKey.isNotBlank() && vodId.isNotBlank()) {
+            val key = "detail::$siteKey::$vodId"
+            store.readSwrCache<VodDetail>(key, AndroidSecretStore.DETAIL_FRESH_MS)?.data
+                ?.takeIf { it.playLines.isNotEmpty() }
+                ?.let { return it }
+        }
+        val norm = normalizeTitle(titleHint)
+        if (norm.isNotBlank()) {
+            val pointer = store.readSwrCache<String>("detail_norm::$norm", AndroidSecretStore.DETAIL_FRESH_MS)?.data
+            if (!pointer.isNullOrBlank()) {
+                store.readSwrCache<VodDetail>("detail::$pointer", AndroidSecretStore.DETAIL_FRESH_MS)?.data
+                    ?.takeIf { it.playLines.isNotEmpty() }
+                    ?.let { return it }
+            }
+        }
+        return null
     }
 
     suspend fun vodDetail(siteKey: String, vodId: String, forceRefresh: Boolean = false): VodDetail =
@@ -442,6 +454,10 @@ class AuvRepository(
             val detail = json.decodeFromString<VodDetail>(raw)
             if (detail.playLines.isNotEmpty()) {
                 store.writeSwrCache(key, detail)
+                val norm = normalizeTitle(detail.vodName)
+                if (norm.isNotBlank()) {
+                    store.writeSwrCache("detail_norm::$norm", "$siteKey::$vodId")
+                }
             }
             persistSiteHealthLedger()
             detail
@@ -952,6 +968,8 @@ class AuvRepository(
                 lineName = item.lineName,
                 episodeIndex = item.episodeIndex,
                 episodeName = item.episodeName,
+                episodeUrl = item.episodeUrl.trim().takeIf { it.length <= 2048 }.orEmpty(),
+                lineSiteKey = item.lineSiteKey.trim(),
                 positionSec = (item.positionMs / 1000L).toDouble(),
                 durationSec = (item.durationMs / 1000L).toDouble(),
                 updatedAt = item.updatedAtMs,
@@ -1026,16 +1044,24 @@ class AuvRepository(
                     } else {
                         null
                     }
-                val preservedEpUrl = if (
-                    existing != null &&
-                    existing.siteKey == h.siteKey &&
-                    existing.vodId == h.vodId &&
-                    existing.episodeIndex == h.episodeIndex &&
-                    existing.episodeUrl.isNotBlank()
-                ) {
-                    existing.episodeUrl
-                } else {
-                    ""
+                val preservedEpUrl = h.episodeUrl.trim().takeIf { it.isNotBlank() && it.length <= 2048 }
+                    ?: if (
+                        existing != null &&
+                        existing.siteKey == h.siteKey &&
+                        existing.vodId == h.vodId &&
+                        existing.episodeIndex == h.episodeIndex &&
+                        existing.episodeUrl.isNotBlank()
+                    ) {
+                        existing.episodeUrl
+                    } else {
+                        ""
+                    }
+                val preservedLineSiteKey = h.lineSiteKey.trim().ifBlank {
+                    if (existing != null && existing.siteKey == h.siteKey && existing.vodId == h.vodId) {
+                        existing.lineSiteKey
+                    } else {
+                        ""
+                    }
                 }
                 WatchHistoryItem(
                     id = if (h.siteKey.isNotBlank() && h.vodId.isNotBlank()) "${h.siteKey}::${h.vodId}" else "sync::$norm",
@@ -1049,6 +1075,7 @@ class AuvRepository(
                     episodeIndex = h.episodeIndex,
                     episodeName = h.episodeName,
                     episodeUrl = preservedEpUrl,
+                    lineSiteKey = preservedLineSiteKey,
                     positionMs = (h.positionSec * 1000.0).toLong().coerceAtLeast(0L),
                     durationMs = (h.durationSec * 1000.0).toLong().coerceAtLeast(0L),
                     updatedAtMs = h.updatedAt,
@@ -1418,8 +1445,8 @@ class AuvRepository(
      * was recorded on this device, eliminating the blocking "正在打开..." spinner on Home resume cards.
      */
     fun tryResolveRelayInstant(item: WatchHistoryItem): RelayPlaybackTarget? {
-        // Tier 0: Local detail cache hit (fresh or stale) — full episode list + exact line ready immediately
-        val cached = peekCachedDetail(item.siteKey, item.vodId)
+        // Tier 0: Local detail cache hit (exact site+vodId OR normalized-title index)
+        val cached = peekCachedDetail(item.siteKey, item.vodId, item.vodName)
         if (cached != null && cached.playLines.isNotEmpty()) {
             val lineIdx = cached.playLines
                 .indexOfFirst { it.name == item.lineName && it.episodes.isNotEmpty() }
@@ -1435,12 +1462,12 @@ class AuvRepository(
                 lineIndex = lineIdx,
                 episodeIndex = epIdx,
                 startPositionMs = item.positionMs,
-                switchedSite = false,
+                switchedSite = cached.siteKey != item.siteKey,
                 needsBackgroundHydration = false,
             )
         }
 
-        // Tier 1: Saved playable `episodeUrl` — launch Player immediately and hydrate full episode list in background
+        // Tier 1: Saved or synced playable `episodeUrl` — launch Player immediately and hydrate full episode list in background
         val savedEpUrl = item.episodeUrl.trim()
         if (savedEpUrl.isNotBlank()) {
             val inferredCloud = when {
@@ -1451,6 +1478,7 @@ class AuvRepository(
                 savedEpUrl.startsWith("nd:pan123:") -> "pan123"
                 else -> null
             }
+            val effectiveLineSiteKey = item.lineSiteKey.ifBlank { item.siteKey }
             val synthetic = VodDetail(
                 vodId = item.vodId,
                 vodName = item.vodName,
@@ -1460,7 +1488,7 @@ class AuvRepository(
                 playLines = listOf(
                     VodPlayLine(
                         name = item.lineName.ifBlank { "默认线路" },
-                        siteKey = item.siteKey,
+                        siteKey = effectiveLineSiteKey,
                         siteName = item.siteName,
                         cloudProvider = inferredCloud,
                         episodes = listOf(
@@ -1487,28 +1515,46 @@ class AuvRepository(
     }
 
     /**
-     * Cross-source seamless relay playback resolver:
-     * 1. Tier 0/1: Instant 0ms return via local detail cache or saved `item.episodeUrl`.
-     * 2. Tier 2A: Exact same-site `vodDetail` with a strict 5s timeout (never hangs 60s).
-     * 3. Tier 2B: Parallel first-win race across top 6 healthy searchable non-netdisk sites
-     *    (hard 7.5s total budget; line speed probing runs strictly in background after player opens).
+     * Cross-source seamless relay playback resolver (always runs INSIDE the already-opened Player screen):
+     * 1. Tier 0/1: Instant 0ms return via local detail cache or saved/synced `item.episodeUrl`.
+     * 2. Prewarms DEX spider JAR if needed (prevents cold-start 5s timeouts on first Home click).
+     * 3. Tier 2A: Exact same-site `vodDetail` even if site was temporarily cooled down (7s cap).
+     * 4. Tier 2B: Parallel first-win race across top 8 planned sites (including netdisk sites for 4K/netdisk history).
      */
     suspend fun resolveRelayPlayback(item: WatchHistoryItem): RelayPlaybackTarget =
         withContext(Dispatchers.IO) {
             tryResolveRelayInstant(item)?.let { return@withContext it }
 
+            var sub = store.readCachedSubscription()
+            if (sub == null && store.vodSubUrl.isNotBlank()) {
+                sub = withTimeoutOrNull(8_000L) {
+                    runCatching {
+                        loadSubscription(store.vodSubUrl, autoSelectFirstMultiRepo = true).subscription
+                    }.getOrNull()
+                } ?: store.readCachedSubscription()
+            }
+            val allSubSites = sub?.sites.orEmpty()
             val healthySites = getHealthySites(includeDead = false)
             val isSelfContainedNetdisk = item.vodId.startsWith("ndshare::") ||
                 item.vodId.startsWith("ndmulti::") ||
                 item.vodId.startsWith("ndhtml::")
-            val hasHealthySameSite = item.siteKey.isNotBlank() &&
+
+            // Prewarm DEX spider JAR once before detail/search calls so cold boot never eats our timeout
+            sub?.spider?.takeIf { it.isNotBlank() }?.let { jar ->
+                if (allSubSites.any { it.api.startsWith("csp_") }) {
+                    withTimeoutOrNull(6_000L) { spiderHost.prewarmJar(jar) }
+                }
+            }
+
+            val hasSameSite = item.siteKey.isNotBlank() &&
                 item.vodId.isNotBlank() &&
-                (healthySites.any { it.site.key == item.siteKey } ||
+                (allSubSites.any { it.key == item.siteKey } ||
+                    healthySites.any { it.site.key == item.siteKey } ||
                     item.siteKey in CLOUD_PROVIDER_KEYS ||
                     isSelfContainedNetdisk)
 
-            if (hasHealthySameSite) {
-                val sameDetail = withTimeoutOrNull(5_000L) {
+            if (hasSameSite) {
+                val sameDetail = withTimeoutOrNull(7_000L) {
                     runCatching { vodDetail(item.siteKey, item.vodId) }.getOrNull()
                 }
                 if (sameDetail != null && sameDetail.playLines.isNotEmpty()) {
@@ -1532,30 +1578,22 @@ class AuvRepository(
                 }
             }
 
-            // Tier 2B: Parallel first-win cross-source race across top 6 healthy fast VOD sites (<= 7.5s total)
+            // Tier 2B: Parallel first-win cross-source race across top 8 planned sites (including netdisk)
             val targetNorm = item.normKey.ifBlank { normalizeTitle(item.vodName) }
-            val candidates = healthySites
-                .map { it.site }
-                .filter {
-                    it.searchable &&
-                        it.key != item.siteKey &&
-                        !it.isAggregatePan &&
-                        it.capability != "netdisk" &&
-                        it.capability != "config" &&
-                        it.capability != "notice" &&
-                        !it.api.contains("DouDou")
-                }
-                .take(6)
+            val poolSource = healthySites.map { it.site }.ifEmpty { allSubSites }
+            val candidates = SearchSiteCandidatePlanner.planSearchSites(poolSource, maxSites = 12)
+                .filter { it.key != item.siteKey }
+                .take(8)
 
             if (item.vodName.isNotBlank() && candidates.isNotEmpty()) {
-                val raced = withTimeoutOrNull(7_500L) {
+                val raced = withTimeoutOrNull(9_000L) {
                     coroutineScope {
                         val winner = CompletableDeferred<RelayPlaybackTarget?>()
                         val remaining = AtomicInteger(candidates.size)
                         val jobs = candidates.map { site ->
                             launch(Dispatchers.IO) {
                                 val resolvedTarget = runCatching {
-                                    val rawHits = withTimeoutOrNull(4_000L) {
+                                    val rawHits = withTimeoutOrNull(5_000L) {
                                         core.vodSearchJson(item.vodName, listOf(site.key))
                                     } ?: return@runCatching null
                                     val hits = json.decodeFromString<List<VodItem>>(rawHits)
@@ -1570,15 +1608,18 @@ class AuvRepository(
                                             n == targetNorm || (targetNorm.length >= 2 && n.contains(targetNorm))
                                         } ?: return@runCatching null
 
-                                    val det = withTimeoutOrNull(4_000L) {
+                                    val det = withTimeoutOrNull(5_000L) {
                                         vodDetail(matched.siteKey, matched.vodId)
                                     } ?: return@runCatching null
                                     if (det.playLines.isEmpty()) return@runCatching null
                                     val bestLineIdx = det.playLines
-                                        .indexOfFirst { it.cloudProvider == null && it.episodes.isNotEmpty() }
+                                        .indexOfFirst { it.name == item.lineName && it.episodes.isNotEmpty() }
                                         .takeIf { it >= 0 }
-                                        ?: 0
-                                    val chosenLine = det.playLines[bestLineIdx]
+                                        ?: det.playLines
+                                            .indexOfFirst { it.cloudProvider == null && it.episodes.isNotEmpty() }
+                                            .takeIf { it >= 0 }
+                                        ?: det.playLines.indexOfFirst { it.episodes.isNotEmpty() }.coerceAtLeast(0)
+                                    val chosenLine = det.playLines.getOrNull(bestLineIdx) ?: return@runCatching null
                                     if (chosenLine.episodes.isEmpty()) return@runCatching null
                                     val epIdx = MediaTitleNormalizer.findMatchingEpisodeIndex(
                                         chosenLine.episodes,
@@ -1612,7 +1653,7 @@ class AuvRepository(
                 }
             }
 
-            throw IllegalStateException("未找到可用的续播播放源，请先配置有效点播订阅源")
+            throw IllegalStateException("未找到可用的续播播放源，可搜索其他片源继续观看")
         }
 
     // =========================================================================

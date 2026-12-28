@@ -6,6 +6,7 @@ import type {
   VodDetail,
   VodItem,
 } from '../types/tvbox';
+import { normalizeMediaTitle } from '../utils/mediaTitle';
 
 const CACHE_PREFIX = 'tvbox.pcache.v1::';
 const INDEX_KEY = `${CACHE_PREFIX}__index__`;
@@ -385,6 +386,10 @@ function detailCacheKey(siteKey: string, vodId: string): string {
   return `detail::${siteKey}::${vodId}`;
 }
 
+function detailNormIndexKey(normTitle: string): string {
+  return `detail_norm::${normTitle}`;
+}
+
 export function readVodDetailCache(
   siteKey: string,
   vodId: string
@@ -396,10 +401,29 @@ export function readVodDetailCache(
   });
 }
 
+export function readVodDetailCacheByTitle(title: string): CacheReadResult<VodDetail> | null {
+  const norm = normalizeMediaTitle(title);
+  if (!norm) return null;
+  const pointer = readPageCache<string>(detailNormIndexKey(norm), {
+    freshTtlMs: PAGE_CACHE_TTL.DETAIL_FRESH_MS,
+    maxStaleMs: PAGE_CACHE_TTL.DETAIL_STALE_MS,
+  });
+  const target = pointer?.data || '';
+  const sep = target.indexOf('::');
+  if (sep <= 0) return null;
+  const siteKey = target.slice(0, sep);
+  const vodId = target.slice(sep + 2);
+  return readVodDetailCache(siteKey, vodId);
+}
+
 export function writeVodDetailCache(siteKey: string, vodId: string, detail: VodDetail): void {
   if (!siteKey || !vodId) return;
   if (!detail.vod_name && detail.playLines.length === 0) return;
   writePageCache<VodDetail>(detailCacheKey(siteKey, vodId), detail);
+  const norm = normalizeMediaTitle(detail.vod_name);
+  if (norm && detail.playLines.length > 0) {
+    writePageCache<string>(detailNormIndexKey(norm), `${siteKey}::${vodId}`);
+  }
 }
 
 function liveGroupsCacheKey(sourceUrl: string): string {

@@ -124,11 +124,13 @@ export interface SyncedHistoryItem {
   poster: string;
   siteKey: string;
   siteName: string;
+  lineSiteKey?: string;
   vodId: string;
   lineIndex: number;
   lineName: string;
   episodeIndex: number;
   episodeName: string;
+  episodeUrl?: string;
   positionSec: number;
   durationSec: number;
   updatedAt: number;
@@ -692,17 +694,22 @@ function sanitizeSyncedHistoryItem(raw: Partial<SyncedHistoryItem>): SyncedHisto
   const title = String(raw.title || '').trim();
   const normKey = normalizeMediaTitle(raw.normKey || title) || String(raw.normKey || '').trim();
   if (!normKey || !title) return null;
+  const rawEpUrl = String(raw.episodeUrl || '').trim();
+  const episodeUrl = rawEpUrl && rawEpUrl.length <= 2048 ? rawEpUrl : undefined;
+  const lineSiteKey = String(raw.lineSiteKey || '').trim() || undefined;
   return {
     normKey,
     title,
     poster: String(raw.poster || '').trim(),
     siteKey: String(raw.siteKey || '').trim(),
     siteName: String(raw.siteName || '').trim(),
+    ...(lineSiteKey ? { lineSiteKey } : {}),
     vodId: String(raw.vodId || '').trim(),
     lineIndex: toInt(raw.lineIndex),
     lineName: String(raw.lineName || '').trim(),
     episodeIndex: toInt(raw.episodeIndex),
     episodeName: String(raw.episodeName || '').trim(),
+    ...(episodeUrl ? { episodeUrl } : {}),
     positionSec: toInt(raw.positionSec),
     durationSec: toInt(raw.durationSec),
     updatedAt: toInt(raw.updatedAt, Date.now()),
@@ -817,11 +824,13 @@ export function buildLocalSyncState(
       poster: h.vod_pic,
       siteKey: h.siteKey,
       siteName: h.siteName,
+      lineSiteKey: h.lineSiteKey,
       vodId: h.vod_id,
       lineIndex: h.lineIndex,
       lineName: h.lineName,
       episodeIndex: h.episodeIndex,
       episodeName: h.episodeName,
+      episodeUrl: h.episodeUrl,
       positionSec: h.positionSec,
       durationSec: h.durationSec,
       updatedAt: h.updatedAt,
@@ -890,17 +899,41 @@ export function mergeSyncStates(
     return local;
   }
 
-  // 1. Watch History (LWW by normKey, honoring tombstones)
+  // 1. Watch History (LWW by normKey, honoring tombstones while preserving episodeUrl/lineSiteKey across versions)
   const historyMap = new Map<string, SyncedHistoryItem>();
   for (const rawItem of [...(local.history || []), ...(remote.history || [])]) {
     const item = sanitizeSyncedHistoryItem(rawItem);
     if (!item) continue;
     const prev = historyMap.get(item.normKey);
-    if (!prev || item.updatedAt > prev.updatedAt) {
+    if (!prev) {
       historyMap.set(item.normKey, item);
-    } else if (item.updatedAt === prev.updatedAt && item.deleted && !prev.deleted) {
-      historyMap.set(item.normKey, item);
+      continue;
     }
+    const incomingWins =
+      item.updatedAt > prev.updatedAt ||
+      (item.updatedAt === prev.updatedAt && item.deleted && !prev.deleted);
+    const winner = incomingWins ? item : prev;
+    const loser = incomingWins ? prev : item;
+    const sameEpisode =
+      !winner.deleted &&
+      !loser.deleted &&
+      winner.siteKey === loser.siteKey &&
+      winner.vodId === loser.vodId &&
+      winner.episodeIndex === loser.episodeIndex;
+    const mergedItem: SyncedHistoryItem = {
+      ...winner,
+      ...(winner.episodeUrl
+        ? { episodeUrl: winner.episodeUrl }
+        : sameEpisode && loser.episodeUrl
+          ? { episodeUrl: loser.episodeUrl }
+          : {}),
+      ...(winner.lineSiteKey
+        ? { lineSiteKey: winner.lineSiteKey }
+        : sameEpisode && loser.lineSiteKey
+          ? { lineSiteKey: loser.lineSiteKey }
+          : {}),
+    };
+    historyMap.set(item.normKey, mergedItem);
   }
 
   // 2. Followed Series (LWW by normKey, honoring tombstones)
@@ -1025,6 +1058,7 @@ export function applyMergedSyncStateToLocal(
     } else {
       const id = `${item.siteKey}::${item.vodId}`;
       const prev = prevHistoryByKey.get(id);
+      const samePrevEp = Boolean(prev && prev.episodeIndex === item.episodeIndex);
       activeHistory.push({
         id,
         vod_id: item.vodId,
@@ -1032,11 +1066,14 @@ export function applyMergedSyncStateToLocal(
         vod_pic: item.poster,
         siteKey: item.siteKey,
         siteName: item.siteName,
+        ...(item.lineSiteKey || (samePrevEp && prev?.lineSiteKey)
+          ? { lineSiteKey: item.lineSiteKey || prev?.lineSiteKey }
+          : {}),
         lineIndex: item.lineIndex,
         lineName: item.lineName,
         episodeIndex: item.episodeIndex,
         episodeName: item.episodeName,
-        episodeUrl: prev?.episodeUrl || '',
+        episodeUrl: item.episodeUrl || (samePrevEp ? prev?.episodeUrl : '') || '',
         positionSec: item.positionSec,
         durationSec: item.durationSec,
         updatedAt: item.updatedAt,

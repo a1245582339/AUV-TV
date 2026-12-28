@@ -122,6 +122,10 @@ pub struct SyncedHistoryItem {
     pub episode_index: u32,
     #[serde(default)]
     pub episode_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub episode_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub line_site_key: String,
     #[serde(default, deserialize_with = "deserialize_num_as_i64")]
     pub position_sec: i64,
     #[serde(default, deserialize_with = "deserialize_num_as_i64")]
@@ -699,6 +703,9 @@ pub fn merge_sync_states(
         }
         let mut normalized_item = item.clone();
         normalized_item.norm_key = key.clone();
+        if normalized_item.episode_url.len() > 2048 {
+            normalized_item.episode_url.clear();
+        }
         match history_map.get(&key) {
             Some(existing) => {
                 let take = if normalized_item.updated_at != existing.updated_at {
@@ -709,7 +716,31 @@ pub fn merge_sync_states(
                     normalized_item.position_sec > existing.position_sec
                 };
                 if take {
+                    // Preserve playable episode_url from the losing entry if an older client lacked it
+                    if normalized_item.episode_url.is_empty()
+                        && !existing.episode_url.is_empty()
+                        && normalized_item.site_key == existing.site_key
+                        && normalized_item.vod_id == existing.vod_id
+                        && normalized_item.episode_index == existing.episode_index
+                    {
+                        normalized_item.episode_url = existing.episode_url.clone();
+                        if normalized_item.line_site_key.is_empty() {
+                            normalized_item.line_site_key = existing.line_site_key.clone();
+                        }
+                    }
                     history_map.insert(key, normalized_item);
+                } else if existing.episode_url.is_empty()
+                    && !normalized_item.episode_url.is_empty()
+                    && normalized_item.site_key == existing.site_key
+                    && normalized_item.vod_id == existing.vod_id
+                    && normalized_item.episode_index == existing.episode_index
+                {
+                    let mut patched = existing.clone();
+                    patched.episode_url = normalized_item.episode_url;
+                    if patched.line_site_key.is_empty() {
+                        patched.line_site_key = normalized_item.line_site_key;
+                    }
+                    history_map.insert(key, patched);
                 }
             }
             None => {
@@ -2163,5 +2194,87 @@ mod tests {
 
         let no_src = merge_sync_states(&local, &remote, false);
         assert_eq!(no_src.subscriptions.as_ref().unwrap().vod_url, "  ");
+    }
+
+    #[test]
+    fn sync_history_preserves_episode_url_and_line_site_key_across_lww_merge_and_json() {
+        let local = SyncStateV2 {
+            schema_version: 2,
+            group_id: "g_ep".into(),
+            version: 2,
+            updated_at: 2_000,
+            subscriptions: None,
+            devices: vec![],
+            history: vec![SyncedHistoryItem {
+                norm_key: "梦响年代".into(),
+                title: "梦响年代".into(),
+                site_key: "fy".into(),
+                site_name: "风云".into(),
+                line_site_key: "fy_cdn".into(),
+                vod_id: "42".into(),
+                line_index: 1,
+                line_name: "极速".into(),
+                episode_index: 1,
+                episode_name: "第02集".into(),
+                episode_url: "https://cdn.example.com/ep02.m3u8".into(),
+                position_sec: 320,
+                duration_sec: 2700,
+                updated_at: 1_500,
+                deleted: false,
+                ..Default::default()
+            }],
+            follows: vec![],
+            site_health: HashMap::new(),
+        };
+
+        // Simulate a newer progress update from an older client that does NOT send episodeUrl/lineSiteKey
+        let remote_legacy = SyncStateV2 {
+            schema_version: 2,
+            group_id: "g_ep".into(),
+            version: 3,
+            updated_at: 3_000,
+            subscriptions: None,
+            devices: vec![],
+            history: vec![SyncedHistoryItem {
+                norm_key: "梦响年代".into(),
+                title: "梦响年代".into(),
+                site_key: "fy".into(),
+                site_name: "风云".into(),
+                vod_id: "42".into(),
+                line_index: 1,
+                line_name: "极速".into(),
+                episode_index: 1,
+                episode_name: "第02集".into(),
+                episode_url: String::new(),
+                line_site_key: String::new(),
+                position_sec: 640,
+                duration_sec: 2700,
+                updated_at: 2_500,
+                deleted: false,
+                ..Default::default()
+            }],
+            follows: vec![],
+            site_health: HashMap::new(),
+        };
+
+        let merged = merge_sync_states(&local, &remote_legacy, true);
+        let entry = merged.history.first().unwrap();
+        assert_eq!(entry.position_sec, 640);
+        assert_eq!(entry.episode_url, "https://cdn.example.com/ep02.m3u8");
+        assert_eq!(entry.line_site_key, "fy_cdn");
+
+        // JSON camelCase round-trip
+        let json_str = serde_json::to_string(&entry).unwrap();
+        assert!(json_str.contains("\"episodeUrl\":\"https://cdn.example.com/ep02.m3u8\""));
+        assert!(json_str.contains("\"lineSiteKey\":\"fy_cdn\""));
+        let decoded: SyncedHistoryItem = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(decoded.episode_url, "https://cdn.example.com/ep02.m3u8");
+        assert_eq!(decoded.line_site_key, "fy_cdn");
+
+        // Oversized episode_url (> 2048 bytes) is safely dropped
+        let mut oversized = local.clone();
+        oversized.history[0].episode_url = "https://cdn.example.com/".to_string() + &"a".repeat(2100);
+        let merged_big = merge_sync_states(&oversized, &SyncStateV2::default(), true);
+        assert!(merged_big.history[0].episode_url.is_empty());
     }
 }

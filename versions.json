@@ -1,19 +1,19 @@
 {
   "android": {
-    "version": "1.5.14",
-    "tag": "android-v1.5.14"
+    "version": "1.5.15",
+    "tag": "android-v1.5.15"
   },
   "macos": {
-    "version": "1.5.17",
-    "tag": "desktop-v1.5.17"
+    "version": "1.5.18",
+    "tag": "desktop-v1.5.18"
   },
   "windows": {
-    "version": "1.5.17",
-    "tag": "desktop-v1.5.17"
+    "version": "1.5.18",
+    "tag": "desktop-v1.5.18"
   },
   "linux": {
-    "version": "1.5.17",
-    "tag": "desktop-v1.5.17"
+    "version": "1.5.18",
+    "tag": "desktop-v1.5.18"
   },
-  "web": "1.5.17"
+  "web": "1.5.18"
 }

@@ -989,4 +989,64 @@ class CoreModelsAndUpdaterTest {
         assertEquals(listOf("site_a", "site_b"), siteOptions.map { it.siteKey })
         assertEquals(listOf(2, 3), siteOptions.map { it.count })
     }
+
+    @Test
+    fun syncAndLocalHistoryPreserveEpisodeUrlAndLineSiteKeyWithLegacyBackwardCompat() {
+        val localItem = WatchHistoryItem(
+            id = "fy::42",
+            vodId = "42",
+            vodName = "梦响年代",
+            vodPic = "https://img.test/poster.jpg",
+            siteKey = "fy",
+            siteName = "风云",
+            lineSiteKey = "fy_cdn",
+            lineIndex = 1,
+            lineName = "极速",
+            episodeIndex = 1,
+            episodeName = "第02集",
+            episodeUrl = "https://cdn.example.com/ep02.m3u8",
+            positionMs = 615_000L,
+            durationMs = 2_700_000L,
+            updatedAtMs = 1_735_200_000_000L,
+            normKey = "梦响年代",
+        )
+        val encodedLocal = json.encodeToString(localItem)
+        val decodedLocal = json.decodeFromString<WatchHistoryItem>(encodedLocal)
+        assertEquals("fy", decodedLocal.siteKey)
+        assertEquals("fy_cdn", decodedLocal.lineSiteKey)
+        assertEquals("https://cdn.example.com/ep02.m3u8", decodedLocal.episodeUrl)
+        assertEquals(615_000L, decodedLocal.positionMs)
+
+        // Legacy synced history JSON without episodeUrl / lineSiteKey still decodes safely
+        val legacySyncJson = """
+            {
+              "normKey": "梦响年代",
+              "title": "梦响年代",
+              "siteKey": "fy",
+              "siteName": "风云",
+              "vodId": "42",
+              "lineIndex": 1,
+              "lineName": "极速",
+              "episodeIndex": 1,
+              "episodeName": "第02集",
+              "positionSec": 615,
+              "durationSec": 2700,
+              "updatedAt": 1735200000000,
+              "deleted": false
+            }
+        """.trimIndent()
+        val decodedLegacy = json.decodeFromString<SyncedHistoryItem>(legacySyncJson)
+        assertEquals("", decodedLegacy.episodeUrl)
+        assertEquals("", decodedLegacy.lineSiteKey)
+        assertEquals(615.0, decodedLegacy.positionSec, 0.01)
+
+        // Modern synced history JSON carries episodeUrl + lineSiteKey
+        val modernSync = decodedLegacy.copy(
+            episodeUrl = "https://cdn.example.com/ep02.m3u8",
+            lineSiteKey = "fy_cdn",
+        )
+        val roundTripped = json.decodeFromString<SyncedHistoryItem>(json.encodeToString(modernSync))
+        assertEquals("https://cdn.example.com/ep02.m3u8", roundTripped.episodeUrl)
+        assertEquals("fy_cdn", roundTripped.lineSiteKey)
+    }
 }

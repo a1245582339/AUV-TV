@@ -154,6 +154,8 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
     private var retriedSameStream: Boolean = false
     private var hasReachedReady: Boolean = false
     private var lastKnownPositionMs: Long = 0L
+    private var pendingInitialSeekMs: Long = 0L
+    private var initialSeekApplied: Boolean = false
     private var wasPlayingBeforeBackground: Boolean = false
     private var currentOpenToken: Long = 0L
 
@@ -183,6 +185,19 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
                 if (playbackState == Player.STATE_READY) {
                     hasReachedReady = true
                     retriedSameStream = false
+                    if (!initialSeekApplied && pendingInitialSeekMs > 2_000L && !lastIsLive) {
+                        initialSeekApplied = true
+                        val targetMs = pendingInitialSeekMs
+                        pendingInitialSeekMs = 0L
+                        val curPos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                        val dur = exoPlayer.duration
+                        if (exoPlayer.isCurrentMediaItemSeekable &&
+                            curPos < targetMs - 3_000L &&
+                            (dur <= 0L || targetMs < dur - 2_000L)
+                        ) {
+                            exoPlayer.seekTo(targetMs)
+                        }
+                    }
                     if (_state.value.errorMessage != null) {
                         _state.value = _state.value.copy(errorMessage = null, errorOpenToken = -1L)
                     }
@@ -404,15 +419,21 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
         autoPlay: Boolean = true,
     ) {
         lastUsedMimeType = mimeType
+        val seekMs = if (!lastIsLive && startPositionMs > 2_000L) startPositionMs else 0L
+        pendingInitialSeekMs = seekMs
+        initialSeekApplied = false
         val builder = MediaItem.Builder().setUri(Uri.parse(url))
         if (!mimeType.isNullOrBlank()) {
             builder.setMimeType(mimeType)
         }
-        exoPlayer.setMediaItem(builder.build())
-        exoPlayer.prepare()
-        if (startPositionMs > 2_000L) {
-            exoPlayer.seekTo(startPositionMs)
+        // Pass startPositionMs BEFORE prepare() so HLS/progressive sources jump directly to the
+        // target segment without buffering from 00:00 first.
+        if (seekMs > 0L) {
+            exoPlayer.setMediaItem(builder.build(), seekMs)
+        } else {
+            exoPlayer.setMediaItem(builder.build())
         }
+        exoPlayer.prepare()
         exoPlayer.playWhenReady = autoPlay
     }
 

@@ -331,7 +331,27 @@ export function saveWatchProgress(
 ): WatchHistoryItem[] {
   const id = `${item.siteKey}::${item.vod_id}`;
   const normKey = normalizeMediaTitle(item.vod_name) || item.vod_name.trim();
-  const list = getWatchHistory().filter((x) => {
+  const existingList = getWatchHistory();
+  const prevMatch = existingList.find(
+    (x) =>
+      x.id === id ||
+      x.vod_name === item.vod_name ||
+      (normKey && normalizeMediaTitle(x.vod_name) === normKey)
+  );
+  const sameEpisodeAsPrev = Boolean(
+    prevMatch &&
+      prevMatch.siteKey === item.siteKey &&
+      prevMatch.vod_id === item.vod_id &&
+      prevMatch.episodeIndex === item.episodeIndex
+  );
+  const preservedEpisodeUrl =
+    (item.episodeUrl || '').trim() ||
+    (sameEpisodeAsPrev ? (prevMatch?.episodeUrl || '').trim() : '');
+  const preservedLineSiteKey =
+    (item.lineSiteKey || '').trim() ||
+    (sameEpisodeAsPrev ? (prevMatch?.lineSiteKey || '').trim() : '') ||
+    undefined;
+  const list = existingList.filter((x) => {
     if (x.id === id || x.vod_name === item.vod_name) return false;
     if (normKey && normalizeMediaTitle(x.vod_name) === normKey) return false;
     return true;
@@ -339,6 +359,8 @@ export function saveWatchProgress(
   const next: WatchHistoryItem[] = [
     {
       ...item,
+      episodeUrl: preservedEpisodeUrl,
+      ...(preservedLineSiteKey ? { lineSiteKey: preservedLineSiteKey } : {}),
       id,
       updatedAt: Date.now(),
     },

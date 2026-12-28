@@ -78,6 +78,9 @@ sealed interface TvOverlay {
         val lineIndex: Int,
         val episodeIndex: Int,
         val startPositionMs: Long = 0L,
+        val pendingEpisodeName: String = "",
+        val hydrationSeq: Int = 0,
+        val pendingHistoryItem: WatchHistoryItem? = null,
     ) : TvOverlay
 }
 
@@ -87,6 +90,7 @@ data class TvResolveState(
     val error: String? = null,
     val authProvider: String? = null,
     val resolveSeq: Long = 0L,
+    val stageHint: String? = null,
 )
 
 data class PendingTvSourceChange(
@@ -1622,6 +1626,10 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
 
     fun openPlayer(detail: VodDetail, lineIndex: Int, episodeIndex: Int, startPositionMs: Long = 0L) {
         activePlayerSessionSeq += 1L
+        tvResolveJob?.cancel()
+        // Synchronously reset resolve state BEFORE pushing the Player composable so Frame 0
+        // can never observe a stale stream from a prior session and wipe pendingResumeMs.
+        _resolveState.value = TvResolveState(loading = true, resolveSeq = ++tvResolveSeq)
         pushOverlay(TvOverlay.Player(detail, lineIndex, episodeIndex, startPositionMs))
         val norm = repo.normalizeTitle(detail.vodName)
         repo.store.findFollow(detail.vodName, norm)?.let {
@@ -1631,13 +1639,21 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
         resolveEpisode(detail, lineIndex, episodeIndex)
     }
 
+    fun searchOtherSitesFromPlayer(title: String) {
+        val clean = title.trim()
+        dismissOverlay()
+        if (clean.isNotEmpty()) {
+            jumpToSearchFromCurrentTab(clean)
+        }
+    }
+
     fun openHistoryItem(item: WatchHistoryItem) {
         relayResolveJob?.cancel()
+        _relayResolvingTitle.value = null
 
-        // Tier 0 / Tier 1 (0 ms): Open Player immediately without blocking overlay when cached or saved episodeUrl exists
+        // Tier 0 / Tier 1 (0 ms): Open Player immediately when cached or saved/synced episodeUrl exists
         val instantTarget = repo.tryResolveRelayInstant(item)
         if (instantTarget != null) {
-            _relayResolvingTitle.value = null
             val detailWithPic = if (instantTarget.detail.vodPic.isBlank() && item.vodPic.isNotBlank()) {
                 instantTarget.detail.copy(vodPic = item.vodPic)
             } else {
@@ -1651,11 +1667,12 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
                 startPositionMs = instantTarget.startPositionMs,
             )
             if (instantTarget.needsBackgroundHydration) {
+                val sessionSeq = activePlayerSessionSeq
                 relayResolveJob = viewModelScope.launch {
-                    val fullDetail = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
+                    val fullDetail = kotlinx.coroutines.withTimeoutOrNull(12_000L) {
                         runCatching { repo.vodDetail(item.siteKey, item.vodId) }.getOrNull()
                     } ?: return@launch
-                    if (fullDetail.playLines.isEmpty()) return@launch
+                    if (fullDetail.playLines.isEmpty() || activePlayerSessionSeq != sessionSeq) return@launch
                     val hydrated = if (fullDetail.vodPic.isBlank() && item.vodPic.isNotBlank()) {
                         fullDetail.copy(vodPic = item.vodPic)
                     } else {
@@ -1676,6 +1693,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
                             detail = hydrated,
                             lineIndex = matchedLine,
                             episodeIndex = matchedEp,
+                            hydrationSeq = curOverlay.hydrationSeq + 1,
                         )
                         lastTvResolveArgs = Triple(hydrated, matchedLine, matchedEp)
                         startDetailCandidateProbing(hydrated)
@@ -1685,29 +1703,81 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
 
-        // Tier 2: Cross-device synced item without local cache/URL -> fast bounded network lookup
+        // Tier 2 (0 ms navigation — ZERO blocking "正在打开..." modal on Home!):
+        val placeholder = VodDetail(
+            vodId = item.vodId,
+            vodName = item.vodName,
+            vodPic = item.vodPic,
+            siteKey = item.siteKey,
+            siteName = item.siteName,
+            playLines = emptyList(),
+        )
+        tvResolveJob?.cancel()
+        activePlayerSessionSeq += 1L
+        val sessionSeq = activePlayerSessionSeq
+        val seq = ++tvResolveSeq
+        _resolveState.value = TvResolveState(
+            loading = true,
+            resolveSeq = seq,
+            stageHint = "正在定位续播片源...",
+        )
+        val alreadyOnSamePlayer = (_overlay.value as? TvOverlay.Player)?.pendingHistoryItem?.id == item.id
+        val nextRoute = TvOverlay.Player(
+            detail = placeholder,
+            lineIndex = 0,
+            episodeIndex = 0,
+            startPositionMs = item.positionMs,
+            pendingEpisodeName = item.episodeName,
+            hydrationSeq = 0,
+            pendingHistoryItem = item,
+        )
+        if (alreadyOnSamePlayer) {
+            _overlay.value = nextRoute
+        } else {
+            pushOverlay(nextRoute)
+        }
+
         relayResolveJob = viewModelScope.launch {
-            _relayResolvingTitle.value = item.vodName
             runCatching { repo.resolveRelayPlayback(item) }
                 .onSuccess { target ->
-                    _relayResolvingTitle.value = null
+                    if (activePlayerSessionSeq != sessionSeq) return@onSuccess
+                    val curOverlay = _overlay.value as? TvOverlay.Player ?: return@onSuccess
                     val detailWithPic = if (target.detail.vodPic.isBlank() && item.vodPic.isNotBlank()) {
                         target.detail.copy(vodPic = item.vodPic)
                     } else {
                         target.detail
                     }
-                    startDetailCandidateProbing(detailWithPic)
-                    openPlayer(
+                    val resolvedLine = detailWithPic.playLines.getOrNull(target.lineIndex)
+                    val resolvedEp = resolvedLine?.episodes?.getOrNull(target.episodeIndex)
+                    if (resolvedLine != null && resolvedEp != null && resolvedEp.url.isNotBlank()) {
+                        recordPlaybackProgress(
+                            detail = detailWithPic,
+                            lineIndex = target.lineIndex,
+                            episodeIndex = target.episodeIndex,
+                            positionMs = item.positionMs,
+                            durationMs = item.durationMs,
+                            triggerSync = false,
+                        )
+                    }
+                    _overlay.value = curOverlay.copy(
                         detail = detailWithPic,
                         lineIndex = target.lineIndex,
                         episodeIndex = target.episodeIndex,
                         startPositionMs = target.startPositionMs,
+                        pendingEpisodeName = resolvedEp?.name ?: item.episodeName,
+                        hydrationSeq = curOverlay.hydrationSeq + 1,
+                        pendingHistoryItem = null,
                     )
+                    startDetailCandidateProbing(detailWithPic)
+                    resolveEpisode(detailWithPic, target.lineIndex, target.episodeIndex)
                 }
                 .onFailure {
-                    if (it !is CancellationException) {
-                        _relayResolvingTitle.value = null
-                        showBanner(friendlyError(it, "续播片源匹配失败"))
+                    if (it !is CancellationException && activePlayerSessionSeq == sessionSeq) {
+                        _resolveState.value = TvResolveState(
+                            loading = false,
+                            error = friendlyError(it, "未找到可用的续播片源，可搜索其他源继续观看"),
+                            resolveSeq = seq,
+                        )
                     }
                 }
         }
@@ -1731,8 +1801,8 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
         tvResolveJob?.cancel()
         val seq = ++tvResolveSeq
         val sourceKind = AuvAnalytics.classifyVodSourceKind(ep.url, line.cloudProvider, ep.netdiskType)
+        _resolveState.value = TvResolveState(loading = true, resolveSeq = seq)
         tvResolveJob = viewModelScope.launch {
-            _resolveState.value = TvResolveState(loading = true, resolveSeq = seq)
             try {
                 val stream = repo.resolvePlayableStream(ep.url, effectiveSiteKey, preferRaw)
                 _resolveState.value = TvResolveState(loading = false, stream = stream, resolveSeq = seq)
@@ -1788,6 +1858,8 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun onPlayerExited(episodeUrl: String? = null) {
+        tvResolveJob?.cancel()
+        _resolveState.value = TvResolveState()
         val tracked = activePlayingEpisodeUrl
         activePlayingEpisodeUrl = null
         if (releasedPlayerSessionSeq == activePlayerSessionSeq && tracked == null) {
@@ -1838,22 +1910,24 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     ) {
         val line = detail.playLines.getOrNull(lineIndex) ?: return
         val ep = line.episodes.getOrNull(episodeIndex) ?: return
-        val effectiveSiteKey = line.siteKey.ifBlank { detail.siteKey }
-        val effectiveSiteName = line.siteName.ifBlank { detail.siteName }
+        val effectiveLineSiteKey = line.siteKey.ifBlank { detail.siteKey }
+        val detailOwnerSiteKey = detail.siteKey.ifBlank { effectiveLineSiteKey }
+        val effectiveSiteName = detail.siteName.ifBlank { line.siteName }
         val norm = repo.normalizeTitle(detail.vodName)
         repo.store.upsertWatchHistory(
             WatchHistoryItem(
-                id = "${effectiveSiteKey}::${detail.vodId}",
+                id = "${detailOwnerSiteKey}::${detail.vodId}",
                 vodId = detail.vodId,
                 vodName = detail.vodName,
                 vodPic = detail.vodPic,
-                siteKey = effectiveSiteKey,
+                siteKey = detailOwnerSiteKey,
                 siteName = effectiveSiteName,
                 lineIndex = lineIndex,
                 lineName = line.name,
                 episodeIndex = episodeIndex,
                 episodeName = ep.name,
                 episodeUrl = ep.url,
+                lineSiteKey = effectiveLineSiteKey,
                 positionMs = positionMs,
                 durationMs = durationMs,
                 updatedAtMs = System.currentTimeMillis(),

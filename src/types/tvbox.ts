@@ -174,6 +174,7 @@ export interface WatchHistoryItem {
   vod_pic: string;
   siteKey: string;
   siteName: string;
+  lineSiteKey?: string;
   lineIndex: number;
   lineName: string;
   episodeIndex: number;

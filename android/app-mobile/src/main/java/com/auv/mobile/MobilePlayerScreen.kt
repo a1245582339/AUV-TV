@@ -76,6 +76,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -109,6 +110,7 @@ import com.auv.core.MediaTitleNormalizer
 import com.auv.core.NetdiskProviderResolver
 import com.auv.core.StreamProbeResult
 import com.auv.core.VodDetail
+import com.auv.core.WatchHistoryItem
 import kotlinx.coroutines.delay
 
 private enum class PlayerSheet { NONE, EPISODES, LINES, SPEED, TRACKS }
@@ -122,6 +124,10 @@ fun MobilePlayerScreen(
     initialLineIndex: Int,
     initialEpisodeIndex: Int,
     startPositionMs: Long,
+    pendingEpisodeName: String = "",
+    hydrationSeq: Int = 0,
+    pendingHistoryItem: WatchHistoryItem? = null,
+    onSearchOtherSites: (String) -> Unit = {},
     onRequestDriveLogin: (String) -> Unit = { vm.startCloudQr(it) },
     onBack: () -> Unit,
 ) {
@@ -136,7 +142,11 @@ fun MobilePlayerScreen(
     ) { _ -> }
 
     val activeDetail = remember(liveDetail, detail) {
-        liveDetail?.takeIf { it.vodId == detail.vodId && it.playLines.size >= detail.playLines.size } ?: detail
+        liveDetail?.takeIf {
+            it.vodId == detail.vodId &&
+                it.siteKey == detail.siteKey &&
+                it.playLines.size > detail.playLines.size
+        } ?: detail
     }
     val normTitle = remember(activeDetail.vodName) {
         MediaTitleNormalizer.normalizeTitle(activeDetail.vodName)
@@ -160,6 +170,19 @@ fun MobilePlayerScreen(
     var lineIndex by remember { mutableIntStateOf(initialLineIndex) }
     var episodeIndex by remember { mutableIntStateOf(initialEpisodeIndex) }
     var pendingResumeMs by remember { mutableLongStateOf(startPositionMs) }
+    val latestDetail by rememberUpdatedState(activeDetail)
+    val latestLineIndex by rememberUpdatedState(lineIndex)
+    val latestEpisodeIndex by rememberUpdatedState(episodeIndex)
+    val latestPendingResumeMs by rememberUpdatedState(pendingResumeMs)
+
+    // Sync selection when background detail hydration or Tier-2 relay resolution finishes
+    // without disrupting an already-playing stream.
+    LaunchedEffect(hydrationSeq) {
+        if (hydrationSeq > 0) {
+            lineIndex = initialLineIndex
+            episodeIndex = initialEpisodeIndex
+        }
+    }
     var controlsVisible by remember { mutableStateOf(true) }
     var isFullscreen by remember { mutableStateOf(false) }
     var resizeMode by remember { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
@@ -240,8 +263,8 @@ fun MobilePlayerScreen(
                     val inPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
                         activity?.isInPictureInPictureMode == true
                     val st = player.state.value
-                    if (st.positionMs > 2_000L) {
-                        vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, st.positionMs, st.durationMs, triggerSync = true)
+                    if (latestDetail.playLines.isNotEmpty() && st.positionMs > 2_000L && latestPendingResumeMs == 0L) {
+                        vm.recordPlaybackProgress(latestDetail, latestLineIndex, latestEpisodeIndex, st.positionMs, st.durationMs, triggerSync = true)
                     }
                     player.onAppBackgrounded(inPictureInPicture = inPip)
                     if (!inPip) {
@@ -264,7 +287,7 @@ fun MobilePlayerScreen(
         player.togglePlayPause()
         if (wasPlaying) {
             val st = player.state.value
-            if (st.positionMs > 2_000L) {
+            if (activeDetail.playLines.isNotEmpty() && st.positionMs > 2_000L && pendingResumeMs == 0L) {
                 vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, st.positionMs, st.durationMs, triggerSync = true)
             } else {
                 vm.onPlayerPausedOrSwitched()
@@ -292,12 +315,12 @@ fun MobilePlayerScreen(
     DisposableEffect(Unit) {
         onDispose {
             val st = player.state.value
-            if (st.positionMs > 3_000L) {
-                vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, st.positionMs, st.durationMs, triggerSync = true)
+            if (latestDetail.playLines.isNotEmpty() && st.positionMs > 3_000L && latestPendingResumeMs == 0L) {
+                vm.recordPlaybackProgress(latestDetail, latestLineIndex, latestEpisodeIndex, st.positionMs, st.durationMs, triggerSync = true)
             } else {
                 vm.onPlayerPausedOrSwitched()
             }
-            val leavingEpUrl = activeDetail.playLines.getOrNull(lineIndex)?.episodes?.getOrNull(episodeIndex)?.url
+            val leavingEpUrl = latestDetail.playLines.getOrNull(latestLineIndex)?.episodes?.getOrNull(latestEpisodeIndex)?.url
             vm.onPlayerExited(leavingEpUrl)
             player.release()
             if (activity != null) {
@@ -331,7 +354,7 @@ fun MobilePlayerScreen(
             val stats = vm.repo.getProxyStats()
             throughputText = formatSpeed(stats.bps.toLong())
             val st = player.state.value
-            if (st.positionMs > 5_000L && st.isPlaying) {
+            if (activeDetail.playLines.isNotEmpty() && st.positionMs > 5_000L && st.isPlaying && pendingResumeMs == 0L) {
                 vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, st.positionMs, st.durationMs, triggerSync = false)
             }
             if ((st.isPlaying || st.videoWidth > 0) && stats.bps > 0uL) {
@@ -450,7 +473,8 @@ fun MobilePlayerScreen(
                         )
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            text = if (resolveState.loading) "正在解析高清直链..." else "缓冲中 $throughputText",
+                            text = resolveState.stageHint
+                                ?: if (resolveState.loading) "正在解析高清直链..." else "缓冲中 $throughputText",
                             color = CinemaTheme.TextPrimary,
                             fontSize = 12.sp,
                         )
@@ -491,13 +515,21 @@ fun MobilePlayerScreen(
                                     WhitePrimaryPill(loginLabel) { onRequestDriveLogin(resolveState.authProvider!!) }
                                 } else {
                                     WhitePrimaryPill("重试") {
-                                        pendingResumeMs = player.state.value.positionMs
-                                        vm.resolveCurrentEpisode(activeDetail, lineIndex, episodeIndex)
+                                        if (activeDetail.playLines.isEmpty() && pendingHistoryItem != null) {
+                                            vm.openHistoryItem(pendingHistoryItem)
+                                        } else {
+                                            pendingResumeMs = player.state.value.positionMs.takeIf { it > 2_000L } ?: pendingResumeMs
+                                            vm.resolveCurrentEpisode(activeDetail, lineIndex, episodeIndex)
+                                        }
                                     }
                                 }
                                 if (activeDetail.playLines.size > 1) {
                                     FrostedGlassPill("切换线路") {
                                         activeSheet = PlayerSheet.LINES
+                                    }
+                                } else if (activeDetail.playLines.isEmpty() && activeDetail.vodName.isNotBlank()) {
+                                    FrostedGlassPill("搜索其他源") {
+                                        onSearchOtherSites(activeDetail.vodName)
                                     }
                                 }
                                 FrostedGlassPill("返回", onClick = onBack)
@@ -525,8 +557,10 @@ fun MobilePlayerScreen(
                                 Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回", tint = CinemaTheme.TextPrimary)
                             }
                             Column(modifier = Modifier.weight(1f)) {
+                                val headerEpLabel = currentEp?.name?.takeIf { it.isNotBlank() }
+                                    ?: pendingEpisodeName.takeIf { it.isNotBlank() }
                                 Text(
-                                    text = "${activeDetail.vodName}${currentEp?.name?.let { " · $it" }.orEmpty()}",
+                                    text = "${activeDetail.vodName}${headerEpLabel?.let { " · $it" }.orEmpty()}",
                                     color = CinemaTheme.TextPrimary,
                                     fontSize = 14.sp,
                                     fontWeight = FontWeight.SemiBold,
@@ -625,14 +659,14 @@ fun MobilePlayerScreen(
                                 .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xE6070B14))))
                                 .padding(horizontal = 12.dp, vertical = 6.dp),
                         ) {
-                            val dur = playbackState.durationMs.coerceAtLeast(1L)
-                            val progress = (playbackState.positionMs.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
-                            val bufferedFrac = (playbackState.bufferedMs.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
+                            val dur = playbackState.durationMs
+                            val progress = if (dur > 0L) (playbackState.positionMs.toFloat() / dur.toFloat()).coerceIn(0f, 1f) else 0f
+                            val bufferedFrac = if (dur > 0L) (playbackState.bufferedMs.toFloat() / dur.toFloat()).coerceIn(0f, 1f) else 0f
                             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                                 Text(formatClock(playbackState.positionMs), color = CinemaTheme.TextPrimary, fontSize = 11.sp)
                                 Slider(
                                     value = progress,
-                                    onValueChange = { frac -> player.seekTo((frac * dur).toLong()) },
+                                    onValueChange = { frac -> if (dur > 0L) player.seekTo((frac * dur).toLong()) },
                                     modifier = Modifier
                                         .weight(1f)
                                         .height(28.dp)
@@ -877,7 +911,11 @@ fun MobilePlayerScreen(
 
                     Spacer(Modifier.height(14.dp))
                     Text(
-                        text = "选集 (${currentLine?.episodes?.size ?: 0})",
+                        text = if (activeDetail.playLines.isEmpty() && resolveState.loading) {
+                            "正在同步剧集与线路..."
+                        } else {
+                            "选集 (${currentLine?.episodes?.size ?: 0})"
+                        },
                         color = CinemaTheme.TextSecondary,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,

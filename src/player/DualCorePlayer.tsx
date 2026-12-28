@@ -92,8 +92,13 @@ interface DualCorePlayerProps {
   initialEpisodeIndex: number;
   initialPositionSec?: number;
   authRetryNonce?: number;
+  relayResolving?: boolean;
+  relayError?: string | null;
+  pendingEpisodeName?: string;
   subscription: TvBoxSubscription | null;
   onRouteSelectionChange?: (lineIndex: number, episodeIndex: number) => void;
+  onRetryRelay?: () => void;
+  onSearchOtherSites?: (title: string) => void;
   onOpenQrLogin?: (provider: CloudProviderKey) => void;
   onOpenAppDownloadGate?: (contextLabel?: string) => void;
   onClose: () => void;
@@ -174,8 +179,13 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
   initialEpisodeIndex,
   initialPositionSec = 0,
   authRetryNonce = 0,
+  relayResolving = false,
+  relayError = null,
+  pendingEpisodeName,
   subscription,
   onRouteSelectionChange,
+  onRetryRelay,
+  onSearchOtherSites,
   onOpenQrLogin,
   onOpenAppDownloadGate,
   onClose,
@@ -210,16 +220,30 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
   const [lineIdx, setLineIdx] = useState(initialLineIndex);
   const [epIdx, setEpIdx] = useState(initialEpisodeIndex);
   const [manualRetryNonce, setManualRetryNonce] = useState(0);
+  const detailHydrationKey = `${detail.siteKey}::${detail.vod_id}::${detail.playLines.length > 0 ? 1 : 0}`;
+  const [prevPropSel, setPrevPropSel] = useState({
+    line: initialLineIndex,
+    ep: initialEpisodeIndex,
+    detailKey: detailHydrationKey,
+  });
 
-  useEffect(() => {
-    triedOnlineLinesRef.current.clear();
+  if (
+    prevPropSel.line !== initialLineIndex ||
+    prevPropSel.ep !== initialEpisodeIndex ||
+    prevPropSel.detailKey !== detailHydrationKey
+  ) {
+    setPrevPropSel({
+      line: initialLineIndex,
+      ep: initialEpisodeIndex,
+      detailKey: detailHydrationKey,
+    });
     setLineIdx(initialLineIndex);
-  }, [initialLineIndex]);
+    setEpIdx(initialEpisodeIndex);
+  }
 
   useEffect(() => {
     triedOnlineLinesRef.current.clear();
-    setEpIdx(initialEpisodeIndex);
-  }, [initialEpisodeIndex]);
+  }, [initialLineIndex, initialEpisodeIndex, detailHydrationKey]);
 
   const [settings, setSettings] = useState(getPlayerSettings);
   const [activeCore, setActiveCore] = useState<'hls-native' | 'wasm-webcodecs' | 'native-mpv'>('hls-native');
@@ -341,6 +365,12 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
       : Math.max(0, (currentLine?.episodes.length || 1) - 1);
   const currentEpisode = currentLine?.episodes[safeEpIdx];
   const effectiveEpisodeUrl = currentEpisode?.url || '';
+
+  useEffect(() => {
+    if (!effectiveEpisodeUrl && initialPositionSec > 0) {
+      pendingSeekSecRef.current = initialPositionSec;
+    }
+  }, [effectiveEpisodeUrl, initialPositionSec]);
   const isCurrentNetdiskLine = Boolean(
     currentLine?.cloudProvider ||
       currentEpisode?.netdiskType ||
@@ -476,13 +506,14 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
 
   const persistProgress = useCallback(
     (pos: number, dur: number) => {
-      if (!currentLine || !currentEpisode || pos <= 1) return;
+      if (!currentLine || !currentEpisode || pos <= 1 || pendingSeekSecRef.current > 3) return;
       saveWatchProgress({
         vod_id: detail.vod_id,
         vod_name: detail.vod_name,
         vod_pic: detail.vod_pic,
-        siteKey: detail.siteKey,
-        siteName: detail.siteName,
+        siteKey: detail.siteKey || currentLine.siteKey,
+        siteName: detail.siteName || currentLine.siteName,
+        lineSiteKey: currentLine.siteKey || detail.siteKey,
         lineIndex: safeLineIdx,
         lineName: currentLine.name,
         episodeIndex: safeEpIdx,
@@ -760,12 +791,19 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
               customLoader = createWebPrefetchHlsLoader(pool);
             }
 
+            const hlsStartPos =
+              pendingSeekSecRef.current > 3
+                ? pendingSeekSecRef.current
+                : settings.skipIntroSec > 0
+                  ? settings.skipIntroSec
+                  : -1;
             const hls = new Hls({
               enableWorker: true,
               lowLatencyMode: false,
               // CRITICAL: progressive:true breaks AES-128 encrypted HLS streams (`fragParsingError` /
               // `transmuxer-interface push error` on half-received ciphertext chunks). Keep false!
               progressive: false,
+              startPosition: hlsStartPos,
               startFragPrefetch: true,
               maxBufferLength: 30,
               maxMaxBufferLength: 60,
@@ -1316,11 +1354,14 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
     onClose();
   };
 
-  const needsDesktopApp = isWebNetdiskClientOnlyError(errorMsg);
-  const needsCloudQr = !needsDesktopApp && isCloudAuthRequiredError(errorMsg);
-  const displayErrorMsg = errorMsg
-    ? stripWebNetdiskClientOnlyTag(stripCloudAuthTag(errorMsg))
+  const effectiveErrorMsg =
+    detail.playLines.length === 0 ? relayError || errorMsg : errorMsg;
+  const needsDesktopApp = isWebNetdiskClientOnlyError(effectiveErrorMsg);
+  const needsCloudQr = !needsDesktopApp && isCloudAuthRequiredError(effectiveErrorMsg);
+  const displayErrorMsg = effectiveErrorMsg
+    ? stripWebNetdiskClientOnlyTag(stripCloudAuthTag(effectiveErrorMsg))
     : null;
+  const isRelayFailure = Boolean(relayError && detail.playLines.length === 0);
   const activeLineCleanName = currentLine
     ? formatCleanLineLabel(currentLine, detail.playLines)
     : '';
@@ -1405,9 +1446,13 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
               : settings.skipIntroSec > 0
                 ? settings.skipIntroSec
                 : 0;
-          pendingSeekSecRef.current = 0;
-          if (seekTarget > 0 && (!v.duration || seekTarget < v.duration - 5)) {
-            v.currentTime = seekTarget;
+          if (seekTarget > 0) {
+            if (!v.duration || seekTarget < v.duration - 5) {
+              if (Math.abs(v.currentTime - seekTarget) > 2) {
+                v.currentTime = seekTarget;
+              }
+            }
+            pendingSeekSecRef.current = 0;
           }
           if (SPEED_OPTIONS[speedIdx] !== 1.0) {
             v.playbackRate = SPEED_OPTIONS[speedIdx];
@@ -1580,10 +1625,16 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
 
       {subtitleCue && <div className="tv-subtitle-overlay">{subtitleCue}</div>}
 
-      {loading && !displayErrorMsg && (
+      {(loading || relayResolving) && !displayErrorMsg && (
         <div className="tv-player-center-status" data-testid="player-loading-indicator">
           <div className="tv-spinner" />
-          {speedLabel && <span className="tv-speed-readout">{speedLabel}</span>}
+          {relayResolving ? (
+            <span className="tv-speed-readout" data-testid="player-relay-status">
+              正在定位续播片源…
+            </span>
+          ) : (
+            speedLabel && <span className="tv-speed-readout">{speedLabel}</span>
+          )}
         </div>
       )}
 
@@ -1621,9 +1672,25 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
                 type="button"
                 className="tv-pill-btn is-primary"
                 data-testid="player-retry-btn"
-                onClick={handleManualRetry}
+                onClick={() => {
+                  if (isRelayFailure && onRetryRelay) {
+                    onRetryRelay();
+                  } else {
+                    handleManualRetry();
+                  }
+                }}
               >
                 重试
+              </button>
+            )}
+            {isRelayFailure && onSearchOtherSites && detail.vod_name && (
+              <button
+                type="button"
+                className="tv-pill-btn"
+                data-testid="player-error-search-other-btn"
+                onClick={() => onSearchOtherSites(detail.vod_name)}
+              >
+                搜索其他源
               </button>
             )}
             {detail.playLines.length > 1 && (
@@ -1669,7 +1736,9 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
               </button>
               <h2 className="tv-osd-title">
                 {detail.vod_name}
-                {currentEpisode?.name ? ` · ${currentEpisode.name}` : ''}
+                {currentEpisode?.name || pendingEpisodeName
+                  ? ` · ${currentEpisode?.name || pendingEpisodeName}`
+                  : ''}
               </h2>
               {activeLineCleanName && (
                 <span className="tv-spec-badge is-accent" data-testid="player-active-line-badge">

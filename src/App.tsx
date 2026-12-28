@@ -84,6 +84,7 @@ import {
   removeSavedLiveUrl,
   removeSavedSubscription,
   removeWatchHistoryItem,
+  saveWatchProgress,
   setActiveLiveUrl,
   setActiveSiteKey,
   setActiveSubUrl,
@@ -107,6 +108,7 @@ import {
   readSiteCategoryCache,
   readSiteHomeCache,
   readVodDetailCache,
+  readVodDetailCacheByTitle,
   saveRouteScroll,
   writeSiteCategoryCache,
   writeSiteHomeCache,
@@ -131,6 +133,7 @@ import type {
 } from './types/tvbox';
 import { ensureCoreWasm, toError } from './wasm/coreBridge';
 import { getBuildAppVersion, useDesktopUpdater } from './updater/desktopUpdater';
+import { normalizeMediaTitle } from './utils/mediaTitle';
 import { syncDocumentTitle } from './utils/seoMeta';
 
 interface QrLoginRequestState {
@@ -358,7 +361,11 @@ export const App: React.FC = () => {
   const [followedList, setFollowedList] = useState<FollowSeriesItem[]>(getFollowedSeries);
   const [followBannerNotice, setFollowBannerNotice] = useState<FollowUpdateNotice | null>(null);
   const [dismissedFollowKeys, setDismissedFollowKeys] = useState<Set<string>>(() => new Set());
-  const [relayStatusText, setRelayStatusText] = useState<string | null>(null);
+  const [playerRelayState, setPlayerRelayState] = useState<{
+    resolving: boolean;
+    error: string | null;
+    item: WatchHistoryItem;
+  } | null>(null);
   const relayAbortRef = useRef<AbortController | null>(null);
   const startupNetdiskCleanupRanRef = useRef(false);
   const subCacheScope = subscription?.sourceUrl || getActiveSubUrl() || '';
@@ -647,17 +654,22 @@ export const App: React.FC = () => {
 
   const handleRelayHistoryItem = useCallback(
     async (item: WatchHistoryItem) => {
+      relayAbortRef.current?.abort();
+      setPlayerRelayState(null);
+
       const sites = subscription?.sites || [];
       const fromTab: TvTab = route.view === 'history' ? 'history' : 'vod';
       const resumeSec = Math.max(0, Math.floor(item.positionSec || 0));
       const compoundKey = item.siteKey && item.vod_id ? `${item.siteKey}::${item.vod_id}` : '';
 
-      // Tier 0 (0 ms): Instant open from in-memory or persisted detail cache (even if stale)
-      const cachedDetail = compoundKey
-        ? directDetailCacheRef.current.get(compoundKey) ||
-          readVodDetailCache(item.siteKey, item.vod_id)?.data ||
-          null
-        : null;
+      // Tier 0 (0 ms): Instant open from in-memory or persisted detail cache (exact key OR normalized title)
+      const cachedDetail =
+        (compoundKey
+          ? directDetailCacheRef.current.get(compoundKey) ||
+            readVodDetailCache(item.siteKey, item.vod_id)?.data
+          : null) ||
+        readVodDetailCacheByTitle(item.vod_name)?.data ||
+        null;
       if (cachedDetail && cachedDetail.playLines.length > 0) {
         const matchedLineIdx = matchRelayLineIndex(
           cachedDetail.playLines,
@@ -675,8 +687,9 @@ export const App: React.FC = () => {
             item.episodeIndex,
             item.episodeName
           );
-          directDetailCacheRef.current.set(compoundKey, detailWithPic);
-          loadedDetailKeyRef.current = compoundKey;
+          const resolvedCompoundKey = `${detailWithPic.siteKey}::${detailWithPic.vod_id}`;
+          directDetailCacheRef.current.set(resolvedCompoundKey, detailWithPic);
+          loadedDetailKeyRef.current = resolvedCompoundKey;
           setActiveDetail(detailWithPic);
           setDetailLoading(false);
           navigate(
@@ -689,13 +702,13 @@ export const App: React.FC = () => {
               episodeIndex: epIdx,
               resumeSec,
             },
-            { fromTab }
+            { fromTab, replace: route.view === 'play' }
           );
           return;
         }
       }
 
-      // Tier 1 (0 ms): Instant direct play from saved local `episodeUrl` + silent background detail hydration
+      // Tier 1 (0 ms): Instant direct play from saved/synced `episodeUrl` + silent background detail hydration
       const savedEpisodeUrl = (item.episodeUrl || '').trim();
       if (savedEpisodeUrl) {
         const inferredCloud: 'quark' | 'uc' | 'baidu' | 'ali' | 'pan123' | undefined =
@@ -710,6 +723,7 @@ export const App: React.FC = () => {
                   : savedEpisodeUrl.startsWith('nd:pan123:')
                     ? 'pan123'
                     : undefined;
+        const effectiveLineSiteKey = (item.lineSiteKey || item.siteKey || '').trim();
         const syntheticDetail: VodDetail = {
           vod_id: item.vod_id,
           vod_name: item.vod_name,
@@ -719,7 +733,7 @@ export const App: React.FC = () => {
           playLines: [
             {
               name: item.lineName || '默认线路',
-              siteKey: item.siteKey,
+              siteKey: effectiveLineSiteKey || item.siteKey,
               siteName: item.siteName,
               cloudProvider: inferredCloud,
               episodes: [
@@ -748,7 +762,7 @@ export const App: React.FC = () => {
             episodeIndex: 0,
             resumeSec,
           },
-          { fromTab }
+          { fromTab, replace: route.view === 'play' }
         );
 
         // Silently hydrate full episode list & alternate lines in background without interrupting playback
@@ -823,11 +837,38 @@ export const App: React.FC = () => {
         return;
       }
 
-      // Tier 2: Cross-device synced item with no local cache or episodeUrl -> fast bounded race
-      relayAbortRef.current?.abort();
+      // Tier 2 (0 ms navigation — ZERO blocking "正在打开..." popup on Home!):
+      // Jump straight into DualCorePlayer with title/episode metadata and resolve the source in-place.
+      const placeholderSiteKey = item.siteKey || '__relay__';
+      const placeholderVodId =
+        item.vod_id || `relay::${normalizeMediaTitle(item.vod_name) || 'item'}`;
+      const placeholderKey = `${placeholderSiteKey}::${placeholderVodId}`;
+      const placeholderDetail: VodDetail = {
+        vod_id: placeholderVodId,
+        vod_name: item.vod_name,
+        vod_pic: item.vod_pic || '',
+        siteKey: placeholderSiteKey,
+        siteName: item.siteName || '',
+        playLines: [],
+      };
       const ac = new AbortController();
       relayAbortRef.current = ac;
-      setRelayStatusText(`正在打开《${item.vod_name}》${item.episodeName || ''}…`);
+      loadedDetailKeyRef.current = placeholderKey;
+      setActiveDetail(placeholderDetail);
+      setDetailLoading(false);
+      setPlayerRelayState({ resolving: true, error: null, item });
+      navigate(
+        {
+          view: 'play',
+          siteKey: placeholderSiteKey,
+          vodId: placeholderVodId,
+          titleHint: item.vod_name,
+          lineIndex: 0,
+          episodeIndex: 0,
+          resumeSec,
+        },
+        { fromTab, replace: route.view === 'play' }
+      );
 
       try {
         const resolved = await resolveCrossSourceRelayPlayback({
@@ -841,18 +882,40 @@ export const App: React.FC = () => {
           positionSec: item.positionSec,
           poster: item.vod_pic,
           sites,
+          allowNetdisk: webAccess.canUseWebNetdisk,
           signal: ac.signal,
         });
         if (ac.signal.aborted) return;
-        setRelayStatusText(null);
 
         if (resolved) {
           const resolvedKey = `${resolved.detail.siteKey}::${resolved.detail.vod_id}`;
           directDetailCacheRef.current.set(resolvedKey, resolved.detail);
           writeVodDetailCache(resolved.detail.siteKey, resolved.detail.vod_id, resolved.detail);
+          const resolvedLine = resolved.detail.playLines[resolved.lineIndex];
+          const resolvedEp = resolvedLine?.episodes[resolved.episodeIndex];
+          if (resolvedLine && resolvedEp?.url) {
+            // Persist resolved episodeUrl back to local history (keeping exact positionSec) so next open is 0ms Tier 0/1
+            saveWatchProgress({
+              vod_id: resolved.detail.vod_id,
+              vod_name: resolved.detail.vod_name,
+              vod_pic: resolved.detail.vod_pic || item.vod_pic || '',
+              siteKey: resolved.detail.siteKey,
+              siteName: resolved.detail.siteName,
+              lineSiteKey: resolvedLine.siteKey || resolved.detail.siteKey,
+              lineIndex: resolved.lineIndex,
+              lineName: resolvedLine.name,
+              episodeIndex: resolved.episodeIndex,
+              episodeName: resolvedEp.name,
+              episodeUrl: resolvedEp.url,
+              positionSec: resumeSec,
+              durationSec: Math.max(0, Math.floor(item.durationSec || 0)),
+            });
+            setHistoryList(getWatchHistory());
+          }
           loadedDetailKeyRef.current = resolvedKey;
           setActiveDetail(resolved.detail);
           setDetailLoading(false);
+          setPlayerRelayState(null);
           navigate(
             {
               view: 'play',
@@ -863,25 +926,27 @@ export const App: React.FC = () => {
               episodeIndex: resolved.episodeIndex,
               resumeSec: resolved.resumeSec,
             },
-            { fromTab }
+            { replace: true, fromTab }
           );
           return;
         }
 
-        navigate(
-          {
-            view: 'search',
-            searchQuery: cleanTitleForAggregateSearch(item.vod_name),
-          },
-          { fromTab }
-        );
-      } finally {
+        setPlayerRelayState({
+          resolving: false,
+          error: '未找到可用的续播片源，可重试或搜索其他源继续观看',
+          item,
+        });
+      } catch {
         if (!ac.signal.aborted) {
-          setRelayStatusText(null);
+          setPlayerRelayState({
+            resolving: false,
+            error: '续播片源定位失败，可重试或搜索其他源继续观看',
+            item,
+          });
         }
       }
     },
-    [navigate, openVodConfigModal, route.view, subscription?.sites]
+    [navigate, openVodConfigModal, route.view, subscription?.sites, webAccess.canUseWebNetdisk]
   );
 
   const handleOpenFollowedSeries = useCallback(
@@ -2182,26 +2247,6 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {relayStatusText && (
-        <div className="tv-follow-floating-wrap" data-testid="relay-locating-banner">
-          <div className="tv-follow-floating-capsule is-locating">
-            <div className="tv-mini-spinner" aria-hidden="true" />
-            <span>{relayStatusText}</span>
-            <button
-              type="button"
-              className="tv-follow-capsule-close"
-              aria-label="取消接力定位"
-              onClick={() => {
-                relayAbortRef.current?.abort();
-                setRelayStatusText(null);
-              }}
-            >
-              <X size={14} />
-            </button>
-          </div>
-        </div>
-      )}
-
       <main
         ref={mainViewportRef}
         className="tv-main-viewport"
@@ -2542,6 +2587,9 @@ export const App: React.FC = () => {
           initialEpisodeIndex={route.episodeIndex}
           initialPositionSec={route.resumeSec}
           authRetryNonce={playerAuthRetryNonce}
+          relayResolving={Boolean(playerRelayState?.resolving)}
+          relayError={playerRelayState?.error ?? null}
+          pendingEpisodeName={playerRelayState?.item.episodeName}
           subscription={subscription}
           onRouteSelectionChange={(lineIndex, episodeIndex) => {
             navigate(
@@ -2556,9 +2604,26 @@ export const App: React.FC = () => {
               { replace: true, fromTab: route.tab }
             );
           }}
+          onRetryRelay={
+            playerRelayState?.item
+              ? () => void handleRelayHistoryItem(playerRelayState.item)
+              : undefined
+          }
+          onSearchOtherSites={(title) => {
+            relayAbortRef.current?.abort();
+            setPlayerRelayState(null);
+            const kw = cleanTitleForAggregateSearch(title);
+            if (kw) addSearchKeyword(kw);
+            navigate(
+              { view: 'search', searchQuery: kw },
+              { replace: true, fromTab: route.tab, searchOriginTab: route.tab }
+            );
+          }}
           onOpenQrLogin={(provider) => openOnDemandQrLogin(provider)}
           onOpenAppDownloadGate={(label) => openAppDownloadGate(label)}
           onClose={() => {
+            relayAbortRef.current?.abort();
+            setPlayerRelayState(null);
             setHistoryList(getWatchHistory());
             goBack('vod');
           }}

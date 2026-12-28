@@ -342,6 +342,10 @@ fun MobileRootScreen(vm: MobileViewModel) {
                     initialLineIndex = route.lineIndex,
                     initialEpisodeIndex = route.episodeIndex,
                     startPositionMs = route.startPositionMs,
+                    pendingEpisodeName = route.pendingEpisodeName,
+                    hydrationSeq = route.hydrationSeq,
+                    pendingHistoryItem = route.pendingHistoryItem,
+                    onSearchOtherSites = { title -> vm.searchOtherSitesFromPlayer(title) },
                     onRequestDriveLogin = { rawKey ->
                         val syncProv = NetdiskProviderResolver.resolve(rawKey)
                         if (syncProv != null && syncProv.usesAccountPassword) {

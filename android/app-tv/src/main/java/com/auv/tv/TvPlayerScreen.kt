@@ -42,6 +42,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -70,6 +71,7 @@ import com.auv.core.AuvMediaPlayer
 import com.auv.core.MediaTitleNormalizer
 import com.auv.core.NetdiskProviderResolver
 import com.auv.core.VodDetail
+import com.auv.core.WatchHistoryItem
 import kotlinx.coroutines.delay
 
 private enum class TvPlayerDrawer { NONE, EPISODES, LINES, SETTINGS }
@@ -82,6 +84,10 @@ fun TvPlayerScreen(
     initialLineIndex: Int,
     initialEpisodeIndex: Int,
     startPositionMs: Long,
+    pendingEpisodeName: String = "",
+    hydrationSeq: Int = 0,
+    pendingHistoryItem: WatchHistoryItem? = null,
+    onSearchOtherSites: (String) -> Unit = {},
     onRequestDriveLogin: (String) -> Unit = { vm.startCloudQr(it) },
     onBack: () -> Unit,
 ) {
@@ -92,7 +98,11 @@ fun TvPlayerScreen(
     val follows by vm.follows.collectAsState()
 
     val activeDetail = remember(liveDetail, detail) {
-        liveDetail?.takeIf { it.vodId == detail.vodId && it.playLines.size >= detail.playLines.size } ?: detail
+        liveDetail?.takeIf {
+            it.vodId == detail.vodId &&
+                it.siteKey == detail.siteKey &&
+                it.playLines.size > detail.playLines.size
+        } ?: detail
     }
     val normTitle = remember(activeDetail.vodName) {
         MediaTitleNormalizer.normalizeTitle(activeDetail.vodName)
@@ -104,6 +114,17 @@ fun TvPlayerScreen(
     var lineIndex by remember { mutableIntStateOf(initialLineIndex) }
     var episodeIndex by remember { mutableIntStateOf(initialEpisodeIndex) }
     var pendingResumeMs by remember { mutableLongStateOf(startPositionMs) }
+    val latestDetail by rememberUpdatedState(activeDetail)
+    val latestLineIndex by rememberUpdatedState(lineIndex)
+    val latestEpisodeIndex by rememberUpdatedState(episodeIndex)
+    val latestPendingResumeMs by rememberUpdatedState(pendingResumeMs)
+
+    LaunchedEffect(hydrationSeq) {
+        if (hydrationSeq > 0) {
+            lineIndex = initialLineIndex
+            episodeIndex = initialEpisodeIndex
+        }
+    }
     var osdVisible by remember { mutableStateOf(true) }
     var drawer by remember { mutableStateOf(TvPlayerDrawer.NONE) }
     var resizeMode by remember { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
@@ -181,8 +202,8 @@ fun TvPlayerScreen(
             when (event) {
                 Lifecycle.Event.ON_STOP -> {
                     val st = player.state.value
-                    if (st.positionMs > 2_000L) {
-                        vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, st.positionMs, st.durationMs, triggerSync = true)
+                    if (latestDetail.playLines.isNotEmpty() && st.positionMs > 2_000L && latestPendingResumeMs == 0L) {
+                        vm.recordPlaybackProgress(latestDetail, latestLineIndex, latestEpisodeIndex, st.positionMs, st.durationMs, triggerSync = true)
                     }
                     player.onAppBackgrounded(inPictureInPicture = false)
                     playerViewRef?.onPause()
@@ -203,7 +224,7 @@ fun TvPlayerScreen(
         player.togglePlayPause()
         if (wasPlaying) {
             val st = player.state.value
-            if (st.positionMs > 2_000L) {
+            if (activeDetail.playLines.isNotEmpty() && st.positionMs > 2_000L && pendingResumeMs == 0L) {
                 vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, st.positionMs, st.durationMs, triggerSync = true)
             } else {
                 vm.onPlayerPausedOrSwitched()
@@ -214,12 +235,12 @@ fun TvPlayerScreen(
     DisposableEffect(Unit) {
         onDispose {
             val st = player.state.value
-            if (st.positionMs > 3_000L) {
-                vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, st.positionMs, st.durationMs, triggerSync = true)
+            if (latestDetail.playLines.isNotEmpty() && st.positionMs > 3_000L && latestPendingResumeMs == 0L) {
+                vm.recordPlaybackProgress(latestDetail, latestLineIndex, latestEpisodeIndex, st.positionMs, st.durationMs, triggerSync = true)
             } else {
                 vm.onPlayerPausedOrSwitched()
             }
-            val leavingEpUrl = activeDetail.playLines.getOrNull(lineIndex)?.episodes?.getOrNull(episodeIndex)?.url
+            val leavingEpUrl = latestDetail.playLines.getOrNull(latestLineIndex)?.episodes?.getOrNull(latestEpisodeIndex)?.url
             vm.onPlayerExited(leavingEpUrl)
             player.release()
         }
@@ -250,7 +271,7 @@ fun TvPlayerScreen(
             val stats = vm.repo.getProxyStats()
             throughputText = formatTvSpeed(stats.bps.toLong())
             val st = player.state.value
-            if (st.isPlaying && st.positionMs > 5_000L) {
+            if (activeDetail.playLines.isNotEmpty() && st.isPlaying && st.positionMs > 5_000L && pendingResumeMs == 0L) {
                 vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, st.positionMs, st.durationMs, triggerSync = false)
             }
             if ((st.isPlaying || st.videoWidth > 0) && stats.bps > 0uL) {
@@ -347,7 +368,11 @@ fun TvPlayerScreen(
                 )
                 Spacer(Modifier.height(12.dp))
                 Text(
-                    text = if (resolve.loading) "正在解析高清直链..." else "缓冲中 $throughputText",
+                    text = if (resolve.loading) {
+                        resolve.stageHint.orEmpty().ifBlank { "正在解析高清直链..." }
+                    } else {
+                        "缓冲中 $throughputText"
+                    },
                     color = TvCinema.TextPrimary,
                     fontSize = 15.sp,
                 )
@@ -401,8 +426,12 @@ fun TvPlayerScreen(
                         } else {
                             TvFocusCard(
                                 onClick = {
-                                    pendingResumeMs = player.state.value.positionMs
-                                    vm.resolveEpisode(activeDetail, lineIndex, episodeIndex)
+                                    if (activeDetail.playLines.isEmpty() && pendingHistoryItem != null) {
+                                        vm.openHistoryItem(pendingHistoryItem)
+                                    } else {
+                                        pendingResumeMs = player.state.value.positionMs.takeIf { it > 2_000L } ?: pendingResumeMs
+                                        vm.resolveEpisode(activeDetail, lineIndex, episodeIndex)
+                                    }
                                 },
                                 style = TvFocusStyle.PrimaryCta,
                                 cornerRadius = 999.dp,
@@ -423,6 +452,19 @@ fun TvPlayerScreen(
                             ) { focused ->
                                 Text(
                                     "切换线路",
+                                    color = if (focused) TvCinema.AccentCyan else TvCinema.TextPrimary,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(horizontal = 22.dp, vertical = 12.dp),
+                                )
+                            }
+                        } else if (activeDetail.playLines.isEmpty() && activeDetail.vodName.isNotBlank()) {
+                            TvFocusCard(
+                                onClick = { onSearchOtherSites(activeDetail.vodName) },
+                                cornerRadius = 999.dp,
+                            ) { focused ->
+                                Text(
+                                    "搜索其他源",
                                     color = if (focused) TvCinema.AccentCyan else TvCinema.TextPrimary,
                                     fontSize = 15.sp,
                                     fontWeight = FontWeight.Medium,
@@ -468,8 +510,10 @@ fun TvPlayerScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
+                            val headerEpLabel = currentEp?.name?.takeIf { it.isNotBlank() }
+                                ?: pendingEpisodeName.takeIf { it.isNotBlank() }
                             Text(
-                                text = "${activeDetail.vodName} · ${currentEp?.name.orEmpty()}",
+                                text = "${activeDetail.vodName}${headerEpLabel?.let { " · $it" }.orEmpty()}",
                                 color = TvCinema.TextPrimary,
                                 fontSize = 22.sp,
                                 fontWeight = FontWeight.Bold,
@@ -585,9 +629,9 @@ fun TvPlayerScreen(
                             .tvFrostedGlass(shape = RoundedCornerShape(20.dp), elevated = true, borderWidth = 1.dp)
                             .padding(horizontal = 24.dp, vertical = 18.dp),
                     ) {
-                        val dur = pState.durationMs.coerceAtLeast(1L)
-                        val progress = (pState.positionMs.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
-                        val buffered = (pState.bufferedMs.toFloat() / dur.toFloat()).coerceIn(progress, 1f)
+                        val dur = pState.durationMs
+                        val progress = if (dur > 0L) (pState.positionMs.toFloat() / dur.toFloat()).coerceIn(0f, 1f) else 0f
+                        val buffered = if (dur > 0L) (pState.bufferedMs.toFloat() / dur.toFloat()).coerceIn(progress, 1f) else 0f
                         TvStreamProgressBar(
                             progress = progress,
                             bufferedProgress = buffered,

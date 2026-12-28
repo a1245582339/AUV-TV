@@ -298,6 +298,10 @@ fun TvRootScreen(vm: TvViewModel) {
                     initialLineIndex = ov.lineIndex,
                     initialEpisodeIndex = ov.episodeIndex,
                     startPositionMs = ov.startPositionMs,
+                    pendingEpisodeName = ov.pendingEpisodeName,
+                    hydrationSeq = ov.hydrationSeq,
+                    pendingHistoryItem = ov.pendingHistoryItem,
+                    onSearchOtherSites = { title -> vm.searchOtherSitesFromPlayer(title) },
                     onRequestDriveLogin = { rawKey ->
                         val syncProv = NetdiskProviderResolver.resolve(rawKey)
                         if (syncProv != null && syncProv.usesAccountPassword) {
