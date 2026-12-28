@@ -10,11 +10,12 @@ use crate::health::{
     SiteWithHealth,
 };
 use crate::host::{load_credentials, save_credentials, SecretStore, SpiderHost};
-use crate::http::{HttpTransport, ReqwestTransport};
+use crate::http::{HttpRequest, HttpTransport, ReqwestTransport};
 use crate::live::{load_live_source_groups, order_live_sources_for_default, resolve_custom_live_url};
 use crate::maccms::{
-    extract_stream_hostname, is_direct_playable_stream_url, maccms_category, maccms_detail,
-    maccms_home, maccms_search, parse_vod_play_matrix, strip_html_tags,
+    decode_spider_flag_url, detect_netdisk_provider_from_text, extract_stream_hostname,
+    is_direct_playable_stream_url, maccms_category, maccms_detail, maccms_home, maccms_search,
+    parse_spider_play_matrix, strip_html_tags, AUV_PLAY_FLAG_HEADER,
 };
 use crate::model::{
     AggregatePanDriveGroup, CategoryPayload, CloudCredentials, CloudFileItem, CloudProvider,
@@ -61,6 +62,7 @@ pub struct AuvEngine {
     lan_push_handle: Mutex<Option<LanConfigPushHandle>>,
     subscription: Mutex<Option<TvBoxSubscription>>,
     health_ledger: Mutex<SiteHealthLedger>,
+    spider_episode_flags: Mutex<HashMap<(String, String), String>>,
 }
 
 impl AuvEngine {
@@ -90,6 +92,7 @@ impl AuvEngine {
             lan_push_handle: Mutex::new(None),
             subscription: Mutex::new(None),
             health_ledger: Mutex::new(initial_ledger),
+            spider_episode_flags: Mutex::new(HashMap::new()),
         })
     }
 
@@ -125,6 +128,22 @@ impl AuvEngine {
         cookie: Option<String>,
         is_live: bool,
     ) -> String {
+        self.build_media_proxy_url_full(raw_url, ua, referer, None, cookie, None, is_live)
+    }
+
+    fn build_media_proxy_url_full(
+        &self,
+        raw_url: &str,
+        ua: Option<String>,
+        referer: Option<String>,
+        origin: Option<String>,
+        cookie: Option<String>,
+        hosts: Option<String>,
+        is_live: bool,
+    ) -> String {
+        if is_loopback_http_url(raw_url) {
+            return raw_url.to_string();
+        }
         let port = self.proxy_port.load(Ordering::Relaxed);
         if port == 0 {
             return raw_url.to_string();
@@ -135,15 +154,37 @@ impl AuvEngine {
             &ProxyUrlOptions {
                 ua,
                 referer,
-                origin: None,
+                origin,
                 cookie,
-                hosts: None,
+                hosts,
                 is_media_stream: !is_live,
                 is_live_stream: is_live,
                 is_cloud_netdisk: false,
                 strip_ts: false,
             },
         )
+    }
+
+    fn record_spider_episode_flag(&self, site_key: &str, ep_url: &str, flag: &str) {
+        let f = flag.trim();
+        let u = ep_url.trim();
+        if f.is_empty() || u.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.spider_episode_flags.lock() {
+            if map.len() >= 4096 {
+                map.clear();
+            }
+            map.insert((site_key.to_string(), u.to_string()), f.to_string());
+        }
+    }
+
+    fn lookup_spider_episode_flag(&self, site_key: &str, ep_url: &str) -> Option<String> {
+        let u = ep_url.trim();
+        self.spider_episode_flags
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&(site_key.to_string(), u.to_string())).cloned())
     }
 
     pub async fn start_lan_config_push(
@@ -244,30 +285,6 @@ impl AuvEngine {
         self.active_subscription().and_then(|s| s.spider)
     }
 
-    fn try_invoke_native_spider(
-        &self,
-        site: &TvBoxSite,
-        action: &str,
-        args_json: Value,
-    ) -> Option<Value> {
-        if !self.spider_host.is_available() || !site.api.starts_with("csp_") {
-            return None;
-        }
-        let jar = self.resolve_spider_jar(site)?;
-        let raw = self
-            .spider_host
-            .invoke_spider(
-                jar,
-                site.api.clone(),
-                site.key.clone(),
-                site.ext.clone().unwrap_or_default(),
-                action.to_string(),
-                args_json.to_string(),
-            )
-            .ok()?;
-        serde_json::from_str::<Value>(&raw).ok()
-    }
-
     async fn try_invoke_native_spider_async(
         &self,
         site: &TvBoxSite,
@@ -321,7 +338,10 @@ impl AuvEngine {
                 recommend,
             });
         }
-        if let Some(val) = self.try_invoke_native_spider(&site, "home", json!({})) {
+        if let Some(val) = self
+            .try_invoke_native_spider_async(&site, "home", json!({}))
+            .await
+        {
             let categories: Vec<VodCategory> = val
                 .get("class")
                 .and_then(|v| v.as_array())
@@ -329,10 +349,11 @@ impl AuvEngine {
                     arr.iter()
                         .filter_map(|c| {
                             Some(VodCategory {
-                                type_id: c.get("type_id")?.to_string().trim_matches('"').to_string(),
-                                type_name: c.get("type_name")?.as_str()?.trim().to_string(),
+                                type_id: json_val_to_string(c.get("type_id")?)?,
+                                type_name: json_val_to_string(c.get("type_name")?)?.trim().to_string(),
                             })
                         })
+                        .filter(|c| !c.type_id.is_empty() && !c.type_name.is_empty())
                         .collect()
                 })
                 .unwrap_or_default();
@@ -368,11 +389,14 @@ impl AuvEngine {
             }
             return Ok(p);
         }
-        if let Some(val) = self.try_invoke_native_spider(
-            &site,
-            "category",
-            json!({ "tid": type_id, "pg": page.to_string(), "filter": false, "extend": {} }),
-        ) {
+        if let Some(val) = self
+            .try_invoke_native_spider_async(
+                &site,
+                "category",
+                json!({ "tid": type_id, "pg": page.to_string(), "filter": false, "extend": {} }),
+            )
+            .await
+        {
             let list = parse_spider_vod_items(&val, &site);
             let page_count = val
                 .get("pagecount")
@@ -696,7 +720,9 @@ impl AuvEngine {
                 return Ok(det);
             }
         }
-        if let Some(val) = self.try_invoke_native_spider(&site, "detail", json!({ "ids": [vod_id] }))
+        if let Some(val) = self
+            .try_invoke_native_spider_async(&site, "detail", json!({ "ids": [vod_id] }))
+            .await
         {
             if let Some(item) = val
                 .get("list")
@@ -705,31 +731,76 @@ impl AuvEngine {
             {
                 let play_from = item
                     .get("vod_play_from")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
+                    .and_then(json_val_to_string)
+                    .unwrap_or_default();
                 let play_url = item
                     .get("vod_play_url")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
+                    .and_then(json_val_to_string)
+                    .unwrap_or_default();
                 let mut lines =
-                    parse_vod_play_matrix(play_from, play_url, &site.key, &site.name);
-                // Expand any raw cloud share URLs returned by JAR spiders into playable netdisk episodes!
+                    parse_spider_play_matrix(&play_from, &play_url, &site.key, &site.name);
+                let creds = self.get_credentials();
+                let title_str = item
+                    .get("vod_name")
+                    .and_then(json_val_to_string)
+                    .unwrap_or_default();
+
+                // Expand raw cloud share URLs into playable netdisk episodes, while surfacing
+                // `requires_auth = true` on any unexpanded netdisk line whose drive isn't logged in.
                 let mut expanded_lines = Vec::new();
-                for line in lines.drain(..) {
+                for mut line in lines.drain(..) {
+                    for ep in &line.episodes {
+                        if let Some(flag) = ep.headers.get(AUV_PLAY_FLAG_HEADER) {
+                            self.record_spider_episode_flag(&site.key, &ep.url, flag);
+                        }
+                    }
                     if let Some(first_ep) = line.episodes.first() {
-                        if let Some(provider) = detect_provider_from_share_url(&first_ep.url) {
-                            if let Ok(det) = probe_share_detail(
+                        let raw_first = unwrap_push_and_flag(&first_ep.url);
+                        if let Some(provider) = detect_provider_from_share_url(&raw_first) {
+                            match probe_share_detail(
                                 &self.netdisk,
                                 provider,
-                                &first_ep.url,
-                                item.get("vod_name").and_then(|v| v.as_str()).unwrap_or(""),
+                                &raw_first,
+                                &title_str,
                                 &site.key,
                                 &site.name,
                             )
                             .await
                             {
-                                expanded_lines.extend(det.play_lines);
-                                continue;
+                                Ok(det) if !det.play_lines.is_empty() => {
+                                    expanded_lines.extend(det.play_lines);
+                                    continue;
+                                }
+                                Err(AuvError::AuthRequired { provider: p, .. }) => {
+                                    line.cloud_provider = Some(p);
+                                    line.share_url = Some(raw_first);
+                                    for ep in &mut line.episodes {
+                                        ep.netdisk_type = Some(p);
+                                        ep.requires_auth = true;
+                                    }
+                                    expanded_lines.push(line);
+                                    continue;
+                                }
+                                _ => {
+                                    if !is_provider_logged_in(&creds, provider) {
+                                        line.cloud_provider = Some(provider);
+                                        line.share_url = Some(raw_first);
+                                        for ep in &mut line.episodes {
+                                            ep.netdisk_type = Some(provider);
+                                            ep.requires_auth = true;
+                                        }
+                                    }
+                                    expanded_lines.push(line);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(provider) = line.cloud_provider {
+                        if !is_provider_logged_in(&creds, provider) {
+                            for ep in &mut line.episodes {
+                                ep.netdisk_type = Some(provider);
+                                ep.requires_auth = true;
                             }
                         }
                     }
@@ -738,39 +809,28 @@ impl AuvEngine {
 
                 return Ok(VodDetail {
                     vod_id: vod_id.to_string(),
-                    vod_name: item
-                        .get("vod_name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
+                    vod_name: title_str,
                     vod_pic: item
                         .get("vod_pic")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    type_name: item.get("type_name").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                    vod_year: item.get("vod_year").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                    vod_area: item.get("vod_area").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                    vod_remarks: item
-                        .get("vod_remarks")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string()),
-                    vod_score: item
-                        .get("vod_score")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string()),
+                        .and_then(json_val_to_string)
+                        .unwrap_or_default(),
+                    type_name: item.get("type_name").and_then(json_val_to_string),
+                    vod_year: item.get("vod_year").and_then(json_val_to_string),
+                    vod_area: item.get("vod_area").and_then(json_val_to_string),
+                    vod_remarks: item.get("vod_remarks").and_then(json_val_to_string),
+                    vod_score: item.get("vod_score").and_then(json_val_to_string),
                     vod_actor: item
                         .get("vod_actor")
-                        .and_then(|v| v.as_str())
-                        .map(strip_html_tags),
+                        .and_then(json_val_to_string)
+                        .map(|s| strip_html_tags(&s)),
                     vod_director: item
                         .get("vod_director")
-                        .and_then(|v| v.as_str())
-                        .map(strip_html_tags),
+                        .and_then(json_val_to_string)
+                        .map(|s| strip_html_tags(&s)),
                     vod_content: item
                         .get("vod_content")
-                        .and_then(|v| v.as_str())
-                        .map(strip_html_tags),
+                        .and_then(json_val_to_string)
+                        .map(|s| strip_html_tags(&s)),
                     site_key: site.key,
                     site_name: site.name,
                     play_lines: expanded_lines,
@@ -804,92 +864,407 @@ impl AuvEngine {
         site_key: &str,
         prefer_raw: bool,
     ) -> AuvResult<ResolvedStream> {
-        let raw = episode_url.trim();
+        self.resolve_playable_stream_internal(episode_url, site_key, prefer_raw, None, true)
+            .await
+    }
+
+    pub async fn resolve_playable_stream_with_flag(
+        &self,
+        episode_url: &str,
+        site_key: &str,
+        flag: &str,
+        prefer_raw: bool,
+    ) -> AuvResult<ResolvedStream> {
+        let flag_opt = (!flag.trim().is_empty()).then_some(flag.trim());
+        self.resolve_playable_stream_internal(episode_url, site_key, prefer_raw, flag_opt, true)
+            .await
+    }
+
+    async fn resolve_netdisk_scheme(
+        &self,
+        raw: &str,
+        prefer_raw: bool,
+    ) -> Option<AuvResult<ResolvedStream>> {
         if raw.starts_with("nd:quark:")
             || raw.starts_with("quark:")
             || raw.starts_with("quark-direct:")
             || raw.starts_with("quark-share:")
         {
-            return netdisk::quark::resolve_play_playback(&self.netdisk, raw, prefer_raw).await;
+            return Some(netdisk::quark::resolve_play_playback(&self.netdisk, raw, prefer_raw).await);
         }
         if raw.starts_with("nd:uc:") {
-            return netdisk::uc::resolve_play_playback(&self.netdisk, raw, prefer_raw).await;
+            return Some(netdisk::uc::resolve_play_playback(&self.netdisk, raw, prefer_raw).await);
         }
         if raw.starts_with("nd:baidu:") {
-            return netdisk::baidu::resolve_play_playback(&self.netdisk, raw, prefer_raw).await;
+            return Some(netdisk::baidu::resolve_play_playback(&self.netdisk, raw, prefer_raw).await);
         }
         if raw.starts_with("nd:ali:") {
-            return netdisk::ali::resolve_play_playback(&self.netdisk, raw, prefer_raw).await;
+            return Some(netdisk::ali::resolve_play_playback(&self.netdisk, raw, prefer_raw).await);
         }
         if raw.starts_with("nd:pan123:") {
-            return netdisk::pan123::resolve_play_playback(&self.netdisk, raw).await;
+            return Some(netdisk::pan123::resolve_play_playback(&self.netdisk, raw).await);
+        }
+        None
+    }
+
+    async fn resolve_share_url_to_stream(
+        &self,
+        provider: CloudProvider,
+        share_url: &str,
+        site: &TvBoxSite,
+        prefer_raw: bool,
+    ) -> AuvResult<ResolvedStream> {
+        let creds = self.get_credentials();
+        if !is_provider_logged_in(&creds, provider) {
+            return Err(AuvError::AuthRequired {
+                provider,
+                message: format!(
+                    "播放{}线路需要先登录{}账号",
+                    provider.alias_name(),
+                    provider.display_name()
+                ),
+            });
+        }
+        let det = probe_share_detail(
+            &self.netdisk,
+            provider,
+            share_url,
+            &site.name,
+            &site.key,
+            &site.name,
+        )
+        .await?;
+        let first_ep_url = det
+            .play_lines
+            .iter()
+            .flat_map(|l| l.episodes.iter())
+            .map(|e| e.url.trim())
+            .find(|u| !u.is_empty())
+            .ok_or_else(|| AuvError::ShareDead("该网盘分享暂无可播放视频文件".into()))?;
+        if let Some(res) = self.resolve_netdisk_scheme(first_ep_url, prefer_raw).await {
+            return res;
+        }
+        Err(AuvError::Other("网盘分享未能解析出有效视频流".into()))
+    }
+
+    async fn resolve_playable_stream_internal(
+        &self,
+        episode_url: &str,
+        site_key: &str,
+        prefer_raw: bool,
+        explicit_flag: Option<&str>,
+        allow_sniff: bool,
+    ) -> AuvResult<ResolvedStream> {
+        let raw_trimmed = episode_url.trim();
+        let (decoded_flag, raw_id) = match decode_spider_flag_url(raw_trimmed) {
+            Some((f, inner)) => (Some(f), inner),
+            None => (None, raw_trimmed.to_string()),
+        };
+        let resolved_flag = explicit_flag
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or(decoded_flag.filter(|s| !s.is_empty()))
+            .or_else(|| self.lookup_spider_episode_flag(site_key, raw_trimmed))
+            .or_else(|| self.lookup_spider_episode_flag(site_key, &raw_id))
+            .unwrap_or_default();
+
+        if let Some(res) = self.resolve_netdisk_scheme(&raw_id, prefer_raw).await {
+            return res;
         }
 
-        // If episode came from a JAR spider and is not yet a direct http media URL, invoke spider `player`
         let site = self.find_site(site_key);
-        let mut target_url = raw.to_string();
-        let mut custom_headers: HashMap<String, String> = HashMap::new();
-        if (!target_url.starts_with("http://") && !target_url.starts_with("https://"))
-            || (!target_url.contains(".m3u8")
-                && !target_url.contains(".mp4")
-                && !target_url.contains(".mkv")
-                && site.api.starts_with("csp_"))
-        {
-            if let Some(val) = self.try_invoke_native_spider(
-                &site,
-                "player",
-                json!({ "flag": "", "id": target_url, "vipFlags": [] }),
-            ) {
-                if let Some(u) = val.get("url").and_then(|v| v.as_str()) {
-                    if !u.trim().is_empty() {
-                        target_url = u.trim().to_string();
-                    }
-                }
-                if let Some(hdrs) = val.get("header").and_then(|v| v.as_object()) {
-                    for (k, v) in hdrs {
-                        if let Some(vs) = v.as_str() {
-                            custom_headers.insert(k.clone(), vs.to_string());
-                        }
-                    }
+
+        if let Some(rest) = raw_id.strip_prefix("ndshare::") {
+            if let Some((prov_str, enc_url)) = rest.split_once(':') {
+                if let Some(provider) = CloudProvider::from_key(prov_str) {
+                    let share_url = url_dec(enc_url);
+                    return self
+                        .resolve_share_url_to_stream(provider, &share_url, &site, prefer_raw)
+                        .await;
                 }
             }
         }
 
-        let lower = target_url.to_ascii_lowercase();
-        let format = if lower.contains(".mkv") {
-            "mkv"
-        } else if lower.contains(".mp4") {
-            "mp4"
-        } else if lower.contains(".flv") {
-            "flv"
-        } else {
-            "hls"
+        let stripped_push = raw_id
+            .strip_prefix("push://")
+            .or_else(|| raw_id.strip_prefix("push:"))
+            .unwrap_or(&raw_id);
+        if let Some(provider) = detect_provider_from_share_url(stripped_push) {
+            return self
+                .resolve_share_url_to_stream(provider, stripped_push, &site, prefer_raw)
+                .await;
         }
-        .to_string();
 
-        let ua = custom_headers
-            .get("User-Agent")
-            .or_else(|| custom_headers.get("user-agent"))
-            .cloned();
-        let referer = custom_headers
-            .get("Referer")
-            .or_else(|| custom_headers.get("referer"))
-            .cloned();
-        let cookie = custom_headers
-            .get("Cookie")
-            .or_else(|| custom_headers.get("cookie"))
-            .cloned();
+        // If an unexpanded spider netdisk line (夸父/优汐/嘟嘟/阿狸/123盘) is played before login,
+        // immediately surface AuthRequired(provider) so the UI shows the proper login sheet.
+        if site.api.starts_with("csp_") && !is_direct_playable_stream_url(&raw_id) {
+            if let Some(provider) = detect_netdisk_provider_from_text(&raw_id, &resolved_flag) {
+                let creds = self.get_credentials();
+                if !is_provider_logged_in(&creds, provider) {
+                    return Err(AuvError::AuthRequired {
+                        provider,
+                        message: format!(
+                            "播放{}线路需要先登录{}账号",
+                            provider.alias_name(),
+                            provider.display_name()
+                        ),
+                    });
+                }
+            }
+        }
 
-        let proxied = self.build_media_proxy_url(&target_url, ua, referer, cookie, false);
+        let active_sub = self.active_subscription();
+        let vip_flags: Vec<String> = active_sub
+            .as_ref()
+            .map(|s| s.flags.clone())
+            .unwrap_or_default();
+        let hosts_header: Option<String> = active_sub
+            .as_ref()
+            .filter(|s| !s.hosts.is_empty())
+            .map(|s| s.hosts.join("\n"));
+
+        let mut target_url = raw_id.clone();
+        let mut custom_headers: HashMap<String, String> = HashMap::new();
+        let mut resolution_label: Option<String> = None;
+        let mut explicit_format: Option<String> = None;
+        let mut parse_flag = false;
+        let mut jx_flag = false;
+        let mut spider_play_url: Option<String> = None;
+        let mut click_js: Option<String> = None;
+        let mut spider_is_video_format = false;
+        let mut spider_returned_url = false;
+
+        // Per TVBox / FongMi protocol, `csp_*` spiders ALWAYS receive `playerContent(flag, id, vipFlags)`
+        // so they can attach anti-hotlink headers, sign URLs, return local proxy URLs, or indicate parse/jx.
+        let should_call_spider_player = site.api.starts_with("csp_")
+            || (!target_url.starts_with("http://") && !target_url.starts_with("https://"));
+        if should_call_spider_player && site.api.starts_with("csp_") {
+            if let Some(val) = self
+                .try_invoke_native_spider_async(
+                    &site,
+                    "player",
+                    json!({
+                        "flag": resolved_flag,
+                        "id": raw_id,
+                        "vipFlags": vip_flags,
+                    }),
+                )
+                .await
+            {
+                let (extracted_url, extracted_label) = extract_spider_play_url(&val);
+                if let Some(u) = extracted_url {
+                    target_url = u;
+                    spider_returned_url = true;
+                }
+                if extracted_label.is_some() {
+                    resolution_label = extracted_label;
+                }
+                for (k, v) in parse_spider_headers(&val) {
+                    custom_headers.insert(k, v);
+                }
+                parse_flag = parse_tvbox_bool_flag(val.get("parse"));
+                jx_flag = parse_tvbox_bool_flag(val.get("jx"));
+                spider_play_url = val
+                    .get("playUrl")
+                    .and_then(json_val_to_string)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                click_js = val
+                    .get("click")
+                    .and_then(json_val_to_string)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                explicit_format = val
+                    .get("format")
+                    .and_then(json_val_to_string)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                spider_is_video_format = val
+                    .get("_auvIsVideoFormat")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+            }
+        }
+
+        // Split TVBox inline `url|User-Agent=...&Referer=...` headers if present
+        let (clean_url, inline_hdrs) = split_inline_url_headers(&target_url);
+        target_url = clean_url;
+        for (k, v) in inline_hdrs {
+            custom_headers.entry(k).or_insert(v);
+        }
+
+        // Handle post-playerContent netdisk schemes or share URLs
+        if let Some(res) = self.resolve_netdisk_scheme(&target_url, prefer_raw).await {
+            return res;
+        }
+        let post_push = target_url
+            .strip_prefix("push://")
+            .or_else(|| target_url.strip_prefix("push:"))
+            .unwrap_or(&target_url);
+        if let Some(provider) = detect_provider_from_share_url(post_push) {
+            return self
+                .resolve_share_url_to_stream(provider, post_push, &site, prefer_raw)
+                .await;
+        }
+
+        // Apply spider-level or site-level `playUrl` prefix when spider asks for parse/jx or returned a relative/non-direct target
+        let effective_play_url = spider_play_url.or_else(|| {
+            site.play_url
+                .clone()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+        let mut applied_play_url = false;
+        if let Some(ref prefix) = effective_play_url {
+            if (prefix.starts_with("http://") || prefix.starts_with("https://"))
+                && !target_url.is_empty()
+                && !target_url.starts_with(prefix)
+                && (parse_flag || jx_flag || !is_direct_playable_stream_url(&target_url))
+            {
+                let combined = format!("{}{}", prefix, target_url);
+                applied_play_url = true;
+                // Check if `playUrl` is a JSON API parser returning `{"url": "..."}`
+                if let Some((api_url, api_hdrs)) =
+                    self.try_resolve_json_play_url(&combined, &custom_headers).await
+                {
+                    target_url = api_url;
+                    for (k, v) in api_hdrs {
+                        custom_headers.entry(k).or_insert(v);
+                    }
+                    parse_flag = false;
+                    jx_flag = false;
+                } else {
+                    target_url = combined;
+                }
+            }
+        }
+
+        let target_is_http =
+            target_url.starts_with("http://") || target_url.starts_with("https://");
+        if !target_is_http {
+            if !spider_returned_url {
+                return Err(AuvError::Other(
+                    "该线路未返回有效播放地址，请切换其他线路".into(),
+                ));
+            }
+            return Err(AuvError::Other(
+                "该线路返回了不支持的播放协议，请切换其他线路".into(),
+            ));
+        }
+
+        let is_already_playable = spider_is_video_format
+            || is_loopback_http_url(&target_url)
+            || is_direct_playable_stream_url(&target_url);
+
+        if (parse_flag || jx_flag) && !is_already_playable {
+            if parse_flag || applied_play_url {
+                if !allow_sniff {
+                    return Err(AuvError::Other("该线路需进入播放页网页解析".into()));
+                }
+                if let Some(sniff_val) = self
+                    .try_invoke_native_spider_async(
+                        &site,
+                        "sniff",
+                        json!({
+                            "url": target_url,
+                            "headers": custom_headers,
+                            "click": click_js.unwrap_or_default(),
+                            "timeoutMs": 12000,
+                        }),
+                    )
+                    .await
+                {
+                    let sniffed_url = sniff_val
+                        .get("url")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim())
+                        .unwrap_or("");
+                    if sniffed_url.starts_with("http://") || sniffed_url.starts_with("https://") {
+                        target_url = sniffed_url.to_string();
+                        for (k, v) in parse_spider_headers(&sniff_val) {
+                            if !has_header_ci(&custom_headers, &k) {
+                                custom_headers.insert(k, v);
+                            }
+                        }
+                    } else {
+                        return Err(AuvError::Other(
+                            "该线路需要网页解析，未能嗅探到可播视频流，请切换其他线路".into(),
+                        ));
+                    }
+                } else {
+                    return Err(AuvError::Other(
+                        "该线路需要网页解析，当前环境未能嗅探到可播视频流，请切换其他线路".into(),
+                    ));
+                }
+            } else {
+                return Err(AuvError::Other(
+                    "该线路为官源解析地址，当前订阅未配置可用解析接口，请切换其他线路".into(),
+                ));
+            }
+        }
+
+        // Remove internal metadata headers before forwarding upstream
+        custom_headers.retain(|k, _| !k.eq_ignore_ascii_case(AUV_PLAY_FLAG_HEADER));
+
+        let format = infer_stream_format(&target_url, explicit_format.as_deref());
+        let ua = get_header_ci(&custom_headers, "user-agent");
+        let referer = get_header_ci(&custom_headers, "referer");
+        let origin = get_header_ci(&custom_headers, "origin");
+        let cookie = get_header_ci(&custom_headers, "cookie");
+
+        let proxied = self.build_media_proxy_url_full(
+            &target_url,
+            ua,
+            referer,
+            origin,
+            cookie,
+            hosts_header,
+            false,
+        );
         Ok(ResolvedStream {
             stream_url: proxied,
             raw_url: target_url.clone(),
             upstream_host: extract_stream_hostname(&target_url)
                 .unwrap_or_else(|| site.name.clone()),
             format,
-            resolution_label: None,
+            resolution_label,
             headers: custom_headers,
         })
+    }
+
+    async fn try_resolve_json_play_url(
+        &self,
+        play_url: &str,
+        headers: &HashMap<String, String>,
+    ) -> Option<(String, HashMap<String, String>)> {
+        let mut req = HttpRequest::get(play_url);
+        req.timeout_ms = Some(6_000);
+        if let Some(ua) = get_header_ci(headers, "user-agent") {
+            req.ua = Some(ua);
+        }
+        if let Some(rf) = get_header_ci(headers, "referer") {
+            req.referer = Some(rf);
+        }
+        if let Some(ck) = get_header_ci(headers, "cookie") {
+            req.cookie = Some(ck);
+        }
+        let res = self.transport.send(req).await.ok()?;
+        if res.status < 200 || res.status >= 400 {
+            return None;
+        }
+        let text = res.text();
+        let trimmed = text.trim();
+        if !trimmed.starts_with('{') {
+            return None;
+        }
+        let val: Value = serde_json::from_str(trimmed).ok()?;
+        let (url_opt, _) = extract_spider_play_url(&val);
+        let url = url_opt?;
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            return None;
+        }
+        let hdrs = parse_spider_headers(&val);
+        Some((url, hdrs))
     }
 
     pub async fn cloud_qr_start(&self, provider: CloudProvider) -> AuvResult<CloudQrSession> {
@@ -1113,22 +1488,35 @@ impl AuvEngine {
         let site = self.find_site(site_key);
         let mut target_url = raw.to_string();
         let mut merged_headers = extra_headers.clone();
+        let explicit_flag = get_header_ci(&merged_headers, AUV_PLAY_FLAG_HEADER);
+        merged_headers.retain(|k, _| !k.eq_ignore_ascii_case(AUV_PLAY_FLAG_HEADER));
+        if let Some(ref f) = explicit_flag {
+            self.record_spider_episode_flag(site_key, raw, f);
+        }
 
-        let needs_resolve = (!target_url.starts_with("http://")
-            && !target_url.starts_with("https://"))
-            || (!is_direct_playable_stream_url(&target_url) && site.api.starts_with("csp_"));
+        let needs_resolve = raw.starts_with(crate::maccms::SPIDER_FLAG_PREFIX)
+            || (!target_url.starts_with("http://") && !target_url.starts_with("https://"))
+            || site.api.starts_with("csp_");
 
         if needs_resolve {
             match tokio::time::timeout(
-                Duration::from_millis(3_500),
-                self.resolve_playable_stream(raw, site_key, true),
+                Duration::from_millis(4_500),
+                self.resolve_playable_stream_internal(
+                    raw,
+                    site_key,
+                    true,
+                    explicit_flag.as_deref(),
+                    false,
+                ),
             )
             .await
             {
                 Ok(Ok(resolved)) => {
                     target_url = resolved.raw_url;
                     for (k, v) in resolved.headers {
-                        merged_headers.entry(k).or_insert(v);
+                        if !has_header_ci(&merged_headers, &k) {
+                            merged_headers.insert(k, v);
+                        }
                     }
                 }
                 Ok(Err(e)) => {
@@ -1579,16 +1967,247 @@ impl AuvEngine {
     }
 }
 
+fn json_val_to_string(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Null => None,
+        other => Some(other.to_string()),
+    }
+}
+
+fn unwrap_push_and_flag(raw: &str) -> String {
+    let inner = decode_spider_flag_url(raw)
+        .map(|(_, id)| id)
+        .unwrap_or_else(|| raw.trim().to_string());
+    inner
+        .trim()
+        .strip_prefix("push://")
+        .or_else(|| inner.trim().strip_prefix("push:"))
+        .unwrap_or(inner.trim())
+        .to_string()
+}
+
+fn is_provider_logged_in(creds: &CloudCredentials, provider: CloudProvider) -> bool {
+    match provider {
+        CloudProvider::Quark => !creds.quark_cookie.trim().is_empty(),
+        CloudProvider::Uc => !creds.uc_cookie.trim().is_empty(),
+        CloudProvider::Baidu => !creds.baidu_cookie.trim().is_empty(),
+        CloudProvider::Ali => !creds.ali_refresh_token.trim().is_empty(),
+        CloudProvider::Pan123 => !creds.pan123_token.trim().is_empty(),
+        CloudProvider::Bili => !creds.bili_cookie.trim().is_empty(),
+    }
+}
+
+fn is_loopback_http_url(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.starts_with("http://127.0.0.1:")
+        || lower.starts_with("http://127.0.0.1/")
+        || lower.starts_with("http://localhost:")
+        || lower.starts_with("http://localhost/")
+}
+
+fn parse_tvbox_bool_flag(v: Option<&Value>) -> bool {
+    match v {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
+        Some(Value::String(s)) => {
+            let t = s.trim().to_ascii_lowercase();
+            t == "1" || t == "true"
+        }
+        _ => false,
+    }
+}
+
+fn looks_like_play_url(s: &str) -> bool {
+    let lower = s.trim().to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("rtmp://")
+        || lower.starts_with("rtsp://")
+        || lower.starts_with("magnet:")
+        || lower.starts_with("nd:")
+        || lower.starts_with("push://")
+        || lower.starts_with("push:")
+}
+
+fn extract_spider_play_url(val: &Value) -> (Option<String>, Option<String>) {
+    match val.get("url") {
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                (None, None)
+            } else {
+                (Some(trimmed.to_string()), None)
+            }
+        }
+        Some(Value::Array(arr)) => {
+            let mut prev_label: Option<String> = None;
+            for item in arr {
+                let Some(s) = json_val_to_string(item) else {
+                    continue;
+                };
+                let t = s.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if looks_like_play_url(t) {
+                    return (Some(t.to_string()), prev_label);
+                }
+                prev_label = Some(t.to_string());
+            }
+            (None, None)
+        }
+        _ => (None, None),
+    }
+}
+
+fn parse_header_map_value(raw: &Value, out: &mut HashMap<String, String>) {
+    match raw {
+        Value::Object(map) => {
+            for (k, v) in map {
+                let key = k.trim();
+                if key.is_empty() {
+                    continue;
+                }
+                if let Some(vs) = json_val_to_string(v) {
+                    let val_trim = vs.trim();
+                    if !val_trim.is_empty() {
+                        out.insert(key.to_string(), val_trim.to_string());
+                    }
+                }
+            }
+        }
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            if trimmed.starts_with('{') {
+                if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                    parse_header_map_value(&parsed, out);
+                    return;
+                }
+            }
+            for segment in trimmed.split(['\n', '\r']).flat_map(|l| l.split("&&")) {
+                if let Some((k, v)) = segment.split_once(':') {
+                    let key = k.trim();
+                    let val = v.trim();
+                    if !key.is_empty() && !val.is_empty() {
+                        out.insert(key.to_string(), val.to_string());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_spider_headers(val: &Value) -> HashMap<String, String> {
+    let mut headers = HashMap::new();
+    if let Some(h) = val.get("header") {
+        parse_header_map_value(h, &mut headers);
+    }
+    if let Some(h) = val.get("headers") {
+        parse_header_map_value(h, &mut headers);
+    }
+    for (field, canonical) in [
+        ("ua", "User-Agent"),
+        ("user-agent", "User-Agent"),
+        ("User-Agent", "User-Agent"),
+        ("referer", "Referer"),
+        ("Referer", "Referer"),
+        ("origin", "Origin"),
+        ("Origin", "Origin"),
+        ("cookie", "Cookie"),
+        ("Cookie", "Cookie"),
+    ] {
+        if !has_header_ci(&headers, canonical) {
+            if let Some(v) = val.get(field).and_then(json_val_to_string) {
+                let t = v.trim();
+                if !t.is_empty() {
+                    headers.insert(canonical.to_string(), t.to_string());
+                }
+            }
+        }
+    }
+    headers
+}
+
+fn split_inline_url_headers(raw_url: &str) -> (String, HashMap<String, String>) {
+    let trimmed = raw_url.trim();
+    let mut out = HashMap::new();
+    let Some((base, suffix)) = trimmed.split_once('|') else {
+        return (trimmed.to_string(), out);
+    };
+    if !suffix.contains('=') {
+        return (trimmed.to_string(), out);
+    }
+    for (k, v) in url::form_urlencoded::parse(suffix.as_bytes()) {
+        let key = k.trim();
+        let val = v.trim();
+        if !key.is_empty() && !val.is_empty() {
+            out.insert(key.to_string(), val.to_string());
+        }
+    }
+    (base.trim().to_string(), out)
+}
+
+fn get_header_ci(headers: &HashMap<String, String>, name: &str) -> Option<String> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.clone())
+}
+
+fn has_header_ci(headers: &HashMap<String, String>, name: &str) -> bool {
+    headers.keys().any(|k| k.eq_ignore_ascii_case(name))
+}
+
+fn infer_stream_format(url: &str, explicit_format: Option<&str>) -> String {
+    if let Some(fmt) = explicit_format {
+        let fl = fmt.to_ascii_lowercase();
+        if fl.contains("mpegurl") || fl.contains("m3u8") || fl.contains("hls") {
+            return "hls".to_string();
+        }
+        if fl.contains("mp4") {
+            return "mp4".to_string();
+        }
+        if fl.contains("mkv") || fl.contains("matroska") {
+            return "mkv".to_string();
+        }
+        if fl.contains("flv") {
+            return "flv".to_string();
+        }
+        if fl.contains("dash") || fl.contains("mpd") {
+            return "mpd".to_string();
+        }
+    }
+    let lower = url.to_ascii_lowercase();
+    let path = lower.split(['?', '#']).next().unwrap_or(&lower);
+    if path.ends_with(".mkv") || lower.contains(".mkv") {
+        "mkv"
+    } else if path.ends_with(".mp4") || lower.contains(".mp4") {
+        "mp4"
+    } else if path.ends_with(".flv") || lower.contains(".flv") {
+        "flv"
+    } else if path.ends_with(".mpd") || lower.contains(".mpd") {
+        "mpd"
+    } else {
+        "hls"
+    }
+    .to_string()
+}
+
 fn parse_spider_vod_items(val: &Value, site: &TvBoxSite) -> Vec<VodItem> {
     val.get("list")
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
                 .filter_map(|it| {
-                    let vod_id = it
-                        .get("vod_id")
-                        .map(|v| v.to_string().trim_matches('"').to_string())?;
-                    let vod_name = it.get("vod_name")?.as_str()?.trim().to_string();
+                    let vod_id = it.get("vod_id").and_then(json_val_to_string)?;
+                    let vod_name = it.get("vod_name").and_then(json_val_to_string)?.trim().to_string();
                     if vod_id.is_empty() || vod_name.is_empty() {
                         return None;
                     }
@@ -1597,25 +2216,12 @@ fn parse_spider_vod_items(val: &Value, site: &TvBoxSite) -> Vec<VodItem> {
                         vod_name,
                         vod_pic: it
                             .get("vod_pic")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        vod_remarks: it
-                            .get("vod_remarks")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.to_string()),
-                        vod_year: it
-                            .get("vod_year")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.to_string()),
-                        vod_score: it
-                            .get("vod_score")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.to_string()),
-                        vod_tag: it
-                            .get("vod_tag")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.to_string()),
+                            .and_then(json_val_to_string)
+                            .unwrap_or_default(),
+                        vod_remarks: it.get("vod_remarks").and_then(json_val_to_string),
+                        vod_year: it.get("vod_year").and_then(json_val_to_string),
+                        vod_score: it.get("vod_score").and_then(json_val_to_string),
+                        vod_tag: it.get("vod_tag").and_then(json_val_to_string),
                         site_key: site.key.clone(),
                         site_name: site.name.clone(),
                         is_meta_search: false,
@@ -1624,4 +2230,312 @@ fn parse_spider_vod_items(val: &Value, site: &TvBoxSite) -> Vec<VodItem> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod vod_spider_playback_tests {
+    use super::*;
+    use crate::host::{MemorySecretStore, SpiderHost};
+    use crate::http::{HttpRequest, HttpResponse, HttpTransport};
+    use async_trait::async_trait;
+
+    struct DummyTransport {
+        handler: Box<dyn Fn(HttpRequest) -> HttpResponse + Send + Sync>,
+    }
+
+    #[async_trait]
+    impl HttpTransport for DummyTransport {
+        async fn send(&self, req: HttpRequest) -> AuvResult<HttpResponse> {
+            Ok((self.handler)(req))
+        }
+        async fn send_partial(&self, req: HttpRequest, _max_bytes: usize) -> AuvResult<(HttpResponse, u32)> {
+            Ok(((self.handler)(req), 1))
+        }
+    }
+
+    struct RecordingSpiderHost {
+        seen_calls: Arc<Mutex<Vec<(String, Value)>>>,
+        responder: Box<dyn Fn(&str, &Value) -> String + Send + Sync>,
+    }
+
+    impl SpiderHost for RecordingSpiderHost {
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn invoke_spider(
+            &self,
+            _jar_url: String,
+            _api_class: String,
+            _site_key: String,
+            _ext: String,
+            action: String,
+            args_json: String,
+        ) -> Result<String, String> {
+            let parsed = serde_json::from_str::<Value>(&args_json).unwrap_or(Value::Null);
+            self.seen_calls.lock().unwrap().push((action.clone(), parsed.clone()));
+            Ok((self.responder)(&action, &parsed))
+        }
+    }
+
+    fn make_engine(
+        seen_calls: Arc<Mutex<Vec<(String, Value)>>>,
+        responder: impl Fn(&str, &Value) -> String + Send + Sync + 'static,
+        transport_handler: impl Fn(HttpRequest) -> HttpResponse + Send + Sync + 'static,
+    ) -> Arc<AuvEngine> {
+        let spider = Arc::new(RecordingSpiderHost {
+            seen_calls,
+            responder: Box::new(responder),
+        });
+        let transport = Arc::new(DummyTransport {
+            handler: Box::new(transport_handler),
+        });
+        let engine = AuvEngine::with_transport(transport, spider, Arc::new(MemorySecretStore::new()));
+        engine.proxy_port.store(45678, Ordering::Relaxed);
+        engine.set_active_subscription(TvBoxSubscription {
+            spider: Some("https://example.com/spider.jar".to_string()),
+            flags: vec!["qq".to_string(), "iqiyi".to_string()],
+            sites: vec![TvBoxSite {
+                key: "demo".to_string(),
+                name: "演示站".to_string(),
+                site_type: 3,
+                api: "csp_DemoGuard".to_string(),
+                searchable: true,
+                capability: Some(SiteCapability::Bridge),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        engine
+    }
+
+    #[tokio::test]
+    async fn passes_flag_vip_flags_and_parses_stringified_headers_and_array_url() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let engine = make_engine(
+            seen.clone(),
+            |action, args| match action {
+                "detail" => json!({
+                    "list": [{
+                        "vod_id": "v/123",
+                        "vod_name": "测试剧",
+                        "vod_play_from": "专线A$$$专线B",
+                        "vod_play_url": "第1集$ep_id_1$$$第1集$ep_id_1"
+                    }]
+                })
+                .to_string(),
+                "player" => {
+                    assert_eq!(args.get("flag").and_then(|v| v.as_str()), Some("专线B"));
+                    assert_eq!(args.get("id").and_then(|v| v.as_str()), Some("ep_id_1"));
+                    json!({
+                        "parse": 0,
+                        "url": ["1080P", "https://cdn.example.com/stream.m3u8"],
+                        "header": "{\"User-Agent\":\"CustomSpiderUA/1.0\",\"Referer\":\"https://site.example/\",\"Origin\":\"https://site.example\",\"Cookie\":\"sid=abc\"}"
+                    })
+                    .to_string()
+                }
+                _ => "{}".to_string(),
+            },
+            |_| HttpResponse {
+                status: 200,
+                final_url: String::new(),
+                headers: HashMap::new(),
+                set_cookies: String::new(),
+                body: Vec::new(),
+            },
+        );
+
+        let det = engine.vod_detail("demo", "v/123").await.unwrap();
+        assert_eq!(det.play_lines.len(), 2);
+        let ep_b = &det.play_lines[1].episodes[0];
+
+        let resolved = engine
+            .resolve_playable_stream(&ep_b.url, "demo", true)
+            .await
+            .unwrap();
+        assert_eq!(resolved.raw_url, "https://cdn.example.com/stream.m3u8");
+        assert_eq!(resolved.resolution_label.as_deref(), Some("1080P"));
+        assert_eq!(resolved.headers.get("User-Agent").map(String::as_str), Some("CustomSpiderUA/1.0"));
+        assert_eq!(resolved.headers.get("Referer").map(String::as_str), Some("https://site.example/"));
+        assert_eq!(resolved.headers.get("Origin").map(String::as_str), Some("https://site.example"));
+        assert_eq!(resolved.headers.get("Cookie").map(String::as_str), Some("sid=abc"));
+        assert!(resolved.stream_url.contains("ua=CustomSpiderUA%2F1.0"));
+        assert!(resolved.stream_url.contains("origin=https%3A%2F%2Fsite.example"));
+        assert!(resolved.stream_url.contains("cookie=sid%3Dabc"));
+    }
+
+    #[tokio::test]
+    async fn always_invokes_player_for_csp_m3u8_and_bypasses_double_proxy_for_loopback() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let engine = make_engine(
+            seen.clone(),
+            |action, args| match action {
+                "detail" => json!({
+                    "list": [{
+                        "vod_id": "30786",
+                        "vod_name": "庆余年",
+                        "vod_play_from": "播放",
+                        "vod_play_url": "1$https://vip.ffzy-online.com/index.m3u8"
+                    }]
+                })
+                .to_string(),
+                "player" => {
+                    assert_eq!(args.get("flag").and_then(|v| v.as_str()), Some("播放"));
+                    json!({
+                        "parse": 0,
+                        "url": "http://127.0.0.1:9978/proxy?do=m3u8&url=https%3A%2F%2Fvip.ffzy-online.com%2Findex.m3u8&seg=1"
+                    })
+                    .to_string()
+                }
+                _ => "{}".to_string(),
+            },
+            |_| HttpResponse {
+                status: 200,
+                final_url: String::new(),
+                headers: HashMap::new(),
+                set_cookies: String::new(),
+                body: Vec::new(),
+            },
+        );
+
+        let det = engine.vod_detail("demo", "30786").await.unwrap();
+        let ep_url = &det.play_lines[0].episodes[0].url;
+        assert_eq!(ep_url, "https://vip.ffzy-online.com/index.m3u8");
+
+        let resolved = engine
+            .resolve_playable_stream(ep_url, "demo", true)
+            .await
+            .unwrap();
+        assert_eq!(
+            resolved.stream_url,
+            "http://127.0.0.1:9978/proxy?do=m3u8&url=https%3A%2F%2Fvip.ffzy-online.com%2Findex.m3u8&seg=1",
+            "local 127.0.0.1 spider proxy URL must not be double-proxied through auv-proxy"
+        );
+    }
+
+    #[tokio::test]
+    async fn honors_parse_1_via_sniff_and_reports_honest_errors_on_jx_or_failed_sniff() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let engine = make_engine(
+            seen.clone(),
+            |action, args| match action {
+                "player" => match args.get("id").and_then(|v| v.as_str()) {
+                    Some("web_ok") => json!({
+                        "parse": 1,
+                        "url": "https://player.example.com/watch/1",
+                        "header": { "Referer": "https://player.example.com/" }
+                    })
+                    .to_string(),
+                    Some("web_fail") => json!({
+                        "parse": 1,
+                        "url": "https://player.example.com/empty"
+                    })
+                    .to_string(),
+                    Some("jx_only") => json!({
+                        "parse": 0,
+                        "jx": 1,
+                        "url": "https://v.qq.com/x/cover/abc.html"
+                    })
+                    .to_string(),
+                    _ => "{}".to_string(),
+                },
+                "sniff" => {
+                    let u = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                    if u.ends_with("/watch/1") {
+                        json!({
+                            "url": "https://media.example.com/real.mp4",
+                            "sniffed": true,
+                            "header": { "User-Agent": "SniffedChrome/131" }
+                        })
+                        .to_string()
+                    } else {
+                        json!({ "url": "", "sniffed": false }).to_string()
+                    }
+                }
+                _ => "{}".to_string(),
+            },
+            |_| HttpResponse {
+                status: 200,
+                final_url: String::new(),
+                headers: HashMap::new(),
+                set_cookies: String::new(),
+                body: Vec::new(),
+            },
+        );
+
+        let ok_res = engine.resolve_playable_stream("web_ok", "demo", true).await.unwrap();
+        assert_eq!(ok_res.raw_url, "https://media.example.com/real.mp4");
+        assert_eq!(ok_res.format, "mp4");
+        assert_eq!(ok_res.headers.get("Referer").map(String::as_str), Some("https://player.example.com/"));
+        assert_eq!(ok_res.headers.get("User-Agent").map(String::as_str), Some("SniffedChrome/131"));
+
+        let err_sniff = engine.resolve_playable_stream("web_fail", "demo", true).await.unwrap_err();
+        assert!(err_sniff.to_string().contains("嗅探"));
+
+        let err_jx = engine.resolve_playable_stream("jx_only", "demo", true).await.unwrap_err();
+        assert!(err_jx.to_string().contains("解析接口"));
+    }
+
+    #[tokio::test]
+    async fn unlogged_in_spider_netdisk_lines_surface_auth_required_for_all_five_drives() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let engine = make_engine(
+            seen,
+            |_action, _args| "{}".to_string(),
+            |_| HttpResponse {
+                status: 200,
+                final_url: String::new(),
+                headers: HashMap::new(),
+                set_cookies: String::new(),
+                body: Vec::new(),
+            },
+        );
+
+        let cases = [
+            ("https://pan.quark.cn/s/111", CloudProvider::Quark),
+            ("https://drive.uc.cn/s/222", CloudProvider::Uc),
+            ("https://pan.baidu.com/s/333", CloudProvider::Baidu),
+            ("https://www.alipan.com/s/444", CloudProvider::Ali),
+            ("https://www.123912.com/s/555", CloudProvider::Pan123),
+        ];
+        for (share_url, expected) in cases {
+            let err = engine
+                .resolve_playable_stream(share_url, "demo", true)
+                .await
+                .unwrap_err();
+            match err {
+                AuvError::AuthRequired { provider, .. } => assert_eq!(provider, expected),
+                other => panic!("expected AuthRequired({:?}), got {:?}", expected, other),
+            }
+        }
+
+        // Unexpanded spider netdisk line carrying flag in spiderflag::
+        let opaque_baidu = crate::maccms::encode_spider_flag_url("嘟嘟4K", "opaque_file_id");
+        let err = engine
+            .resolve_playable_stream(&opaque_baidu, "demo", true)
+            .await
+            .unwrap_err();
+        match err {
+            AuvError::AuthRequired { provider, .. } => assert_eq!(provider, CloudProvider::Baidu),
+            other => panic!("expected AuthRequired(Baidu), got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_spider_vod_items_unescapes_json_strings_properly() {
+        let site = TvBoxSite {
+            key: "s1".to_string(),
+            name: "站1".to_string(),
+            ..Default::default()
+        };
+        let payload = json!({
+            "list": [{
+                "vod_id": "https://example.com/v?a=\"1\"&b=2",
+                "vod_name": "测试影片",
+                "vod_pic": "https://img.example.com/1.jpg"
+            }]
+        });
+        let items = parse_spider_vod_items(&payload, &site);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].vod_id, "https://example.com/v?a=\"1\"&b=2");
+    }
 }

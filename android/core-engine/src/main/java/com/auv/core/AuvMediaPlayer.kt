@@ -2,6 +2,7 @@ package com.auv.core
 
 import android.content.Context
 import android.net.Uri
+import android.util.Log
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -13,6 +14,7 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
@@ -22,6 +24,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import okhttp3.OkHttpClient
+import org.json.JSONObject
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
 import java.util.concurrent.TimeUnit
@@ -133,6 +136,9 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
     private var lastFallbackDirectUrl: String? = null
     private var lastDirectUa: String? = null
     private var lastDirectReferer: String? = null
+    private var lastDirectOrigin: String? = null
+    private var lastDirectCookie: String? = null
+    private var lastExtraHeaders: Map<String, String> = emptyMap()
     private var lastIsLive: Boolean = false
     private var lastUsedMimeType: String? = null
     private var retriedMimeFlip: Boolean = false
@@ -199,6 +205,13 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
 
             override fun onPlayerError(error: PlaybackException) {
                 val currentUrl = lastOpenUrl
+                val httpStatus = extractHttpStatusCode(error)
+                Log.w(
+                    TAG,
+                    "onPlayerError code=${error.errorCode} http=$httpStatus mime=$lastUsedMimeType " +
+                        "ready=$hasReachedReady fallbackDone=$retriedDirectFallback url=${currentUrl?.take(180)} " +
+                        "cause=${error.cause?.message ?: error.localizedMessage}",
+                )
                 val resumePos = if (lastIsLive) {
                     0L
                 } else {
@@ -226,14 +239,20 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
                     return
                 }
 
-                // 3) Fallback to direct upstream URL if proxy failed.
+                // 3) Fallback to direct upstream URL if local proxy failed.
                 val direct = lastFallbackDirectUrl
                 if (!direct.isNullOrBlank() && !retriedDirectFallback && direct != currentUrl) {
                     retriedDirectFallback = true
                     retriedMimeFlip = false
                     retriedSameStream = false
                     lastOpenUrl = direct
-                    applyDirectHeaders(lastDirectUa, lastDirectReferer)
+                    applyDirectHeaders(
+                        ua = lastDirectUa,
+                        referer = lastDirectReferer,
+                        origin = lastDirectOrigin,
+                        cookie = lastDirectCookie,
+                        extra = lastExtraHeaders,
+                    )
                     val directMime = inferMimeType(direct, lastIsLive)
                     prepareMediaItem(direct, resumePos, directMime)
                     return
@@ -242,11 +261,29 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
                 _state.value = _state.value.copy(
                     isPlaying = false,
                     isBuffering = false,
-                    errorMessage = formatFriendlyError(error.errorCode, error.localizedMessage, lastIsLive),
+                    errorMessage = formatFriendlyError(
+                        errorCode = error.errorCode,
+                        localizedMessage = error.localizedMessage,
+                        isLive = lastIsLive,
+                        httpStatusCode = httpStatus,
+                    ),
                     errorOpenToken = currentOpenToken,
                 )
             }
         })
+    }
+
+    private fun extractHttpStatusCode(error: PlaybackException): Int? {
+        var cur: Throwable? = error.cause
+        var depth = 0
+        while (cur != null && depth < 6) {
+            if (cur is HttpDataSource.InvalidResponseCodeException) {
+                return cur.responseCode
+            }
+            cur = cur.cause
+            depth++
+        }
+        return null
     }
 
     private fun extractTargetUrl(url: String): String {
@@ -260,26 +297,85 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
         }.getOrDefault(url)
     }
 
-    private fun applyDirectHeaders(ua: String?, referer: String?) {
-        val props = mutableMapOf("Accept" to "*/*")
+    private fun isLocalProxyEndpoint(url: String): Boolean {
+        return runCatching {
+            Uri.parse(url).path?.contains("/api/proxy") == true
+        }.getOrDefault(false)
+    }
+
+    private fun applyDirectHeaders(
+        ua: String?,
+        referer: String?,
+        origin: String? = null,
+        cookie: String? = null,
+        extra: Map<String, String> = emptyMap(),
+    ) {
+        val props = LinkedHashMap<String, String>()
+        props["Accept"] = "*/*"
+        for ((k, v) in extra) {
+            if (k.isBlank() || v.isBlank()) continue
+            if (k.equals("User-Agent", ignoreCase = true) || k.equals("X-Auv-Play-Flag", ignoreCase = true)) {
+                continue
+            }
+            props[k] = v
+        }
         if (!referer.isNullOrBlank()) {
             props["Referer"] = referer
         }
-        dataSourceFactory.setUserAgent(ua?.takeIf { it.isNotBlank() } ?: "okhttp/3.15")
+        if (!origin.isNullOrBlank()) {
+            props["Origin"] = origin
+        }
+        if (!cookie.isNullOrBlank()) {
+            props["Cookie"] = cookie
+        }
+        val effectiveUa = ua?.takeIf { it.isNotBlank() }
+            ?: extra.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value?.takeIf { it.isNotBlank() }
+            ?: "okhttp/3.15"
+        dataSourceFactory.setUserAgent(effectiveUa)
+        dataSourceFactory.setDefaultRequestProperties(props)
+    }
+
+    private fun applyProxyHeaders(extra: Map<String, String>) {
+        val props = LinkedHashMap<String, String>()
+        props["Accept"] = "*/*"
+        val passthrough = LinkedHashMap<String, String>()
+        for ((k, v) in extra) {
+            if (k.isBlank() || v.isBlank()) continue
+            if (k.equals("User-Agent", ignoreCase = true) ||
+                k.equals("Referer", ignoreCase = true) ||
+                k.equals("Origin", ignoreCase = true) ||
+                k.equals("Cookie", ignoreCase = true) ||
+                k.equals("X-Auv-Play-Flag", ignoreCase = true)
+            ) {
+                continue
+            }
+            passthrough[k] = v
+        }
+        if (passthrough.isNotEmpty()) {
+            val obj = JSONObject()
+            for ((k, v) in passthrough) obj.put(k, v)
+            props["X-TVBox-Extra-Headers"] = obj.toString()
+        }
+        dataSourceFactory.setUserAgent("okhttp/3.15")
         dataSourceFactory.setDefaultRequestProperties(props)
     }
 
     private fun inferMimeType(url: String, isLive: Boolean): String? {
         val target = extractTargetUrl(url).lowercase()
+        val pathPart = target.substringBefore('?').substringBefore('#')
         return when {
-            target.contains(".m3u8") || target.contains("m3u8") || target.contains("/hls/") ->
+            pathPart.endsWith(".mp4") || pathPart.endsWith(".mkv") || pathPart.endsWith(".webm") || pathPart.endsWith(".mov") ->
+                null
+            pathPart.endsWith(".m3u8") || target.contains(".m3u8") || target.contains("/hls/") ->
                 MimeTypes.APPLICATION_M3U8
-            target.contains(".mpd") ->
+            pathPart.endsWith(".mpd") || target.contains(".mpd") ->
                 MimeTypes.APPLICATION_MPD
-            target.contains(".flv") ->
+            pathPart.endsWith(".flv") || target.contains(".flv") ->
                 "video/x-flv"
-            target.contains(".ts") && !target.contains(".m3u8") ->
+            pathPart.endsWith(".ts") && !target.contains(".m3u8") ->
                 MimeTypes.VIDEO_MP2T
+            target.contains("m3u8") ->
+                MimeTypes.APPLICATION_M3U8
             else -> null
         }
     }
@@ -335,6 +431,7 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
         fallbackDirectUrl: String? = null,
         ua: String? = null,
         referer: String? = null,
+        headers: Map<String, String> = emptyMap(),
     ): Long {
         val token = ++currentOpenToken
         _state.value = _state.value.copy(
@@ -343,10 +440,28 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
             openToken = token,
             isBuffering = true,
         )
+        val proxyParams = extractProxyMetadata(url)
+        val isCloudProxy = proxyParams.isCloud
+        val effectiveFallback = fallbackDirectUrl?.takeIf { it.isNotBlank() }
+            ?: proxyParams.targetUrl?.takeIf { !isCloudProxy && it != url }
+        val effectiveUa = ua?.takeIf { it.isNotBlank() }
+            ?: headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value?.takeIf { it.isNotBlank() }
+            ?: proxyParams.ua
+        val effectiveReferer = referer?.takeIf { it.isNotBlank() }
+            ?: headers.entries.firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value?.takeIf { it.isNotBlank() }
+            ?: proxyParams.referer
+        val effectiveOrigin = headers.entries.firstOrNull { it.key.equals("Origin", ignoreCase = true) }?.value?.takeIf { it.isNotBlank() }
+            ?: proxyParams.origin
+        val effectiveCookie = headers.entries.firstOrNull { it.key.equals("Cookie", ignoreCase = true) }?.value?.takeIf { it.isNotBlank() }
+            ?: proxyParams.cookie
+
         lastOpenUrl = url
-        lastFallbackDirectUrl = fallbackDirectUrl
-        lastDirectUa = ua
-        lastDirectReferer = referer
+        lastFallbackDirectUrl = effectiveFallback
+        lastDirectUa = effectiveUa
+        lastDirectReferer = effectiveReferer
+        lastDirectOrigin = effectiveOrigin
+        lastDirectCookie = effectiveCookie
+        lastExtraHeaders = headers
         lastIsLive = isLive
         retriedMimeFlip = false
         retriedDirectFallback = false
@@ -355,8 +470,13 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
         lastKnownPositionMs = startPositionMs.coerceAtLeast(0L)
         wasPlayingBeforeBackground = false
         _state.value = _state.value.copy(videoWidth = 0, videoHeight = 0)
-        applyDirectHeaders(null, null)
+        if (isLocalProxyEndpoint(url)) {
+            applyProxyHeaders(headers)
+        } else {
+            applyDirectHeaders(effectiveUa, effectiveReferer, effectiveOrigin, effectiveCookie, headers)
+        }
         val mimeType = inferMimeType(url, isLive)
+        Log.i(TAG, "open(isLive=$isLive, mime=$mimeType, url=${url.take(180)})")
         prepareMediaItem(url, startPositionMs, mimeType)
         return token
     }
@@ -490,18 +610,60 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
     }
 
     companion object {
-        fun formatFriendlyError(errorCode: Int, localizedMessage: String?, isLive: Boolean): String {
+        private const val TAG = "AuvMediaPlayer"
+
+        internal data class ProxyUrlMetadata(
+            val targetUrl: String? = null,
+            val ua: String? = null,
+            val referer: String? = null,
+            val origin: String? = null,
+            val cookie: String? = null,
+            val isCloud: Boolean = false,
+        )
+
+        internal fun extractProxyMetadata(url: String): ProxyUrlMetadata {
+            return runCatching {
+                val parsed = java.net.URI(url)
+                if (parsed.path?.contains("/api/proxy") != true) return ProxyUrlMetadata()
+                val query = parsed.rawQuery ?: return ProxyUrlMetadata()
+                val params = AndroidDexSpiderHost.parseQueryParams(query)
+                ProxyUrlMetadata(
+                    targetUrl = params["url"]?.takeIf { it.isNotBlank() },
+                    ua = params["ua"]?.takeIf { it.isNotBlank() },
+                    referer = params["referer"]?.takeIf { it.isNotBlank() },
+                    origin = params["origin"]?.takeIf { it.isNotBlank() },
+                    cookie = params["cookie"]?.takeIf { it.isNotBlank() },
+                    isCloud = params["cloud"] == "1",
+                )
+            }.getOrDefault(ProxyUrlMetadata())
+        }
+
+        fun formatFriendlyError(
+            errorCode: Int,
+            localizedMessage: String?,
+            isLive: Boolean,
+            httpStatusCode: Int? = null,
+        ): String {
             return when (errorCode) {
                 PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
                 PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ->
                     "网络连接超时，请重试或切换线路"
-                PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ->
-                    "源站拒绝访问或已失效，请切换其他线路"
+                PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS -> {
+                    val subject = if (isLive) "当前直播频道" else "当前视频线路"
+                    when (httpStatusCode) {
+                        401, 403 -> "${subject}鉴权或防盗链校验失败 (HTTP $httpStatusCode)，请切换其他线路"
+                        404, 410 -> "${subject}播放地址已失效 (HTTP $httpStatusCode)，请切换其他线路"
+                        429 -> "${subject}访问频次受限 (HTTP 429)，请稍后重试或切换线路"
+                        in 500..599 -> "${subject}源服务器暂时异常 (HTTP $httpStatusCode)，请重试或切换线路"
+                        null -> "${subject}无法访问或已失效，请切换其他线路"
+                        else -> "${subject}返回异常状态 (HTTP $httpStatusCode)，请切换其他线路"
+                    }
+                }
                 PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
                 PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
                 PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED,
                 PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED ->
-                    if (isLive) "当前直播流格式暂不支持，请切换线路" else "当前视频格式暂不支持或地址已失效，请切换线路"
+                    if (isLive) "当前直播流格式暂不支持，请切换线路" else "当前视频格式暂不支持或非可播媒体流，请切换其他线路"
                 PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
                 PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
                 PlaybackException.ERROR_CODE_DECODING_FAILED,
