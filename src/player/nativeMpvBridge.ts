@@ -151,6 +151,11 @@ export async function setNativeMpvMuted(muted: boolean): Promise<void> {
   await invokeTauri<void>('mpv_set_muted', { muted });
 }
 
+export async function setNativeMpvVolume(volume: number): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invokeTauri<void>('mpv_set_volume', { volume: Math.max(0, Math.min(100, volume)) });
+}
+
 export async function setNativeMpvSpeed(speed: number): Promise<void> {
   if (!isTauriRuntime()) return;
   await invokeTauri<void>('mpv_set_speed', { speed });

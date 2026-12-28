@@ -268,4 +268,53 @@ class SearchAndHotSearchTest {
         assertEquals("百度网盘", NetdiskProviderResolver.displayName("baidu"))
         assertNull(NetdiskProviderResolver.resolve("unknown_site"))
     }
+
+    @Test
+    fun searchSuggestProviderParsesCleansDeduplicatesAndCaches() = runBlocking {
+        var iqiyiCalls = 0
+        var doubanCalls = 0
+        val provider = SearchSuggestProvider(
+            fetchIqiyiJson = {
+                iqiyiCalls += 1
+                """
+                {
+                  "code":"A00000",
+                  "data":[
+                    {"name":"庆余年第3季免费全集"},
+                    {"name":"庆余年","presentation_element":{"tags":[{"name":"电视剧"}]}},
+                    {"name":"庆余年第二季","presentation_element":{"tags":[{"name":"电视剧"}]}}
+                  ]
+                }
+                """.trimIndent()
+            },
+            fetchDoubanJson = {
+                doubanCalls += 1
+                """
+                {
+                  "cards":[
+                    {"target_type":"book","target":{"title":"庆余年原著","year":"2007"}},
+                    {"target_type":"tv","target":{"title":"庆余年 第二季","year":"2024"}},
+                    {"target_type":"tv","target":{"title":"庆余年 第三季","year":"2026"}}
+                  ]
+                }
+                """.trimIndent()
+            },
+        )
+
+        val first = provider.fetchSuggestions("庆余", history = listOf("庆余年第一季", "狂飙"), limit = 8)
+        assertEquals(
+            listOf("庆余年第一季", "庆余年", "庆余年第二季", "庆余年 第三季"),
+            first.map { it.keyword },
+        )
+        assertEquals("历史", first[0].tag)
+        assertEquals("电视剧", first[1].tag)
+        assertEquals(1, iqiyiCalls)
+        assertEquals(1, doubanCalls)
+
+        // Second call within TTL hits memory cache without extra network requests
+        val cached = provider.fetchSuggestions("庆余", history = listOf("庆余年第一季"), limit = 8)
+        assertEquals(first.map { it.keyword }, cached.map { it.keyword })
+        assertEquals(1, iqiyiCalls)
+        assertEquals(1, doubanCalls)
+    }
 }

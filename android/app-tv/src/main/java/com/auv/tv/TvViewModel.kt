@@ -33,6 +33,8 @@ import com.auv.core.PendingPairingOverwriteSession
 import com.auv.core.ResolvedStream
 import com.auv.core.SearchHistoryStore
 import com.auv.core.SearchSiteCandidatePlanner
+import com.auv.core.SearchSuggestProvider
+import com.auv.core.SearchSuggestion
 import com.auv.core.SiteWithHealth
 import com.auv.core.StreamProbeResult
 import com.auv.core.SyncApplySummary
@@ -290,6 +292,10 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     // Search & Aggregate Pan
     private val searchHistoryStore = SearchHistoryStore(repo.store::getString, repo.store::setString)
     private val hotSearchProvider = HotSearchProvider(repo.store::getString, repo.store::setString)
+    private val searchSuggestProvider = SearchSuggestProvider()
+
+    private val _searchSuggestions = MutableStateFlow<List<SearchSuggestion>>(emptyList())
+    val searchSuggestions: StateFlow<List<SearchSuggestion>> = _searchSuggestions.asStateFlow()
 
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
@@ -466,6 +472,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     private var searchJob: Job? = null
     private var liveLoadJob: Job? = null
     private var hotSearchJob: Job? = null
+    private var suggestJob: Job? = null
     private var activePlayingEpisodeUrl: String? = null
     private var activePlayerSessionSeq: Long = 0L
     private var releasedPlayerSessionSeq: Long = 0L
@@ -676,6 +683,9 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     fun clearSearch() {
         searchJob?.cancel()
         searchJob = null
+        suggestJob?.cancel()
+        suggestJob = null
+        _searchSuggestions.value = emptyList()
         searchListStates.clear()
         searchFilterRowState.requestScrollToItem(0)
         _searchEnteredByJump.value = false
@@ -692,6 +702,32 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
 
     fun clearSearchHistory() {
         _searchHistory.value = searchHistoryStore.clear()
+    }
+
+    fun updateSearchSuggestions(rawInput: String) {
+        suggestJob?.cancel()
+        val clean = rawInput.trim()
+        if (clean.isEmpty()) {
+            _searchSuggestions.value = emptyList()
+            return
+        }
+        suggestJob = viewModelScope.launch {
+            delay(180)
+            val items = runCatching {
+                searchSuggestProvider.fetchSuggestions(
+                    query = clean,
+                    history = _searchHistory.value,
+                    limit = 8,
+                )
+            }.getOrDefault(emptyList())
+            _searchSuggestions.value = items
+        }
+    }
+
+    fun clearSearchSuggestions() {
+        suggestJob?.cancel()
+        suggestJob = null
+        _searchSuggestions.value = emptyList()
     }
 
     fun refreshHotSearch(forceRefresh: Boolean = false) {
@@ -1452,6 +1488,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
             ),
         )
         _searchHistory.value = searchHistoryStore.record(clean)
+        clearSearchSuggestions()
         if (_subscription.value?.sites.isNullOrEmpty()) {
             searchJob?.cancel()
             searchJob = null

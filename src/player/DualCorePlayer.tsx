@@ -4,6 +4,7 @@ import {
   Bell,
   BellRing,
   ChevronLeft,
+  FastForward,
   Gauge,
   ListVideo,
   Maximize2,
@@ -15,8 +16,10 @@ import {
   Play,
   Radio,
   RectangleHorizontal,
+  Rewind,
   SkipForward,
   SlidersHorizontal,
+  Sun,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -72,6 +75,13 @@ import type {
 import { isMobilePlaybackDevice } from '../utils/deviceEnv';
 import { countRealEpisodesFromEpisodes } from '../utils/mediaTitle';
 import { DanmakuCanvas } from './DanmakuCanvas';
+import {
+  classifySlideGesture,
+  computeSeekTargetSec,
+  computeVerticalFraction,
+  isInEdgeExclusionZone,
+  type PlayerSlideGestureMode,
+} from './playerGestureMath';
 import { MkvWebCodecsSession, type MkvTrackInfo } from './mkvWebCodecsCore';
 import {
   decodeSubtitleBytes,
@@ -99,6 +109,7 @@ import {
   setNativeMpvHdrPassthrough,
   setNativeMpvMuted,
   setNativeMpvSpeed,
+  setNativeMpvVolume,
   stopNativeMpv,
   toggleNativeMpvPause,
   type MpvExternalSubtitle,
@@ -376,6 +387,24 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
   const [isMobilePlayback, setIsMobilePlayback] = useState<boolean>(() => isMobilePlaybackDevice());
   const mobileTapTimerRef = useRef<number | null>(null);
   const lastMobileTapAtRef = useRef<number>(0);
+  const [stageBrightness, setStageBrightness] = useState<number>(1);
+  const stageBrightnessRef = useRef<number>(1);
+  stageBrightnessRef.current = stageBrightness;
+  const mpvVolumeRef = useRef<number>(100);
+  const suppressStageClickUntilRef = useRef<number>(0);
+  const [slideGestureHud, setSlideGestureHud] = useState<{
+    mode: PlayerSlideGestureMode;
+    fraction: number;
+    seekTargetSec: number;
+    seekDeltaSec: number;
+    durationSec: number;
+  } | null>(null);
+  const externalClockSampleRef = useRef<{
+    posMs: number;
+    sampledAtMs: number;
+    speed: number;
+    playing: boolean;
+  }>({ posMs: 0, sampledAtMs: 0, speed: 1, playing: false });
 
   useEffect(() => {
     const onResize = () => setIsMobilePlayback(isMobilePlaybackDevice());
@@ -532,6 +561,13 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
 
   const getDanmakuTimeMs = useCallback(() => {
     if (activeCore === 'native-mpv' || activeCore === 'wasm-webcodecs') {
+      const sample = externalClockSampleRef.current;
+      if (sample.sampledAtMs > 0) {
+        if (!sample.playing) return Math.max(0, sample.posMs);
+        const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        const elapsed = Math.min(800, Math.max(0, now - sample.sampledAtMs));
+        return Math.max(0, sample.posMs + elapsed * sample.speed);
+      }
       return Math.max(0, currentTimeRef.current * 1000);
     }
     return Math.max(0, (videoRef.current?.currentTime ?? currentTimeRef.current) * 1000);
@@ -772,7 +808,15 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
             setIsPlaying(true);
             reportVodPlayStarted('wasm-webcodecs');
           },
-          onTimeUpdate: (sec) => setCurrentTime(sec),
+          onTimeUpdate: (sec) => {
+            setCurrentTime(sec);
+            externalClockSampleRef.current = {
+              posMs: Math.max(0, sec * 1000),
+              sampledAtMs: typeof performance !== 'undefined' ? performance.now() : Date.now(),
+              speed: SPEED_OPTIONS[speedIdx] || 1,
+              playing: !mkvSessionRef.current?.paused,
+            };
+          },
           onSubtitleText: (txt) => {
             if (!activeExternalCuesRef.current.length) {
               setSubtitleCue(txt);
@@ -1408,6 +1452,13 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
       if (!alive || !st || !st.active) return;
 
       setCurrentTime(st.timePos || 0);
+      mpvVolumeRef.current = Number.isFinite(st.volume) ? Math.max(0, Math.min(100, st.volume)) : 100;
+      externalClockSampleRef.current = {
+        posMs: Math.max(0, (st.timePos || 0) * 1000),
+        sampledAtMs: typeof performance !== 'undefined' ? performance.now() : Date.now(),
+        speed: st.speed > 0.1 ? st.speed : 1,
+        playing: !st.paused && !st.eofReached && !st.buffering,
+      };
       if (st.duration > 0) setDuration(st.duration);
       setIsPlaying(!st.paused && !st.eofReached);
       setIsMuted(st.muted);
@@ -1546,6 +1597,11 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
           revealOsd();
           const target = Math.max(0, Math.min(duration || 0, currentTime + delta));
           setCurrentTime(target);
+          externalClockSampleRef.current = {
+            ...externalClockSampleRef.current,
+            posMs: target * 1000,
+            sampledAtMs: typeof performance !== 'undefined' ? performance.now() : Date.now(),
+          };
           void seekNativeMpv(target);
         } else if (v) {
           e.preventDefault();
@@ -1712,6 +1768,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
 
   const handleVideoSurfaceClick = (e: React.MouseEvent) => {
     e.stopPropagation();
+    if (Date.now() < suppressStageClickUntilRef.current) return;
     if (isMobilePlayback) {
       const now = Date.now();
       const delta = now - lastMobileTapAtRef.current;
@@ -1777,6 +1834,206 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
     };
   }, [errorMsg, targetQrProvider]);
 
+  // Touch slide gestures: horizontal -> seek, left vertical -> brightness, right vertical -> volume
+  useEffect(() => {
+    const stageEl = stageRef.current;
+    if (!stageEl) return;
+
+    let activeTouchId: number | null = null;
+    let startX = 0;
+    let startY = 0;
+    let stageRect: DOMRect | null = null;
+    let mode: PlayerSlideGestureMode = 'none';
+    let startPlaybackSec = 0;
+    let totalDurSec = 0;
+    let startVolFrac = 1;
+    let startBrightFrac = 1;
+    let committedSeekSec: number | null = null;
+    let lastMpvVolSent = -1;
+
+    const findTouch = (list: TouchList, id: number): Touch | null => {
+      for (let i = 0; i < list.length; i++) {
+        if (list[i].identifier === id) return list[i];
+      }
+      return null;
+    };
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length !== 1) {
+        activeTouchId = null;
+        mode = 'none';
+        setSlideGestureHud(null);
+        return;
+      }
+      if (shouldIgnoreStageDoubleClick(e.target)) return;
+      const touch = e.touches[0];
+      const rect = stageEl.getBoundingClientRect();
+      const relX = touch.clientX - rect.left;
+      const relY = touch.clientY - rect.top;
+      if (isInEdgeExclusionZone(relX, relY, rect.width, rect.height, 24)) return;
+
+      activeTouchId = touch.identifier;
+      startX = touch.clientX;
+      startY = touch.clientY;
+      stageRect = rect;
+      mode = 'none';
+      committedSeekSec = null;
+
+      const v = videoRef.current;
+      startPlaybackSec =
+        activeCore === 'native-mpv' || activeCore === 'wasm-webcodecs'
+          ? currentTimeRef.current
+          : v?.currentTime ?? currentTimeRef.current;
+      totalDurSec =
+        activeCore === 'native-mpv' || activeCore === 'wasm-webcodecs'
+          ? duration
+          : Number.isFinite(v?.duration) && (v?.duration || 0) > 0
+            ? v!.duration
+            : duration;
+      startVolFrac =
+        activeCore === 'native-mpv'
+          ? (mpvVolumeRef.current || 0) / 100
+          : v
+            ? v.muted
+              ? 0
+              : v.volume
+            : 1;
+      lastMpvVolSent = Math.round(startVolFrac * 100);
+      startBrightFrac = stageBrightnessRef.current;
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (activeTouchId === null || !stageRect) return;
+      if (e.touches.length !== 1) {
+        activeTouchId = null;
+        mode = 'none';
+        setSlideGestureHud(null);
+        return;
+      }
+      const touch = findTouch(e.touches, activeTouchId);
+      if (!touch) return;
+
+      const totalDx = touch.clientX - startX;
+      const totalDy = touch.clientY - startY;
+      if (mode === 'none') {
+        const detected = classifySlideGesture(
+          startX - stageRect.left,
+          stageRect.width,
+          totalDx,
+          totalDy,
+          14
+        );
+        if (detected === 'seek' && totalDurSec <= 0) return;
+        if (detected !== 'none') {
+          mode = detected;
+        }
+      }
+
+      if (mode === 'none') return;
+      if (e.cancelable) e.preventDefault();
+
+      if (mode === 'seek') {
+        const res = computeSeekTargetSec(startPlaybackSec, totalDurSec, totalDx, stageRect.width);
+        committedSeekSec = res.targetSec;
+        const frac = totalDurSec > 0 ? Math.min(1, Math.max(0, res.targetSec / totalDurSec)) : 0;
+        setSlideGestureHud({
+          mode: 'seek',
+          fraction: frac,
+          seekTargetSec: res.targetSec,
+          seekDeltaSec: res.deltaSec,
+          durationSec: totalDurSec,
+        });
+      } else if (mode === 'brightness') {
+        const nextBright = computeVerticalFraction(startBrightFrac, totalDy, stageRect.height, 0.25, 1);
+        setStageBrightness(nextBright);
+        const displayFrac = (nextBright - 0.25) / 0.75;
+        setSlideGestureHud({
+          mode: 'brightness',
+          fraction: Math.min(1, Math.max(0, displayFrac)),
+          seekTargetSec: 0,
+          seekDeltaSec: 0,
+          durationSec: 0,
+        });
+      } else if (mode === 'volume') {
+        const nextVol = computeVerticalFraction(startVolFrac, totalDy, stageRect.height, 0, 1);
+        if (activeCore === 'native-mpv') {
+          const pct = Math.round(nextVol * 100);
+          mpvVolumeRef.current = pct;
+          if (pct !== lastMpvVolSent) {
+            lastMpvVolSent = pct;
+            void setNativeMpvVolume(pct);
+            if (pct === 0) {
+              setIsMuted(true);
+              void setNativeMpvMuted(true);
+            } else {
+              setIsMuted(false);
+              void setNativeMpvMuted(false);
+            }
+          }
+        } else if (videoRef.current) {
+          try {
+            videoRef.current.volume = nextVol;
+          } catch {
+            // Read-only on iOS Safari; still honor mute toggle
+          }
+          const mutedNow = nextVol <= 0.01;
+          videoRef.current.muted = mutedNow;
+          setIsMuted(mutedNow);
+        }
+        setSlideGestureHud({
+          mode: 'volume',
+          fraction: nextVol,
+          seekTargetSec: 0,
+          seekDeltaSec: 0,
+          durationSec: 0,
+        });
+      }
+    };
+
+    const finishGesture = (cancelled: boolean) => {
+      if (activeTouchId === null) return;
+      const finishedMode = mode;
+      const targetSeek = committedSeekSec;
+      activeTouchId = null;
+      mode = 'none';
+      committedSeekSec = null;
+      stageRect = null;
+
+      if (finishedMode !== 'none') {
+        suppressStageClickUntilRef.current = Date.now() + 360;
+        setSlideGestureHud(null);
+      }
+      if (!cancelled && finishedMode === 'seek' && targetSeek !== null) {
+        if (activeCore === 'native-mpv') {
+          setCurrentTime(targetSeek);
+          externalClockSampleRef.current = {
+            ...externalClockSampleRef.current,
+            posMs: targetSeek * 1000,
+            sampledAtMs: typeof performance !== 'undefined' ? performance.now() : Date.now(),
+          };
+          void seekNativeMpv(targetSeek);
+        } else if (videoRef.current) {
+          videoRef.current.currentTime = targetSeek;
+          setCurrentTime(targetSeek);
+        }
+      }
+    };
+
+    const onTouchEnd = () => finishGesture(false);
+    const onTouchCancel = () => finishGesture(true);
+
+    stageEl.addEventListener('touchstart', onTouchStart, { passive: true });
+    stageEl.addEventListener('touchmove', onTouchMove, { passive: false });
+    stageEl.addEventListener('touchend', onTouchEnd, { passive: true });
+    stageEl.addEventListener('touchcancel', onTouchCancel, { passive: true });
+    return () => {
+      stageEl.removeEventListener('touchstart', onTouchStart);
+      stageEl.removeEventListener('touchmove', onTouchMove);
+      stageEl.removeEventListener('touchend', onTouchEnd);
+      stageEl.removeEventListener('touchcancel', onTouchCancel);
+    };
+  }, [activeCore, duration]);
+
   const handleExit = () => {
     const livePos = activeCore === 'native-mpv' ? currentTime : videoRef.current?.currentTime || 0;
     const liveDur = activeCore === 'native-mpv' ? duration : videoRef.current?.duration || 0;
@@ -1819,6 +2076,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
         handleStageDoubleClick(e);
       }}
       onClick={() => {
+        if (Date.now() < suppressStageClickUntilRef.current) return;
         if (!osdVisible) revealOsd();
       }}
     >
@@ -2107,7 +2365,50 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
         isPlaying={isPlaying}
         getCurrentTimeMs={getDanmakuTimeMs}
         resetKey={`${detail.vod_id}::${safeEpIdx}::${danmakuEpisodeLabel}`}
+        playbackRate={SPEED_OPTIONS[speedIdx] || 1}
       />
+
+      {stageBrightness < 0.995 && (
+        <div
+          className="tv-brightness-dimmer"
+          data-testid="player-brightness-dimmer"
+          style={{ opacity: Math.min(0.75, Math.max(0, 1 - stageBrightness)) }}
+          aria-hidden="true"
+        />
+      )}
+
+      {slideGestureHud && (
+        <div className="tv-gesture-hud" data-testid="player-gesture-hud" role="status">
+          <div className="tv-gesture-hud-row">
+            {slideGestureHud.mode === 'seek' ? (
+              slideGestureHud.seekDeltaSec >= 0 ? (
+                <FastForward size={18} className="tv-gesture-hud-icon" />
+              ) : (
+                <Rewind size={18} className="tv-gesture-hud-icon" />
+              )
+            ) : slideGestureHud.mode === 'brightness' ? (
+              <Sun size={18} className="tv-gesture-hud-icon" />
+            ) : slideGestureHud.fraction <= 0.01 ? (
+              <VolumeX size={18} className="tv-gesture-hud-icon" />
+            ) : (
+              <Volume2 size={18} className="tv-gesture-hud-icon" />
+            )}
+            <span className="tv-gesture-hud-label">
+              {slideGestureHud.mode === 'seek'
+                ? `${formatDurationClock(slideGestureHud.seekTargetSec)} / ${formatDurationClock(slideGestureHud.durationSec)} (${slideGestureHud.seekDeltaSec >= 0 ? '+' : '-'}${Math.round(Math.abs(slideGestureHud.seekDeltaSec))}s)`
+                : slideGestureHud.mode === 'brightness'
+                  ? `亮度 ${Math.round(slideGestureHud.fraction * 100)}%`
+                  : `音量 ${Math.round(slideGestureHud.fraction * 100)}%`}
+            </span>
+          </div>
+          <div className="tv-gesture-hud-track">
+            <div
+              className="tv-gesture-hud-fill"
+              style={{ width: `${Math.round(Math.min(1, Math.max(0, slideGestureHud.fraction)) * 100)}%` }}
+            />
+          </div>
+        </div>
+      )}
 
       {subtitleCue && (
         <div

@@ -3651,6 +3651,7 @@ private fun MobileSearchScreen(vm: MobileViewModel) {
     val query by vm.searchQuery.collectAsState()
     val results by vm.searchResults.collectAsState()
     val searchHistory by vm.searchHistory.collectAsState()
+    val suggestions by vm.searchSuggestions.collectAsState()
     val hotKeywords by vm.hotSearchTerms.collectAsState()
     val hotLoading by vm.hotSearchLoading.collectAsState()
     val searchEnteredByJump by vm.searchEnteredByJump.collectAsState()
@@ -3759,15 +3760,26 @@ private fun MobileSearchScreen(vm: MobileViewModel) {
                 if (input.isEmpty()) Text("搜索影片、剧集、演员或网盘分享", color = CinemaTheme.TextMuted, fontSize = 13.5.sp)
                 BasicTextField(
                     value = input,
-                    onValueChange = { input = it },
+                    onValueChange = {
+                        input = it
+                        vm.updateSearchSuggestions(it)
+                    },
                     singleLine = true,
                     cursorBrush = SolidColor(CinemaTheme.AccentCyan),
                     textStyle = TextStyle(color = CinemaTheme.TextPrimary, fontSize = 14.sp),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                    keyboardActions = KeyboardActions(onSearch = { vm.searchVod(input) }),
+                    keyboardActions = KeyboardActions(onSearch = {
+                        vm.clearSearchSuggestions()
+                        vm.searchVod(input)
+                    }),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .onFocusChanged { searchFocused = it.isFocused },
+                        .onFocusChanged {
+                            searchFocused = it.isFocused
+                            if (it.isFocused && input.isNotBlank()) {
+                                vm.updateSearchSuggestions(input)
+                            }
+                        },
                 )
             }
             if (input.isNotEmpty()) {
@@ -3803,7 +3815,10 @@ private fun MobileSearchScreen(vm: MobileViewModel) {
                                 .border(0.85.dp, CinemaTheme.AccentCyanBorder, CircleShape)
                         },
                     )
-                    .clickable { vm.searchVod(input) },
+                    .clickable {
+                        vm.clearSearchSuggestions()
+                        vm.searchVod(input)
+                    },
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
@@ -3815,7 +3830,69 @@ private fun MobileSearchScreen(vm: MobileViewModel) {
             }
         }
 
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(10.dp))
+
+        if (suggestions.isNotEmpty() && input.isNotBlank() && (searchFocused || input.trim() != query.trim())) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 10.dp)
+                    .frostedGlass(RoundedCornerShape(16.dp), elevated = true)
+                    .padding(vertical = 4.dp),
+            ) {
+                suggestions.forEachIndexed { idx, item ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                input = item.keyword
+                                searchFocused = false
+                                vm.clearSearchSuggestions()
+                                vm.searchVod(item.keyword)
+                            }
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            Icons.Rounded.Search,
+                            contentDescription = null,
+                            tint = CinemaTheme.AccentCyan.copy(alpha = 0.8f),
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            text = item.keyword,
+                            color = CinemaTheme.TextPrimary,
+                            fontSize = 13.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (item.tag.isNotBlank()) {
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = item.tag,
+                                color = CinemaTheme.TextMuted,
+                                fontSize = 11.sp,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(Color(0x2694A3B8))
+                                    .padding(horizontal = 7.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                    if (idx < suggestions.lastIndex) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp)
+                                .height(0.5.dp)
+                                .background(Color(0x1FFFFFFF)),
+                        )
+                    }
+                }
+            }
+        }
 
         if (results.isNotEmpty()) {
             Row(

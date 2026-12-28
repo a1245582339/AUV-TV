@@ -1,5 +1,6 @@
 package com.auv.tv
 
+import android.graphics.Bitmap
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
@@ -54,6 +55,7 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -79,6 +81,7 @@ import com.auv.core.DanmakuComment
 import com.auv.core.DanmakuEpisodeSession
 import com.auv.core.DanmakuQuery
 import com.auv.core.DanmakuRepository
+import com.auv.core.DanmakuSmoothClock
 import com.auv.core.DanmakuStageEngine
 import com.auv.core.MediaTitleNormalizer
 import com.auv.core.NetdiskProviderResolver
@@ -1080,24 +1083,29 @@ private fun TvDanmakuOverlay(
 ) {
     val density = LocalDensity.current
     val stageEngine = remember(episodeResetKey) { DanmakuStageEngine(topAreaRatio = 0.48f, maxLanes = 6) }
+    val smoothClock = remember(episodeResetKey) { DanmakuSmoothClock() }
     val latestComments by rememberUpdatedState(comments)
     var frameTick by remember { mutableLongStateOf(0L) }
-    var renderPosMs by remember(episodeResetKey) { mutableLongStateOf(0L) }
 
     val textSizePx = with(density) { 19.sp.toPx() }
     val strokeWidthPx = with(density) { 2.8.dp.toPx() }
     val laneHeightPx = textSizePx * 1.56f
     val topPaddingPx = with(density) { 22.dp.toPx() }
 
+    val textPaintFlags =
+        android.graphics.Paint.ANTI_ALIAS_FLAG or
+            android.graphics.Paint.SUBPIXEL_TEXT_FLAG or
+            android.graphics.Paint.LINEAR_TEXT_FLAG
+
     val fillPaint = remember(textSizePx) {
-        android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        android.graphics.Paint(textPaintFlags).apply {
             textSize = textSizePx
             typeface = android.graphics.Typeface.DEFAULT_BOLD
             style = android.graphics.Paint.Style.FILL
         }
     }
     val strokePaint = remember(textSizePx, strokeWidthPx) {
-        android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        android.graphics.Paint(textPaintFlags).apply {
             textSize = textSizePx
             typeface = android.graphics.Typeface.DEFAULT_BOLD
             style = android.graphics.Paint.Style.STROKE
@@ -1106,39 +1114,47 @@ private fun TvDanmakuOverlay(
             color = 0xAA000000.toInt()
         }
     }
+    val bitmapPaint = remember {
+        android.graphics.Paint(
+            android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG,
+        ).apply {
+            alpha = 0xCC
+        }
+    }
     val widthCache = remember(textSizePx) { HashMap<String, Float>(256) }
+    val spriteCache = remember(textSizePx, strokeWidthPx) {
+        object : LinkedHashMap<String, Bitmap>(128, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Bitmap>?): Boolean =
+                size > 96
+        }
+    }
 
     LaunchedEffect(episodeResetKey) {
         stageEngine.reset()
-        var lastFrameNs = 0L
-        var smoothPosMs = player.exoPlayer.currentPosition.coerceAtLeast(0L)
+        smoothClock.reset(player.exoPlayer.currentPosition.coerceAtLeast(0L))
         while (true) {
             withFrameNanos { frameNs ->
                 val exoPos = player.exoPlayer.currentPosition.coerceAtLeast(0L)
                 val playing = player.exoPlayer.isPlaying
-                if (lastFrameNs != 0L && playing) {
-                    val deltaMs = ((frameNs - lastFrameNs) / 1_000_000L).coerceIn(0L, 100L)
-                    smoothPosMs += deltaMs
-                    if (kotlin.math.abs(smoothPosMs - exoPos) > 280L) {
-                        smoothPosMs = exoPos
-                    }
-                } else {
-                    smoothPosMs = exoPos
-                }
-                lastFrameNs = frameNs
-                renderPosMs = smoothPosMs
+                val speed = player.exoPlayer.playbackParameters.speed
+                smoothClock.step(
+                    frameNanos = frameNs,
+                    mediaPosMs = exoPos,
+                    isPlaying = playing,
+                    playbackSpeed = speed,
+                )
                 frameTick = frameNs
             }
         }
     }
 
-    Canvas(modifier = modifier.clipToBounds()) {
+    Canvas(modifier = modifier.graphicsLayer().clipToBounds()) {
         if (frameTick == -1L) return@Canvas
         val activeComments = latestComments
         if (activeComments.isEmpty()) return@Canvas
 
         val bullets = stageEngine.step(
-            positionMs = renderPosMs,
+            positionMs = smoothClock.currentPosMs,
             comments = activeComments,
             canvasWidthPx = size.width,
             canvasHeightPx = size.height,
@@ -1150,15 +1166,28 @@ private fun TvDanmakuOverlay(
         )
         if (bullets.isEmpty()) return@Canvas
 
-        val fontMetrics = fillPaint.fontMetrics
-        val baselineOffset = -fontMetrics.ascent
+        val fm = fillPaint.fontMetrics
+        val pad = kotlin.math.ceil(strokeWidthPx).toInt() + 2
+        val textHeight = kotlin.math.ceil(fm.descent - fm.ascent).toInt().coerceAtLeast(1)
+        val baselineInBmp = -fm.ascent + pad
+
         drawIntoCanvas { canvas ->
             val native = canvas.nativeCanvas
             for (b in bullets) {
-                val y = topPaddingPx + b.lane * laneHeightPx + baselineOffset
-                fillPaint.color = (b.comment.color and 0x00FFFFFF) or (0xCC shl 24)
-                native.drawText(b.comment.text, b.xPx, y, strokePaint)
-                native.drawText(b.comment.text, b.xPx, y, fillPaint)
+                val key = "${b.comment.color}:${b.comment.text}"
+                val sprite = spriteCache.getOrPut(key) {
+                    val measured = widthCache.getOrPut(b.comment.text) { fillPaint.measureText(b.comment.text) }
+                    val bmpW = (kotlin.math.ceil(measured).toInt() + pad * 2).coerceIn(1, 2048)
+                    val bmpH = (textHeight + pad * 2).coerceIn(1, 256)
+                    val bmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
+                    val bmpCanvas = android.graphics.Canvas(bmp)
+                    fillPaint.color = (b.comment.color and 0x00FFFFFF) or (0xFF shl 24)
+                    bmpCanvas.drawText(b.comment.text, pad.toFloat(), baselineInBmp, strokePaint)
+                    bmpCanvas.drawText(b.comment.text, pad.toFloat(), baselineInBmp, fillPaint)
+                    bmp
+                }
+                val yTop = topPaddingPx + b.lane * laneHeightPx
+                native.drawBitmap(sprite, b.xPx - pad, yTop - pad, bitmapPaint)
             }
         }
     }

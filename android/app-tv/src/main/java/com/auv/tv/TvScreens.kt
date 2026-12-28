@@ -4082,6 +4082,7 @@ private fun TvSearchStage(vm: TvViewModel) {
     val query by vm.searchQuery.collectAsState()
     val results by vm.searchResults.collectAsState()
     val searchHistory by vm.searchHistory.collectAsState()
+    val suggestions by vm.searchSuggestions.collectAsState()
     val hotKeywords by vm.hotSearchTerms.collectAsState()
     val hotLoading by vm.hotSearchLoading.collectAsState()
     val searchEnteredByJump by vm.searchEnteredByJump.collectAsState()
@@ -4166,11 +4167,17 @@ private fun TvSearchStage(vm: TvViewModel) {
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(
                     value = input,
-                    onValueChange = { input = it },
+                    onValueChange = {
+                        input = it
+                        vm.updateSearchSuggestions(it)
+                    },
                     placeholder = { Text("输入片名关键词或使用遥控器语音", color = TvCinema.TextMuted) },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                    keyboardActions = KeyboardActions(onSearch = { vm.searchVod(input) }),
+                    keyboardActions = KeyboardActions(onSearch = {
+                        vm.clearSearchSuggestions()
+                        vm.searchVod(input)
+                    }),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = TvCinema.AccentCyan,
                         unfocusedBorderColor = TvCinema.GlassBorder,
@@ -4182,7 +4189,10 @@ private fun TvSearchStage(vm: TvViewModel) {
                     modifier = Modifier.weight(1f),
                 )
                 TvFocusCard(
-                    onClick = { vm.searchVod(input) },
+                    onClick = {
+                        vm.clearSearchSuggestions()
+                        vm.searchVod(input)
+                    },
                     style = TvFocusStyle.PrimaryCta,
                     cornerRadius = 999.dp,
                 ) {
@@ -4191,6 +4201,23 @@ private fun TvSearchStage(vm: TvViewModel) {
             }
         }
         Spacer(Modifier.height(10.dp))
+
+        if (suggestions.isNotEmpty() && input.isNotBlank() && input.trim() != query.trim()) {
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 44.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                itemsIndexed(suggestions, key = { idx, item -> "tv_suggest_${item.keyword}_$idx" }) { _, item ->
+                    val label = if (item.tag.isNotBlank()) "${item.keyword} · ${item.tag}" else item.keyword
+                    TvCategoryPill(label = label, selected = false) {
+                        input = item.keyword
+                        vm.clearSearchSuggestions()
+                        vm.searchVod(item.keyword)
+                    }
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+        }
 
         if (results.isNotEmpty()) {
             Row(

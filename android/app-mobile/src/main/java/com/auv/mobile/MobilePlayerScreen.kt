@@ -2,11 +2,16 @@ package com.auv.mobile
 
 import android.Manifest
 import android.app.Activity
+import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.media.AudioManager
 import android.os.Build
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -21,6 +26,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -54,8 +61,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.SpeakerNotes
 import androidx.compose.material.icons.automirrored.rounded.ViewList
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.Audiotrack
+import androidx.compose.material.icons.rounded.Brightness6
+import androidx.compose.material.icons.rounded.FastForward
+import androidx.compose.material.icons.rounded.FastRewind
 import androidx.compose.material.icons.rounded.Forward10
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.FullscreenExit
@@ -77,6 +89,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -97,9 +110,11 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -124,16 +139,27 @@ import com.auv.core.DanmakuComment
 import com.auv.core.DanmakuEpisodeSession
 import com.auv.core.DanmakuQuery
 import com.auv.core.DanmakuRepository
+import com.auv.core.DanmakuSmoothClock
 import com.auv.core.DanmakuStageEngine
 import com.auv.core.ExternalSubtitle
 import com.auv.core.MediaTitleNormalizer
 import com.auv.core.NetdiskProviderResolver
+import com.auv.core.PlayerGestureMath
+import com.auv.core.PlayerSlideGestureMode
 import com.auv.core.StreamProbeResult
 import com.auv.core.VodDetail
 import com.auv.core.WatchHistoryItem
 import kotlinx.coroutines.delay
 
 private enum class PlayerSheet { NONE, EPISODES, LINES, SPEED, TRACKS, MORE }
+
+private data class SlideGestureHudState(
+    val mode: PlayerSlideGestureMode = PlayerSlideGestureMode.NONE,
+    val fraction: Float = 0f,
+    val seekTargetMs: Long = 0L,
+    val seekDeltaMs: Long = 0L,
+    val durationMs: Long = 0L,
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @androidx.annotation.OptIn(UnstableApi::class)
@@ -210,6 +236,10 @@ fun MobilePlayerScreen(
     var activeSheet by remember { mutableStateOf(PlayerSheet.NONE) }
     var throughputText by remember { mutableStateOf("") }
     var gestureHint by remember { mutableStateOf<String?>(null) }
+    var slideHud by remember { mutableStateOf<SlideGestureHudState?>(null) }
+    val audioManager = remember(context) {
+        context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    }
 
     val failedLines = remember(activeDetail.vodId, episodeIndex) { mutableStateListOf<Int>() }
 
@@ -422,6 +452,11 @@ fun MobilePlayerScreen(
             player.release()
             if (activity != null) {
                 activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                val lp = activity.window.attributes
+                if (lp.screenBrightness >= 0f) {
+                    lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                    activity.window.attributes = lp
+                }
                 val controller = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
                 controller.show(WindowInsetsCompat.Type.systemBars())
             }
@@ -522,6 +557,170 @@ fun MobilePlayerScreen(
                     )
                     .background(Color.Black)
                     .pointerInput(Unit) {
+                        val edgeMarginPx = 28.dp.toPx()
+                        val touchSlopPx = viewConfiguration.touchSlop
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            val stageW = size.width.toFloat()
+                            val stageH = size.height.toFloat()
+                            if (
+                                PlayerGestureMath.isInEdgeExclusionZone(
+                                    x = down.position.x,
+                                    y = down.position.y,
+                                    width = stageW,
+                                    height = stageH,
+                                    edgeMarginPx = edgeMarginPx,
+                                )
+                            ) {
+                                return@awaitEachGesture
+                            }
+
+                            val startPos = down.position
+                            var mode = PlayerSlideGestureMode.NONE
+                            val startPlaybackMs = player.exoPlayer.currentPosition.coerceAtLeast(0L)
+                            val totalDurationMs = player.exoPlayer.duration.coerceAtLeast(0L)
+                            val maxVol = (audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 15)
+                                .coerceAtLeast(1)
+                            val startVolFraction = (
+                                (audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: 0).toFloat() /
+                                    maxVol.toFloat()
+                                ).coerceIn(0f, 1f)
+                            var lastAppliedVolIdx =
+                                audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: -1
+
+                            val startBrightness = run {
+                                val winVal = activity?.window?.attributes?.screenBrightness ?: -1f
+                                if (winVal >= 0f) {
+                                    winVal.coerceIn(0.01f, 1f)
+                                } else {
+                                    val sys = runCatching {
+                                        Settings.System.getInt(
+                                            context.contentResolver,
+                                            Settings.System.SCREEN_BRIGHTNESS,
+                                            128,
+                                        )
+                                    }.getOrDefault(128)
+                                    (sys / 255f).coerceIn(0.05f, 1f)
+                                }
+                            }
+
+                            var committedSeekMs: Long? = null
+                            var cancelled = false
+
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id }
+                                    ?: event.changes.firstOrNull()
+                                if (change == null) break
+                                if (!change.pressed) {
+                                    if (mode != PlayerSlideGestureMode.NONE) {
+                                        change.consume()
+                                    }
+                                    break
+                                }
+                                // Multi-touch cancels single-finger slide gesture cleanly
+                                if (event.changes.count { it.pressed } > 1) {
+                                    cancelled = true
+                                    break
+                                }
+                                val totalDx = change.position.x - startPos.x
+                                val totalDy = change.position.y - startPos.y
+
+                                if (mode == PlayerSlideGestureMode.NONE) {
+                                    val detected = PlayerGestureMath.classifySlideGesture(
+                                        startX = startPos.x,
+                                        stageWidth = stageW,
+                                        totalDx = totalDx,
+                                        totalDy = totalDy,
+                                        touchSlopPx = touchSlopPx,
+                                    )
+                                    if (detected == PlayerSlideGestureMode.SEEK && totalDurationMs <= 0L) {
+                                        // Live/unknown-duration stream: do not lock horizontal seek
+                                        continue
+                                    }
+                                    if (detected != PlayerSlideGestureMode.NONE) {
+                                        mode = detected
+                                    }
+                                }
+
+                                if (mode != PlayerSlideGestureMode.NONE && change.positionChanged()) {
+                                    change.consume()
+                                    when (mode) {
+                                        PlayerSlideGestureMode.SEEK -> {
+                                            val res = PlayerGestureMath.computeSeekTarget(
+                                                startPositionMs = startPlaybackMs,
+                                                durationMs = totalDurationMs,
+                                                totalDxPx = totalDx,
+                                                stageWidthPx = stageW,
+                                            )
+                                            committedSeekMs = res.targetMs
+                                            val frac = if (totalDurationMs > 0L) {
+                                                (res.targetMs.toFloat() / totalDurationMs.toFloat()).coerceIn(0f, 1f)
+                                            } else {
+                                                0f
+                                            }
+                                            slideHud = SlideGestureHudState(
+                                                mode = PlayerSlideGestureMode.SEEK,
+                                                fraction = frac,
+                                                seekTargetMs = res.targetMs,
+                                                seekDeltaMs = res.deltaMs,
+                                                durationMs = totalDurationMs,
+                                            )
+                                        }
+                                        PlayerSlideGestureMode.BRIGHTNESS -> {
+                                            val nextBright = PlayerGestureMath.computeVerticalFraction(
+                                                startFraction = startBrightness,
+                                                totalDyPx = totalDy,
+                                                stageHeightPx = stageH,
+                                                minVal = 0.01f,
+                                                maxVal = 1f,
+                                            )
+                                            if (activity != null) {
+                                                val lp = activity.window.attributes
+                                                lp.screenBrightness = nextBright
+                                                activity.window.attributes = lp
+                                            }
+                                            slideHud = SlideGestureHudState(
+                                                mode = PlayerSlideGestureMode.BRIGHTNESS,
+                                                fraction = nextBright,
+                                            )
+                                        }
+                                        PlayerSlideGestureMode.VOLUME -> {
+                                            val nextVolFrac = PlayerGestureMath.computeVerticalFraction(
+                                                startFraction = startVolFraction,
+                                                totalDyPx = totalDy,
+                                                stageHeightPx = stageH,
+                                                minVal = 0f,
+                                                maxVal = 1f,
+                                            )
+                                            val targetIdx = PlayerGestureMath.fractionToVolumeIndex(nextVolFrac, maxVol)
+                                            if (audioManager != null && targetIdx != lastAppliedVolIdx) {
+                                                audioManager.setStreamVolume(
+                                                    AudioManager.STREAM_MUSIC,
+                                                    targetIdx,
+                                                    0,
+                                                )
+                                                lastAppliedVolIdx = targetIdx
+                                            }
+                                            slideHud = SlideGestureHudState(
+                                                mode = PlayerSlideGestureMode.VOLUME,
+                                                fraction = nextVolFrac,
+                                            )
+                                        }
+                                        PlayerSlideGestureMode.NONE -> Unit
+                                    }
+                                }
+                            }
+
+                            if (!cancelled && mode == PlayerSlideGestureMode.SEEK && committedSeekMs != null) {
+                                player.seekTo(committedSeekMs)
+                            }
+                            if (mode != PlayerSlideGestureMode.NONE) {
+                                slideHud = null
+                            }
+                        }
+                    }
+                    .pointerInput(Unit) {
                         detectTapGestures(
                             onTap = { controlsVisible = !controlsVisible },
                             onDoubleTap = {
@@ -602,6 +801,72 @@ fun MobilePlayerScreen(
                             color = CinemaTheme.TextPrimary,
                             fontSize = 12.sp,
                         )
+                    }
+                }
+
+                slideHud?.let { hud ->
+                    val pct = (hud.fraction * 100f).toInt().coerceIn(0, 100)
+                    val hudIcon = when (hud.mode) {
+                        PlayerSlideGestureMode.SEEK ->
+                            if (hud.seekDeltaMs >= 0L) Icons.Rounded.FastForward else Icons.Rounded.FastRewind
+                        PlayerSlideGestureMode.BRIGHTNESS -> Icons.Rounded.Brightness6
+                        PlayerSlideGestureMode.VOLUME ->
+                            if (pct == 0) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp
+                        PlayerSlideGestureMode.NONE -> Icons.Rounded.FastForward
+                    }
+                    val hudTitle = when (hud.mode) {
+                        PlayerSlideGestureMode.SEEK -> {
+                            val sign = if (hud.seekDeltaMs >= 0L) "+" else "-"
+                            val absDeltaSec = kotlin.math.abs(hud.seekDeltaMs) / 1000L
+                            "${formatClock(hud.seekTargetMs)} / ${formatClock(hud.durationMs)}  ($sign${absDeltaSec}s)"
+                        }
+                        PlayerSlideGestureMode.BRIGHTNESS -> "亮度 $pct%"
+                        PlayerSlideGestureMode.VOLUME -> "音量 $pct%"
+                        PlayerSlideGestureMode.NONE -> ""
+                    }
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .width(196.dp)
+                            .frostedModalSurface(RoundedCornerShape(16.dp))
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                hudIcon,
+                                contentDescription = null,
+                                tint = CinemaTheme.AccentCyan,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = hudTitle,
+                                color = CinemaTheme.TextPrimary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(4.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(Color(0x3DFFFFFF)),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth(hud.fraction.coerceIn(0f, 1f))
+                                    .fillMaxHeight()
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(CinemaTheme.AccentCyan),
+                            )
+                        }
                     }
                 }
 
@@ -1458,30 +1723,44 @@ private fun MobileDanmakuOverlay(
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
-    val stageEngine = remember(episodeResetKey, isFullscreen) {
+    // Keep engine & smooth clock alive across portrait <-> fullscreen switches so active bullets
+    // keep gliding smoothly instead of wiping/jumping.
+    val stageEngine = remember(episodeResetKey) {
         DanmakuStageEngine(
             topAreaRatio = if (isFullscreen) 0.50f else 0.52f,
             maxLanes = if (isFullscreen) 6 else 5,
         )
     }
+    val smoothClock = remember(episodeResetKey) { DanmakuSmoothClock() }
+    SideEffect {
+        stageEngine.updateLayout(
+            topAreaRatio = if (isFullscreen) 0.50f else 0.52f,
+            maxLanes = if (isFullscreen) 6 else 5,
+        )
+    }
+
     val latestComments by rememberUpdatedState(comments)
     var frameTick by remember { mutableLongStateOf(0L) }
-    var renderPosMs by remember(episodeResetKey) { mutableLongStateOf(0L) }
 
     val textSizePx = with(density) { (if (isFullscreen) 15.sp else 12.sp).toPx() }
     val strokeWidthPx = with(density) { (if (isFullscreen) 2.4.dp else 1.9.dp).toPx() }
     val laneHeightPx = textSizePx * 1.56f
     val topPaddingPx = with(density) { (if (isFullscreen) 16.dp else 10.dp).toPx() }
 
+    val textPaintFlags =
+        android.graphics.Paint.ANTI_ALIAS_FLAG or
+            android.graphics.Paint.SUBPIXEL_TEXT_FLAG or
+            android.graphics.Paint.LINEAR_TEXT_FLAG
+
     val fillPaint = remember(textSizePx) {
-        android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        android.graphics.Paint(textPaintFlags).apply {
             textSize = textSizePx
             typeface = android.graphics.Typeface.DEFAULT_BOLD
             style = android.graphics.Paint.Style.FILL
         }
     }
     val strokePaint = remember(textSizePx, strokeWidthPx) {
-        android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        android.graphics.Paint(textPaintFlags).apply {
             textSize = textSizePx
             typeface = android.graphics.Typeface.DEFAULT_BOLD
             style = android.graphics.Paint.Style.STROKE
@@ -1490,40 +1769,48 @@ private fun MobileDanmakuOverlay(
             color = 0xAA000000.toInt()
         }
     }
+    val bitmapPaint = remember {
+        android.graphics.Paint(
+            android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG,
+        ).apply {
+            alpha = 0xCC
+        }
+    }
     val widthCache = remember(textSizePx) { HashMap<String, Float>(256) }
+    val spriteCache = remember(textSizePx, strokeWidthPx) {
+        object : LinkedHashMap<String, Bitmap>(128, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Bitmap>?): Boolean =
+                size > 96
+        }
+    }
 
     LaunchedEffect(episodeResetKey) {
         stageEngine.reset()
-        var lastFrameNs = 0L
-        var smoothPosMs = player.exoPlayer.currentPosition.coerceAtLeast(0L)
+        smoothClock.reset(player.exoPlayer.currentPosition.coerceAtLeast(0L))
         while (true) {
             withFrameNanos { frameNs ->
                 val exoPos = player.exoPlayer.currentPosition.coerceAtLeast(0L)
                 val playing = player.exoPlayer.isPlaying
-                if (lastFrameNs != 0L && playing) {
-                    val deltaMs = ((frameNs - lastFrameNs) / 1_000_000L).coerceIn(0L, 100L)
-                    smoothPosMs += deltaMs
-                    if (kotlin.math.abs(smoothPosMs - exoPos) > 280L) {
-                        smoothPosMs = exoPos
-                    }
-                } else {
-                    smoothPosMs = exoPos
-                }
-                lastFrameNs = frameNs
-                renderPosMs = smoothPosMs
+                val speed = player.exoPlayer.playbackParameters.speed
+                smoothClock.step(
+                    frameNanos = frameNs,
+                    mediaPosMs = exoPos,
+                    isPlaying = playing,
+                    playbackSpeed = speed,
+                )
                 frameTick = frameNs
             }
         }
     }
 
-    Canvas(modifier = modifier.clipToBounds()) {
-        // Read frameTick to drive smooth 60fps redraw
+    Canvas(modifier = modifier.graphicsLayer().clipToBounds()) {
+        // Read frameTick strictly inside draw phase -> 0 Compose recompositions per frame
         if (frameTick == -1L) return@Canvas
         val activeComments = latestComments
         if (activeComments.isEmpty()) return@Canvas
 
         val bullets = stageEngine.step(
-            positionMs = renderPosMs,
+            positionMs = smoothClock.currentPosMs,
             comments = activeComments,
             canvasWidthPx = size.width,
             canvasHeightPx = size.height,
@@ -1535,15 +1822,28 @@ private fun MobileDanmakuOverlay(
         )
         if (bullets.isEmpty()) return@Canvas
 
-        val fontMetrics = fillPaint.fontMetrics
-        val baselineOffset = -fontMetrics.ascent
+        val fm = fillPaint.fontMetrics
+        val pad = kotlin.math.ceil(strokeWidthPx).toInt() + 2
+        val textHeight = kotlin.math.ceil(fm.descent - fm.ascent).toInt().coerceAtLeast(1)
+        val baselineInBmp = -fm.ascent + pad
+
         drawIntoCanvas { canvas ->
             val native = canvas.nativeCanvas
             for (b in bullets) {
-                val y = topPaddingPx + b.lane * laneHeightPx + baselineOffset
-                fillPaint.color = (b.comment.color and 0x00FFFFFF) or (0xCC shl 24)
-                native.drawText(b.comment.text, b.xPx, y, strokePaint)
-                native.drawText(b.comment.text, b.xPx, y, fillPaint)
+                val key = "${b.comment.color}:${b.comment.text}"
+                val sprite = spriteCache.getOrPut(key) {
+                    val measured = widthCache.getOrPut(b.comment.text) { fillPaint.measureText(b.comment.text) }
+                    val bmpW = (kotlin.math.ceil(measured).toInt() + pad * 2).coerceIn(1, 2048)
+                    val bmpH = (textHeight + pad * 2).coerceIn(1, 256)
+                    val bmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
+                    val bmpCanvas = android.graphics.Canvas(bmp)
+                    fillPaint.color = (b.comment.color and 0x00FFFFFF) or (0xFF shl 24)
+                    bmpCanvas.drawText(b.comment.text, pad.toFloat(), baselineInBmp, strokePaint)
+                    bmpCanvas.drawText(b.comment.text, pad.toFloat(), baselineInBmp, fillPaint)
+                    bmp
+                }
+                val yTop = topPaddingPx + b.lane * laneHeightPx
+                native.drawBitmap(sprite, b.xPx - pad, yTop - pad, bitmapPaint)
             }
         }
     }

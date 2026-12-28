@@ -1369,15 +1369,90 @@ class DanmakuRepository(
 }
 
 /**
- * Pure-Kotlin 60fps danmaku lane scheduler & renderer model.
- * Keeps lanes collision-free across the top ~62% of the video stage so subtitles remain clear,
+ * Sub-millisecond floating-point Phase-Locked Loop (PLL) clock for butter-smooth 60/90/120Hz
+ * danmaku scrolling.
+ *
+ * Eliminates the three classic sources of danmaku jitter:
+ * 1. Integer nanosecond->millisecond truncation (`deltaNs / 1_000_000L` loses 40ms/s at 60/120Hz).
+ * 2. Ignoring `playbackSpeed` (which causes repeated snap-forwards at 1.25x–2.0x).
+ * 3. Hard threshold snapping on minor media-clock wobble (replaced with gentle ±12% PLL steering
+ *    plus a strict forward-monotonicity guard while playing).
+ */
+class DanmakuSmoothClock {
+    private var initialized: Boolean = false
+    private var lastFrameNs: Long = 0L
+    private var lastObservedMediaPosMs: Long = -1L
+    var currentPosMs: Double = 0.0
+        private set
+
+    fun reset(initialPosMs: Long = 0L) {
+        initialized = false
+        lastFrameNs = 0L
+        lastObservedMediaPosMs = -1L
+        currentPosMs = initialPosMs.coerceAtLeast(0L).toDouble()
+    }
+
+    fun step(
+        frameNanos: Long,
+        mediaPosMs: Long,
+        isPlaying: Boolean,
+        playbackSpeed: Float = 1.0f,
+    ): Double {
+        val safeMediaLong = mediaPosMs.coerceAtLeast(0L)
+        val safeMedia = safeMediaLong.toDouble()
+        val safeSpeed = playbackSpeed.coerceIn(0.25f, 4.0f).toDouble()
+
+        if (!initialized || lastFrameNs == 0L) {
+            initialized = true
+            lastFrameNs = frameNanos
+            lastObservedMediaPosMs = safeMediaLong
+            currentPosMs = safeMedia
+            return currentPosMs
+        }
+
+        val dtMs = ((frameNanos - lastFrameNs) / 1_000_000.0).coerceIn(0.0, 50.0)
+        lastFrameNs = frameNanos
+        val mediaSampleChanged = safeMediaLong != lastObservedMediaPosMs
+        lastObservedMediaPosMs = safeMediaLong
+
+        if (!isPlaying) {
+            if (kotlin.math.abs(safeMedia - currentPosMs) > 150.0) {
+                currentPosMs = safeMedia
+            }
+            return currentPosMs
+        }
+
+        val advance = dtMs * safeSpeed
+        val predicted = currentPosMs + advance
+        val drift = safeMedia - predicted
+        val absDrift = kotlin.math.abs(drift)
+
+        currentPosMs = when {
+            absDrift > 900.0 -> safeMedia
+            !mediaSampleChanged || absDrift <= 35.0 -> predicted
+            else -> {
+                val maxCorrection = max(advance * 0.12, 0.4)
+                val correction = (drift * 0.12).coerceIn(-maxCorrection, maxCorrection)
+                val candidate = predicted + correction
+                // Never step backwards on tiny clock wobble during forward playback
+                max(currentPosMs, candidate)
+            }
+        }
+        return currentPosMs
+    }
+}
+
+/**
+ * Pure-Kotlin 60/90/120fps danmaku lane scheduler & renderer model.
+ * Keeps lanes collision-free across the top ~50% of the video stage so subtitles remain clear,
+ * preserves in-flight bullets seamlessly across fullscreen/orientation resizes,
  * freezes smoothly on pause, and re-seeds instantaneously on seek.
  */
 class DanmakuStageEngine(
+    private var topAreaRatio: Float = 0.50f,
+    private var maxLanes: Int = 6,
     private val scrollDurationMs: Long = 8_200L,
     private val fixedDurationMs: Long = 4_000L,
-    private val topAreaRatio: Float = 0.50f,
-    private val maxLanes: Int = 6,
 ) {
     data class RenderedBullet(
         val comment: DanmakuComment,
@@ -1387,31 +1462,54 @@ class DanmakuStageEngine(
 
     private class ActiveBullet(
         val comment: DanmakuComment,
-        val lane: Int,
+        var lane: Int,
         val startTimeMs: Long,
         val durationMs: Long,
-        val textWidthPx: Float,
+        var textWidthPx: Float,
     )
 
     private val activeScroll = ArrayList<ActiveBullet>(64)
     private val activeTop = ArrayList<ActiveBullet>(8)
     private val activeBottom = ArrayList<ActiveBullet>(4)
 
-    private var lastTimelineMs: Long = -1L
+    private var lastTimelineMs: Double = -1.0
     private var nextCursorIdx: Int = 0
     private var lastCommentsIdentity: List<DanmakuComment>? = null
     private var lastCommentsSize: Int = 0
+    private var lastLaneHeightPx: Float = 0f
+
+    fun updateLayout(topAreaRatio: Float, maxLanes: Int) {
+        this.topAreaRatio = topAreaRatio
+        this.maxLanes = maxLanes
+    }
 
     fun reset() {
         activeScroll.clear()
         activeTop.clear()
         activeBottom.clear()
-        lastTimelineMs = -1L
+        lastTimelineMs = -1.0
         nextCursorIdx = 0
+        lastLaneHeightPx = 0f
     }
 
     fun step(
         positionMs: Long,
+        comments: List<DanmakuComment>,
+        canvasWidthPx: Float,
+        canvasHeightPx: Float,
+        laneHeightPx: Float,
+        measureTextWidth: (String) -> Float,
+    ): List<RenderedBullet> = step(
+        positionMs = positionMs.toDouble(),
+        comments = comments,
+        canvasWidthPx = canvasWidthPx,
+        canvasHeightPx = canvasHeightPx,
+        laneHeightPx = laneHeightPx,
+        measureTextWidth = measureTextWidth,
+    )
+
+    fun step(
+        positionMs: Double,
         comments: List<DanmakuComment>,
         canvasWidthPx: Float,
         canvasHeightPx: Float,
@@ -1422,43 +1520,61 @@ class DanmakuStageEngine(
             return emptyList()
         }
         val laneCount = ((canvasHeightPx * topAreaRatio) / laneHeightPx).toInt().coerceIn(3, maxLanes)
-        val safePos = positionMs.coerceAtLeast(0L)
+        val safePos = positionMs.coerceAtLeast(0.0)
+        val safePosLong = safePos.toLong()
+
+        // Smoothly re-measure existing bullets if font size changed (e.g. portrait <-> fullscreen)
+        if (lastLaneHeightPx > 0f && kotlin.math.abs(laneHeightPx - lastLaneHeightPx) > 0.5f) {
+            for (b in activeScroll) {
+                b.textWidthPx = measureTextWidth(b.comment.text).coerceAtLeast(24f)
+                if (b.lane >= laneCount) b.lane = laneCount - 1
+            }
+            for (b in activeTop) {
+                b.textWidthPx = measureTextWidth(b.comment.text).coerceAtLeast(24f)
+                if (b.lane >= laneCount) b.lane = (laneCount - 1).coerceAtLeast(0)
+            }
+            for (b in activeBottom) {
+                b.textWidthPx = measureTextWidth(b.comment.text).coerceAtLeast(24f)
+                b.lane = laneCount - 1
+            }
+        }
+        lastLaneHeightPx = laneHeightPx
 
         // Detect comment list replacement (e.g. progressive segment merge or first arrival)
         val firstLoad = lastCommentsSize == 0 && comments.isNotEmpty()
         val commentsUpdated = comments !== lastCommentsIdentity || comments.size != lastCommentsSize
-        val isSeek = lastTimelineMs < 0L || safePos < lastTimelineMs - 250L || safePos > lastTimelineMs + 1_800L
+        val isSeek = lastTimelineMs < 0.0 || safePos < lastTimelineMs - 300.0 || safePos > lastTimelineMs + 1_800.0
 
         if (isSeek || firstLoad) {
             activeScroll.clear()
             activeTop.clear()
             activeBottom.clear()
             // Re-seed recent bullets within [safePos - 2600ms, safePos] so post-seek / initial screen populates smoothly
-            val windowStart = (safePos - 2_600L).coerceAtLeast(0L)
+            val windowStart = (safePosLong - 2_600L).coerceAtLeast(0L)
             nextCursorIdx = lowerBound(comments, windowStart)
-            spawnUpTo(safePos, comments, canvasWidthPx, laneCount, measureTextWidth)
+            spawnUpTo(safePosLong, comments, canvasWidthPx, laneCount, measureTextWidth)
         } else {
             if (commentsUpdated) {
-                nextCursorIdx = lowerBound(comments, (lastTimelineMs + 1L).coerceAtLeast(0L))
+                nextCursorIdx = lowerBound(comments, (lastTimelineMs.toLong() + 1L).coerceAtLeast(0L))
             }
-            spawnUpTo(safePos, comments, canvasWidthPx, laneCount, measureTextWidth)
+            spawnUpTo(safePosLong, comments, canvasWidthPx, laneCount, measureTextWidth)
         }
 
         lastCommentsIdentity = comments
         lastCommentsSize = comments.size
         lastTimelineMs = safePos
 
-        // Update positions & prune expired bullets
+        // Update positions & prune expired bullets with sub-millisecond floating-point precision
         val out = ArrayList<RenderedBullet>(activeScroll.size + activeTop.size + activeBottom.size)
         val scrollIt = activeScroll.iterator()
         while (scrollIt.hasNext()) {
             val b = scrollIt.next()
-            val elapsed = safePos - b.startTimeMs
-            if (elapsed < 0L || elapsed >= b.durationMs) {
+            val elapsed = safePos - b.startTimeMs.toDouble()
+            if (elapsed < 0.0 || elapsed >= b.durationMs.toDouble()) {
                 scrollIt.remove()
                 continue
             }
-            val frac = elapsed.toFloat() / b.durationMs.toFloat()
+            val frac = (elapsed / b.durationMs.toDouble()).toFloat()
             val xPx = canvasWidthPx - frac * (canvasWidthPx + b.textWidthPx)
             out.add(RenderedBullet(b.comment, b.lane, xPx))
         }
@@ -1466,8 +1582,8 @@ class DanmakuStageEngine(
         val topIt = activeTop.iterator()
         while (topIt.hasNext()) {
             val b = topIt.next()
-            val elapsed = safePos - b.startTimeMs
-            if (elapsed < 0L || elapsed >= b.durationMs) {
+            val elapsed = safePos - b.startTimeMs.toDouble()
+            if (elapsed < 0.0 || elapsed >= b.durationMs.toDouble()) {
                 topIt.remove()
                 continue
             }
@@ -1478,8 +1594,8 @@ class DanmakuStageEngine(
         val bottomIt = activeBottom.iterator()
         while (bottomIt.hasNext()) {
             val b = bottomIt.next()
-            val elapsed = safePos - b.startTimeMs
-            if (elapsed < 0L || elapsed >= b.durationMs) {
+            val elapsed = safePos - b.startTimeMs.toDouble()
+            if (elapsed < 0.0 || elapsed >= b.durationMs.toDouble()) {
                 bottomIt.remove()
                 continue
             }

@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Search as SearchIcon } from 'lucide-react';
 import { type SearchSubmitTrigger, trackEvent } from '../analytics/posthog';
 import {
   buildLiveHotSearchKeywords,
@@ -6,6 +7,10 @@ import {
   readCachedDoubanHotKeywords,
 } from '../engine/douban';
 import { filterAndRankVodItems } from '../engine/searchRelevance';
+import {
+  fetchSearchSuggestions,
+  type SearchSuggestion,
+} from '../engine/searchSuggest';
 import { aggregateSearchAcrossSites } from '../engine/spiderRouter';
 import {
   addSearchKeyword,
@@ -189,6 +194,11 @@ export const SearchView: React.FC<SearchViewProps> = ({
   const [doubanHotKeywords, setDoubanHotKeywords] = useState<string[]>(
     () => readCachedDoubanHotKeywords()?.data || []
   );
+  const [suggestions, setSuggestions] = useState<SearchSuggestion[]>([]);
+  const [suggestOpen, setSuggestOpen] = useState(false);
+  const [activeSuggestIdx, setActiveSuggestIdx] = useState(-1);
+  const suggestAbortRef = useRef<AbortController | null>(null);
+  const inputFocusedRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
   const activeSearchKwRef = useRef<string>(bootState.query);
   const pendingResumeRef = useRef<boolean>(bootState.shouldResume);
@@ -253,6 +263,9 @@ export const SearchView: React.FC<SearchViewProps> = ({
   ) => {
     const clean = kw.trim();
     if (!clean) return;
+    suggestAbortRef.current?.abort();
+    setSuggestOpen(false);
+    setActiveSuggestIdx(-1);
     const trigger: SearchSubmitTrigger = options.trigger ?? 'manual';
 
     const cachedHit = readSearchCache(subscriptionScope, canUseNetdisk, clean);
@@ -450,8 +463,40 @@ export const SearchView: React.FC<SearchViewProps> = ({
   }, [initialQuery, sites.length, subscriptionScope, canUseNetdisk]);
 
   useEffect(() => {
+    const trimmed = query.trim();
+    if (!trimmed || !inputFocusedRef.current) {
+      suggestAbortRef.current?.abort();
+      setSuggestions([]);
+      setSuggestOpen(false);
+      setActiveSuggestIdx(-1);
+      return;
+    }
+    const ac = new AbortController();
+    suggestAbortRef.current?.abort();
+    suggestAbortRef.current = ac;
+    const timer = window.setTimeout(() => {
+      void fetchSearchSuggestions(trimmed, {
+        history,
+        limit: 8,
+        signal: ac.signal,
+      }).then((items) => {
+        if (ac.signal.aborted || !inputFocusedRef.current) return;
+        setSuggestions(items);
+        setSuggestOpen(items.length > 0);
+        setActiveSuggestIdx(-1);
+      });
+    }, 180);
+
+    return () => {
+      window.clearTimeout(timer);
+      ac.abort();
+    };
+  }, [query, history]);
+
+  useEffect(() => {
     return () => {
       abortRef.current?.abort();
+      suggestAbortRef.current?.abort();
     };
   }, []);
 
@@ -503,7 +548,53 @@ export const SearchView: React.FC<SearchViewProps> = ({
               data-testid="search-input"
               placeholder="搜索片名、演员…"
               value={query}
-              onChange={(e) => setQuery(e.target.value)}
+              autoComplete="off"
+              onFocus={() => {
+                inputFocusedRef.current = true;
+                if (query.trim() && suggestions.length > 0) {
+                  setSuggestOpen(true);
+                } else if (query.trim()) {
+                  const ac = new AbortController();
+                  suggestAbortRef.current?.abort();
+                  suggestAbortRef.current = ac;
+                  void fetchSearchSuggestions(query.trim(), {
+                    history,
+                    limit: 8,
+                    signal: ac.signal,
+                  }).then((items) => {
+                    if (ac.signal.aborted || !inputFocusedRef.current) return;
+                    setSuggestions(items);
+                    setSuggestOpen(items.length > 0);
+                  });
+                }
+              }}
+              onBlur={() => {
+                inputFocusedRef.current = false;
+                setSuggestOpen(false);
+                setActiveSuggestIdx(-1);
+              }}
+              onChange={(e) => {
+                inputFocusedRef.current = true;
+                setQuery(e.target.value);
+              }}
+              onKeyDown={(e) => {
+                if (!suggestOpen || suggestions.length === 0) return;
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault();
+                  setActiveSuggestIdx((prev) => (prev + 1) % suggestions.length);
+                } else if (e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  setActiveSuggestIdx((prev) => (prev <= 0 ? suggestions.length - 1 : prev - 1));
+                } else if (e.key === 'Escape') {
+                  setSuggestOpen(false);
+                  setActiveSuggestIdx(-1);
+                } else if (e.key === 'Enter' && activeSuggestIdx >= 0 && suggestions[activeSuggestIdx]) {
+                  e.preventDefault();
+                  const picked = suggestions[activeSuggestIdx].keyword;
+                  inputFocusedRef.current = false;
+                  void runSearch(picked, { trigger: 'manual' });
+                }
+              }}
             />
             {query && (
               <button
@@ -511,10 +602,14 @@ export const SearchView: React.FC<SearchViewProps> = ({
                 className="tv-search-clear-btn"
                 onClick={() => {
                   abortRef.current?.abort();
+                  suggestAbortRef.current?.abort();
                   activeSearchKwRef.current = '';
                   pendingResumeRef.current = false;
                   setSearching(false);
                   setQuery('');
+                  setSuggestions([]);
+                  setSuggestOpen(false);
+                  setActiveSuggestIdx(-1);
                   setResults([]);
                   setSiteFilter('__all__');
                   resetSearchViewMemorySnapshot();
@@ -525,6 +620,50 @@ export const SearchView: React.FC<SearchViewProps> = ({
               >
                 ✕
               </button>
+            )}
+            {suggestOpen && suggestions.length > 0 && (
+              <div
+                className="tv-search-suggest-dropdown"
+                data-testid="search-suggest-dropdown"
+                role="listbox"
+              >
+                {suggestions.map((item, idx) => {
+                  const kw = item.keyword;
+                  const qLower = query.trim().toLowerCase();
+                  const matchIdx = qLower ? kw.toLowerCase().indexOf(qLower) : -1;
+                  return (
+                    <button
+                      key={`${item.source}-${kw}`}
+                      type="button"
+                      role="option"
+                      aria-selected={idx === activeSuggestIdx}
+                      data-testid="search-suggest-item"
+                      className={`tv-search-suggest-item ${idx === activeSuggestIdx ? 'is-active' : ''}`}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        inputFocusedRef.current = false;
+                        void runSearch(kw, { trigger: 'manual' });
+                      }}
+                    >
+                      <SearchIcon size={14} className="tv-search-suggest-icon" />
+                      <span className="tv-search-suggest-text">
+                        {matchIdx >= 0 ? (
+                          <>
+                            {kw.slice(0, matchIdx)}
+                            <mark className="tv-search-suggest-match">
+                              {kw.slice(matchIdx, matchIdx + qLower.length)}
+                            </mark>
+                            {kw.slice(matchIdx + qLower.length)}
+                          </>
+                        ) : (
+                          kw
+                        )}
+                      </span>
+                      {item.tag && <span className="tv-search-suggest-tag">{item.tag}</span>}
+                    </button>
+                  );
+                })}
+              </div>
             )}
           </div>
           <button
@@ -695,8 +834,12 @@ export const SearchView: React.FC<SearchViewProps> = ({
               </>
             ) : (
               <>
-                <h3>{query ? `未找到 “${query}” 相关影片` : '搜索电影、剧集、动漫与综艺'}</h3>
-                {!query && hotKeywords.length > 0 && (
+                <h3>
+                  {activeSearchKwRef.current
+                    ? `未找到 “${activeSearchKwRef.current}” 相关影片`
+                    : '搜索电影、剧集、动漫与综艺'}
+                </h3>
+                {!activeSearchKwRef.current && hotKeywords.length > 0 && (
                   <div className="tv-tags-wrap tv-justify-center" data-testid="search-hot-list">
                     {hotKeywords.slice(0, 10).map((kw) => (
                       <button

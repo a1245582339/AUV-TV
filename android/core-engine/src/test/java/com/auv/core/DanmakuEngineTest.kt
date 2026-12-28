@@ -179,4 +179,108 @@ class DanmakuEngineTest {
         assertEquals("四十秒弹幕", afterSeek[0].comment.text)
         assertNotEquals(frame1[0].comment.text, afterSeek[0].comment.text)
     }
+
+    @Test
+    fun smoothClockEliminates120HzDriftSupportsPlaybackSpeedAndPreventsBackwardsJitter() {
+        val clock = DanmakuSmoothClock()
+        clock.reset(10_000L)
+        var frameNs = 1_000_000_000L
+        var prev = clock.step(frameNs, 10_000L, isPlaying = true, playbackSpeed = 1.0f)
+
+        // Simulate 10 seconds at 120Hz (8.333333ms/frame): zero truncation drift, zero snap jumps
+        val frameStepNs = 8_333_333L
+        for (i in 1..1200) {
+            frameNs += frameStepNs
+            val mediaPos = 10_000L + ((i * frameStepNs) / 1_000_000L)
+            val now = clock.step(frameNs, mediaPos, isPlaying = true, playbackSpeed = 1.0f)
+            val stepDelta = now - prev
+            assertTrue("Expected monotonic forward step, got $stepDelta at frame $i", stepDelta in 7.0..10.0)
+            prev = now
+        }
+        assertTrue("Expected < 20ms total drift after 10s at 120Hz", kotlin.math.abs(prev - 20_000.0) < 20.0)
+
+        // Simulate 2.0x speed: smooth double-speed progression with no periodic snap jumps
+        for (i in 1..120) {
+            frameNs += 16_666_667L
+            val mediaPos = 20_000L + ((i * 33.333333).toLong())
+            val now = clock.step(frameNs, mediaPos, isPlaying = true, playbackSpeed = 2.0f)
+            val stepDelta = now - prev
+            assertTrue("Expected smooth ~33.3ms step at 2x, got $stepDelta", stepDelta in 28.0..38.0)
+            prev = now
+        }
+
+        // Minor backwards media clock wobble (-180ms) must NOT move danmaku backwards
+        val beforeWobble = prev
+        frameNs += 16_666_667L
+        val afterWobble = clock.step(frameNs, beforeWobble.toLong() - 180L, isPlaying = true, playbackSpeed = 1.0f)
+        assertTrue("Danmaku must never jump backwards on small wobble", afterWobble >= beforeWobble)
+
+        // Genuine large seek (+15s) snaps immediately
+        frameNs += 16_666_667L
+        val afterSeek = clock.step(frameNs, beforeWobble.toLong() + 15_000L, isPlaying = true, playbackSpeed = 1.0f)
+        assertEquals(beforeWobble.toLong() + 15_000.0, afterSeek, 1.0)
+    }
+
+    @Test
+    fun stageEnginePreservesInFlightBulletsAcrossFullscreenResize() {
+        val engine = DanmakuStageEngine(topAreaRatio = 0.52f, maxLanes = 5)
+        val comments = listOf(DanmakuComment(1_000L, "全屏切换平滑测试弹幕"))
+
+        val portrait = engine.step(
+            positionMs = 2_000.0,
+            comments = comments,
+            canvasWidthPx = 1080f,
+            canvasHeightPx = 608f,
+            laneHeightPx = 56f,
+            measureTextWidth = { it.length * 36f },
+        )
+        assertEquals(1, portrait.size)
+
+        // Switch to landscape fullscreen without destroying engine
+        engine.updateLayout(topAreaRatio = 0.50f, maxLanes = 6)
+        val landscape = engine.step(
+            positionMs = 2_016.67,
+            comments = comments,
+            canvasWidthPx = 2400f,
+            canvasHeightPx = 1080f,
+            laneHeightPx = 70f,
+            measureTextWidth = { it.length * 45f },
+        )
+        assertEquals(1, landscape.size)
+        assertEquals(portrait[0].comment.text, landscape[0].comment.text)
+        assertEquals(portrait[0].lane, landscape[0].lane)
+    }
+
+    @Test
+    fun playerGestureMathClassifiesZonesAndClampsSeekBrightnessVolume() {
+        assertTrue(PlayerGestureMath.isInEdgeExclusionZone(10f, 300f, 1080f, 608f, 28f))
+        assertFalse(PlayerGestureMath.isInEdgeExclusionZone(200f, 300f, 1080f, 608f, 28f))
+
+        assertEquals(
+            PlayerSlideGestureMode.SEEK,
+            PlayerGestureMath.classifySlideGesture(500f, 1080f, 45f, 8f, 18f),
+        )
+        assertEquals(
+            PlayerSlideGestureMode.BRIGHTNESS,
+            PlayerGestureMath.classifySlideGesture(220f, 1080f, 5f, -40f, 18f),
+        )
+        assertEquals(
+            PlayerSlideGestureMode.VOLUME,
+            PlayerGestureMath.classifySlideGesture(820f, 1080f, -6f, -42f, 18f),
+        )
+
+        val seekFwd = PlayerGestureMath.computeSeekTarget(60_000L, 600_000L, 270f, 1080f)
+        assertEquals(90_000L, seekFwd.targetMs)
+        assertEquals(30_000L, seekFwd.deltaMs)
+
+        val seekClamp = PlayerGestureMath.computeSeekTarget(5_000L, 600_000L, -500f, 1080f)
+        assertEquals(0L, seekClamp.targetMs)
+
+        val upBright = PlayerGestureMath.computeVerticalFraction(0.4f, -195f, 600f, 0.01f, 1f)
+        assertEquals(0.9f, upBright, 0.02f)
+
+        assertEquals(8, PlayerGestureMath.fractionToVolumeIndex(0.5f, 15))
+        assertEquals(0, PlayerGestureMath.fractionToVolumeIndex(-0.2f, 15))
+        assertEquals(15, PlayerGestureMath.fractionToVolumeIndex(1.2f, 15))
+    }
 }
