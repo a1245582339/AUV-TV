@@ -1,6 +1,7 @@
 use super::{
-    extras_dir_re, extract_pan123_share_key, format_episode_label, sort_share_files, url_dec,
-    url_enc, video_ext_re, NetdiskRuntime, BROWSER_HTML_UA, PAN123_API_HOSTS, PAN123_ORIGIN,
+    extras_dir_re, extract_pan123_share_key, format_episode_label, is_cloud_share_dead,
+    is_upstream_auth_failure, sort_share_files, url_dec, url_enc, video_ext_re, NetdiskRuntime,
+    ShareListOutcome, BROWSER_HTML_UA, PAN123_API_HOSTS, PAN123_ORIGIN,
 };
 use crate::error::{AuvError, AuvResult};
 use crate::http::HttpRequest;
@@ -10,20 +11,26 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use url::Url;
 
-pub async fn list_share_episodes(rt: &NetdiskRuntime, share_url: &str) -> AuvResult<Vec<VodEpisode>> {
+pub async fn list_share_episodes_outcome(
+    rt: &NetdiskRuntime,
+    share_url: &str,
+) -> AuvResult<ShareListOutcome> {
     let Some((share_key, share_pwd)) = extract_pan123_share_key(share_url) else {
-        return Ok(Vec::new());
+        return Ok(ShareListOutcome::default());
     };
     let authed = !rt.credentials().pan123_token.trim().is_empty();
-    let mut collected: HashMap<String, (String, String, String, u64, String, String)> = HashMap::new();
+    let mut collected: HashMap<String, (String, String, String, u64, String, String)> =
+        HashMap::new();
+    let mut saw_dead = false;
+    let mut saw_auth = false;
 
     for &host in PAN123_API_HOSTS {
         let mut parents = vec![("0".to_string(), String::new())];
-        for _ in 0..3 {
+        for _ in 0..4 {
             if parents.is_empty() {
                 break;
             }
-            let batch: Vec<(String, String)> = parents.drain(..).take(6).collect();
+            let batch: Vec<(String, String)> = parents.drain(..).take(8).collect();
             let mut next = Vec::new();
             for (pid, label) in batch {
                 let Ok(mut u) = Url::parse(&format!("{}/b/api/share/get", host)) else {
@@ -47,6 +54,14 @@ pub async fn list_share_episodes(rt: &NetdiskRuntime, share_url: &str) -> AuvRes
                     continue;
                 };
                 let val: Value = res.json().unwrap_or(Value::Null);
+                let code = val.get("code").and_then(|v| v.as_i64());
+                let msg = val.get("message").and_then(|v| v.as_str());
+                if is_cloud_share_dead(code, None, msg) || matches!(code, Some(5103) | Some(5104)) {
+                    saw_dead = true;
+                }
+                if is_upstream_auth_failure(res.status, code, None, msg) {
+                    saw_auth = true;
+                }
                 for it in val
                     .pointer("/data/InfoList")
                     .and_then(|v| v.as_array())
@@ -57,16 +72,28 @@ pub async fn list_share_episodes(rt: &NetdiskRuntime, share_url: &str) -> AuvRes
                         .get("FileId")
                         .map(|v| v.to_string().trim_matches('"').to_string())
                         .unwrap_or_default();
-                    let name = it.get("FileName").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let name = it
+                        .get("FileName")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
                     let ty = it.get("Type").and_then(|v| v.as_i64()).unwrap_or(0);
                     if ty == 1 {
                         if !extras_dir_re().is_match(name.trim()) {
                             next.push((fid, name));
                         }
                     } else if video_ext_re().is_match(&name) {
-                        let s3 = it.get("S3KeyFlag").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let s3 = it
+                            .get("S3KeyFlag")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
                         let size = it.get("Size").and_then(|v| v.as_u64()).unwrap_or(0);
-                        let etag = it.get("Etag").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let etag = it
+                            .get("Etag")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
                         collected.insert(fid.clone(), (fid, name, s3, size, etag, label.clone()));
                     }
                 }
@@ -82,7 +109,7 @@ pub async fn list_share_episodes(rt: &NetdiskRuntime, share_url: &str) -> AuvRes
         collected.into_values().collect();
     sort_share_files(&mut list, |(_, n, _, _, _, _)| n.as_str());
     let total = list.len();
-    Ok(list
+    let episodes: Vec<VodEpisode> = list
         .into_iter()
         .enumerate()
         .map(|(idx, (fid, fname, s3, size, etag, flabel))| {
@@ -108,7 +135,17 @@ pub async fn list_share_episodes(rt: &NetdiskRuntime, share_url: &str) -> AuvRes
                 headers: HashMap::new(),
             }
         })
-        .collect())
+        .collect();
+
+    Ok(ShareListOutcome {
+        share_dead: episodes.is_empty() && saw_dead,
+        auth_required: episodes.is_empty() && !saw_dead && (saw_auth || !authed),
+        episodes,
+    })
+}
+
+pub async fn list_share_episodes(rt: &NetdiskRuntime, share_url: &str) -> AuvResult<Vec<VodEpisode>> {
+    Ok(list_share_episodes_outcome(rt, share_url).await?.episodes)
 }
 
 pub async fn resolve_play_playback(
@@ -116,7 +153,33 @@ pub async fn resolve_play_playback(
     proto_url: &str,
 ) -> AuvResult<ResolvedStream> {
     let token = rt.credentials().pan123_token;
-    let body = proto_url.strip_prefix("nd:pan123:file:").unwrap_or(proto_url);
+
+    if proto_url.starts_with("nd:pan123:share:") {
+        let share_url = url_dec(&proto_url["nd:pan123:share:".len()..]);
+        let outcome = list_share_episodes_outcome(rt, &share_url).await?;
+        if outcome.share_dead {
+            return Err(AuvError::ShareDead(
+                "该 123 云盘分享已失效，请切换其他线路".into(),
+            ));
+        }
+        if let Some(first) = outcome.episodes.first() {
+            return Box::pin(resolve_play_playback(rt, &first.url)).await;
+        }
+        if outcome.auth_required || token.trim().is_empty() {
+            return Err(AuvError::auth_required(
+                CloudProvider::Pan123,
+                "请先登录 123 云盘",
+            ));
+        }
+        return Err(AuvError::ShareDead(
+            "该 123 云盘分享未找到可播视频，请切换其他线路".into(),
+        ));
+    }
+
+    let body = proto_url
+        .strip_prefix("nd:pan123:raw:")
+        .or_else(|| proto_url.strip_prefix("nd:pan123:file:"))
+        .unwrap_or(proto_url);
     let tokens: Vec<&str> = body.split(':').collect();
     let share_key = url_dec(tokens.first().copied().unwrap_or(""));
     let file_id = tokens.get(2).copied().unwrap_or("0");
@@ -125,6 +188,7 @@ pub async fn resolve_play_playback(
     let etag = url_dec(tokens.get(5).copied().unwrap_or(""));
     let file_name = url_dec(tokens.get(6).copied().unwrap_or("video.mp4"));
 
+    let mut saw_auth_error = false;
     for &host in PAN123_API_HOSTS {
         let mut req = HttpRequest::post_json(
             format!("{}/b/api/share/download/info", host),
@@ -152,6 +216,12 @@ pub async fn resolve_play_playback(
         }
         if let Ok(res) = rt.transport.send(req).await {
             let val: Value = res.json().unwrap_or(Value::Null);
+            let code = val.get("code").and_then(|v| v.as_i64());
+            let msg = val.get("message").and_then(|v| v.as_str());
+            if is_upstream_auth_failure(res.status, code, None, msg) {
+                saw_auth_error = true;
+                continue;
+            }
             if let Some(dl) = val.pointer("/data/DownloadURL").and_then(|v| v.as_str()) {
                 if !dl.is_empty() {
                     let proxied = rt.proxied_media_url(
@@ -164,6 +234,9 @@ pub async fn resolve_play_playback(
                             ..Default::default()
                         },
                     );
+                    let mut headers = HashMap::new();
+                    headers.insert("User-Agent".into(), BROWSER_HTML_UA.into());
+                    headers.insert("Referer".into(), format!("{}/", PAN123_ORIGIN));
                     return Ok(ResolvedStream {
                         stream_url: proxied,
                         raw_url: dl.to_string(),
@@ -174,11 +247,23 @@ pub async fn resolve_play_playback(
                             "mp4".to_string()
                         },
                         resolution_label: Some("原画".to_string()),
-                        headers: HashMap::new(),
+                        headers,
                     });
                 }
             }
         }
     }
-    Err(AuvError::Other("无法获取 123 云盘直链，请登录或切换其他线路".into()))
+    if saw_auth_error || token.trim().is_empty() {
+        return Err(AuvError::auth_required(
+            CloudProvider::Pan123,
+            if token.trim().is_empty() {
+                "请先登录 123 云盘"
+            } else {
+                "123 云盘登录已失效，请重新登录"
+            },
+        ));
+    }
+    Err(AuvError::Other(
+        "无法获取 123 云盘直链，请登录或切换其他线路".into(),
+    ))
 }

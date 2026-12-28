@@ -876,6 +876,12 @@ internal open class UniffiVTableCallbackInterfaceNativeSpiderCallback(
 
 
 
+
+
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -912,13 +918,19 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_auv_core_ffi_fn_method_auvnativecore_check_followed_updates_json(`ptr`: Pointer,`followsJson`: RustBuffer.ByValue,`maxSitesPerItem`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_auv_core_ffi_fn_method_auvnativecore_cloud_cleanup_temp_json(`ptr`: Pointer,`provider`: RustBuffer.ByValue,`keep`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_auv_core_ffi_fn_method_auvnativecore_cloud_list_dir_json(`ptr`: Pointer,`provider`: RustBuffer.ByValue,`dirId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_auv_core_ffi_fn_method_auvnativecore_cloud_pan123_login(`ptr`: Pointer,`passport`: RustBuffer.ByValue,`password`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_auv_core_ffi_fn_method_auvnativecore_cloud_purge_all_temp(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_auv_core_ffi_fn_method_auvnativecore_cloud_qr_poll_json(`ptr`: Pointer,`sessionJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_auv_core_ffi_fn_method_auvnativecore_cloud_qr_start_json(`ptr`: Pointer,`provider`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_auv_core_ffi_fn_method_auvnativecore_cloud_release_temp_for_episode_json(`ptr`: Pointer,`episodeUrl`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_auv_core_ffi_fn_method_auvnativecore_count_real_episodes(`ptr`: Pointer,`vodPlayUrl`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1106,13 +1118,19 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_auv_core_ffi_checksum_method_auvnativecore_check_followed_updates_json(
     ): Short
+    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_cloud_cleanup_temp_json(
+    ): Short
     fun uniffi_auv_core_ffi_checksum_method_auvnativecore_cloud_list_dir_json(
     ): Short
     fun uniffi_auv_core_ffi_checksum_method_auvnativecore_cloud_pan123_login(
     ): Short
+    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_cloud_purge_all_temp(
+    ): Short
     fun uniffi_auv_core_ffi_checksum_method_auvnativecore_cloud_qr_poll_json(
     ): Short
     fun uniffi_auv_core_ffi_checksum_method_auvnativecore_cloud_qr_start_json(
+    ): Short
+    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_cloud_release_temp_for_episode_json(
     ): Short
     fun uniffi_auv_core_ffi_checksum_method_auvnativecore_count_real_episodes(
     ): Short
@@ -1217,16 +1235,25 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_check_followed_updates_json() != 34851.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_cloud_cleanup_temp_json() != 35819.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_cloud_list_dir_json() != 30550.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_cloud_pan123_login() != 13326.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_cloud_purge_all_temp() != 6764.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_cloud_qr_poll_json() != 39895.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_cloud_qr_start_json() != 52134.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_cloud_release_temp_for_episode_json() != 54671.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_count_real_episodes() != 54585.toShort()) {
@@ -1708,13 +1735,19 @@ public interface AuvNativeCoreInterface {
     
     fun `checkFollowedUpdatesJson`(`followsJson`: kotlin.String, `maxSitesPerItem`: kotlin.UInt): kotlin.String
     
+    fun `cloudCleanupTempJson`(`provider`: kotlin.String, `keep`: List<kotlin.String>): kotlin.String
+    
     fun `cloudListDirJson`(`provider`: kotlin.String, `dirId`: kotlin.String): kotlin.String
     
     fun `cloudPan123Login`(`passport`: kotlin.String, `password`: kotlin.String): kotlin.String
     
+    fun `cloudPurgeAllTemp`(): kotlin.String
+    
     fun `cloudQrPollJson`(`sessionJson`: kotlin.String): kotlin.String
     
     fun `cloudQrStartJson`(`provider`: kotlin.String): kotlin.String
+    
+    fun `cloudReleaseTempForEpisodeJson`(`episodeUrl`: kotlin.String): kotlin.String
     
     fun `countRealEpisodes`(`vodPlayUrl`: kotlin.String): NativeRealEpisodeCount
     
@@ -1919,6 +1952,19 @@ open class AuvNativeCore: Disposable, AutoCloseable, AuvNativeCoreInterface {
     
 
     
+    @Throws(NativeCoreException::class)override fun `cloudCleanupTempJson`(`provider`: kotlin.String, `keep`: List<kotlin.String>): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeCoreException) { _status ->
+    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_cloud_cleanup_temp_json(
+        it, FfiConverterString.lower(`provider`),FfiConverterSequenceString.lower(`keep`),_status)
+}
+    }
+    )
+    }
+    
+
+    
     @Throws(NativeCoreException::class)override fun `cloudListDirJson`(`provider`: kotlin.String, `dirId`: kotlin.String): kotlin.String {
             return FfiConverterString.lift(
     callWithPointer {
@@ -1945,6 +1991,19 @@ open class AuvNativeCore: Disposable, AutoCloseable, AuvNativeCoreInterface {
     
 
     
+    @Throws(NativeCoreException::class)override fun `cloudPurgeAllTemp`(): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeCoreException) { _status ->
+    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_cloud_purge_all_temp(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    
     @Throws(NativeCoreException::class)override fun `cloudQrPollJson`(`sessionJson`: kotlin.String): kotlin.String {
             return FfiConverterString.lift(
     callWithPointer {
@@ -1964,6 +2023,19 @@ open class AuvNativeCore: Disposable, AutoCloseable, AuvNativeCoreInterface {
     uniffiRustCallWithError(NativeCoreException) { _status ->
     UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_cloud_qr_start_json(
         it, FfiConverterString.lower(`provider`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(NativeCoreException::class)override fun `cloudReleaseTempForEpisodeJson`(`episodeUrl`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeCoreException) { _status ->
+    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_cloud_release_temp_for_episode_json(
+        it, FfiConverterString.lower(`episodeUrl`),_status)
 }
     }
     )

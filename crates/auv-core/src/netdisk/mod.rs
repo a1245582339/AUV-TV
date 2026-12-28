@@ -1,5 +1,6 @@
 pub mod ali;
 pub mod baidu;
+pub mod cleanup;
 pub mod pan123;
 pub mod quark;
 pub mod sync_storage;
@@ -75,6 +76,23 @@ pub struct AliSession {
     pub expires_at: Instant,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackedTempFile {
+    pub provider: CloudProvider,
+    pub item_id: String,
+    pub file_name: String,
+    pub extra_drive_id: Option<String>,
+    pub episode_url: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ShareListOutcome {
+    pub episodes: Vec<VodEpisode>,
+    pub share_dead: bool,
+    pub auth_required: bool,
+}
+
 pub struct NetdiskRuntime {
     pub transport: Arc<dyn HttpTransport>,
     pub store: Arc<dyn SecretStore>,
@@ -85,6 +103,7 @@ pub struct NetdiskRuntime {
     pub last_puus_flush: Mutex<HashMap<CloudProvider, Instant>>,
     pub ali_session_cache: Mutex<HashMap<String, AliSession>>,
     pub baidu_svip_cache: Mutex<HashMap<String, (bool, Instant)>>,
+    pub active_temp_files: Mutex<HashMap<String, Vec<TrackedTempFile>>>,
 }
 
 impl NetdiskRuntime {
@@ -104,7 +123,65 @@ impl NetdiskRuntime {
             last_puus_flush: Mutex::new(HashMap::new()),
             ali_session_cache: Mutex::new(HashMap::new()),
             baidu_svip_cache: Mutex::new(HashMap::new()),
+            active_temp_files: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn has_credentials(&self, provider: CloudProvider) -> bool {
+        let creds = self.credentials();
+        match provider {
+            CloudProvider::Quark => !creds.quark_cookie.trim().is_empty(),
+            CloudProvider::Uc => !creds.uc_cookie.trim().is_empty(),
+            CloudProvider::Baidu => !creds.baidu_cookie.trim().is_empty(),
+            CloudProvider::Ali => !creds.ali_refresh_token.trim().is_empty(),
+            CloudProvider::Pan123 => !creds.pan123_token.trim().is_empty(),
+            CloudProvider::Bili => !creds.bili_cookie.trim().is_empty(),
+        }
+    }
+
+    pub fn track_temp_file(&self, file: TrackedTempFile) {
+        if file.item_id.trim().is_empty() || file.item_id == "0" || file.item_id == "/" {
+            return;
+        }
+        let key = normalize_temp_episode_key(&file.episode_url);
+        if let Ok(mut g) = self.active_temp_files.lock() {
+            let list = g.entry(key).or_default();
+            if !list
+                .iter()
+                .any(|x| x.provider == file.provider && x.item_id == file.item_id)
+            {
+                list.push(file);
+            }
+        }
+    }
+
+    pub fn take_tracked_temp_for_episode(&self, episode_url: &str) -> Vec<TrackedTempFile> {
+        let Ok(mut g) = self.active_temp_files.lock() else {
+            return Vec::new();
+        };
+        let trimmed = episode_url.trim();
+        if trimmed.is_empty() {
+            return g.drain().flat_map(|(_, v)| v).collect();
+        }
+        let key = normalize_temp_episode_key(trimmed);
+        if let Some(items) = g.remove(&key) {
+            return items;
+        }
+        if let Some(items) = g.remove(trimmed) {
+            return items;
+        }
+        Vec::new()
+    }
+
+    pub fn active_tracked_ids_for_provider(&self, provider: CloudProvider) -> Vec<String> {
+        let Ok(g) = self.active_temp_files.lock() else {
+            return Vec::new();
+        };
+        g.values()
+            .flatten()
+            .filter(|it| it.provider == provider)
+            .map(|it| it.item_id.clone())
+            .collect()
     }
 
     pub fn credentials(&self) -> CloudCredentials {
@@ -361,7 +438,7 @@ pub fn compact_cookie_for_url(raw: &str) -> String {
             if matches!(
                 key,
                 "__pus" | "__puus" | "__kp" | "__uid" | "__pugs" | "_UP_A4A_11_" | "_UP_D_"
-                    | "BDUSS" | "STOKEN" | "BDCLND" | "PANPSC" | "BAIDUID"
+                    | "BDUSS" | "BDUSS_BFESS" | "STOKEN" | "BDCLND" | "PANPSC" | "BAIDUID"
             ) && !v.trim().is_empty()
             {
                 keep.push(format!("{}={}", key, v.trim()));
@@ -455,9 +532,22 @@ pub fn format_episode_label(
     (name, sub)
 }
 
+fn normalize_temp_episode_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    for prov in ["quark", "uc", "baidu", "ali", "pan123"] {
+        for mode in ["raw", "hls", "file"] {
+            let prefix = format!("nd:{}:{}:", prov, mode);
+            if let Some(rest) = trimmed.strip_prefix(&prefix) {
+                return format!("nd:{}:{}", prov, rest);
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
 pub fn extract_quark_pwd_id(share_url: &str) -> Option<(String, String)> {
     static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"(?i)pan\.quark\.cn/s/([A-Za-z0-9]+)").unwrap());
+    let re = RE.get_or_init(|| Regex::new(r"(?i)(?:pan|drive)\.quark\.cn/s/([A-Za-z0-9]+)").unwrap());
     let pwd_id = re.captures(share_url)?.get(1)?.as_str().to_string();
     let passcode = extract_passcode_param(share_url);
     Some((pwd_id, passcode))
@@ -465,19 +555,35 @@ pub fn extract_quark_pwd_id(share_url: &str) -> Option<(String, String)> {
 
 pub fn extract_uc_pwd_id(share_url: &str) -> Option<(String, String)> {
     static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"(?i)drive\.uc\.cn/s/([A-Za-z0-9]+)").unwrap());
+    let re = RE.get_or_init(|| Regex::new(r"(?i)(?:drive|fast)\.uc\.cn/s/([A-Za-z0-9]+)").unwrap());
     let pwd_id = re.captures(share_url)?.get(1)?.as_str().to_string();
     let passcode = extract_passcode_param(share_url);
     Some((pwd_id, passcode))
 }
 
 pub fn extract_baidu_surl(share_url: &str) -> Option<(String, String, String)> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r"(?i)pan\.baidu\.com/s/([A-Za-z0-9_-]+)").unwrap()
+    static PATH_RE: OnceLock<Regex> = OnceLock::new();
+    let path_re = PATH_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:pan|yun)\.baidu\.com/s/([A-Za-z0-9_-]+)").unwrap()
     });
-    let full_key = re.captures(share_url)?.get(1)?.as_str().to_string();
-    let surl_no1 = full_key.strip_prefix('1').unwrap_or(&full_key).to_string();
+    if let Some(cap) = path_re.captures(share_url) {
+        let full_key = cap.get(1)?.as_str().to_string();
+        let surl_no1 = full_key.strip_prefix('1').unwrap_or(&full_key).to_string();
+        let passcode = extract_passcode_param(share_url);
+        return Some((surl_no1, full_key, passcode));
+    }
+    static INIT_RE: OnceLock<Regex> = OnceLock::new();
+    let init_re = INIT_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:pan|yun)\.baidu\.com/(?:share|wap)/init\?[^#\s]*surl=([A-Za-z0-9_-]+)")
+            .unwrap()
+    });
+    let raw_surl = init_re.captures(share_url)?.get(1)?.as_str().to_string();
+    let surl_no1 = raw_surl.strip_prefix('1').unwrap_or(&raw_surl).to_string();
+    let full_key = if raw_surl.starts_with('1') {
+        raw_surl
+    } else {
+        format!("1{}", raw_surl)
+    };
     let passcode = extract_passcode_param(share_url);
     Some((surl_no1, full_key, passcode))
 }
@@ -495,7 +601,7 @@ pub fn extract_ali_share_id(share_url: &str) -> Option<(String, String)> {
 pub fn extract_pan123_share_key(share_url: &str) -> Option<(String, String)> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:123pan\.(?:com|cn)|123\d{3}\.com)/s/([A-Za-z0-9_-]+)").unwrap()
+        Regex::new(r"(?i)(?:123pan\.(?:com|cn)|123\d{3}\.(?:com|cn))/s/([A-Za-z0-9_-]+)").unwrap()
     });
     let mut share_key = re.captures(share_url)?.get(1)?.as_str().to_string();
     let mut pwd = extract_passcode_param(share_url);
@@ -512,7 +618,8 @@ pub fn extract_pan123_share_key(share_url: &str) -> Option<(String, String)> {
 fn extract_passcode_param(share_url: &str) -> String {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
-        Regex::new(r"(?i)[?&](?:pwd|passcode|password)=([A-Za-z0-9]{4,12})").unwrap()
+        Regex::new(r"(?i)(?:[?&#](?:pwd|passcode|password)=|提取码[:：\s]*)([A-Za-z0-9]{4,12})")
+            .unwrap()
     });
     re.captures(share_url)
         .and_then(|c| c.get(1))
@@ -535,19 +642,83 @@ pub fn is_aggregate_pan_site(site: &TvBoxSite) -> bool {
 }
 
 pub fn detect_provider_from_share_url(url: &str) -> Option<CloudProvider> {
-    let lower = url.to_ascii_lowercase();
-    if lower.contains("pan.quark.cn/s/") {
+    let trimmed = url.trim().strip_prefix("push://").unwrap_or(url.trim());
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("pan.quark.cn/s/") || lower.contains("drive.quark.cn/s/") {
         Some(CloudProvider::Quark)
-    } else if lower.contains("drive.uc.cn/s/") {
+    } else if lower.contains("drive.uc.cn/s/") || lower.contains("fast.uc.cn/s/") {
         Some(CloudProvider::Uc)
-    } else if lower.contains("pan.baidu.com/s/") {
+    } else if lower.contains("pan.baidu.com/s/")
+        || lower.contains("yun.baidu.com/s/")
+        || lower.contains("pan.baidu.com/share/init")
+        || lower.contains("yun.baidu.com/share/init")
+        || lower.contains("pan.baidu.com/wap/init")
+    {
         Some(CloudProvider::Baidu)
     } else if lower.contains("alipan.com/s/") || lower.contains("aliyundrive.com/s/") {
         Some(CloudProvider::Ali)
     } else if lower.contains("123pan.")
-        || lower.contains("123684.com")
-        || lower.contains("123865.com")
-        || lower.contains("123912.com")
+        || lower.contains("123684.")
+        || lower.contains("123865.")
+        || lower.contains("123912.")
+        || lower.contains("123592.")
+        || lower.contains("123957.")
+    {
+        Some(CloudProvider::Pan123)
+    } else {
+        None
+    }
+}
+
+/// Detects which cloud netdisk a play line or episode URL belongs to — covers both raw share URLs,
+/// `nd:<provider>:*` protocol URLs, and unexpanded DEX spider line names (夸父/优汐/嘟嘟/阿狸/123盘).
+pub fn detect_provider_from_line_or_url(line_name: &str, url: &str) -> Option<CloudProvider> {
+    if let Some(p) = detect_provider_from_share_url(url) {
+        return Some(p);
+    }
+    let u_lower = url.trim().to_ascii_lowercase();
+    if u_lower.starts_with("nd:quark:")
+        || u_lower.starts_with("quark:")
+        || u_lower.starts_with("quark-direct:")
+        || u_lower.starts_with("quark-share:")
+    {
+        return Some(CloudProvider::Quark);
+    }
+    if u_lower.starts_with("nd:uc:") {
+        return Some(CloudProvider::Uc);
+    }
+    if u_lower.starts_with("nd:baidu:") {
+        return Some(CloudProvider::Baidu);
+    }
+    if u_lower.starts_with("nd:ali:") {
+        return Some(CloudProvider::Ali);
+    }
+    if u_lower.starts_with("nd:pan123:") {
+        return Some(CloudProvider::Pan123);
+    }
+
+    let combined = format!("{} {}", line_name, url);
+    let lower = combined.to_ascii_lowercase();
+    if combined.contains("夸父") || combined.contains("夸克") || lower.contains("quark") {
+        Some(CloudProvider::Quark)
+    } else if combined.contains("优汐") || lower.contains("uc网盘") || lower.contains("uc云盘") {
+        Some(CloudProvider::Uc)
+    } else if combined.contains("嘟嘟")
+        || combined.contains("百度")
+        || combined.contains("度盘")
+        || lower.contains("baidu")
+    {
+        Some(CloudProvider::Baidu)
+    } else if combined.contains("阿狸")
+        || combined.contains("阿里")
+        || lower.contains("alipan")
+        || lower.contains("aliyun")
+    {
+        Some(CloudProvider::Ali)
+    } else if combined.contains("123盘")
+        || combined.contains("123云盘")
+        || lower.contains("pan123")
+        || lower.contains("123pan")
     {
         Some(CloudProvider::Pan123)
     } else {
@@ -682,18 +853,59 @@ pub async fn probe_share_detail(
     site_key: &str,
     site_name: &str,
 ) -> AuvResult<VodDetail> {
-    let episodes = match provider {
-        CloudProvider::Quark => quark::list_share_episodes(rt, share_url).await?,
-        CloudProvider::Uc => uc::list_share_episodes(rt, share_url).await?,
-        CloudProvider::Baidu => baidu::list_share_episodes(rt, share_url).await?,
-        CloudProvider::Ali => ali::list_share_episodes(rt, share_url).await?,
-        CloudProvider::Pan123 => pan123::list_share_episodes(rt, share_url).await?,
-        CloudProvider::Bili => Vec::new(),
+    let clean_share_url = share_url.trim().strip_prefix("push://").unwrap_or(share_url.trim());
+    let outcome_res = match provider {
+        CloudProvider::Quark => quark::list_share_episodes_outcome(rt, clean_share_url).await,
+        CloudProvider::Uc => uc::list_share_episodes_outcome(rt, clean_share_url).await,
+        CloudProvider::Baidu => baidu::list_share_episodes_outcome(rt, clean_share_url).await,
+        CloudProvider::Ali => ali::list_share_episodes_outcome(rt, clean_share_url).await,
+        CloudProvider::Pan123 => pan123::list_share_episodes_outcome(rt, clean_share_url).await,
+        CloudProvider::Bili => Ok(ShareListOutcome::default()),
     };
 
-    let play_lines = build_dual_quality_lines(provider, share_url, site_key, site_name, episodes);
+    let outcome = match outcome_res {
+        Ok(o) => o,
+        Err(AuvError::AuthRequired { .. }) => ShareListOutcome {
+            episodes: Vec::new(),
+            share_dead: false,
+            auth_required: true,
+        },
+        Err(AuvError::ShareDead(_)) => ShareListOutcome {
+            episodes: Vec::new(),
+            share_dead: true,
+            auth_required: false,
+        },
+        Err(_) => ShareListOutcome {
+            episodes: Vec::new(),
+            share_dead: false,
+            auth_required: !rt.has_credentials(provider),
+        },
+    };
+
+    let episodes = if !outcome.episodes.is_empty() {
+        outcome.episodes
+    } else if !outcome.share_dead && (outcome.auth_required || !rt.has_credentials(provider)) {
+        // Never hide a live share behind "该资源暂无可播选集" when listing failed without login:
+        // surface an auth-gated line whose episode URL triggers `AuthRequired(provider)` on tap.
+        vec![VodEpisode {
+            name: format!("登录{}查看选集", provider.display_name()),
+            sub_label: Some("需登录网盘".to_string()),
+            url: format!("nd:{}:share:{}", provider.as_str(), url_enc(clean_share_url)),
+            is_4k: false,
+            is_mkv: false,
+            is_magnet: false,
+            netdisk_type: Some(provider),
+            requires_auth: true,
+            headers: HashMap::new(),
+        }]
+    } else {
+        Vec::new()
+    };
+
+    let play_lines =
+        build_dual_quality_lines(provider, clean_share_url, site_key, site_name, episodes);
     Ok(VodDetail {
-        vod_id: format!("ndshare::{}:{}", provider.as_str(), url_enc(share_url)),
+        vod_id: format!("ndshare::{}:{}", provider.as_str(), url_enc(clean_share_url)),
         vod_name: title.to_string(),
         vod_pic: String::new(),
         site_key: site_key.to_string(),
