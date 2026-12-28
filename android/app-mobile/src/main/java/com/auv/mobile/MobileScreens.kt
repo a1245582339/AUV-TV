@@ -765,72 +765,62 @@ fun MobileRootScreen(vm: MobileViewModel) {
         }
 
         availableUpdate?.let { upd ->
+            val versionTag = "v${upd.version.trimStart('v', 'V')}"
             AlertDialog(
                 onDismissRequest = {
                     if (downloadState == null) vm.dismissUpdate()
                 },
                 containerColor = CinemaTheme.SurfacePanel,
                 shape = RoundedCornerShape(22.dp),
-                title = { Text("发现新版本 v${upd.version}", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold) },
+                title = {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "发现新版本",
+                            color = CinemaTheme.TextPrimary,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(CinemaTheme.AccentCyanSoft)
+                                .border(1.dp, CinemaTheme.AccentCyanBorder, RoundedCornerShape(999.dp))
+                                .padding(horizontal = 10.dp, vertical = 3.dp),
+                        ) {
+                            Text(
+                                text = versionTag,
+                                color = CinemaTheme.AccentCyan,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                style = TextStyle(fontFeatureSettings = "tnum"),
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+                },
                 text = {
-                    Column {
-                        Text(upd.notes.ifBlank { "包含最新播放与界面优化，建议更新。" }, color = CinemaTheme.TextSecondary, fontSize = 13.sp)
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            text = upd.notes.ifBlank { "包含最新播放与界面优化，建议更新。" },
+                            color = CinemaTheme.TextSecondary,
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp,
+                            maxLines = 5,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                         downloadState?.let { ds ->
-                            val frac = ds.fraction.coerceIn(0f, 1f)
-                            val pct = (frac * 100f).toInt()
-                            val leftLabel = ds.stageLabel.ifBlank { "正在下载 $pct%" }
-                            val rightLabel = buildString {
-                                if (ds.speedBytesPerSec > 0L) {
-                                    append(ApkUpdater.formatDownloadSpeed(ds.speedBytesPerSec))
-                                } else if (ds.stageLabel.isBlank()) {
-                                    append("0 KB/s")
-                                }
-                                if (ds.totalBytes > 0L) {
-                                    if (isNotEmpty()) append(" · ")
-                                    append("${ApkUpdater.formatByteSize(ds.downloadedBytes)} / ${ApkUpdater.formatByteSize(ds.totalBytes)}")
-                                } else if (ds.downloadedBytes > 0L) {
-                                    if (isNotEmpty()) append(" · ")
-                                    append(ApkUpdater.formatByteSize(ds.downloadedBytes))
-                                }
-                            }
                             Spacer(Modifier.height(14.dp))
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(5.dp)
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .background(Color(0x2E94E2FF)),
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth(if (ds.stageLabel.isNotBlank() && frac <= 0f) 0.06f else frac)
-                                        .fillMaxHeight()
-                                        .clip(RoundedCornerShape(999.dp))
-                                        .background(CinemaTheme.ProgressGradientBrush),
-                                )
-                            }
-                            Spacer(Modifier.height(6.dp))
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    text = leftLabel,
-                                    color = CinemaTheme.TextPrimary,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Medium,
-                                )
-                                if (rightLabel.isNotBlank()) {
-                                    Text(
-                                        text = rightLabel,
-                                        color = CinemaTheme.AccentCyan,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        style = TextStyle(fontFeatureSettings = "tnum"),
-                                    )
-                                }
-                            }
+                            MobileUpdateDownloadProgressCard(ds = ds)
                         }
                     }
                 },
@@ -879,6 +869,149 @@ fun MobileRootScreen(vm: MobileViewModel) {
                         Text(if (downloadState != null) "取消下载" else "稍后再说", color = CinemaTheme.TextMuted)
                     }
                 },
+            )
+        }
+    }
+}
+
+@Composable
+private fun MobileUpdateDownloadProgressCard(ds: ApkDownloadProgress) {
+    val frac = ds.fraction.coerceIn(0f, 1f)
+    val pct = (frac * 100f).toInt()
+    val isPreparing = ds.stageLabel.isNotBlank() && frac <= 0f && ds.downloadedBytes <= 0L
+    val statusLabel = ds.stageLabel.ifBlank { "正在下载安装包" }
+    val percentText = when {
+        isPreparing -> "0%"
+        ds.totalBytes > 0L || frac > 0f -> "$pct%"
+        else -> "—"
+    }
+    val speedText = when {
+        isPreparing -> "测速中"
+        ds.speedBytesPerSec > 0L -> ApkUpdater.formatDownloadSpeed(ds.speedBytesPerSec)
+        else -> "0 KB/s"
+    }
+    val sizeText = when {
+        ds.totalBytes > 0L -> "${ApkUpdater.formatByteSize(ds.downloadedBytes)} / ${ApkUpdater.formatByteSize(ds.totalBytes)}"
+        ds.downloadedBytes > 0L -> ApkUpdater.formatByteSize(ds.downloadedBytes)
+        else -> "—"
+    }
+    val targetBarProgress = if (isPreparing) 0.06f else frac
+    val animatedBarProgress by animateFloatAsState(
+        targetValue = targetBarProgress,
+        animationSpec = tween(durationMillis = 140),
+        label = "mobileUpdateProgress",
+    )
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color(0x94090F1D))
+            .border(1.dp, CinemaTheme.HairlineStrong, RoundedCornerShape(14.dp))
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = statusLabel,
+                color = CinemaTheme.TextPrimary,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.width(12.dp))
+            Text(
+                text = percentText,
+                color = if (isPreparing) CinemaTheme.TextMuted else CinemaTheme.TextPrimary,
+                fontSize = 20.sp,
+                lineHeight = 24.sp,
+                fontWeight = FontWeight.Bold,
+                style = TextStyle(fontFeatureSettings = "tnum"),
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+
+        Spacer(Modifier.height(10.dp))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(6.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .background(Color(0x2E94E2FF)),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(animatedBarProgress.coerceIn(0f, 1f))
+                    .fillMaxHeight()
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(CinemaTheme.ProgressGradientBrush),
+            )
+        }
+
+        Spacer(Modifier.height(12.dp))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(CinemaTheme.Hairline),
+        )
+        Spacer(Modifier.height(10.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "下载速度",
+                color = CinemaTheme.TextMuted,
+                fontSize = 12.sp,
+                maxLines = 1,
+                softWrap = false,
+            )
+            Spacer(Modifier.width(12.dp))
+            Text(
+                text = speedText,
+                color = if (isPreparing) CinemaTheme.TextMuted else CinemaTheme.AccentCyan,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                style = TextStyle(fontFeatureSettings = "tnum"),
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        Spacer(Modifier.height(6.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "已下载",
+                color = CinemaTheme.TextMuted,
+                fontSize = 12.sp,
+                maxLines = 1,
+                softWrap = false,
+            )
+            Spacer(Modifier.width(12.dp))
+            Text(
+                text = sizeText,
+                color = if (sizeText == "—") CinemaTheme.TextMuted else CinemaTheme.TextSecondary,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                style = TextStyle(fontFeatureSettings = "tnum"),
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }

@@ -320,34 +320,44 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                   正在获取地道影视 · AUV {nextTag || '最新版本'} 安装包，请稍候…
                 </p>
 
-                <div
-                  className={`tv-update-progress-track ${hasDeterminateProgress ? '' : 'is-indeterminate'}`}
-                  role="progressbar"
-                  aria-label="下载更新进度"
-                  aria-valuemin={0}
-                  aria-valuemax={100}
-                  aria-valuenow={hasDeterminateProgress ? progressPercent : undefined}
-                >
-                  <div
-                    className="tv-update-progress-bar"
-                    style={hasDeterminateProgress ? { width: `${progressPercent}%` } : undefined}
-                  />
-                </div>
-
-                <div className="tv-update-download-stats" data-testid="update-download-stats">
-                  <span>
-                    {hasDeterminateProgress && progress.totalBytes
-                      ? `${formatDownloadBytes(progress.downloadedBytes)} / ${formatDownloadBytes(progress.totalBytes)}`
-                      : `已下载 ${formatDownloadBytes(progress.downloadedBytes)}`}
-                  </span>
-                  <span className="tv-update-stats-right">
-                    <span className="tv-update-speed-text" data-testid="update-download-speed">
-                      {formatDownloadSpeed(progress.speedBytesPerSec)}
+                <div className="tv-update-progress-card" data-testid="update-download-stats">
+                  <div className="tv-update-progress-header">
+                    <span className="tv-update-progress-status">正在下载安装包</span>
+                    <span className="tv-update-percent-text">
+                      {hasDeterminateProgress ? `${progressPercent}%` : '—'}
                     </span>
-                    {hasDeterminateProgress && (
-                      <span className="tv-update-percent-text">{progressPercent}%</span>
-                    )}
-                  </span>
+                  </div>
+
+                  <div
+                    className={`tv-update-progress-track ${hasDeterminateProgress ? '' : 'is-indeterminate'}`}
+                    role="progressbar"
+                    aria-label="下载更新进度"
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={hasDeterminateProgress ? progressPercent : undefined}
+                  >
+                    <div
+                      className="tv-update-progress-bar"
+                      style={hasDeterminateProgress ? { width: `${progressPercent}%` } : undefined}
+                    />
+                  </div>
+
+                  <div className="tv-update-metrics-list">
+                    <div className="tv-update-metric-row">
+                      <span className="tv-update-metric-label">下载速度</span>
+                      <span className="tv-update-speed-text" data-testid="update-download-speed">
+                        {formatDownloadSpeed(progress.speedBytesPerSec)}
+                      </span>
+                    </div>
+                    <div className="tv-update-metric-row">
+                      <span className="tv-update-metric-label">已下载</span>
+                      <span className="tv-update-size-text">
+                        {hasDeterminateProgress && progress.totalBytes
+                          ? `${formatDownloadBytes(progress.downloadedBytes)} / ${formatDownloadBytes(progress.totalBytes)}`
+                          : formatDownloadBytes(progress.downloadedBytes)}
+                      </span>
+                    </div>
+                  </div>
                 </div>
 
                 <div className="tv-update-actions is-end">

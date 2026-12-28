@@ -11,6 +11,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -112,6 +113,7 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -712,60 +714,62 @@ fun TvRootScreen(vm: TvViewModel) {
 
         // In-app APK update modal
         availableUpdate?.let { upd ->
+            val versionTag = "v${upd.version.trimStart('v', 'V')}"
             AlertDialog(
                 onDismissRequest = {
                     if (downloadState == null) vm.dismissUpdate()
                 },
                 containerColor = TvCinema.SurfaceCard,
                 shape = RoundedCornerShape(20.dp),
-                title = { Text("发现新版地道影视 TV v${upd.version}", color = TvCinema.TextPrimary, fontWeight = FontWeight.Bold) },
-                text = {
-                    Column {
-                        Text(upd.notes.ifBlank { "包含最新播放与界面优化，建议更新。" }, color = TvCinema.TextSecondary)
-                        downloadState?.let { ds ->
-                            val frac = ds.fraction.coerceIn(0f, 1f)
-                            val pct = (frac * 100f).toInt()
-                            val leftLabel = ds.stageLabel.ifBlank { "正在下载 $pct%" }
-                            val rightLabel = buildString {
-                                if (ds.speedBytesPerSec > 0L) {
-                                    append(ApkUpdater.formatDownloadSpeed(ds.speedBytesPerSec))
-                                } else if (ds.stageLabel.isBlank()) {
-                                    append("0 KB/s")
-                                }
-                                if (ds.totalBytes > 0L) {
-                                    if (isNotEmpty()) append(" · ")
-                                    append("${ApkUpdater.formatByteSize(ds.downloadedBytes)} / ${ApkUpdater.formatByteSize(ds.totalBytes)}")
-                                } else if (ds.downloadedBytes > 0L) {
-                                    if (isNotEmpty()) append(" · ")
-                                    append(ApkUpdater.formatByteSize(ds.downloadedBytes))
-                                }
-                            }
-                            Spacer(Modifier.height(12.dp))
-                            TvStreamProgressBar(
-                                progress = if (ds.stageLabel.isNotBlank() && frac <= 0f) 0.06f else frac,
-                                height = 5.dp,
+                title = {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "发现新版地道影视 TV",
+                            color = TvCinema.TextPrimary,
+                            fontSize = 19.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(TvCinema.AccentCyanSoft)
+                                .border(1.dp, TvCinema.AccentCyanBorder, RoundedCornerShape(999.dp))
+                                .padding(horizontal = 10.dp, vertical = 3.dp),
+                        ) {
+                            Text(
+                                text = versionTag,
+                                color = TvCinema.AccentCyan,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                style = TextStyle(fontFeatureSettings = "tnum"),
+                                maxLines = 1,
+                                softWrap = false,
                             )
-                            Spacer(Modifier.height(6.dp))
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    text = leftLabel,
-                                    color = TvCinema.TextPrimary,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium,
-                                )
-                                if (rightLabel.isNotBlank()) {
-                                    Text(
-                                        text = rightLabel,
-                                        color = TvCinema.AccentCyan,
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
-                                }
-                            }
+                        }
+                    }
+                },
+                text = {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            text = upd.notes.ifBlank { "包含最新播放与界面优化，建议更新。" },
+                            color = TvCinema.TextSecondary,
+                            fontSize = 14.sp,
+                            lineHeight = 20.sp,
+                            maxLines = 5,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        downloadState?.let { ds ->
+                            Spacer(Modifier.height(14.dp))
+                            TvUpdateDownloadProgressCard(ds = ds)
                         }
                     }
                 },
@@ -823,6 +827,138 @@ fun TvRootScreen(vm: TvViewModel) {
                         Text(if (downloadState != null) "取消下载" else "稍后再说", color = TvCinema.TextMuted)
                     }
                 },
+            )
+        }
+    }
+}
+
+@Composable
+private fun TvUpdateDownloadProgressCard(ds: ApkDownloadProgress) {
+    val frac = ds.fraction.coerceIn(0f, 1f)
+    val pct = (frac * 100f).toInt()
+    val isPreparing = ds.stageLabel.isNotBlank() && frac <= 0f && ds.downloadedBytes <= 0L
+    val statusLabel = ds.stageLabel.ifBlank { "正在下载安装包" }
+    val percentText = when {
+        isPreparing -> "0%"
+        ds.totalBytes > 0L || frac > 0f -> "$pct%"
+        else -> "—"
+    }
+    val speedText = when {
+        isPreparing -> "测速中"
+        ds.speedBytesPerSec > 0L -> ApkUpdater.formatDownloadSpeed(ds.speedBytesPerSec)
+        else -> "0 KB/s"
+    }
+    val sizeText = when {
+        ds.totalBytes > 0L -> "${ApkUpdater.formatByteSize(ds.downloadedBytes)} / ${ApkUpdater.formatByteSize(ds.totalBytes)}"
+        ds.downloadedBytes > 0L -> ApkUpdater.formatByteSize(ds.downloadedBytes)
+        else -> "—"
+    }
+    val targetBarProgress = if (isPreparing) 0.06f else frac
+    val animatedBarProgress by animateFloatAsState(
+        targetValue = targetBarProgress,
+        animationSpec = tween(durationMillis = 140),
+        label = "tvUpdateProgress",
+    )
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color(0x94090F1D))
+            .border(1.dp, TvCinema.GlassBorder, RoundedCornerShape(14.dp))
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = statusLabel,
+                color = TvCinema.TextPrimary,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.width(12.dp))
+            Text(
+                text = percentText,
+                color = if (isPreparing) TvCinema.TextMuted else TvCinema.TextPrimary,
+                fontSize = 22.sp,
+                lineHeight = 26.sp,
+                fontWeight = FontWeight.Bold,
+                style = TextStyle(fontFeatureSettings = "tnum"),
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+
+        Spacer(Modifier.height(10.dp))
+        TvStreamProgressBar(
+            progress = animatedBarProgress.coerceIn(0f, 1f),
+            height = 6.dp,
+        )
+
+        Spacer(Modifier.height(12.dp))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(TvCinema.GlassBorder),
+        )
+        Spacer(Modifier.height(10.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "下载速度",
+                color = TvCinema.TextMuted,
+                fontSize = 13.sp,
+                maxLines = 1,
+                softWrap = false,
+            )
+            Spacer(Modifier.width(12.dp))
+            Text(
+                text = speedText,
+                color = if (isPreparing) TvCinema.TextMuted else TvCinema.AccentCyan,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                style = TextStyle(fontFeatureSettings = "tnum"),
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        Spacer(Modifier.height(6.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "已下载",
+                color = TvCinema.TextMuted,
+                fontSize = 13.sp,
+                maxLines = 1,
+                softWrap = false,
+            )
+            Spacer(Modifier.width(12.dp))
+            Text(
+                text = sizeText,
+                color = if (sizeText == "—") TvCinema.TextMuted else TvCinema.TextSecondary,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
+                style = TextStyle(fontFeatureSettings = "tnum"),
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }
