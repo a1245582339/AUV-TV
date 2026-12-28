@@ -106,7 +106,77 @@ const NETDISK_UPSTREAM_HOST: Record<NetdiskCloudType, string> = {
 };
 
 const CLOUD_TEMP_DIR_NAME = 'TVBox缓存';
+const SYNC_PROTECTED_NAME_RE = /地道影视同步|auv_sync_|请勿删除-地道影视同步说明/i;
 const cachedTempDirFidByProvider = new Map<string, string>();
+
+export type NetdiskTempProvider = 'quark' | 'uc' | 'baidu' | 'ali';
+
+export interface TrackedNetdiskTempEntry {
+  provider: NetdiskTempProvider;
+  /** Quark/UC fid, Baidu full path (/TVBox缓存/...), or Ali file_id */
+  itemId: string;
+  fileName: string;
+  /** Quark/UC temp dir fid, Ali drive_id, or Baidu temp dir path */
+  containerId?: string;
+  trackedAt: number;
+}
+
+export interface CleanupNetdiskTempOptions {
+  provider?: NetdiskCloudType;
+  keepActive?: boolean;
+}
+
+export interface CleanupNetdiskTempResult {
+  deletedCount: number;
+  providers: NetdiskCloudType[];
+}
+
+let activePlaybackNetdiskTemp: TrackedNetdiskTempEntry | null = null;
+const trackedNetdiskTempEntries = new Map<string, TrackedNetdiskTempEntry>();
+
+function isProtectedSyncPathOrName(value: string | undefined | null): boolean {
+  return Boolean(value && SYNC_PROTECTED_NAME_RE.test(value));
+}
+
+function isSafeNetdiskTempTarget(entry: {
+  provider: NetdiskTempProvider;
+  itemId: string;
+  fileName?: string;
+  containerId?: string;
+}): boolean {
+  const id = (entry.itemId || '').trim();
+  const container = (entry.containerId || '').trim();
+  const fileName = (entry.fileName || '').trim();
+  if (!id) return false;
+  if (isProtectedSyncPathOrName(id) || isProtectedSyncPathOrName(fileName) || isProtectedSyncPathOrName(container)) {
+    return false;
+  }
+  if (entry.provider === 'baidu') {
+    if (!id.startsWith(`/${CLOUD_TEMP_DIR_NAME}/`)) return false;
+    if (id.includes('..') || id === `/${CLOUD_TEMP_DIR_NAME}` || id === `/${CLOUD_TEMP_DIR_NAME}/`) {
+      return false;
+    }
+    return true;
+  }
+  if (entry.provider === 'quark' || entry.provider === 'uc') {
+    if (!container || container === '0' || id === '0' || id === container) return false;
+    return true;
+  }
+  // Ali
+  if (!container || id === 'root') return false;
+  return true;
+}
+
+function trackActiveNetdiskTemp(entry: TrackedNetdiskTempEntry): void {
+  if (!isSafeNetdiskTempTarget(entry)) return;
+  const key = `${entry.provider}::${entry.itemId}`;
+  activePlaybackNetdiskTemp = entry;
+  trackedNetdiskTempEntries.set(key, entry);
+}
+
+export function getActiveNetdiskTempEntry(): TrackedNetdiskTempEntry | null {
+  return activePlaybackNetdiskTemp ? { ...activePlaybackNetdiskTemp } : null;
+}
 
 export interface CloudResolvedStream {
   streamUrl: string;
@@ -115,8 +185,95 @@ export interface CloudResolvedStream {
   resolutionLabel?: string;
 }
 
-export function makeCloudAuthError(provider: CloudProviderKey, message: string): Error {
-  return new Error(`[AUTH_REQUIRED:${provider}] ${message}`);
+export class CloudAuthRequiredError extends Error {
+  readonly provider: CloudProviderKey;
+
+  constructor(provider: CloudProviderKey, message: string) {
+    const clean = (message || '').replace(/^\[AUTH_REQUIRED:[a-z0-9]+\]\s*/i, '').trim();
+    super(`[AUTH_REQUIRED:${provider}] ${clean || '请先登录网盘'}`);
+    this.name = 'CloudAuthRequiredError';
+    this.provider = provider;
+  }
+}
+
+export function makeCloudAuthError(provider: CloudProviderKey, message: string): CloudAuthRequiredError {
+  return new CloudAuthRequiredError(provider, message);
+}
+
+export function extractCloudAuthProvider(msg: string | null | undefined): CloudProviderKey | null {
+  if (!msg) return null;
+  const m = msg.match(/\[AUTH_REQUIRED:([a-z0-9]+)\]/i);
+  if (!m?.[1]) return null;
+  const p = m[1].toLowerCase();
+  if (p === 'quark' || p === 'uc' || p === 'baidu' || p === 'ali' || p === 'pan123' || p === 'bili') {
+    return p;
+  }
+  return null;
+}
+
+export function extractShareUrlProvider(rawUrl: string | undefined | null): NetdiskCloudType | null {
+  const url = (rawUrl || '').trim();
+  if (!url) return null;
+  if (extractBaiduSurl(url)) return 'baidu';
+  if (extractQuarkPwdId(url)) return 'quark';
+  if (extractUcPwdId(url)) return 'uc';
+  if (extractAliShareId(url)) return 'ali';
+  if (extractPan123ShareKey(url)) return 'pan123';
+  return null;
+}
+
+export function inferCloudProviderFromHint(
+  lineName?: string | null,
+  rawUrl?: string | null
+): NetdiskCloudType | undefined {
+  const url = (rawUrl || '').trim();
+  if (url) {
+    const lowUrl = url.toLowerCase();
+    if (
+      lowUrl.startsWith('nd:baidu:') ||
+      /(?:pan|yun)\.baidu\.com|baidupcs\.com|pcs\.baidu\.com/i.test(lowUrl)
+    ) {
+      return 'baidu';
+    }
+    if (
+      lowUrl.startsWith('nd:quark:') ||
+      lowUrl.startsWith('quark:') ||
+      lowUrl.startsWith('quark-direct:') ||
+      lowUrl.startsWith('quark-share:') ||
+      /pan\.q(?:ua|oa)rk\.cn|drive(?:-pc)?\.quark\.cn/i.test(lowUrl)
+    ) {
+      return 'quark';
+    }
+    if (
+      lowUrl.startsWith('nd:uc:') ||
+      /(?:drive|fast)\.uc\.cn|pc-api\.uc\.cn/i.test(lowUrl)
+    ) {
+      return 'uc';
+    }
+    if (
+      lowUrl.startsWith('nd:ali:') ||
+      /(?:alipan|aliyundrive)\.com/i.test(lowUrl)
+    ) {
+      return 'ali';
+    }
+    if (
+      lowUrl.startsWith('nd:pan123:') ||
+      /(?:123pan\.(?:com|cn)|123(?:684|865|912|592)\.(?:com|cn))/i.test(lowUrl)
+    ) {
+      return 'pan123';
+    }
+  }
+
+  const label = (lineName || '').trim();
+  if (!label) return undefined;
+  if (/嘟嘟|百度|度盘|bdpan|baidu/i.test(label)) return 'baidu';
+  if (/夸父|夸克|quark/i.test(label)) return 'quark';
+  if (/(?:优汐|优西|uc网盘|uc云盘|uc原画|uc普画|uc4k|uc盘|(?:^|[^a-z0-9])uc(?:[^a-z0-9]|$))/i.test(label)) {
+    return 'uc';
+  }
+  if (/阿狸|阿里|alipan|aliyundrive/i.test(label)) return 'ali';
+  if (/123盘|123云盘|123网盘|pan123|123pan/i.test(label)) return 'pan123';
+  return undefined;
 }
 
 export function isCloudAuthRequiredError(msg: string | null | undefined): boolean {
@@ -433,6 +590,8 @@ export function clearNetdiskPerfCaches(): void {
   healthyMirrorCache.clear();
   mirrorSearchPathCache.clear();
   cachedTempDirFidByProvider.clear();
+  activePlaybackNetdiskTemp = null;
+  trackedNetdiskTempEntries.clear();
   baiduVipTierCache.clear();
   aliSessionCache.clear();
   freshShareSessionCache.clear();
@@ -1710,6 +1869,98 @@ async function fetchBaiduShareDir(
   return { ...first, list: all };
 }
 
+const BAIDU_WX_UA = 'netdisk;2.2.51.6;netdisk;10.0.63;PC;android-android;QTP/1.0.32.2';
+const BAIDU_WX_REFERER = 'https://servicewechat.com/wxdcd3d073e47d1742/228/page-frame.html';
+
+async function fetchBaiduShareWxList(
+  surlNo1: string,
+  passcode: string,
+  dirPath?: string,
+  cookie?: string
+): Promise<{
+  errno: number;
+  list: BaiduShareEntry[];
+  shareId?: string;
+  uk?: string;
+  randsk?: string;
+}> {
+  const fetchPage = async (pageNum: number) => {
+    const wxUrl = new URL('/share/wxlist', BAIDU_PAN_REF_URL);
+    wxUrl.searchParams.set('channel', 'weixin');
+    wxUrl.searchParams.set('version', '2.2.2');
+    wxUrl.searchParams.set('clienttype', '25');
+    wxUrl.searchParams.set('web', '1');
+
+    const body = new URLSearchParams();
+    body.set('shorturl', surlNo1);
+    body.set('page', String(pageNum));
+    body.set('num', '100');
+    body.set('order', 'name');
+    body.set('desc', '0');
+    if (passcode) body.set('pwd', passcode);
+    if (dirPath) {
+      body.set('dir', dirPath);
+      body.set('root', '0');
+    } else {
+      body.set('root', '1');
+    }
+
+    const res = await proxyFetch(wxUrl.toString(), {
+      method: 'POST',
+      ua: BAIDU_WX_UA,
+      referer: BAIDU_WX_REFERER,
+      cookie: cookie || undefined,
+      contentType: 'application/x-www-form-urlencoded',
+      body: body.toString(),
+    });
+    const json = (await res.json().catch(() => ({}))) as {
+      errno?: number;
+      shareid?: string | number;
+      uk?: string | number;
+      seckey?: string;
+      list?: BaiduShareEntry[];
+      data?: {
+        uk?: string | number;
+        shareid?: string | number;
+        seckey?: string;
+        list?: BaiduShareEntry[];
+      };
+    };
+    const data = json.data || {};
+    const list = Array.isArray(data.list)
+      ? data.list
+      : Array.isArray(json.list)
+        ? json.list
+        : [];
+    const sid = data.shareid ?? json.shareid;
+    const ukVal = data.uk ?? json.uk;
+    return {
+      errno: typeof json.errno === 'number' ? json.errno : 0,
+      list,
+      shareId: sid ? String(sid) : undefined,
+      uk: ukVal ? String(ukVal) : undefined,
+      randsk: data.seckey || json.seckey || undefined,
+    };
+  };
+
+  try {
+    const first = await fetchPage(1);
+    if (first.list.length < 100) {
+      return first;
+    }
+    const all = [...first.list];
+    for (let pg = 2; pg <= 3; pg++) {
+      const more = await fetchPage(pg);
+      if (more.list.length === 0) break;
+      all.push(...more.list);
+      if (more.list.length < 100) break;
+    }
+    return { ...first, list: all };
+  } catch {
+    return { errno: -1, list: [] };
+  }
+}
+
 async function probeBaiduShareWithAuthStatus(
   shareUrl: string
 ): Promise<{ episodes: VodEpisode[]; gatedByLogin: boolean }> {
@@ -1732,11 +1983,14 @@ async function probeBaiduShareWithAuthStatus(
   let activeCookie = boot.cookie;
   let shareId = boot.shareId;
   let uk = boot.uk;
+  let randsk = boot.randsk;
+  let preferWxList = false;
+
   let rootRes = await fetchBaiduShareDir(
     parsed.surlNo1,
     boot.referer,
     activeCookie,
-    boot.randsk,
+    randsk,
     shareId,
     uk
   );
@@ -1753,7 +2007,7 @@ async function probeBaiduShareWithAuthStatus(
       parsed.surlNo1,
       boot.referer,
       activeCookie,
-      boot.randsk,
+      randsk,
       shareId,
       uk
     );
@@ -1761,12 +2015,35 @@ async function probeBaiduShareWithAuthStatus(
     if (!uk && rootRes.uk) uk = rootRes.uk;
   }
 
+  // Fallback to Baidu WeChat mini-program `/share/wxlist` API when web `/share/list` fails or returns empty
   if (rootRes.list.length === 0) {
-    return { episodes: [], gatedByLogin: false };
+    const wxRoot = await fetchBaiduShareWxList(
+      parsed.surlNo1,
+      parsed.passcode,
+      undefined,
+      activeCookie || undefined
+    );
+    if (wxRoot.errno === -21 || wxRoot.errno === 140 || wxRoot.errno === 105 || wxRoot.errno === 145) {
+      return { episodes: [], gatedByLogin: false };
+    }
+    if (wxRoot.shareId && !shareId) shareId = wxRoot.shareId;
+    if (wxRoot.uk && !uk) uk = wxRoot.uk;
+    if (wxRoot.randsk && !randsk) randsk = wxRoot.randsk;
+    if (wxRoot.list.length > 0) {
+      rootRes = { errno: 0, list: wxRoot.list, shareId: wxRoot.shareId, uk: wxRoot.uk };
+      preferWxList = true;
+    }
+  }
+
+  if (rootRes.list.length === 0) {
+    // Share is not confirmed dead, and user is not logged in to Baidu -> mark login-gated so the
+    // 嘟嘟 line stays visible and prompts Baidu QR login instead of failing with a generic error.
+    return { episodes: [], gatedByLogin: !authed };
   }
 
   const isDir = (e: BaiduShareEntry) => Number(e.isdir) === 1;
   const collectedMap = new Map<string, BaiduShareEntry>();
+  const visitedPaths = new Set<string>();
   for (const f of rootRes.list) {
     if (!isDir(f) && VIDEO_EXT_RE.test(f.server_filename)) {
       collectedMap.set(String(f.fs_id), f);
@@ -1774,35 +2051,75 @@ async function probeBaiduShareWithAuthStatus(
   }
 
   let subDirs = rootRes.list
-    .filter((f) => isDir(f) && f.path && !EXTRAS_DIR_RE.test(f.server_filename.trim()))
+    .filter((f) => {
+      if (!isDir(f) || !f.path || EXTRAS_DIR_RE.test(f.server_filename.trim())) return false;
+      if (visitedPaths.has(f.path)) return false;
+      visitedPaths.add(f.path);
+      return true;
+    })
     .slice(0, 10);
+
+  let subDirFailedCount = 0;
+
+  const listSubDirWithFallback = async (sub: BaiduShareEntry): Promise<BaiduShareEntry[]> => {
+    if (!sub.path) return [];
+    if (!preferWxList) {
+      const primary = await fetchBaiduShareDir(
+        parsed.surlNo1,
+        boot.referer,
+        activeCookie,
+        randsk,
+        shareId,
+        uk,
+        sub.path
+      ).catch(() => ({ errno: -1, list: [] as BaiduShareEntry[] }));
+      if (primary.list.length > 0) return primary.list;
+    }
+    const wxSub = await fetchBaiduShareWxList(
+      parsed.surlNo1,
+      parsed.passcode,
+      sub.path,
+      activeCookie || undefined
+    );
+    if (wxSub.list.length > 0) {
+      preferWxList = true;
+      return wxSub.list;
+    }
+    if (preferWxList) {
+      const webFallback = await fetchBaiduShareDir(
+        parsed.surlNo1,
+        boot.referer,
+        activeCookie,
+        randsk,
+        shareId,
+        uk,
+        sub.path
+      ).catch(() => ({ errno: -1, list: [] as BaiduShareEntry[] }));
+      if (webFallback.list.length > 0) return webFallback.list;
+    }
+    subDirFailedCount += 1;
+    return [];
+  };
 
   for (let depth = 0; depth < 4 && subDirs.length > 0; depth++) {
     const subResults = await Promise.all(
       subDirs.map((sub) =>
-        sub.path
-          ? fetchBaiduShareDir(
-              parsed.surlNo1,
-              boot.referer,
-              activeCookie,
-              boot.randsk,
-              shareId,
-              uk,
-              sub.path
-            )
-              .then((r) => ({
-                folderLabel: sub.server_filename.trim(),
-                list: r.list,
-              }))
-              .catch(() => ({ folderLabel: '', list: [] as BaiduShareEntry[] }))
-          : Promise.resolve({ folderLabel: '', list: [] as BaiduShareEntry[] })
+        listSubDirWithFallback(sub)
+          .then((list) => ({
+            folderLabel: sub.server_filename.trim(),
+            list,
+          }))
+          .catch(() => ({ folderLabel: '', list: [] as BaiduShareEntry[] }))
       )
     );
     const nextDirs: BaiduShareEntry[] = [];
     for (const r of subResults) {
       for (const item of r.list) {
         if (isDir(item) && item.path && !EXTRAS_DIR_RE.test(item.server_filename.trim())) {
-          nextDirs.push(item);
+          if (!visitedPaths.has(item.path)) {
+            visitedPaths.add(item.path);
+            nextDirs.push(item);
+          }
         } else if (!isDir(item) && VIDEO_EXT_RE.test(item.server_filename)) {
           collectedMap.set(String(item.fs_id), { ...item, folderLabel: r.folderLabel });
         }
@@ -1845,7 +2162,10 @@ async function probeBaiduShareWithAuthStatus(
     };
   });
 
-  return { episodes, gatedByLogin: false };
+  return {
+    episodes,
+    gatedByLogin: !authed && episodes.length === 0 && subDirFailedCount > 0,
+  };
 }
 
 export async function listBaiduShareEpisodes(shareUrl: string): Promise<VodEpisode[]> {
@@ -2345,8 +2665,96 @@ async function listQuarkUserDir(pdirFid: string, cookie: string): Promise<DriveS
   return json.data?.list || [];
 }
 
-async function deleteQuarkFiles(fids: string[], cookie: string): Promise<void> {
-  if (fids.length === 0) return;
+interface ClouddriveRecycleEntry {
+  record_id?: string;
+  fid?: string;
+  pdir_fid?: string;
+  file_name?: string;
+}
+
+async function purgeQuarkRecycleEntries(
+  cookie: string,
+  opts: {
+    matchFids?: Set<string>;
+    matchTempDirFid?: string;
+    matchNames?: Set<string>;
+    excludeFid?: string;
+  } = {}
+): Promise<number> {
+  const hasAnyMatcher =
+    Boolean(opts.matchFids && opts.matchFids.size > 0) ||
+    Boolean(opts.matchTempDirFid && opts.matchTempDirFid !== '0') ||
+    Boolean(opts.matchNames && opts.matchNames.size > 0);
+  if (!hasAnyMatcher) return 0;
+
+  try {
+    const listUrl = new URL(
+      'file/recycle/list?pr=ucpro&fr=pc&_page=1&_size=100&_sort=file_type:asc,updated_at:desc',
+      QUARK_DRIVE_BASE
+    ).toString();
+    const listRes = await proxyFetch(listUrl, {
+      ua: QUARK_CLIENT_UA,
+      origin: QUARK_ORIGIN,
+      referer: QUARK_REFERER,
+      cookie,
+      captureCookies: true,
+    });
+    cookie = syncRotatedDriveCookie('quark', cookie, listRes);
+    const listJson = (await listRes.json().catch(() => ({}))) as {
+      data?: { list?: ClouddriveRecycleEntry[] };
+    };
+    const entries = listJson.data?.list || [];
+    const matchedRecordIds: string[] = [];
+    for (const entry of entries) {
+      const recId = (entry.record_id || '').trim();
+      const fid = (entry.fid || '').trim();
+      const name = (entry.file_name || '').trim();
+      if (!recId) continue;
+      if (isProtectedSyncPathOrName(name)) continue;
+      if (opts.excludeFid && fid && fid === opts.excludeFid) continue;
+
+      const byFid = Boolean(fid && opts.matchFids?.has(fid));
+      const byTempDir = Boolean(
+        opts.matchTempDirFid &&
+          opts.matchTempDirFid !== '0' &&
+          entry.pdir_fid &&
+          entry.pdir_fid === opts.matchTempDirFid
+      );
+      const byName = Boolean(name && opts.matchNames?.has(name));
+      if (byFid || byTempDir || byName) {
+        matchedRecordIds.push(recId);
+      }
+    }
+    if (matchedRecordIds.length === 0) return 0;
+
+    const removeUrl = new URL('file/recycle/remove?pr=ucpro&fr=pc', QUARK_DRIVE_BASE).toString();
+    await proxyFetch(removeUrl, {
+      method: 'POST',
+      ua: QUARK_CLIENT_UA,
+      origin: QUARK_ORIGIN,
+      referer: QUARK_REFERER,
+      cookie,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        select_mode: 2,
+        record_list: matchedRecordIds,
+      }),
+    }).catch(() => {});
+    return matchedRecordIds.length;
+  } catch {
+    return 0;
+  }
+}
+
+async function deleteQuarkFiles(
+  fids: string[],
+  cookie: string,
+  opts: { purgeRecycle?: boolean; tempDirFid?: string; fileNames?: string[]; excludeFid?: string } = {}
+): Promise<void> {
+  const safeFids = Array.from(
+    new Set(fids.map((f) => f.trim()).filter((f) => f && f !== '0' && f !== opts.tempDirFid))
+  );
+  if (safeFids.length === 0) return;
   const delUrl = new URL('file/delete?pr=ucpro&fr=pc', QUARK_DRIVE_BASE).toString();
   await proxyFetch(delUrl, {
     method: 'POST',
@@ -2357,10 +2765,38 @@ async function deleteQuarkFiles(fids: string[], cookie: string): Promise<void> {
     contentType: 'application/json',
     body: JSON.stringify({
       action_type: 2,
-      filelist: fids,
+      filelist: safeFids,
       exclude_fids: [],
     }),
   }).catch(() => {});
+
+  if (opts.purgeRecycle !== false) {
+    await purgeQuarkRecycleEntries(cookie, {
+      matchFids: new Set(safeFids),
+      matchTempDirFid: opts.tempDirFid,
+      matchNames: opts.fileNames ? new Set(opts.fileNames) : undefined,
+      excludeFid: opts.excludeFid,
+    });
+  }
+}
+
+async function findQuarkTempDirFid(cookie: string): Promise<string> {
+  const cacheKey = `quark:${cookie.slice(0, 48)}`;
+  const memFid = cachedTempDirFidByProvider.get(cacheKey);
+  if (memFid && memFid !== '0') return memFid;
+  try {
+    const rootItems = await listQuarkUserDir('0', cookie);
+    const existing = rootItems.find(
+      (item) => item.dir === true && item.file_name === CLOUD_TEMP_DIR_NAME
+    );
+    if (existing?.fid && existing.fid !== '0') {
+      cachedTempDirFidByProvider.set(cacheKey, existing.fid);
+      return existing.fid;
+    }
+  } catch {
+    // ignore
+  }
+  return '';
 }
 
 async function ensureQuarkTempDir(cookie: string): Promise<string> {
@@ -2894,12 +3330,23 @@ export async function resolveQuarkPlayPlayback(protoUrl: string): Promise<CloudR
     const cachedItems = await listQuarkUserDir(tempDirFid, cookie);
     const hit = cachedItems.find((item) => !item.dir && item.file_name === fileName);
     if (hit?.fid) {
+      trackActiveNetdiskTemp({
+        provider: 'quark',
+        itemId: hit.fid,
+        fileName,
+        containerId: tempDirFid,
+        trackedAt: Date.now(),
+      });
       return resolveQuarkOwnedFilePlayback(hit.fid, fileName, preferMode);
     }
-    const cachedFiles = cachedItems.filter((item) => !item.dir);
+    const cachedFiles = cachedItems.filter((item) => !item.dir && !isProtectedSyncPathOrName(item.file_name));
     if (cachedFiles.length >= 20) {
-      const oldestFids = cachedFiles.slice(12).map((x) => x.fid);
-      void deleteQuarkFiles(oldestFids, cookie);
+      const oldest = cachedFiles.slice(12);
+      void deleteQuarkFiles(
+        oldest.map((x) => x.fid),
+        cookie,
+        { tempDirFid, fileNames: oldest.map((x) => x.file_name) }
+      );
     }
   }
 
@@ -3015,7 +3462,11 @@ export async function resolveQuarkPlayPlayback(protoUrl: string): Promise<CloudR
   };
 
   const isQuarkQuotaFailure = (outcome: { code?: number; message?: string }) =>
-    outcome.code === 32003 || /空间不足|容量不足|超出容量/.test(outcome.message || '');
+    outcome.code === 32003 ||
+    outcome.code === 31004 ||
+    /空间不足|容量不足|空间已满|容量已满|超出容量|超出空间|quota|space\s*not\s*enough/i.test(
+      outcome.message || ''
+    );
 
   let saveOutcome = await executeSaveAndWait(stoken, fid, fidToken, sharePdirFid);
 
@@ -3067,12 +3518,8 @@ export async function resolveQuarkPlayPlayback(protoUrl: string): Promise<CloudR
 
   const isQuotaError = isQuarkQuotaFailure(saveOutcome);
   if (!saveOutcome.savedFid && isQuotaError && tempDirFid !== '0') {
-    const cachedItems = await listQuarkUserDir(tempDirFid, cookie);
-    const allCachedFids = cachedItems.filter((x) => !x.dir).map((x) => x.fid);
-    if (allCachedFids.length > 0) {
-      await deleteQuarkFiles(allCachedFids, cookie);
-      saveOutcome = await executeSaveAndWait(stoken, fid, fidToken, sharePdirFid);
-    }
+    await cleanupNetdiskTempCache({ provider: 'quark', keepActive: false });
+    saveOutcome = await executeSaveAndWait(stoken, fid, fidToken, sharePdirFid);
   }
 
   if (!saveOutcome.savedFid) {
@@ -3087,6 +3534,16 @@ export async function resolveQuarkPlayPlayback(protoUrl: string): Promise<CloudR
         ? `转存失败：${saveOutcome.message}`
         : '转存未成功，请检查网盘剩余空间或切换其他线路'
     );
+  }
+
+  if (tempDirFid !== '0') {
+    trackActiveNetdiskTemp({
+      provider: 'quark',
+      itemId: saveOutcome.savedFid,
+      fileName,
+      containerId: tempDirFid,
+      trackedAt: Date.now(),
+    });
   }
 
   return resolveQuarkOwnedFilePlayback(saveOutcome.savedFid, fileName, preferMode);
@@ -3140,8 +3597,106 @@ async function listUcUserDir(
   return json.data?.list || [];
 }
 
-async function deleteUcFiles(fids: string[], cookie: string): Promise<void> {
-  if (fids.length === 0) return;
+async function purgeUcRecycleEntries(
+  cookie: string,
+  opts: {
+    matchFids?: Set<string>;
+    matchTempDirFid?: string;
+    matchNames?: Set<string>;
+    excludeFid?: string;
+  } = {}
+): Promise<number> {
+  const hasAnyMatcher =
+    Boolean(opts.matchFids && opts.matchFids.size > 0) ||
+    Boolean(opts.matchTempDirFid && opts.matchTempDirFid !== '0') ||
+    Boolean(opts.matchNames && opts.matchNames.size > 0);
+  if (!hasAnyMatcher) return 0;
+
+  try {
+    const listUrl = new URL(
+      '/1/clouddrive/file/recycle/list?pr=UCBrowser&fr=pc&_page=1&_size=100&_sort=file_type:asc,updated_at:desc',
+      UC_PC_API_BASE
+    ).toString();
+    let usedUa = UC_PC_UA;
+    let listRes = await proxyFetch(listUrl, {
+      ua: usedUa,
+      origin: UC_DRIVE_ORIGIN,
+      referer: UC_DRIVE_REFERER,
+      cookie,
+      captureCookies: true,
+    });
+    cookie = syncRotatedDriveCookie('uc', cookie, listRes);
+    let listJson = (await listRes.json().catch(() => ({}))) as {
+      status?: number;
+      code?: number;
+      message?: string;
+      data?: { list?: ClouddriveRecycleEntry[] };
+    };
+    if (isUpstreamAuthFailure(listRes.status, listJson.code, listJson.status, listJson.message)) {
+      usedUa = BROWSER_HTML_UA;
+      listRes = await proxyFetch(listUrl, {
+        ua: usedUa,
+        origin: UC_DRIVE_ORIGIN,
+        referer: UC_DRIVE_REFERER,
+        cookie,
+        captureCookies: true,
+      });
+      cookie = syncRotatedDriveCookie('uc', cookie, listRes);
+      listJson = (await listRes.json().catch(() => ({}))) as typeof listJson;
+    }
+
+    const entries = listJson.data?.list || [];
+    const matchedRecordIds: string[] = [];
+    for (const entry of entries) {
+      const recId = (entry.record_id || '').trim();
+      const fid = (entry.fid || '').trim();
+      const name = (entry.file_name || '').trim();
+      if (!recId) continue;
+      if (isProtectedSyncPathOrName(name)) continue;
+      if (opts.excludeFid && fid && fid === opts.excludeFid) continue;
+
+      const byFid = Boolean(fid && opts.matchFids?.has(fid));
+      const byTempDir = Boolean(
+        opts.matchTempDirFid &&
+          opts.matchTempDirFid !== '0' &&
+          entry.pdir_fid &&
+          entry.pdir_fid === opts.matchTempDirFid
+      );
+      const byName = Boolean(name && opts.matchNames?.has(name));
+      if (byFid || byTempDir || byName) {
+        matchedRecordIds.push(recId);
+      }
+    }
+    if (matchedRecordIds.length === 0) return 0;
+
+    const removeUrl = new URL('/1/clouddrive/file/recycle/remove?pr=UCBrowser&fr=pc', UC_PC_API_BASE).toString();
+    await proxyFetch(removeUrl, {
+      method: 'POST',
+      ua: usedUa,
+      origin: UC_DRIVE_ORIGIN,
+      referer: UC_DRIVE_REFERER,
+      cookie,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        select_mode: 2,
+        record_list: matchedRecordIds,
+      }),
+    }).catch(() => {});
+    return matchedRecordIds.length;
+  } catch {
+    return 0;
+  }
+}
+
+async function deleteUcFiles(
+  fids: string[],
+  cookie: string,
+  opts: { purgeRecycle?: boolean; tempDirFid?: string; fileNames?: string[]; excludeFid?: string } = {}
+): Promise<void> {
+  const safeFids = Array.from(
+    new Set(fids.map((f) => f.trim()).filter((f) => f && f !== '0' && f !== opts.tempDirFid))
+  );
+  if (safeFids.length === 0) return;
   const delUrl = new URL('/1/clouddrive/file/delete?pr=UCBrowser&fr=pc', UC_PC_API_BASE).toString();
   await proxyFetch(delUrl, {
     method: 'POST',
@@ -3152,10 +3707,38 @@ async function deleteUcFiles(fids: string[], cookie: string): Promise<void> {
     contentType: 'application/json',
     body: JSON.stringify({
       action_type: 2,
-      filelist: fids,
+      filelist: safeFids,
       exclude_fids: [],
     }),
   }).catch(() => {});
+
+  if (opts.purgeRecycle !== false) {
+    await purgeUcRecycleEntries(cookie, {
+      matchFids: new Set(safeFids),
+      matchTempDirFid: opts.tempDirFid,
+      matchNames: opts.fileNames ? new Set(opts.fileNames) : undefined,
+      excludeFid: opts.excludeFid,
+    });
+  }
+}
+
+async function findUcTempDirFid(cookie: string): Promise<string> {
+  const cacheKey = `uc:${cookie.slice(0, 48)}`;
+  const memFid = cachedTempDirFidByProvider.get(cacheKey);
+  if (memFid && memFid !== '0') return memFid;
+  try {
+    const rootItems = await listUcUserDir('0', cookie);
+    const existing = rootItems.find(
+      (item) => item.dir === true && item.file_name === CLOUD_TEMP_DIR_NAME
+    );
+    if (existing?.fid && existing.fid !== '0') {
+      cachedTempDirFidByProvider.set(cacheKey, existing.fid);
+      return existing.fid;
+    }
+  } catch {
+    // ignore
+  }
+  return '';
 }
 
 export async function resolveUcPlayPlayback(protoUrl: string): Promise<CloudResolvedStream> {
@@ -3285,13 +3868,24 @@ export async function resolveUcPlayPlayback(protoUrl: string): Promise<CloudReso
       cookie = getCloudCredentials().ucCookie.trim() || cookie;
       const hit = cachedItems.find((item) => !item.dir && item.file_name === fileName);
       if (hit?.fid) {
+        trackActiveNetdiskTemp({
+          provider: 'uc',
+          itemId: hit.fid,
+          fileName,
+          containerId: tempDirFid,
+          trackedAt: Date.now(),
+        });
         return hit.fid;
       }
-      const cachedFiles = cachedItems.filter((item) => !item.dir);
+      const cachedFiles = cachedItems.filter(
+        (item) => !item.dir && !isProtectedSyncPathOrName(item.file_name)
+      );
       if (cachedFiles.length >= 20) {
+        const oldest = cachedFiles.slice(12);
         void deleteUcFiles(
-          cachedFiles.slice(12).map((x) => x.fid),
-          cookie
+          oldest.map((x) => x.fid),
+          cookie,
+          { tempDirFid, fileNames: oldest.map((x) => x.file_name) }
         );
       }
     }
@@ -3379,7 +3973,11 @@ export async function resolveUcPlayPlayback(protoUrl: string): Promise<CloudReso
     };
 
     const isUcQuotaFailure = (outcome: { code?: number; message?: string }) =>
-      outcome.code === 32003 || /空间不足|容量不足|超出容量/.test(outcome.message || '');
+      outcome.code === 32003 ||
+      outcome.code === 31004 ||
+      /空间不足|容量不足|空间已满|容量已满|超出容量|超出空间|quota|space\s*not\s*enough/i.test(
+        outcome.message || ''
+      );
 
     const attemptUcSaveWithUaFallback = async () => {
       let out = await executeUcSave(UC_PC_UA);
@@ -3407,15 +4005,20 @@ export async function resolveUcPlayPlayback(protoUrl: string): Promise<CloudReso
       }
     }
     if (!ucSave.fid && isUcQuotaFailure(ucSave) && tempDirFid !== '0') {
-      const cachedItems = await listUcUserDir(tempDirFid, cookie);
-      const fids = cachedItems.filter((x) => !x.dir).map((x) => x.fid);
-      if (fids.length > 0) {
-        await deleteUcFiles(fids, cookie);
-        ucSave = await attemptUcSaveWithUaFallback();
-      }
+      await cleanupNetdiskTempCache({ provider: 'uc', keepActive: false });
+      ucSave = await attemptUcSaveWithUaFallback();
     }
     if (!ucSave.fid && isCloudShareDead(ucSave.code, ucSave.message)) {
       ucShareDead = true;
+    }
+    if (ucSave.fid && tempDirFid !== '0') {
+      trackActiveNetdiskTemp({
+        provider: 'uc',
+        itemId: ucSave.fid,
+        fileName,
+        containerId: tempDirFid,
+        trackedAt: Date.now(),
+      });
     }
     return ucSave.fid;
   };
@@ -3821,13 +4424,104 @@ async function ensureBaiduTempDir(
   return '/';
 }
 
+interface BaiduRecycleItem {
+  fs_id?: number | string;
+  path?: string;
+  server_filename?: string;
+}
+
+async function purgeBaiduRecycleEntries(
+  cookie: string,
+  referer: string,
+  bdstoken: string,
+  opts: { matchPaths?: Set<string>; matchFsIds?: Set<string>; excludePath?: string } = {}
+): Promise<number> {
+  try {
+    const listUrl = new URL('/api/recycle/list', BAIDU_PAN_REF_URL);
+    listUrl.searchParams.set('channel', 'chunlei');
+    listUrl.searchParams.set('web', '1');
+    listUrl.searchParams.set('app_id', '250528');
+    listUrl.searchParams.set('clienttype', '0');
+    listUrl.searchParams.set('dir', '/');
+    listUrl.searchParams.set('num', '100');
+    listUrl.searchParams.set('page', '1');
+    listUrl.searchParams.set('order', 'time');
+    listUrl.searchParams.set('desc', '1');
+    if (bdstoken) listUrl.searchParams.set('bdstoken', bdstoken);
+
+    const listRes = await proxyFetch(listUrl.toString(), {
+      ua: BROWSER_HTML_UA,
+      referer,
+      cookie,
+    });
+    const listJson = (await listRes.json().catch(() => ({}))) as {
+      errno?: number;
+      list?: BaiduRecycleItem[];
+    };
+    const items = Array.isArray(listJson.list) ? listJson.list : [];
+    const matchedFsIds: Array<number | string> = [];
+    for (const item of items) {
+      const path = (item.path || '').trim();
+      const name = (item.server_filename || '').trim();
+      if (isProtectedSyncPathOrName(path) || isProtectedSyncPathOrName(name)) continue;
+      if (opts.excludePath && path && path === opts.excludePath) continue;
+
+      const isTempPath = path.startsWith(`/${CLOUD_TEMP_DIR_NAME}/`);
+      const byPath = Boolean(path && opts.matchPaths?.has(path));
+      const byFsId = Boolean(item.fs_id != null && opts.matchFsIds?.has(String(item.fs_id)));
+      if ((isTempPath || byPath || byFsId) && item.fs_id != null) {
+        const numeric = Number(item.fs_id);
+        matchedFsIds.push(Number.isSafeInteger(numeric) ? numeric : String(item.fs_id));
+      }
+    }
+    if (matchedFsIds.length === 0) return 0;
+
+    const delUrl = new URL('/api/recycle/delete', BAIDU_PAN_REF_URL);
+    delUrl.searchParams.set('async', '2');
+    delUrl.searchParams.set('channel', 'chunlei');
+    delUrl.searchParams.set('web', '1');
+    delUrl.searchParams.set('app_id', '250528');
+    delUrl.searchParams.set('clienttype', '0');
+    if (bdstoken) delUrl.searchParams.set('bdstoken', bdstoken);
+
+    const body = new URLSearchParams();
+    body.set('fidlist', JSON.stringify(matchedFsIds));
+    await proxyFetch(delUrl.toString(), {
+      method: 'POST',
+      ua: BROWSER_HTML_UA,
+      referer,
+      cookie,
+      contentType: 'application/x-www-form-urlencoded',
+      body: body.toString(),
+    }).catch(() => {});
+    return matchedFsIds.length;
+  } catch {
+    return 0;
+  }
+}
+
 async function deleteBaiduFiles(
   paths: string[],
   cookie: string,
   referer: string,
-  bdstoken: string
+  bdstoken: string,
+  opts: { purgeRecycle?: boolean; fsIds?: Array<string | number>; excludePath?: string } = {}
 ): Promise<void> {
-  if (paths.length === 0) return;
+  const safePaths = Array.from(
+    new Set(
+      paths
+        .map((p) => (p || '').trim())
+        .filter(
+          (p) =>
+            p.startsWith(`/${CLOUD_TEMP_DIR_NAME}/`) &&
+            !p.includes('..') &&
+            !isProtectedSyncPathOrName(p) &&
+            p !== opts.excludePath
+        )
+    )
+  );
+  if (safePaths.length === 0) return;
+
   const fmUrl = new URL('/api/filemanager', BAIDU_PAN_REF_URL);
   fmUrl.searchParams.set('opera', 'delete');
   fmUrl.searchParams.set('async', '2');
@@ -3839,7 +4533,7 @@ async function deleteBaiduFiles(
   if (bdstoken) fmUrl.searchParams.set('bdstoken', bdstoken);
 
   const body = new URLSearchParams();
-  body.set('filelist', JSON.stringify(paths));
+  body.set('filelist', JSON.stringify(safePaths));
   await proxyFetch(fmUrl.toString(), {
     method: 'POST',
     ua: BROWSER_HTML_UA,
@@ -3848,6 +4542,14 @@ async function deleteBaiduFiles(
     contentType: 'application/x-www-form-urlencoded',
     body: body.toString(),
   }).catch(() => {});
+
+  if (opts.purgeRecycle !== false) {
+    await purgeBaiduRecycleEntries(cookie, referer, bdstoken, {
+      matchPaths: new Set(safePaths),
+      matchFsIds: opts.fsIds ? new Set(opts.fsIds.map(String)) : undefined,
+      excludePath: opts.excludePath,
+    });
+  }
 }
 
 async function fetchBaiduBdstoken(cookie: string, referer: string): Promise<string> {
@@ -3963,6 +4665,7 @@ async function resolveBaiduOwnedPathPlayback(
   };
 
   const tryBaiduRawDownload = async (): Promise<CloudResolvedStream | null> => {
+    const diskReferer = `${baiduOrigin}/disk/main`;
     const metaUrl = new URL('/api/filemetas', BAIDU_PAN_REF_URL);
     metaUrl.searchParams.set('dlink', '1');
     metaUrl.searchParams.set('web', '5');
@@ -3970,7 +4673,7 @@ async function resolveBaiduOwnedPathPlayback(
 
     const metaRes = await proxyFetch(metaUrl.toString(), {
       ua: BROWSER_HTML_UA,
-      referer,
+      referer: diskReferer,
       cookie,
     });
     const metaJson = (await metaRes.json().catch(() => ({}))) as {
@@ -3983,25 +4686,32 @@ async function resolveBaiduOwnedPathPlayback(
     const dlink = metaJson.info?.[0]?.dlink;
     if (dlink) {
       const compactedCk = compactCloudCookieForUrl(cookie);
-      const baiduDlUa = 'netdisk;P2SP;3.0.0.8';
-      const liveness = await probeRawStreamPlayable(dlink, {
-        ua: baiduDlUa,
-        referer,
-        cookie: compactedCk,
-      });
-      if (liveness === 'ok') {
-        return {
-          streamUrl: buildProxiedUrl(dlink, {
-            ua: baiduDlUa,
-            referer,
-            cookie: compactedCk,
-            isMediaStream: true,
-            isCloudNetdisk: true,
-          }),
-          rawUrl: dlink,
-          format: /\.mkv$/i.test(fileName) ? 'mkv' : 'mp4',
-          resolutionLabel: '原画',
-        };
+      // Never pass a mismatched `/s/` share Referer to Baidu PCS dlink; try P2SP 3.0.10.22 and pan.baidu.com UAs first.
+      const dlinkProfiles: Array<{ ua: string; referer?: string }> = [
+        { ua: 'netdisk;P2SP;3.0.10.22' },
+        { ua: 'pan.baidu.com' },
+        { ua: 'netdisk;P2SP;3.0.0.8;netdisk;11.12.3;PC;PC-Windows', referer: diskReferer },
+      ];
+      for (const profile of dlinkProfiles) {
+        const liveness = await probeRawStreamPlayable(dlink, {
+          ua: profile.ua,
+          referer: profile.referer,
+          cookie: compactedCk,
+        });
+        if (liveness === 'ok') {
+          return {
+            streamUrl: buildProxiedUrl(dlink, {
+              ua: profile.ua,
+              referer: profile.referer,
+              cookie: compactedCk,
+              isMediaStream: true,
+              isCloudNetdisk: true,
+            }),
+            rawUrl: dlink,
+            format: /\.mkv$/i.test(fileName) ? 'mkv' : 'mp4',
+            resolutionLabel: '原画',
+          };
+        }
       }
     }
     return null;
@@ -4117,62 +4827,118 @@ export async function resolveBaiduPlayPlayback(protoUrl: string): Promise<CloudR
   }
 
   const tempDirPath = await ensureBaiduTempDir(cookie, referer, bdstoken);
+  const diskReferer = `${new URL('/', BAIDU_PAN_REF_URL).origin}/disk/main`;
   if (tempDirPath !== '/') {
-    const cachedItems = await listBaiduUserDir(tempDirPath, cookie, referer);
+    const cachedItems = await listBaiduUserDir(tempDirPath, cookie, diskReferer);
     const hit = cachedItems.find((item) => item.isdir === 0 && item.server_filename === fileName);
     if (hit?.path) {
-      return resolveBaiduOwnedPathPlayback(hit.path, fileName, cookie, referer, bdstoken, mode);
+      trackActiveNetdiskTemp({
+        provider: 'baidu',
+        itemId: hit.path,
+        fileName,
+        containerId: tempDirPath,
+        trackedAt: Date.now(),
+      });
+      return resolveBaiduOwnedPathPlayback(hit.path, fileName, cookie, diskReferer, bdstoken, mode);
     }
-    const cachedFiles = cachedItems.filter((item) => item.isdir === 0);
+    const cachedFiles = cachedItems.filter(
+      (item) => item.isdir === 0 && !isProtectedSyncPathOrName(item.path)
+    );
     if (cachedFiles.length >= 16) {
+      const oldest = cachedFiles.slice(10);
       void deleteBaiduFiles(
-        cachedFiles.slice(10).map((f) => f.path),
+        oldest.map((f) => f.path),
         cookie,
-        referer,
-        bdstoken
+        diskReferer,
+        bdstoken,
+        { fsIds: oldest.map((f) => f.fs_id) }
       );
     }
   }
 
-  const transferUrl = new URL('/share/transfer', BAIDU_PAN_REF_URL);
-  transferUrl.searchParams.set('shareid', String(shareId));
-  transferUrl.searchParams.set('from', String(uk));
-  if (bdstoken) transferUrl.searchParams.set('bdstoken', bdstoken);
-  transferUrl.searchParams.set('channel', 'chunlei');
-  transferUrl.searchParams.set('web', '1');
-  transferUrl.searchParams.set('clienttype', '0');
-  transferUrl.searchParams.set('app_id', '250528');
-  transferUrl.searchParams.set('ondup', 'overwrite');
+  const executeBaiduTransfer = async () => {
+    const transferUrl = new URL('/share/transfer', BAIDU_PAN_REF_URL);
+    transferUrl.searchParams.set('shareid', String(shareId));
+    transferUrl.searchParams.set('from', String(uk));
+    if (bdstoken) transferUrl.searchParams.set('bdstoken', bdstoken);
+    transferUrl.searchParams.set('channel', 'chunlei');
+    transferUrl.searchParams.set('web', '1');
+    transferUrl.searchParams.set('clienttype', '0');
+    transferUrl.searchParams.set('app_id', '250528');
+    transferUrl.searchParams.set('ondup', 'overwrite');
 
-  const tfBody = new URLSearchParams();
-  tfBody.set('fsidlist', `[${fsId}]`);
-  tfBody.set('path', tempDirPath);
+    const tfBody = new URLSearchParams();
+    tfBody.set('fsidlist', `[${fsId}]`);
+    tfBody.set('path', tempDirPath);
 
-  const tfRes = await proxyFetch(transferUrl.toString(), {
-    method: 'POST',
-    ua: BROWSER_HTML_UA,
-    referer,
-    cookie,
-    contentType: 'application/x-www-form-urlencoded',
-    body: tfBody.toString(),
-  });
-  const tfJson = (await tfRes.json().catch(() => ({}))) as {
-    errno?: number;
-    show_msg?: string;
-    extra?: { list?: Array<{ to?: string }> };
+    const tfRes = await proxyFetch(transferUrl.toString(), {
+      method: 'POST',
+      ua: BROWSER_HTML_UA,
+      referer,
+      cookie,
+      contentType: 'application/x-www-form-urlencoded',
+      body: tfBody.toString(),
+    });
+    return (await tfRes.json().catch(() => ({}))) as {
+      errno?: number;
+      show_msg?: string;
+      errmsg?: string;
+      extra?: { list?: Array<{ to?: string }> };
+    };
   };
+
+  const isBaiduQuotaFailure = (res: { errno?: number; show_msg?: string; errmsg?: string }) =>
+    res.errno === -10 ||
+    res.errno === -32 ||
+    res.errno === 114 ||
+    res.errno === 31075 ||
+    res.errno === 31080 ||
+    res.errno === 31112 ||
+    /空间不足|容量不足|空间已满|容量已满|超出.*(?:容量|空间|上限)|quota|space/i.test(
+      `${res.show_msg || ''} ${res.errmsg || ''}`
+    );
+
+  let tfJson = await executeBaiduTransfer();
 
   if (tfJson.errno === -4 || tfJson.errno === -6) {
     throw makeCloudAuthError('baidu', '百度网盘登录已失效，请重新扫码登录');
   }
 
+  if (
+    tfJson.errno &&
+    tfJson.errno !== 0 &&
+    tfJson.errno !== 12 &&
+    !tfJson.extra?.list?.[0]?.to &&
+    isBaiduQuotaFailure(tfJson) &&
+    tempDirPath !== '/'
+  ) {
+    await cleanupNetdiskTempCache({ provider: 'baidu', keepActive: false });
+    tfJson = await executeBaiduTransfer();
+    if (tfJson.errno === -4 || tfJson.errno === -6) {
+      throw makeCloudAuthError('baidu', '百度网盘登录已失效，请重新扫码登录');
+    }
+  }
+
   const fallbackDirPrefix = tempDirPath === '/' ? '' : tempDirPath;
   const savedPath = tfJson.extra?.list?.[0]?.to || `${fallbackDirPrefix}/${fileName}`;
   if (tfJson.errno && tfJson.errno !== 0 && tfJson.errno !== 12 && !tfJson.extra?.list?.[0]?.to) {
+    if (isBaiduQuotaFailure(tfJson)) {
+      throw new Error('百度网盘剩余空间不足，请清理空间或切换其他线路');
+    }
     throw new Error(tfJson.show_msg || '百度网盘转存失败，请检查剩余空间或切换其他线路');
   }
 
-  return resolveBaiduOwnedPathPlayback(savedPath, fileName, cookie, referer, bdstoken, mode);
+  if (savedPath.startsWith(`/${CLOUD_TEMP_DIR_NAME}/`)) {
+    trackActiveNetdiskTemp({
+      provider: 'baidu',
+      itemId: savedPath,
+      fileName,
+      containerId: tempDirPath,
+      trackedAt: Date.now(),
+    });
+  }
+
+  return resolveBaiduOwnedPathPlayback(savedPath, fileName, cookie, diskReferer, bdstoken, mode);
 }
 
 export async function resolveBaiduPlayStream(protoUrl: string): Promise<string> {
@@ -4291,6 +5057,85 @@ async function getAliAuthedSession(refreshToken: string): Promise<{
     expiresAt: Date.now() + 10 * 60 * 1000,
   });
   return result;
+}
+
+async function deleteAliFilesPermanently(
+  accessToken: string,
+  driveId: string,
+  fileIds: string[]
+): Promise<number> {
+  const safeIds = Array.from(
+    new Set(fileIds.map((id) => (id || '').trim()).filter((id) => id && id !== 'root'))
+  );
+  if (!driveId || safeIds.length === 0) return 0;
+
+  let deleted = 0;
+  for (const fileId of safeIds) {
+    try {
+      const permRes = await proxyFetch(`${ALI_API_HOSTS[1]}/v3/file/delete`, {
+        method: 'POST',
+        ua: BROWSER_HTML_UA,
+        origin: ALI_ORIGIN,
+        referer: `${ALI_ORIGIN}/`,
+        contentType: 'application/json',
+        extraHeaders: { Authorization: `Bearer ${accessToken}` },
+        body: JSON.stringify({ drive_id: driveId, file_id: fileId }),
+      }).catch(() => null);
+      if (permRes && permRes.ok) {
+        deleted += 1;
+        continue;
+      }
+      const trashRes = await proxyFetch(`${ALI_API_HOSTS[1]}/v2/recyclebin/trash`, {
+        method: 'POST',
+        ua: BROWSER_HTML_UA,
+        origin: ALI_ORIGIN,
+        referer: `${ALI_ORIGIN}/`,
+        contentType: 'application/json',
+        extraHeaders: { Authorization: `Bearer ${accessToken}` },
+        body: JSON.stringify({ drive_id: driveId, file_id: fileId }),
+      }).catch(() => null);
+      if (trashRes && trashRes.ok) {
+        deleted += 1;
+      }
+    } catch {
+      // best-effort permanent delete
+    }
+  }
+  return deleted;
+}
+
+async function findAliTempDirId(accessToken: string, driveId: string): Promise<string> {
+  const cacheKey = `ali:${driveId}`;
+  const cached = cachedTempDirFidByProvider.get(cacheKey);
+  if (cached && cached !== 'root') return cached;
+  try {
+    const listRes = await proxyFetch(`${ALI_API_HOSTS[1]}/adrive/v3/file/list`, {
+      method: 'POST',
+      ua: BROWSER_HTML_UA,
+      origin: ALI_ORIGIN,
+      referer: `${ALI_ORIGIN}/`,
+      contentType: 'application/json',
+      extraHeaders: { Authorization: `Bearer ${accessToken}` },
+      body: JSON.stringify({
+        drive_id: driveId,
+        parent_file_id: 'root',
+        limit: 100,
+      }),
+    });
+    const listJson = (await listRes.json().catch(() => ({}))) as {
+      items?: Array<{ file_id: string; name: string; type: string }>;
+    };
+    const existing = (listJson.items || []).find(
+      (it) => it.type === 'folder' && it.name === CLOUD_TEMP_DIR_NAME
+    );
+    if (existing?.file_id && existing.file_id !== 'root') {
+      cachedTempDirFidByProvider.set(cacheKey, existing.file_id);
+      return existing.file_id;
+    }
+  } catch {
+    // ignore
+  }
+  return '';
 }
 
 async function ensureAliTempDir(accessToken: string, driveId: string): Promise<string> {
@@ -4541,6 +5386,14 @@ export async function resolveAliPlayPlayback(protoUrl: string): Promise<CloudRes
       }
       const errCode = typeof json.code === 'string' || typeof json.code === 'number' ? json.code : undefined;
       const errMsg = typeof json.message === 'string' ? json.message : undefined;
+      if (
+        !isCloudShareTokenExpired(errCode, errMsg) &&
+        (res.status === 401 ||
+          (typeof errCode === 'string' &&
+            /AccessTokenInvalid|AccessTokenExpired|TokenExpired/i.test(errCode)))
+      ) {
+        throw makeCloudAuthError('ali', '阿里云盘登录已失效，请重新扫码登录');
+      }
       if (isCloudShareDead(errCode, errMsg)) {
         aliShareDead = true;
         return { ok: false as const, json };
@@ -4625,30 +5478,48 @@ export async function resolveAliPlayPlayback(protoUrl: string): Promise<CloudRes
         if (hit?.file_id) {
           savedFileId = hit.file_id;
         } else {
-          const files = items.filter((it) => it.type === 'file');
+          const files = items.filter(
+            (it) => it.type === 'file' && !isProtectedSyncPathOrName(it.name)
+          );
           if (files.length >= 16) {
-            for (const old of files.slice(10)) {
-              void proxyFetch(`${ALI_API_HOSTS[1]}/v2/recyclebin/trash`, {
-                method: 'POST',
-                ua: BROWSER_HTML_UA,
-                contentType: 'application/json',
-                extraHeaders: { Authorization: `Bearer ${session.accessToken}` },
-                body: JSON.stringify({ drive_id: targetDriveId, file_id: old.file_id }),
-              }).catch(() => {});
-            }
+            void deleteAliFilesPermanently(
+              session.accessToken,
+              targetDriveId,
+              files.slice(10).map((old) => old.file_id)
+            );
           }
         }
       }
     }
 
+    const isAliQuotaFailure = (out: { ok: boolean; json: Record<string, unknown> } | null) => {
+      if (!out || out.ok) return false;
+      const code = String(out.json.code || '');
+      const msg = String(out.json.message || '');
+      return (
+        /QuotaExhausted|CapacityNotEnough|SpaceNotEnough|UserSpaceNotEnough/i.test(code) ||
+        /空间不足|容量不足|空间已满|容量已满|超出.*(?:容量|空间)|quota|not enough space/i.test(msg)
+      );
+    };
+
     if (!savedFileId) {
-      const copyOut = await aliSharePost(`${ALI_API_HOSTS[1]}/adrive/v2/file/copy`, {
+      let copyOut = await aliSharePost(`${ALI_API_HOSTS[1]}/adrive/v2/file/copy`, {
         file_id: fileId,
         share_id: shareId,
         auto_rename: true,
         to_parent_file_id: tempDirId,
         to_drive_id: targetDriveId,
       });
+      if (!copyOut?.ok && isAliQuotaFailure(copyOut) && tempDirId !== 'root') {
+        await cleanupNetdiskTempCache({ provider: 'ali', keepActive: false });
+        copyOut = await aliSharePost(`${ALI_API_HOSTS[1]}/adrive/v2/file/copy`, {
+          file_id: fileId,
+          share_id: shareId,
+          auto_rename: true,
+          to_parent_file_id: tempDirId,
+          to_drive_id: targetDriveId,
+        });
+      }
       if (copyOut?.ok) {
         const cpJson = copyOut.json as { file_id?: string };
         savedFileId = cpJson.file_id || '';
@@ -4656,6 +5527,15 @@ export async function resolveAliPlayPlayback(protoUrl: string): Promise<CloudRes
     }
 
     if (!savedFileId) return null;
+    if (tempDirId !== 'root') {
+      trackActiveNetdiskTemp({
+        provider: 'ali',
+        itemId: savedFileId,
+        fileName,
+        containerId: targetDriveId,
+        trackedAt: Date.now(),
+      });
+    }
     return tryAliOwnedHls(targetDriveId, savedFileId);
   };
 
@@ -4713,10 +5593,28 @@ export async function resolveAliPlayStream(protoUrl: string): Promise<string> {
 export async function resolvePan123PlayStream(protoUrl: string): Promise<string> {
   const token = getCloudCredentials().pan123Token.trim();
 
+  if (protoUrl.startsWith('nd:pan123:search:')) {
+    const kw = decodeURIComponent(protoUrl.slice('nd:pan123:search:'.length));
+    const shares = await fetchPanSouSharesByCloud(kw);
+    for (const candidate of shares.filter((s) => s.provider === 'pan123').slice(0, 5)) {
+      const eps = await listPan123ShareEpisodes(candidate.url);
+      if (eps.length > 0) {
+        return resolvePan123PlayStream(eps[0].url);
+      }
+    }
+    if (!token) {
+      throw makeCloudAuthError('pan123', '请先登录 123 云盘账号');
+    }
+    throw new Error(`未找到《${kw}》可用 123 云盘分享源，请切换其他线路`);
+  }
+
   if (protoUrl.startsWith('nd:pan123:share:')) {
     const shareUrl = decodeURIComponent(protoUrl.slice('nd:pan123:share:'.length));
     const episodes = await listPan123ShareEpisodes(shareUrl);
     if (episodes.length === 0) {
+      if (!token) {
+        throw makeCloudAuthError('pan123', '请先登录 123 云盘账号');
+      }
       throw new Error('该 123 云盘分享链接已失效，请切换其他线路');
     }
     return resolvePan123PlayStream(episodes[0].url);
@@ -4764,6 +5662,7 @@ export async function resolvePan123PlayStream(protoUrl: string): Promise<string>
 
   if (
     dlRes.status === 401 ||
+    (dlRes.status === 403 && !token) ||
     dlJson.code === 401 ||
     dlJson.code === 5113 ||
     /登录/i.test(dlJson.message || '')
@@ -4810,6 +5709,325 @@ export async function resolvePan123PlayStream(protoUrl: string): Promise<string>
     isMediaStream: true,
     isCloudNetdisk: true,
   });
+}
+
+async function cleanupSingleProviderTempCache(
+  provider: NetdiskCloudType,
+  keepActive: boolean
+): Promise<number> {
+  if (!hasCloudCredential(provider)) return 0;
+
+  const activeEntry =
+    keepActive && activePlaybackNetdiskTemp?.provider === provider ? activePlaybackNetdiskTemp : null;
+  const activeItemId = activeEntry?.itemId || '';
+
+  const removeTrackedExceptActive = (prov: NetdiskTempProvider) => {
+    for (const [k, entry] of trackedNetdiskTempEntries.entries()) {
+      if (entry.provider !== prov) continue;
+      if (activeItemId && entry.itemId === activeItemId) continue;
+      trackedNetdiskTempEntries.delete(k);
+    }
+    if (!keepActive && activePlaybackNetdiskTemp?.provider === prov) {
+      activePlaybackNetdiskTemp = null;
+    }
+  };
+
+  try {
+    if (provider === 'quark') {
+      const rawCookie = getCloudCredentials().quarkCookie.trim();
+      if (!rawCookie) return 0;
+      const cookie = await ensureFreshQuarkSessionCookie(rawCookie);
+      const tempDirFid = await findQuarkTempDirFid(cookie);
+      const tracked = Array.from(trackedNetdiskTempEntries.values()).filter(
+        (e) => e.provider === 'quark' && e.itemId !== activeItemId
+      );
+      if (!tempDirFid && tracked.length === 0) return 0;
+
+      const fidsToDelete = new Set<string>(tracked.map((e) => e.itemId));
+      const namesToMatch = new Set<string>(tracked.map((e) => e.fileName).filter(Boolean));
+      if (tempDirFid) {
+        const items = await listQuarkUserDir(tempDirFid, cookie).catch(() => [] as DriveSortEntry[]);
+        for (const item of items) {
+          if (item.dir || !item.fid || item.fid === activeItemId) continue;
+          if (isProtectedSyncPathOrName(item.file_name)) continue;
+          fidsToDelete.add(item.fid);
+          if (item.file_name) namesToMatch.add(item.file_name);
+        }
+      }
+      const fidArr = Array.from(fidsToDelete);
+      if (fidArr.length > 0) {
+        await deleteQuarkFiles(fidArr, cookie, {
+          purgeRecycle: true,
+          tempDirFid: tempDirFid || undefined,
+          fileNames: Array.from(namesToMatch),
+          excludeFid: activeItemId || undefined,
+        });
+      } else if (tempDirFid) {
+        await purgeQuarkRecycleEntries(cookie, {
+          matchTempDirFid: tempDirFid,
+          excludeFid: activeItemId || undefined,
+        });
+      }
+      removeTrackedExceptActive('quark');
+      return fidArr.length;
+    }
+
+    if (provider === 'uc') {
+      const rawCookie = getCloudCredentials().ucCookie.trim();
+      if (!isValidUcCookie(rawCookie)) return 0;
+      const cookie = await ensureFreshUcSessionCookie(rawCookie);
+      const tempDirFid = await findUcTempDirFid(cookie);
+      const tracked = Array.from(trackedNetdiskTempEntries.values()).filter(
+        (e) => e.provider === 'uc' && e.itemId !== activeItemId
+      );
+      if (!tempDirFid && tracked.length === 0) return 0;
+
+      const fidsToDelete = new Set<string>(tracked.map((e) => e.itemId));
+      const namesToMatch = new Set<string>(tracked.map((e) => e.fileName).filter(Boolean));
+      if (tempDirFid) {
+        const items = await listUcUserDir(tempDirFid, cookie).catch(() => [] as DriveSortEntry[]);
+        for (const item of items) {
+          if (item.dir || !item.fid || item.fid === activeItemId) continue;
+          if (isProtectedSyncPathOrName(item.file_name)) continue;
+          fidsToDelete.add(item.fid);
+          if (item.file_name) namesToMatch.add(item.file_name);
+        }
+      }
+      const fidArr = Array.from(fidsToDelete);
+      if (fidArr.length > 0) {
+        await deleteUcFiles(fidArr, cookie, {
+          purgeRecycle: true,
+          tempDirFid: tempDirFid || undefined,
+          fileNames: Array.from(namesToMatch),
+          excludeFid: activeItemId || undefined,
+        });
+      } else if (tempDirFid) {
+        await purgeUcRecycleEntries(cookie, {
+          matchTempDirFid: tempDirFid,
+          excludeFid: activeItemId || undefined,
+        });
+      }
+      removeTrackedExceptActive('uc');
+      return fidArr.length;
+    }
+
+    if (provider === 'baidu') {
+      const cookie = getCloudCredentials().baiduCookie.trim();
+      if (!cookie) return 0;
+      const diskReferer = `${new URL('/', BAIDU_PAN_REF_URL).origin}/disk/main`;
+      const bdstoken = await fetchBaiduBdstoken(cookie, diskReferer).catch(() => '');
+      const tempDirPath = `/${CLOUD_TEMP_DIR_NAME}`;
+      const items = await listBaiduUserDir(tempDirPath, cookie, diskReferer).catch(
+        () => [] as BaiduUserDirItem[]
+      );
+      const pathsToDelete = new Set<string>();
+      const fsIds: Array<string | number> = [];
+
+      for (const entry of trackedNetdiskTempEntries.values()) {
+        if (
+          entry.provider === 'baidu' &&
+          entry.itemId !== activeItemId &&
+          entry.itemId.startsWith(`${tempDirPath}/`) &&
+          !isProtectedSyncPathOrName(entry.itemId)
+        ) {
+          pathsToDelete.add(entry.itemId);
+        }
+      }
+      for (const item of items) {
+        if (
+          item.isdir !== 0 ||
+          !item.path ||
+          !item.path.startsWith(`${tempDirPath}/`) ||
+          item.path === activeItemId ||
+          isProtectedSyncPathOrName(item.path) ||
+          isProtectedSyncPathOrName(item.server_filename)
+        ) {
+          continue;
+        }
+        pathsToDelete.add(item.path);
+        if (item.fs_id != null) fsIds.push(item.fs_id);
+      }
+
+      const pathArr = Array.from(pathsToDelete);
+      if (pathArr.length > 0) {
+        await deleteBaiduFiles(pathArr, cookie, diskReferer, bdstoken, {
+          purgeRecycle: true,
+          fsIds,
+          excludePath: activeItemId || undefined,
+        });
+      } else {
+        await purgeBaiduRecycleEntries(cookie, diskReferer, bdstoken, {
+          excludePath: activeItemId || undefined,
+        });
+      }
+      removeTrackedExceptActive('baidu');
+      return pathArr.length;
+    }
+
+    if (provider === 'ali') {
+      const refreshToken = getCloudCredentials().aliRefreshToken.trim();
+      if (!refreshToken) return 0;
+      const session = await getAliAuthedSession(refreshToken);
+      const driveIds = Array.from(
+        new Set([session.resourceDriveId, session.defaultDriveId].filter(Boolean))
+      );
+      let totalDeleted = 0;
+
+      for (const driveId of driveIds) {
+        const tempDirId = await findAliTempDirId(session.accessToken, driveId);
+        const idsToDelete = new Set<string>();
+        for (const entry of trackedNetdiskTempEntries.values()) {
+          if (
+            entry.provider === 'ali' &&
+            entry.containerId === driveId &&
+            entry.itemId !== activeItemId
+          ) {
+            idsToDelete.add(entry.itemId);
+          }
+        }
+        if (tempDirId) {
+          const listRes = await proxyFetch(`${ALI_API_HOSTS[1]}/adrive/v3/file/list`, {
+            method: 'POST',
+            ua: BROWSER_HTML_UA,
+            origin: ALI_ORIGIN,
+            referer: `${ALI_ORIGIN}/`,
+            contentType: 'application/json',
+            extraHeaders: { Authorization: `Bearer ${session.accessToken}` },
+            body: JSON.stringify({
+              drive_id: driveId,
+              parent_file_id: tempDirId,
+              limit: 100,
+              order_by: 'updated_at',
+              order_direction: 'DESC',
+            }),
+          }).catch(() => null);
+          if (listRes && listRes.ok) {
+            const listJson = (await listRes.json().catch(() => ({}))) as {
+              items?: Array<{ file_id: string; name: string; type: string }>;
+            };
+            for (const item of listJson.items || []) {
+              if (
+                item.type !== 'file' ||
+                !item.file_id ||
+                item.file_id === activeItemId ||
+                isProtectedSyncPathOrName(item.name)
+              ) {
+                continue;
+              }
+              idsToDelete.add(item.file_id);
+            }
+          }
+        }
+        if (idsToDelete.size > 0) {
+          totalDeleted += await deleteAliFilesPermanently(
+            session.accessToken,
+            driveId,
+            Array.from(idsToDelete)
+          );
+        }
+      }
+      removeTrackedExceptActive('ali');
+      return totalDeleted;
+    }
+
+    return 0;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Cleans temporary transferred video files inside `TVBox缓存` (and purges corresponding recycle bin
+ * entries on Quark/UC/Baidu; permanently deletes on Ali). Never touches `/地道影视同步` or any user
+ * folder outside `TVBox缓存`, and preserves the currently active playback file when `keepActive` is true.
+ */
+export async function cleanupNetdiskTempCache(
+  options: CleanupNetdiskTempOptions = {}
+): Promise<CleanupNetdiskTempResult> {
+  const keepActive = options.keepActive !== false;
+  const targetProviders: NetdiskCloudType[] = options.provider
+    ? [options.provider]
+    : ['quark', 'uc', 'baidu', 'ali', 'pan123'];
+
+  let deletedCount = 0;
+  const cleanedProviders: NetdiskCloudType[] = [];
+
+  await Promise.allSettled(
+    targetProviders.map(async (provider) => {
+      if (!hasCloudCredential(provider)) return;
+      const count = await cleanupSingleProviderTempCache(provider, keepActive);
+      deletedCount += count;
+      cleanedProviders.push(provider);
+    })
+  );
+
+  return { deletedCount, providers: cleanedProviders };
+}
+
+/**
+ * Releases and deletes the currently active transferred temp file in `TVBox缓存` (and purges its
+ * recycle bin entry) when leaving playback, switching episodes, or unloading the page.
+ * Safe and idempotent across concurrent/repeated exit hooks.
+ */
+export async function releaseActiveNetdiskTempForPlayback(): Promise<boolean> {
+  const entry = activePlaybackNetdiskTemp;
+  if (!entry) return false;
+  activePlaybackNetdiskTemp = null;
+  trackedNetdiskTempEntries.delete(`${entry.provider}::${entry.itemId}`);
+
+  if (!isSafeNetdiskTempTarget(entry)) return false;
+
+  try {
+    if (entry.provider === 'quark') {
+      const rawCookie = getCloudCredentials().quarkCookie.trim();
+      if (!rawCookie) return false;
+      const cookie = await ensureFreshQuarkSessionCookie(rawCookie);
+      await deleteQuarkFiles([entry.itemId], cookie, {
+        purgeRecycle: true,
+        tempDirFid: entry.containerId,
+        fileNames: entry.fileName ? [entry.fileName] : undefined,
+      });
+      return true;
+    }
+
+    if (entry.provider === 'uc') {
+      const rawCookie = getCloudCredentials().ucCookie.trim();
+      if (!isValidUcCookie(rawCookie)) return false;
+      const cookie = await ensureFreshUcSessionCookie(rawCookie);
+      await deleteUcFiles([entry.itemId], cookie, {
+        purgeRecycle: true,
+        tempDirFid: entry.containerId,
+        fileNames: entry.fileName ? [entry.fileName] : undefined,
+      });
+      return true;
+    }
+
+    if (entry.provider === 'baidu') {
+      const cookie = getCloudCredentials().baiduCookie.trim();
+      if (!cookie) return false;
+      const diskReferer = `${new URL('/', BAIDU_PAN_REF_URL).origin}/disk/main`;
+      const bdstoken = await fetchBaiduBdstoken(cookie, diskReferer).catch(() => '');
+      await deleteBaiduFiles([entry.itemId], cookie, diskReferer, bdstoken, {
+        purgeRecycle: true,
+      });
+      return true;
+    }
+
+    if (entry.provider === 'ali') {
+      const refreshToken = getCloudCredentials().aliRefreshToken.trim();
+      if (!refreshToken || !entry.containerId) return false;
+      const session = await getAliAuthedSession(refreshToken);
+      const count = await deleteAliFilesPermanently(
+        session.accessToken,
+        entry.containerId,
+        [entry.itemId]
+      );
+      return count > 0;
+    }
+  } catch {
+    return false;
+  }
+  return false;
 }
 
 function tryDecodeBase64Text(raw: string): string | null {
@@ -6189,6 +7407,31 @@ export async function buildMultiCloudPlayLines(
         }
       });
       continue;
+    }
+
+    const gatedCandidates = probedList
+      .filter((p) => p.provider === provider && p.baiduGatedByLogin)
+      .slice(0, 1);
+    if (gatedCandidates.length > 0 && !hasCloudCredential(provider)) {
+      const gated = gatedCandidates[0];
+      resolvedCloudLines.push({
+        name: alias,
+        siteKey: site.key,
+        siteName: site.name,
+        upstreamHost: hostLabel,
+        streamFingerprint: `nd:${provider}:auth:${gated.shareUrl.toLowerCase()}`,
+        cloudProvider: provider,
+        shareUrl: gated.shareUrl,
+        episodes: [
+          {
+            name: '点击播放',
+            subLabel: '需登录',
+            url: `nd:${provider}:share:${encodeURIComponent(gated.shareUrl)}`,
+            netdiskType: provider,
+            requiresAuth: true,
+          },
+        ],
+      });
     }
   }
 

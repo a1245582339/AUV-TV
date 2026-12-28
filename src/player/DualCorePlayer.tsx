@@ -23,7 +23,10 @@ import {
 } from '../auth/webAccess';
 import { formatCleanLineLabel } from '../components/DetailModalView';
 import {
+  extractCloudAuthProvider,
+  inferCloudProviderFromHint,
   isCloudAuthRequiredError,
+  releaseActiveNetdiskTempForPlayback,
   stripCloudAuthTag,
 } from '../engine/adapters/netdiskAdapter';
 import { CLOUD_PROVIDER_META } from '../engine/cloudQrAuth';
@@ -265,6 +268,18 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
   }, []);
 
   useEffect(() => {
+    const onPageExit = () => {
+      void releaseActiveNetdiskTempForPlayback();
+    };
+    window.addEventListener('pagehide', onPageExit);
+    window.addEventListener('beforeunload', onPageExit);
+    return () => {
+      window.removeEventListener('pagehide', onPageExit);
+      window.removeEventListener('beforeunload', onPageExit);
+    };
+  }, []);
+
+  useEffect(() => {
     const revealNativeSurface = activeCore === 'native-mpv' && mpvSurfaceAligned;
     document.documentElement.classList.toggle('tv-native-mpv-active', revealNativeSurface);
     return () => {
@@ -299,7 +314,8 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
   const isCurrentNetdiskLine = Boolean(
     currentLine?.cloudProvider ||
       currentEpisode?.netdiskType ||
-      isNetdiskEpisodeUrl(effectiveEpisodeUrl)
+      isNetdiskEpisodeUrl(effectiveEpisodeUrl) ||
+      inferCloudProviderFromHint(currentLine?.name, effectiveEpisodeUrl)
   );
 
   const getVodSourceKind = useCallback((): string => {
@@ -864,6 +880,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
     return () => {
       cancelled = true;
       cleanupEnginesAndFlushBuffer();
+      void releaseActiveNetdiskTempForPlayback();
     };
     // Intentionally keyed on `effectiveEpisodeUrl` (not `safeLineIdx`/`safeEpIdx`) so background
     // detail hydration during instant Continue Watching never tears down and restarts playback.
@@ -1092,9 +1109,13 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
     const targetLine = detail.playLines[targetLineIdx];
     if (!targetLine) return;
 
-    if (targetLine.cloudProvider && !hasCloudCredential(targetLine.cloudProvider) && onOpenQrLogin) {
+    const targetCloud =
+      targetLine.cloudProvider ||
+      targetLine.episodes[0]?.netdiskType ||
+      inferCloudProviderFromHint(targetLine.name, targetLine.episodes[0]?.url);
+    if (targetCloud && !hasCloudCredential(targetCloud) && onOpenQrLogin) {
       setActiveSubPanel('none');
-      onOpenQrLogin(targetLine.cloudProvider);
+      onOpenQrLogin(targetCloud);
     }
 
     const livePos = videoRef.current?.currentTime || currentTime || 0;
@@ -1223,7 +1244,11 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
   };
 
   const targetQrProvider: CloudProviderKey =
-    currentLine?.cloudProvider || currentEpisode?.netdiskType || 'quark';
+    extractCloudAuthProvider(errorMsg) ||
+    currentLine?.cloudProvider ||
+    currentEpisode?.netdiskType ||
+    inferCloudProviderFromHint(currentLine?.name, effectiveEpisodeUrl) ||
+    'quark';
 
   useEffect(() => {
     const syncCloudCreds = () => {
@@ -1257,6 +1282,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
       void setDesktopWindowFullscreen(false);
     }
     cleanupEnginesAndFlushBuffer();
+    void releaseActiveNetdiskTempForPlayback();
     onClose();
   };
 

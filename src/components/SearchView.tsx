@@ -1,8 +1,18 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { trackEvent } from '../analytics/posthog';
+import {
+  buildLiveHotSearchKeywords,
+  fetchDoubanHotKeywords,
+  readCachedDoubanHotKeywords,
+} from '../engine/douban';
 import { filterAndRankVodItems } from '../engine/searchRelevance';
 import { aggregateSearchAcrossSites } from '../engine/spiderRouter';
-import { addSearchKeyword, clearSearchHistory, getSearchHistory } from '../storage/localStore';
+import {
+  addSearchKeyword,
+  clearSearchHistory,
+  getSearchHistory,
+  removeSearchKeyword,
+} from '../storage/localStore';
 import {
   clearLastSearchCacheMeta,
   readLastSearchCache,
@@ -20,6 +30,7 @@ interface SearchViewProps {
   subscriptionScope?: string;
   hasSubscription?: boolean;
   initialQuery?: string;
+  trendingTitles?: string[];
   canGoBack?: boolean;
   canUseNetdisk?: boolean;
   onBack?: () => void;
@@ -28,8 +39,6 @@ interface SearchViewProps {
   onOpenConfig?: () => void;
   onOpenAppDownloadGate?: () => void;
 }
-
-const QUICK_SUGGESTIONS = ['庆余年', '狂飙', '漫长的季节', '流浪地球', '凡人修仙传', '三体'];
 
 let lastSearchSnapshot: {
   scope: string;
@@ -63,6 +72,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
   subscriptionScope = '',
   hasSubscription,
   initialQuery = '',
+  trendingTitles = [],
   canGoBack = false,
   canUseNetdisk = true,
   onBack,
@@ -150,12 +160,52 @@ export const SearchView: React.FC<SearchViewProps> = ({
   const [results, setResults] = useState<VodItem[]>(() => bootState.results);
   const [siteFilter, setSiteFilter] = useState<string>(() => bootState.siteFilter);
   const [history, setHistory] = useState<string[]>(getSearchHistory);
+  const [doubanHotKeywords, setDoubanHotKeywords] = useState<string[]>(
+    () => readCachedDoubanHotKeywords()?.data || []
+  );
   const abortRef = useRef<AbortController | null>(null);
   const activeSearchKwRef = useRef<string>(bootState.query);
   const pendingResumeRef = useRef<boolean>(bootState.shouldResume);
   const prevScopeRef = useRef<string>(`${subscriptionScope}::${canUseNetdisk ? '1' : '0'}`);
   const siteFilterRef = useRef<string>(bootState.siteFilter);
   siteFilterRef.current = siteFilter;
+
+  useEffect(() => {
+    const syncHistory = () => setHistory(getSearchHistory());
+    window.addEventListener('tvbox-search-history-updated', syncHistory);
+    return () => window.removeEventListener('tvbox-search-history-updated', syncHistory);
+  }, []);
+
+  useEffect(() => {
+    const cached = readCachedDoubanHotKeywords();
+    if (cached && cached.isFresh && cached.data.length > 0) {
+      return;
+    }
+    let alive = true;
+    const ac = new AbortController();
+    void fetchDoubanHotKeywords({ limit: 16, signal: ac.signal })
+      .then((list) => {
+        if (!alive || list.length === 0) return;
+        setDoubanHotKeywords((prev) =>
+          prev.length === list.length && prev.every((v, idx) => v === list[idx]) ? prev : list
+        );
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+      ac.abort();
+    };
+  }, []);
+
+  const hotKeywords = useMemo(
+    () =>
+      buildLiveHotSearchKeywords({
+        subscriptionTitles: trendingTitles,
+        doubanTitles: doubanHotKeywords,
+        limit: 12,
+      }),
+    [trendingTitles, doubanHotKeywords]
+  );
 
   useEffect(() => {
     const nextScopeKey = `${subscriptionScope}::${canUseNetdisk ? '1' : '0'}`;
@@ -299,6 +349,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
 
     pendingResumeRef.current = false;
     touchLastSearchCacheMeta(subscriptionScope, canUseNetdisk, cleanInit);
+    setHistory(addSearchKeyword(cleanInit));
     if (sites.length === 0) {
       activeSearchKwRef.current = cleanInit;
       setQuery(cleanInit);
@@ -444,19 +495,30 @@ export const SearchView: React.FC<SearchViewProps> = ({
             {history.length > 0 ? (
               <>
                 <span className="tv-suggest-label">最近</span>
-                {history.slice(0, 6).map((kw) => (
-                  <button
-                    key={kw}
-                    type="button"
-                    className="tv-mini-chip"
-                    onClick={() => void runSearch(kw)}
-                  >
-                    {kw}
-                  </button>
+                {history.slice(0, 8).map((kw) => (
+                  <span key={kw} className="tv-history-chip" data-testid="search-history-chip">
+                    <button
+                      type="button"
+                      className="tv-history-chip-text"
+                      onClick={() => void runSearch(kw)}
+                    >
+                      {kw}
+                    </button>
+                    <button
+                      type="button"
+                      className="tv-history-chip-remove"
+                      data-testid={`search-history-remove-${kw}`}
+                      aria-label={`移除 ${kw}`}
+                      onClick={() => setHistory(removeSearchKeyword(kw))}
+                    >
+                      ×
+                    </button>
+                  </span>
                 ))}
                 <button
                   type="button"
                   className="tv-text-action-btn"
+                  data-testid="search-history-clear-btn"
                   onClick={() => {
                     clearSearchHistory();
                     setHistory([]);
@@ -465,21 +527,22 @@ export const SearchView: React.FC<SearchViewProps> = ({
                   清除
                 </button>
               </>
-            ) : (
+            ) : hotKeywords.length > 0 ? (
               <>
                 <span className="tv-suggest-label">热门</span>
-                {QUICK_SUGGESTIONS.map((kw) => (
+                {hotKeywords.slice(0, 8).map((kw) => (
                   <button
                     key={kw}
                     type="button"
                     className="tv-mini-chip"
+                    data-testid="search-hot-chip"
                     onClick={() => void runSearch(kw)}
                   >
                     {kw}
                   </button>
                 ))}
               </>
-            )}
+            ) : null}
           </div>
           {!canUseNetdisk && onOpenAppDownloadGate && sites.some((s) => s.capability === 'netdisk') && (
             <button
@@ -587,13 +650,14 @@ export const SearchView: React.FC<SearchViewProps> = ({
             ) : (
               <>
                 <h3>{query ? `未找到 “${query}” 相关影片` : '搜索电影、剧集、动漫与综艺'}</h3>
-                {!query && (
-                  <div className="tv-tags-wrap tv-justify-center">
-                    {QUICK_SUGGESTIONS.map((kw) => (
+                {!query && hotKeywords.length > 0 && (
+                  <div className="tv-tags-wrap tv-justify-center" data-testid="search-hot-list">
+                    {hotKeywords.slice(0, 10).map((kw) => (
                       <button
                         key={kw}
                         type="button"
                         className="tv-mini-chip"
+                        data-testid="search-hot-chip"
                         onClick={() => void runSearch(kw)}
                       >
                         {kw}

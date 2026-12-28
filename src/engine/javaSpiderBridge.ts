@@ -8,6 +8,10 @@ import type {
   VodPlayLine,
 } from '../types/tvbox';
 import type { CategoryPagePayload, HomeCategoryPayload } from './adapters/maccmsAdapter';
+import {
+  extractShareUrlProvider,
+  inferCloudProviderFromHint,
+} from './adapters/netdiskAdapter';
 
 export interface JavaSpiderStatus {
   available: boolean;
@@ -40,6 +44,7 @@ export interface JavaSpiderResolvedMedia {
   url: string;
   headers: Record<string, string>;
   parse: number;
+  resolutionLabel?: string;
 }
 
 const JAVA_SPIDER_URL_PREFIX = 'javaspider:';
@@ -224,7 +229,104 @@ export function parseSpiderHeaderField(rawHeader: unknown): Record<string, strin
   return headers;
 }
 
-function buildJavaSpiderPlayLines(
+function isPlayableCandidateUrl(val: string): boolean {
+  const s = val.trim();
+  if (!s) return false;
+  return /^(?:https?:\/\/|nd:|quark(?:-direct|-share)?:|magnet:|bili:|push:\/\/)/i.test(s);
+}
+
+function scorePlayCandidateQuality(label: string, url: string): number {
+  const combined = `${label} ${url}`;
+  if (/原画|4k|2160p|uhd|hdr|杜比/i.test(combined)) return 5;
+  if (/蓝光|2k|1440p/i.test(combined)) return 4;
+  if (/超清|1080p|fhd/i.test(combined)) return 3;
+  if (/高清|720p|\bhd\b/i.test(combined)) return 2;
+  if (/普画|标清|480p|\bsd\b/i.test(combined)) return 1;
+  return 0;
+}
+
+/**
+ * Extracts a playable URL (and optional quality label) from TVBox Java spider `playerContent().url`,
+ * supporting plain strings, stringified JSON arrays, alternating `[label, url, label, url]` arrays,
+ * plain URL arrays `["https://..."]`, and `{ name, url }` object arrays.
+ */
+export function extractJavaSpiderPlayUrl(
+  rawUrlField: unknown
+): { url: string; qualityLabel?: string } | null {
+  if (!rawUrlField) return null;
+
+  if (typeof rawUrlField === 'string') {
+    const trimmed = rawUrlField.trim();
+    if (!trimmed) return null;
+    if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) {
+          return extractJavaSpiderPlayUrl(parsed);
+        }
+      } catch {
+        // Not valid JSON array; treat as literal string
+      }
+    }
+    return { url: trimmed };
+  }
+
+  if (Array.isArray(rawUrlField)) {
+    const candidates: Array<{ url: string; qualityLabel?: string; score: number; order: number }> =
+      [];
+
+    for (let i = 0; i < rawUrlField.length; i += 1) {
+      const entry = rawUrlField[i];
+      if (typeof entry === 'string') {
+        const s = entry.trim();
+        if (!s) continue;
+        // Alternating [label, url, label, url] format used by TVBox/OK影视 Java spiders
+        const next = i + 1 < rawUrlField.length ? rawUrlField[i + 1] : undefined;
+        if (!isPlayableCandidateUrl(s) && typeof next === 'string' && isPlayableCandidateUrl(next)) {
+          const nextUrl = next.trim();
+          candidates.push({
+            url: nextUrl,
+            qualityLabel: s,
+            score: scorePlayCandidateQuality(s, nextUrl),
+            order: candidates.length,
+          });
+          i += 1;
+          continue;
+        }
+        if (isPlayableCandidateUrl(s)) {
+          candidates.push({
+            url: s,
+            score: scorePlayCandidateQuality('', s),
+            order: candidates.length,
+          });
+        }
+      } else if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+        const rec = entry as Record<string, unknown>;
+        const u = String(rec.url ?? '').trim();
+        const label = String(rec.name ?? rec.label ?? rec.quality ?? '').trim() || undefined;
+        if (u && isPlayableCandidateUrl(u)) {
+          candidates.push({
+            url: u,
+            qualityLabel: label,
+            score: scorePlayCandidateQuality(label || '', u),
+            order: candidates.length,
+          });
+        }
+      }
+    }
+
+    if (candidates.length === 0) return null;
+    candidates.sort((a, b) => (b.score !== a.score ? b.score - a.score : a.order - b.order));
+    return {
+      url: candidates[0].url,
+      qualityLabel: candidates[0].qualityLabel,
+    };
+  }
+
+  return null;
+}
+
+export function buildJavaSpiderPlayLines(
   playFromRaw: string,
   playUrlRaw: string,
   site: TvBoxSite,
@@ -238,6 +340,7 @@ function buildJavaSpiderPlayLines(
     const groupStr = (urlGroups[i] || '').trim();
     if (!groupStr) continue;
     const rawFlag = fromArr[i] || `线路 ${i + 1}`;
+    let lineCloudProvider = inferCloudProviderFromHint(rawFlag);
 
     const episodes: VodEpisode[] = [];
     const parts = groupStr
@@ -259,15 +362,26 @@ function buildJavaSpiderPlayLines(
 
       const lower = epId.toLowerCase();
       const isMagnet = lower.startsWith('magnet:') || lower.endsWith('.torrent');
+      const directShareProvider = extractShareUrlProvider(epId);
+      const epCloudProvider =
+        directShareProvider ||
+        inferCloudProviderFromHint(rawFlag, epId) ||
+        lineCloudProvider;
+      if (epCloudProvider && !lineCloudProvider) {
+        lineCloudProvider = epCloudProvider;
+      }
+
       const episodeUrl = isMagnet
         ? epId
-        : encodeJavaSpiderEpisodeUrl({
-            jarUrl,
-            api: site.api,
-            ext: site.ext ?? '',
-            flag: rawFlag,
-            id: epId,
-          });
+        : directShareProvider
+          ? `nd:${directShareProvider}:share:${encodeURIComponent(epId)}`
+          : encodeJavaSpiderEpisodeUrl({
+              jarUrl,
+              api: site.api,
+              ext: site.ext ?? '',
+              flag: rawFlag,
+              id: epId,
+            });
 
       episodes.push({
         name: epName,
@@ -275,6 +389,7 @@ function buildJavaSpiderPlayLines(
         is4K: /4k|2160p|uhd|原画/i.test(epName) || /4k|2160p/i.test(rawFlag),
         isMkv: lower.includes('.mkv'),
         isMagnet,
+        netdiskType: epCloudProvider,
       });
     }
 
@@ -286,6 +401,7 @@ function buildJavaSpiderPlayLines(
         siteName: site.name,
         upstreamHost: 'Java 爬虫直连',
         streamFingerprint: `javaspider::${site.key}::${rawFlag}::${episodes[0].name}`,
+        cloudProvider: lineCloudProvider,
         episodes,
       });
     }
@@ -453,12 +569,13 @@ export async function resolveJavaSpiderPlay(
   });
   const parsed = safeParseJsonObject(raw);
   if (parsed) {
-    const resolvedUrl = String(parsed.url ?? '').trim();
-    if (resolvedUrl) {
+    const extracted = extractJavaSpiderPlayUrl(parsed.url);
+    if (extracted?.url) {
       return {
-        url: resolvedUrl,
+        url: extracted.url,
         headers: parseSpiderHeaderField(parsed.header),
         parse: Number(parsed.parse ?? 0) || 0,
+        resolutionLabel: extracted.qualityLabel,
       };
     }
   }

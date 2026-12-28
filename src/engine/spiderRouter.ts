@@ -3,7 +3,7 @@ import {
   isWebNetdiskClientOnlyError,
   makeWebNetdiskClientOnlyError,
 } from '../auth/webAccess';
-import { getPlayerSettings } from '../storage/localStore';
+import { getPlayerSettings, hasCloudCredential } from '../storage/localStore';
 import { buildProxiedUrl, isTauriRuntime, proxyFetch } from '../transport/proxyClient';
 import {
   tryResolveDirectWebHlsManifest,
@@ -53,6 +53,9 @@ import {
 } from './adapters/maccmsAdapter';
 import {
   buildMultiCloudPlayLines,
+  extractShareUrlProvider,
+  inferCloudProviderFromHint,
+  makeCloudAuthError,
   netdiskCategory,
   netdiskDetail,
   netdiskHome,
@@ -64,7 +67,9 @@ import {
   resolveUcPlayPlayback,
   rewriteHlsManifestWithProxy,
 } from './adapters/netdiskAdapter';
+import { CLOUD_PROVIDER_META } from './cloudQrAuth';
 import {
+  decodeJavaSpiderEpisodeUrl,
   javaSpiderCategory,
   javaSpiderDetail,
   javaSpiderHome,
@@ -1050,16 +1055,62 @@ export async function resolveEpisodePlayback(
   let preferredProfile: HlsHeaderProfile | null = episode.headers
     ? buildHeaderProfileFromRecord(episode.headers)
     : null;
+  let spiderQualityLabel: string | undefined;
 
   if (raw.startsWith('javaspider:')) {
+    const decoded = decodeJavaSpiderEpisodeUrl(raw);
+    const hintedCloud =
+      episode.netdiskType ||
+      inferCloudProviderFromHint(decoded?.flag, decoded?.id) ||
+      inferCloudProviderFromHint(episode.name, decoded?.id);
+
+    if (hintedCloud) {
+      if (!isWebNetdiskAllowed()) {
+        throw makeWebNetdiskClientOnlyError();
+      }
+      if (!hasCloudCredential(hintedCloud)) {
+        throw makeCloudAuthError(
+          hintedCloud,
+          `请先登录${CLOUD_PROVIDER_META[hintedCloud].brandName}`
+        );
+      }
+    }
+
     const resolved = await resolveJavaSpiderPlay(raw);
     if (!resolved || !resolved.url) {
+      if (hintedCloud && !hasCloudCredential(hintedCloud)) {
+        throw makeCloudAuthError(
+          hintedCloud,
+          `请先登录${CLOUD_PROVIDER_META[hintedCloud].brandName}`
+        );
+      }
       throw new Error('Java 爬虫未返回有效播放地址，请切换其他线路重试');
     }
     raw = resolved.url.trim();
+    spiderQualityLabel = resolved.resolutionLabel;
     const spiderProfile = buildHeaderProfileFromRecord(resolved.headers);
     if (spiderProfile) {
       preferredProfile = spiderProfile;
+    }
+  }
+
+  // Normalize direct cloud share links (e.g. from Java spiders, drpy, or MacCMS) into native netdisk protocol
+  const directShareProvider = extractShareUrlProvider(raw);
+  if (directShareProvider) {
+    raw = `nd:${directShareProvider}:share:${encodeURIComponent(raw)}`;
+  }
+
+  const episodeHintedCloud =
+    episode.netdiskType || inferCloudProviderFromHint(episode.name, raw);
+  if (episodeHintedCloud && !raw.startsWith('nd:') && !raw.startsWith('quark')) {
+    if (!isWebNetdiskAllowed()) {
+      throw makeWebNetdiskClientOnlyError();
+    }
+    if (!hasCloudCredential(episodeHintedCloud)) {
+      throw makeCloudAuthError(
+        episodeHintedCloud,
+        `请先登录${CLOUD_PROVIDER_META[episodeHintedCloud].brandName}`
+      );
     }
   }
 
@@ -1171,10 +1222,17 @@ export async function resolveEpisodePlayback(
       rawUrl: raw,
       upstreamHost,
       format: 'mkv',
+      resolutionLabel: spiderQualityLabel,
     };
   }
   if (/\.flv(\?|#|$)/i.test(lower)) {
-    return { streamUrl: raw, rawUrl: raw, upstreamHost, format: 'flv' };
+    return {
+      streamUrl: raw,
+      rawUrl: raw,
+      upstreamHost,
+      format: 'flv',
+      resolutionLabel: spiderQualityLabel,
+    };
   }
   if (/\.mp4(\?|#|$)/i.test(lower)) {
     return {
@@ -1189,6 +1247,7 @@ export async function resolveEpisodePlayback(
       rawUrl: raw,
       upstreamHost,
       format: 'mp4',
+      resolutionLabel: spiderQualityLabel,
     };
   }
   if (isCloudDirectUrl && !/\.m3u8(\?|#|$)/i.test(lower)) {
@@ -1204,6 +1263,7 @@ export async function resolveEpisodePlayback(
       rawUrl: raw,
       upstreamHost,
       format: episode.isMkv ? 'mkv' : 'mp4',
+      resolutionLabel: spiderQualityLabel,
     };
   }
 

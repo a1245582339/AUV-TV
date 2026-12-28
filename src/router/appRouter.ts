@@ -7,6 +7,7 @@ export type AppRouteView = TvTab | 'pan' | 'detail' | 'play' | 'admin';
 export interface AppRoute {
   view: AppRouteView;
   tab: TvTab;
+  searchOriginTab?: TvTab;
   siteKey?: string;
   vodId?: string;
   panProvider?: NetdiskCloudType;
@@ -112,10 +113,19 @@ export function parseLocationToRoute(pathname: string, search: string, stateObj?
 
   const maybeTab = (parts[0] || 'vod') as TvTab;
   const tab: TvTab = VALID_TABS.has(maybeTab) ? maybeTab : 'vod';
+  const rawSearchOrigin = (st.searchOriginTab ?? st.fromTab) as TvTab | undefined;
+  const searchOriginTab: TvTab | undefined =
+    tab === 'search' &&
+    rawSearchOrigin &&
+    rawSearchOrigin !== 'search' &&
+    VALID_TABS.has(rawSearchOrigin)
+      ? rawSearchOrigin
+      : undefined;
 
   return {
     view: tab,
     tab,
+    searchOriginTab,
     siteKey: params.get('site') || undefined,
     searchQuery: params.get('q') || undefined,
     lineIndex: 0,
@@ -194,7 +204,7 @@ export function useAppRouter() {
   const navigate = useCallback(
     (
       next: Partial<AppRoute> & { view: AppRouteView },
-      options: { replace?: boolean; fromTab?: TvTab } = {}
+      options: { replace?: boolean; fromTab?: TvTab; searchOriginTab?: TvTab } = {}
     ) => {
       const targetUrl = buildUrlForRoute(next);
       const currentUrl = window.location.pathname + window.location.search;
@@ -203,9 +213,17 @@ export function useAppRouter() {
           ? (window.history.state.__tvboxIdx as number)
           : 0;
 
+      const resolvedFromTab = options.fromTab ?? route.tab;
+      const resolvedSearchOrigin =
+        next.view === 'search'
+          ? options.searchOriginTab ??
+            (options.fromTab && options.fromTab !== 'search' ? options.fromTab : undefined)
+          : undefined;
+
       const statePayload = {
         __tvboxIdx: options.replace ? curIdx : curIdx + 1,
-        fromTab: options.fromTab ?? route.tab,
+        fromTab: resolvedFromTab,
+        searchOriginTab: resolvedSearchOrigin,
         titleHint: next.titleHint,
         picHint: next.picHint,
       };

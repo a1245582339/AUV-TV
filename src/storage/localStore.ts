@@ -490,14 +490,35 @@ export function getSearchHistory(): string[] {
   return readJson<string[]>(KEYS.SEARCH_HISTORY, []);
 }
 
+function notifySearchHistoryUpdated(): void {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('tvbox-search-history-updated'));
+  }
+}
+
 export function addSearchKeyword(kw: string): string[] {
   const clean = kw.trim();
   if (!clean) return getSearchHistory();
-  const next = [clean, ...getSearchHistory().filter((x) => x !== clean)].slice(0, 12);
+  const next = [clean, ...getSearchHistory().filter((x) => x !== clean)].slice(0, 20);
   writeJson(KEYS.SEARCH_HISTORY, next);
+  notifySearchHistoryUpdated();
+  return next;
+}
+
+export function removeSearchKeyword(kw: string): string[] {
+  const clean = kw.trim();
+  if (!clean) return getSearchHistory();
+  const next = getSearchHistory().filter((x) => x !== clean);
+  if (next.length === 0) {
+    localStorage.removeItem(KEYS.SEARCH_HISTORY);
+  } else {
+    writeJson(KEYS.SEARCH_HISTORY, next);
+  }
+  notifySearchHistoryUpdated();
   return next;
 }
 
 export function clearSearchHistory(): void {
   localStorage.removeItem(KEYS.SEARCH_HISTORY);
+  notifySearchHistoryUpdated();
 }

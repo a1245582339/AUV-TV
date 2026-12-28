@@ -30,6 +30,7 @@ import { registerSubscriptionVodSites } from './engine/adapters/cspVodAdapter';
 import { setActiveSubscriptionSpider } from './engine/javaSpiderBridge';
 import {
   buildStrictNetdiskShareVodId,
+  cleanupNetdiskTempCache,
   isAggregatePanSite,
   parseAggregatePanFolderId,
   registerSubscriptionNetdiskSites,
@@ -67,6 +68,7 @@ import {
   markFollowUpdateRead,
 } from './storage/followStore';
 import {
+  addSearchKeyword,
   cacheCustomLiveSources,
   cacheSubscriptionPayload,
   clearWatchHistory,
@@ -351,6 +353,7 @@ export const App: React.FC = () => {
   const [dismissedFollowKeys, setDismissedFollowKeys] = useState<Set<string>>(() => new Set());
   const [relayStatusText, setRelayStatusText] = useState<string | null>(null);
   const relayAbortRef = useRef<AbortController | null>(null);
+  const startupNetdiskCleanupRanRef = useRef(false);
   const subCacheScope = subscription?.sourceUrl || getActiveSubUrl() || '';
   const availableSiteKeys = useMemo(
     () => new Set((subscription?.sites || []).map((s) => s.key)),
@@ -598,6 +601,13 @@ export const App: React.FC = () => {
       window.removeEventListener(SYNC_ERROR_EVENT, onSyncError);
     };
   }, [applySubscription]);
+
+  useEffect(() => {
+    if (!runtimeReady || startupNetdiskCleanupRanRef.current) return;
+    if (!webAccess.canUseWebNetdisk && !webAccess.isDesktopClient) return;
+    startupNetdiskCleanupRanRef.current = true;
+    void cleanupNetdiskTempCache({ keepActive: true }).catch(() => {});
+  }, [runtimeReady, webAccess.canUseWebNetdisk, webAccess.isDesktopClient]);
 
   // Delay 2s after boot, then quietly check followed series for genuine new episodes in background (max 4 healthy sites)
   useEffect(() => {
@@ -1661,7 +1671,12 @@ export const App: React.FC = () => {
       const kw = cleanTitleForAggregateSearch(
         route.titleHint || vodId.slice('msearch::'.length)
       );
-      navigate({ view: 'search', searchQuery: kw }, { replace: true, fromTab: 'vod' });
+      if (kw) addSearchKeyword(kw);
+      const originTab: TvTab = route.tab === 'category' ? 'category' : 'vod';
+      navigate(
+        { view: 'search', searchQuery: kw },
+        { replace: true, fromTab: originTab, searchOriginTab: originTab }
+      );
       return;
     }
 
@@ -1846,12 +1861,13 @@ export const App: React.FC = () => {
       );
       return;
     }
+    addSearchKeyword(cleanKw);
     navigate(
       {
         view: 'search',
         searchQuery: cleanKw,
       },
-      { fromTab: 'vod' }
+      { fromTab: 'vod', searchOriginTab: 'vod' }
     );
   };
 
@@ -1863,7 +1879,11 @@ export const App: React.FC = () => {
         openVodConfigModal(`配置点播源后即可全站搜索并播放「${cleanKw}」`);
         return;
       }
-      navigate({ view: 'search', searchQuery: cleanKw }, { fromTab: 'category' });
+      addSearchKeyword(cleanKw);
+      navigate(
+        { view: 'search', searchQuery: cleanKw },
+        { fromTab: 'category', searchOriginTab: 'category' }
+      );
       return;
     }
     if (
@@ -1969,6 +1989,8 @@ export const App: React.FC = () => {
         }
       } else if (route.view === 'admin') {
         navigate({ view: 'settings' }, { fromTab: 'settings' });
+      } else if (route.view === 'search' && route.searchOriginTab) {
+        goBack(route.searchOriginTab);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -1980,6 +2002,7 @@ export const App: React.FC = () => {
     navigate,
     qrLoginReq,
     route.panProvider,
+    route.searchOriginTab,
     route.searchQuery,
     route.siteKey,
     route.tab,
@@ -1987,6 +2010,22 @@ export const App: React.FC = () => {
     sourcePickerOpen,
     updater.state.modalOpen,
   ]);
+
+  const trendingSearchTitles = useMemo(() => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const addTitle = (raw?: string) => {
+      const t = (raw || '').trim();
+      if (!t || seen.has(t)) return;
+      seen.add(t);
+      out.push(t);
+    };
+    for (const item of recommendCache) addTitle(item.vod_name);
+    for (const item of vodItems) addTitle(item.vod_name);
+    for (const item of catRecommendCache) addTitle(item.vod_name);
+    for (const item of catItems) addTitle(item.vod_name);
+    return out.slice(0, 24);
+  }, [recommendCache, vodItems, catRecommendCache, catItems]);
 
   const wallpaperBg = subscription?.wallpaper ? formatPosterUrl(subscription.wallpaper) : '';
   const routeDetailCompoundKey =
@@ -2250,13 +2289,18 @@ export const App: React.FC = () => {
             subscriptionScope={subCacheScope}
             hasSubscription={Boolean(subscription)}
             initialQuery={route.searchQuery || ''}
-            canGoBack={route.tab === 'vod' || route.tab === 'category'}
+            trendingTitles={trendingSearchTitles}
+            canGoBack={Boolean(route.searchOriginTab)}
             canUseNetdisk={webAccess.canUseWebNetdisk}
-            onBack={() => goBack(route.tab === 'category' ? 'category' : 'vod')}
+            onBack={() => goBack(route.searchOriginTab || 'vod')}
             onQueryChange={(q) =>
               navigate(
                 { view: 'search', searchQuery: q || undefined },
-                { replace: true, fromTab: 'search' }
+                {
+                  replace: true,
+                  fromTab: route.searchOriginTab || 'search',
+                  searchOriginTab: route.searchOriginTab,
+                }
               )
             }
             onSelectVod={handleOpenVodDetail}
@@ -2552,7 +2596,7 @@ export const App: React.FC = () => {
               return;
             }
 
-            if (route.view === 'detail' && loggedProvider === 'baidu') {
+            if (route.view === 'detail' && loggedProvider !== 'bili') {
               loadedDetailKeyRef.current = '';
               setDetailReloadNonce((n) => n + 1);
             }

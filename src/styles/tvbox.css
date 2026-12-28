@@ -2009,6 +2009,47 @@ html.tv-native-mpv-active .tv-app-shell > .tv-mobile-bottom-nav {
   color: #22D3EE;
 }
 
+.tv-history-chip {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 8px;
+  background: rgba(18, 25, 42, 0.62);
+  border: 1px solid rgba(148, 226, 255, 0.14);
+  overflow: hidden;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.tv-history-chip:hover {
+  background: rgba(34, 211, 238, 0.12);
+  border-color: rgba(34, 211, 238, 0.36);
+}
+
+.tv-history-chip-text {
+  padding: 5px 6px 5px 10px;
+  font-size: 12px;
+  color: var(--tv-text-secondary);
+  transition: color 0.14s ease;
+}
+
+.tv-history-chip-text:hover {
+  color: #22D3EE;
+}
+
+.tv-history-chip-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 5px 7px 5px 3px;
+  font-size: 13px;
+  line-height: 1;
+  color: var(--tv-text-muted);
+  transition: color 0.14s ease;
+}
+
+.tv-history-chip-remove:hover {
+  color: #fff;
+}
+
 .tv-link-btn {
   font-size: 13px;
   color: #22D3EE;

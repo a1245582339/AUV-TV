@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Bell, BellRing } from 'lucide-react';
+import { inferCloudProviderFromHint } from '../engine/adapters/netdiskAdapter';
 import { matchCrossSourcePlayLines, mergeUniquePlayLines } from '../engine/spiderRouter';
 import {
   probeDetailPlayLines,
@@ -176,10 +177,18 @@ export const DetailModalView: React.FC<DetailModalViewProps> = ({
       setChunkIdx(0);
 
       const firstLine = detail.playLines[0];
-      if (firstLine?.cloudProvider) {
-        const loggedInCloudIdx = detail.playLines.findIndex(
-          (ln) => ln.cloudProvider && hasCloudCredential(ln.cloudProvider)
-        );
+      const firstCloudProv =
+        firstLine?.cloudProvider ||
+        firstLine?.episodes[0]?.netdiskType ||
+        inferCloudProviderFromHint(firstLine?.name, firstLine?.episodes[0]?.url);
+      if (firstCloudProv) {
+        const loggedInCloudIdx = detail.playLines.findIndex((ln) => {
+          const prov =
+            ln.cloudProvider ||
+            ln.episodes[0]?.netdiskType ||
+            inferCloudProviderFromHint(ln.name, ln.episodes[0]?.url);
+          return Boolean(prov && hasCloudCredential(prov));
+        });
         setSelectedLineIdx(loggedInCloudIdx >= 0 ? loggedInCloudIdx : 0);
       } else {
         setSelectedLineIdx(0);
@@ -282,7 +291,10 @@ export const DetailModalView: React.FC<DetailModalViewProps> = ({
   const safeLineIdx =
     detail && selectedLineIdx < detail.playLines.length ? selectedLineIdx : 0;
   const activeLine = detail?.playLines[safeLineIdx];
-  const activeCloudProvider = activeLine?.cloudProvider;
+  const activeCloudProvider =
+    activeLine?.cloudProvider ||
+    activeLine?.episodes[0]?.netdiskType ||
+    inferCloudProviderFromHint(activeLine?.name, activeLine?.episodes[0]?.url);
 
   const realEpStats = useMemo(
     () => countRealEpisodesFromEpisodes(activeLine?.episodes || []),
@@ -399,7 +411,10 @@ export const DetailModalView: React.FC<DetailModalViewProps> = ({
 
   const handleClickEpisode = (epOriginalIdx: number) => {
     const ep = activeLine?.episodes[epOriginalIdx];
-    const cloudProv = activeCloudProvider || ep?.netdiskType;
+    const cloudProv =
+      activeCloudProvider ||
+      ep?.netdiskType ||
+      inferCloudProviderFromHint(activeLine?.name, ep?.url);
     if (cloudProv && !canUseNetdisk && onOpenAppDownloadGate) {
       onOpenAppDownloadGate(detail.vod_name);
       return;
@@ -543,7 +558,10 @@ export const DetailModalView: React.FC<DetailModalViewProps> = ({
           {detail.playLines.length > 0 ? (
             <div className="tv-source-tabs" data-testid="detail-play-lines">
               {detail.playLines.map((line, idx) => {
-                const cloudProv = line.cloudProvider;
+                const cloudProv =
+                  line.cloudProvider ||
+                  line.episodes[0]?.netdiskType ||
+                  inferCloudProviderFromHint(line.name, line.episodes[0]?.url);
                 const cleanLabel = formatCleanLineLabel(line, detail.playLines);
                 const probe = probeMap.get(idx);
                 const isDead = probe?.state === 'dead';
