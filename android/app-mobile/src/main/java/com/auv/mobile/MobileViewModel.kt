@@ -220,7 +220,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     val settingsScrollState = ScrollState(0)
     val aggDriveListState = LazyListState()
     private val aggItemsListStates = LinkedHashMap<Int, LazyListState>()
-    private val detailEpisodeGridStates = LinkedHashMap<String, LazyGridState>()
+    private val detailEpisodeListStates = LinkedHashMap<String, LazyListState>()
     private val detailSelectedLines = LinkedHashMap<String, Pair<Int, Boolean>>()
 
     fun getHomeListState(siteKey: String, categoryId: String?): LazyListState {
@@ -276,12 +276,12 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         return aggItemsListStates.getOrPut(driveIdx) { LazyListState() }
     }
 
-    fun getDetailEpisodeGridState(detailKey: String): LazyGridState {
-        return detailEpisodeGridStates.getOrPut(detailKey) {
-            if (detailEpisodeGridStates.size >= 16) {
-                detailEpisodeGridStates.entries.firstOrNull()?.let { detailEpisodeGridStates.remove(it.key) }
+    fun getDetailEpisodeListState(detailKey: String): LazyListState {
+        return detailEpisodeListStates.getOrPut(detailKey) {
+            if (detailEpisodeListStates.size >= 16) {
+                detailEpisodeListStates.entries.firstOrNull()?.let { detailEpisodeListStates.remove(it.key) }
             }
-            LazyGridState()
+            LazyListState()
         }
     }
 

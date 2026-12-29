@@ -13,6 +13,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -38,6 +39,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -69,6 +71,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.ArrowDropDown
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Cloud
@@ -122,6 +125,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -132,6 +136,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -4488,31 +4493,133 @@ private fun MobileDetailScreen(vm: MobileViewModel, titleHint: String, onBack: (
                             }
                         }
                         Spacer(Modifier.height(12.dp))
-                        LazyVerticalGrid(
-                            state = vm.getDetailEpisodeGridState("$detailKey::$safeLineIdx"),
-                            columns = GridCells.Adaptive(minSize = 88.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        val detailLineScope = "$detailKey::$safeLineIdx"
+                        val expandedDetailEps = remember(detailLineScope) { mutableStateMapOf<Int, Boolean>() }
+                        LazyColumn(
+                            state = vm.getDetailEpisodeListState(detailLineScope),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                             contentPadding = PaddingValues(bottom = 20.dp),
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.fillMaxWidth().weight(1f),
                         ) {
-                            gridItemsIndexed(firstLineEps) { epIdx, ep ->
-                                Column(
-                                    modifier = Modifier
-                                        .frostedGlass(RoundedCornerShape(11.dp))
-                                        .clickable { vm.openPlayer(det, safeLineIdx, epIdx) }
-                                        .padding(horizontal = 10.dp, vertical = 10.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                ) {
-                                    Text(ep.name, color = CinemaTheme.TextPrimary, fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    ep.subLabel?.takeIf { it.isNotBlank() }?.let { sub ->
-                                        Text(sub, color = CinemaTheme.SilverMist, fontSize = 10.sp, maxLines = 1)
-                                    }
-                                }
+                            itemsIndexed(
+                                items = firstLineEps,
+                                key = { epIdx, ep -> "${detailLineScope}_${epIdx}_${ep.url.hashCode()}" },
+                            ) { epIdx, ep ->
+                                MobileEpisodeRow(
+                                    name = ep.name,
+                                    subLabel = ep.subLabel,
+                                    selected = false,
+                                    expanded = expandedDetailEps[epIdx] == true,
+                                    onToggleExpand = {
+                                        expandedDetailEps[epIdx] = !(expandedDetailEps[epIdx] == true)
+                                    },
+                                    onClick = { vm.openPlayer(det, safeLineIdx, epIdx) },
+                                )
                             }
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun MobileEpisodeRow(
+    name: String,
+    subLabel: String?,
+    selected: Boolean,
+    expanded: Boolean,
+    onToggleExpand: () -> Unit,
+    onClick: () -> Unit,
+    shape: RoundedCornerShape = RoundedCornerShape(11.dp),
+) {
+    var nameOverflow by remember(name) { mutableStateOf(false) }
+    var subOverflow by remember(subLabel) { mutableStateOf(false) }
+    val showToggle = nameOverflow || subOverflow || expanded
+    val arrowRotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = tween(durationMillis = 180),
+        label = "episodeExpandArrow",
+    )
+
+    val containerModifier = if (selected) {
+        Modifier.cyanSelectedGlass(shape)
+    } else {
+        Modifier.frostedGlass(shape)
+    }
+
+    Row(
+        modifier = containerModifier
+            .fillMaxWidth()
+            .heightIn(min = 46.dp)
+            .animateContentSize(animationSpec = spring(stiffness = Spring.StiffnessMediumLow))
+            .clickable(onClick = onClick)
+            .padding(
+                start = 14.dp,
+                end = if (showToggle) 6.dp else 14.dp,
+                top = 7.dp,
+                bottom = 7.dp,
+            ),
+        verticalAlignment = if (expanded) Alignment.Top else Alignment.CenterVertically,
+    ) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(vertical = 4.dp),
+        ) {
+            Text(
+                text = name,
+                color = if (selected) CinemaTheme.AccentCyan else CinemaTheme.TextPrimary,
+                fontSize = 13.sp,
+                lineHeight = 19.sp,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                maxLines = if (expanded) Int.MAX_VALUE else 1,
+                overflow = TextOverflow.Ellipsis,
+                onTextLayout = { result ->
+                    if (!expanded) {
+                        nameOverflow = result.hasVisualOverflow
+                    }
+                },
+            )
+            subLabel?.takeIf { it.isNotBlank() }?.let { sub ->
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = sub,
+                    color = if (selected) CinemaTheme.IceCrystal else CinemaTheme.SilverMist,
+                    fontSize = 10.5.sp,
+                    lineHeight = 15.sp,
+                    maxLines = if (expanded) Int.MAX_VALUE else 1,
+                    overflow = TextOverflow.Ellipsis,
+                    onTextLayout = { result ->
+                        if (!expanded) {
+                            subOverflow = result.hasVisualOverflow
+                        }
+                    },
+                )
+            }
+        }
+
+        if (showToggle) {
+            Spacer(Modifier.width(6.dp))
+            Box(
+                modifier = Modifier
+                    .size(32.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(
+                        if (expanded) CinemaTheme.AccentCyanSoft else Color.White.copy(alpha = 0.06f),
+                    )
+                    .clickable(onClick = onToggleExpand),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.ArrowDropDown,
+                    contentDescription = if (expanded) "收起完整名称" else "展开完整名称",
+                    tint = if (expanded || selected) CinemaTheme.AccentCyan else CinemaTheme.TextSecondary,
+                    modifier = Modifier
+                        .size(22.dp)
+                        .rotate(arrowRotation),
+                )
             }
         }
     }

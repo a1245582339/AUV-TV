@@ -49,12 +49,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed as rowItemsIndexed
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -100,6 +99,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -319,6 +319,25 @@ fun MobilePlayerScreen(
     val currentLine = activeDetail.playLines.getOrNull(lineIndex)
     val currentEp = currentLine?.episodes?.getOrNull(episodeIndex)
     val isCurrentLinePlaying = playbackState.isPlaying || playbackState.videoWidth > 0
+
+    val playerLineScope = "${activeDetail.siteKey}:${activeDetail.vodId}:$lineIndex"
+    val portraitEpisodeListState = remember(playerLineScope) {
+        val total = currentLine?.episodes?.size ?: 0
+        LazyListState(firstVisibleItemIndex = if (total > 0) episodeIndex.coerceIn(0, total - 1) else 0)
+    }
+    val expandedPortraitEpisodes = remember(playerLineScope) { mutableStateMapOf<Int, Boolean>() }
+
+    LaunchedEffect(playerLineScope, currentLine?.episodes?.size ?: 0) {
+        val total = currentLine?.episodes?.size ?: 0
+        if (
+            total > 0 &&
+            episodeIndex in 1 until total &&
+            portraitEpisodeListState.firstVisibleItemIndex == 0 &&
+            portraitEpisodeListState.firstVisibleItemScrollOffset == 0
+        ) {
+            portraitEpisodeListState.scrollToItem(episodeIndex)
+        }
+    }
 
     var danmakuSession by remember { mutableStateOf<DanmakuEpisodeSession?>(null) }
     var danmakuComments by remember { mutableStateOf<List<DanmakuComment>>(emptyList()) }
@@ -1479,7 +1498,7 @@ fun MobilePlayerScreen(
                     Spacer(Modifier.height(14.dp))
 
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        rowItemsIndexed(activeDetail.playLines) { idx, line ->
+                        itemsIndexed(activeDetail.playLines) { idx, line ->
                             val probe = lineProbes[idx]
                             val playingThisLine = idx == lineIndex && isCurrentLinePlaying
                             val failedThisLine = idx in failedLines && !playingThisLine
@@ -1530,43 +1549,32 @@ fun MobilePlayerScreen(
                     Spacer(Modifier.height(10.dp))
 
                     val episodes = currentLine?.episodes.orEmpty()
-                    LazyVerticalGrid(
-                        columns = GridCells.Adaptive(minSize = 86.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    LazyColumn(
+                        state = portraitEpisodeListState,
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                         contentPadding = PaddingValues(bottom = 16.dp),
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.fillMaxWidth().weight(1f),
                     ) {
-                        itemsIndexed(episodes) { idx, ep ->
-                            val active = idx == episodeIndex
-                            val epModifier = if (active) {
-                                Modifier.cyanSelectedGlass(RoundedCornerShape(12.dp))
-                            } else {
-                                Modifier.frostedGlass(RoundedCornerShape(12.dp))
-                            }
-                            Column(
-                                modifier = epModifier
-                                    .clickable {
-                                        episodeIndex = idx
-                                        pendingResumeMs = 0L
-                                        vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, 0L, 0L, triggerSync = true)
-                                        vm.resolveCurrentEpisode(activeDetail, lineIndex, episodeIndex)
-                                    }
-                                    .padding(horizontal = 10.dp, vertical = 10.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                            ) {
-                                Text(
-                                    text = ep.name,
-                                    color = if (active) CinemaTheme.AccentCyan else CinemaTheme.TextPrimary,
-                                    fontSize = 12.sp,
-                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                ep.subLabel?.takeIf { it.isNotBlank() }?.let { sub ->
-                                    Text(sub, color = if (active) CinemaTheme.IceCrystal else CinemaTheme.SilverMist, fontSize = 10.sp, maxLines = 1)
-                                }
-                            }
+                        itemsIndexed(
+                            items = episodes,
+                            key = { idx, ep -> "${playerLineScope}_${idx}_${ep.url.hashCode()}" },
+                        ) { idx, ep ->
+                            MobileEpisodeRow(
+                                name = ep.name,
+                                subLabel = ep.subLabel,
+                                selected = idx == episodeIndex,
+                                expanded = expandedPortraitEpisodes[idx] == true,
+                                onToggleExpand = {
+                                    expandedPortraitEpisodes[idx] = !(expandedPortraitEpisodes[idx] == true)
+                                },
+                                onClick = {
+                                    episodeIndex = idx
+                                    pendingResumeMs = 0L
+                                    vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, 0L, 0L, triggerSync = true)
+                                    vm.resolveCurrentEpisode(activeDetail, lineIndex, episodeIndex)
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                            )
                         }
                     }
                 }
@@ -1680,39 +1688,36 @@ fun MobilePlayerScreen(
                         Text("选择剧集", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
                         Spacer(Modifier.height(12.dp))
                         val eps = currentLine?.episodes.orEmpty()
-                        LazyVerticalGrid(
-                            columns = GridCells.Adaptive(minSize = 86.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        val sheetEpisodeListState = rememberLazyListState(
+                            initialFirstVisibleItemIndex = if (eps.isNotEmpty()) episodeIndex.coerceIn(0, eps.size - 1) else 0,
+                        )
+                        val expandedSheetEps = remember(playerLineScope) { mutableStateMapOf<Int, Boolean>() }
+                        LazyColumn(
+                            state = sheetEpisodeListState,
                             verticalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.height(240.dp),
+                            modifier = Modifier.fillMaxWidth().height(240.dp),
                         ) {
-                            itemsIndexed(eps) { idx, ep ->
-                                val active = idx == episodeIndex
-                                val cellMod = if (active) {
-                                    Modifier.cyanSelectedGlass(RoundedCornerShape(10.dp))
-                                } else {
-                                    Modifier.frostedGlass(RoundedCornerShape(10.dp))
-                                }
-                                Box(
-                                    modifier = cellMod
-                                        .clickable {
-                                            episodeIndex = idx
-                                            pendingResumeMs = 0L
-                                            vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, 0L, 0L, triggerSync = true)
-                                            vm.resolveCurrentEpisode(activeDetail, lineIndex, episodeIndex)
-                                            activeSheet = PlayerSheet.NONE
-                                        }
-                                        .padding(10.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Text(
-                                        ep.name,
-                                        color = if (active) CinemaTheme.AccentCyan else CinemaTheme.TextPrimary,
-                                        fontSize = 12.sp,
-                                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                                        maxLines = 1,
-                                    )
-                                }
+                            itemsIndexed(
+                                items = eps,
+                                key = { idx, ep -> "sheet_${playerLineScope}_${idx}_${ep.url.hashCode()}" },
+                            ) { idx, ep ->
+                                MobileEpisodeRow(
+                                    name = ep.name,
+                                    subLabel = ep.subLabel,
+                                    selected = idx == episodeIndex,
+                                    expanded = expandedSheetEps[idx] == true,
+                                    onToggleExpand = {
+                                        expandedSheetEps[idx] = !(expandedSheetEps[idx] == true)
+                                    },
+                                    onClick = {
+                                        episodeIndex = idx
+                                        pendingResumeMs = 0L
+                                        vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, 0L, 0L, triggerSync = true)
+                                        vm.resolveCurrentEpisode(activeDetail, lineIndex, episodeIndex)
+                                        activeSheet = PlayerSheet.NONE
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                )
                             }
                         }
                     }
