@@ -263,37 +263,85 @@ object ApkUpdater {
         endpoints: List<String>,
         fetchOne: suspend (String) -> LatestUpdateManifest?,
         onCancelPending: (() -> Unit)? = null,
+        graceWindowMs: Long = 0L,
+        preferProxyOverMirror: Boolean = true,
     ): Pair<String, LatestUpdateManifest>? = supervisorScope {
         if (endpoints.isEmpty()) return@supervisorScope null
-        val winner = CompletableDeferred<Pair<String, LatestUpdateManifest>?>()
+        if (graceWindowMs <= 0L) {
+            val winner = CompletableDeferred<Pair<String, LatestUpdateManifest>?>()
+            val remaining = AtomicInteger(endpoints.size)
+            val jobs = endpoints.map { ep ->
+                launch {
+                    val manifest = runCatching { fetchOne(ep) }.getOrNull()
+                    if (manifest != null && manifest.version.trim().isNotEmpty()) {
+                        if (winner.complete(ep to manifest)) {
+                            onCancelPending?.invoke()
+                        }
+                    }
+                    if (remaining.decrementAndGet() == 0) {
+                        winner.complete(null)
+                    }
+                }
+            }
+            val result = winner.await()
+            jobs.forEach { it.cancel() }
+            return@supervisorScope result
+        }
+
+        val firstArrival = CompletableDeferred<Unit>()
+        val allDone = CompletableDeferred<Unit>()
+        val collected = CopyOnWriteArrayList<Pair<String, LatestUpdateManifest>>()
         val remaining = AtomicInteger(endpoints.size)
         val jobs = endpoints.map { ep ->
             launch {
                 val manifest = runCatching { fetchOne(ep) }.getOrNull()
                 if (manifest != null && manifest.version.trim().isNotEmpty()) {
-                    if (winner.complete(ep to manifest)) {
-                        onCancelPending?.invoke()
-                    }
+                    collected.add(ep to manifest)
+                    firstArrival.complete(Unit)
                 }
                 if (remaining.decrementAndGet() == 0) {
-                    winner.complete(null)
+                    firstArrival.complete(Unit)
+                    allDone.complete(Unit)
                 }
             }
         }
-        val result = winner.await()
+        firstArrival.await()
+        if (collected.isNotEmpty() && remaining.get() > 0) {
+            withTimeoutOrNull(graceWindowMs) {
+                allDone.await()
+            }
+        }
+        onCancelPending?.invoke()
         jobs.forEach { it.cancel() }
-        result
+        if (collected.isEmpty()) return@supervisorScope null
+
+        collected.reduce { best, candidate ->
+            val cmp = compareSemVer(candidate.second.version, best.second.version)
+            when {
+                cmp > 0 -> candidate
+                cmp < 0 -> best
+                preferProxyOverMirror && best.first.startsWith("mirror://") && !candidate.first.startsWith("mirror://") ->
+                    candidate
+                else -> best
+            }
+        }
     }
 
     private fun fetchJsonManifest(
         url: String,
         activeCalls: CopyOnWriteArrayList<Call>,
+        forceRefresh: Boolean = false,
     ): LatestUpdateManifest? {
-        val req = Request.Builder()
+        val reqBuilder = Request.Builder()
             .url(url)
             .header("Accept", "application/json")
-            .build()
-        val call = checkHttp.newCall(req)
+        if (forceRefresh) {
+            reqBuilder
+                .cacheControl(okhttp3.CacheControl.FORCE_NETWORK)
+                .header("Cache-Control", "no-cache")
+                .header("Pragma", "no-cache")
+        }
+        val call = checkHttp.newCall(reqBuilder.build())
         activeCalls.add(call)
         return try {
             call.execute().use { resp ->
@@ -352,8 +400,10 @@ object ApkUpdater {
     suspend fun checkForUpdateDetailed(
         currentVersion: String,
         variantKey: String, // e.g. "mobile-arm64", "tv-arm64", "tv-armv7"
+        forceRefresh: Boolean = false,
     ): UpdateCheckResult = withContext(Dispatchers.IO) {
-        val proxyEndpoints = orderedProxyHosts().map { "https://$it/api/desktop/latest.json?target=android" }
+        val refreshSuffix = if (forceRefresh) "&refresh=1" else ""
+        val proxyEndpoints = orderedProxyHosts().map { "https://$it/api/desktop/latest.json?target=android$refreshSuffix" }
         val mirrorTargets = listOf(
             "mirror://https://ghproxy.io/",
             "mirror://https://edgeone.gh-proxy.org/",
@@ -367,12 +417,13 @@ object ApkUpdater {
                 if (ep.startsWith("mirror://")) {
                     fetchAndroidManifestViaMirrorVersions(ep.removePrefix("mirror://"), activeCalls)
                 } else {
-                    fetchJsonManifest(ep, activeCalls)
+                    fetchJsonManifest(ep, activeCalls, forceRefresh = forceRefresh)
                 }
             },
             onCancelPending = {
                 activeCalls.forEach { runCatching { it.cancel() } }
             },
+            graceWindowMs = if (forceRefresh) 650L else 350L,
         ) ?: return@withContext UpdateCheckResult.Failed
 
         val (winningEndpoint, res) = winningPair
@@ -1203,14 +1254,23 @@ object ApkUpdater {
         onProgressUpdate = { onProgress(it.fraction) },
     )
 
-    fun isNewerSemVer(candidate: String, current: String): Boolean {
-        val a = candidate.trimStart('v', 'V').split('.').map { it.toIntOrNull() ?: 0 }
-        val b = current.trimStart('v', 'V').split('.').map { it.toIntOrNull() ?: 0 }
-        for (i in 0 until maxOf(a.size, b.size)) {
-            val av = a.getOrElse(i) { 0 }
-            val bv = b.getOrElse(i) { 0 }
-            if (av != bv) return av > bv
+    fun compareSemVer(a: String, b: String): Int {
+        val pa = a.trim().replace(Regex("^(?:(?:android|macos|windows|linux|desktop)-)?v", RegexOption.IGNORE_CASE), "")
+            .substringBefore('-')
+            .split('.')
+            .map { it.toIntOrNull() ?: 0 }
+        val pb = b.trim().replace(Regex("^(?:(?:android|macos|windows|linux|desktop)-)?v", RegexOption.IGNORE_CASE), "")
+            .substringBefore('-')
+            .split('.')
+            .map { it.toIntOrNull() ?: 0 }
+        for (i in 0 until maxOf(pa.size, pb.size)) {
+            val av = pa.getOrElse(i) { 0 }
+            val bv = pb.getOrElse(i) { 0 }
+            if (av != bv) return av.compareTo(bv)
         }
-        return false
+        return 0
     }
+
+    fun isNewerSemVer(candidate: String, current: String): Boolean =
+        compareSemVer(candidate, current) > 0
 }

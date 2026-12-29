@@ -1380,10 +1380,17 @@ async function refreshQuarkShareFileToken(
 
   const initialDir = sharePdirFid || '0';
   visitedDirFids.add(initialDir);
-  const firstRes = await fetchQuarkShareDir(pwdId, stoken, initialDir, '', cookie).catch(() => ({
+  let firstRes = await fetchQuarkShareDir(pwdId, stoken, initialDir, '', cookie).catch(() => ({
     isOwner: false,
     list: [] as ClouddriveShareEntry[],
   }));
+  if (firstRes.list.length === 0 && cookie) {
+    const anonFirst = await fetchQuarkShareDir(pwdId, stoken, initialDir, '', undefined).catch(() => ({
+      isOwner: false,
+      list: [] as ClouddriveShareEntry[],
+    }));
+    if (anonFirst.list.length > 0) firstRes = anonFirst;
+  }
   const firstInspect = inspectList(firstRes.list, initialDir, firstRes.isOwner);
   if (firstInspect.exact) {
     setFreshShareSession('quark', pwdId, stoken, discoveredFidTokens);
@@ -1403,11 +1410,20 @@ async function refreshQuarkShareFileToken(
     visitedExtra += batch.length;
 
     const results = await Promise.all(
-      batch.map((dirFid) =>
-        fetchQuarkShareDir(pwdId, stoken, dirFid, '', cookie)
-          .then((res) => ({ dirFid, res }))
-          .catch(() => ({ dirFid, res: { isOwner: false, list: [] as ClouddriveShareEntry[] } }))
-      )
+      batch.map(async (dirFid) => {
+        let res = await fetchQuarkShareDir(pwdId, stoken, dirFid, '', cookie).catch(() => ({
+          isOwner: false,
+          list: [] as ClouddriveShareEntry[],
+        }));
+        if (res.list.length === 0 && cookie) {
+          const anonRes = await fetchQuarkShareDir(pwdId, stoken, dirFid, '', undefined).catch(() => ({
+            isOwner: false,
+            list: [] as ClouddriveShareEntry[],
+          }));
+          if (anonRes.list.length > 0) res = anonRes;
+        }
+        return { dirFid, res };
+      })
     );
 
     const nextDirs: string[] = [];
@@ -4251,6 +4267,9 @@ export async function resolveQuarkPlayPlayback(protoUrl: string): Promise<CloudR
       }
       if (isCloudShareDead(saveOutcome.code, saveOutcome.message)) {
         throw new Error('该分享链接已失效，请切换其他线路');
+      }
+      if (isCloudShareTokenExpired(saveOutcome.code, saveOutcome.message)) {
+        throw new Error('该资源分享链接已过期，请返回重新进入或切换其他线路');
       }
       throw new Error(
         saveOutcome.message

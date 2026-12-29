@@ -19,6 +19,9 @@
 export interface DesktopReleaseEnv {
   DESKTOP_RELEASE_REPO?: string;
   GITHUB_RELEASE_TOKEN?: string;
+  ASSETS?: {
+    fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
+  };
 }
 
 interface PagesContext {
@@ -190,7 +193,7 @@ const REPO_SLUG_REGEX = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 const MAX_REDIRECT_HOPS = 5;
 const UPSTREAM_FETCH_TIMEOUT_MS = 4_500;
 const VERSIONS_FETCH_TIMEOUT_MS = 3_000;
-const MANIFEST_FRESH_TTL_MS = 60_000;
+const MANIFEST_FRESH_TTL_MS = 30_000;
 const MANIFEST_STALE_TTL_MS = 24 * 60 * 60 * 1000;
 
 interface CachedManifestRecord {
@@ -662,24 +665,40 @@ function parseVersionsIndex(raw: unknown): VersionsIndex | null {
   return hasAny ? out : null;
 }
 
-async function fetchVersionsIndex(
+function mergeVersionsIndex(
+  primary: VersionsIndex | null,
+  secondary: VersionsIndex | null
+): VersionsIndex | null {
+  if (!primary) return secondary;
+  if (!secondary) return primary;
+  const out: VersionsIndex = {};
+  for (const key of ['android', 'macos', 'windows', 'linux'] as const) {
+    const a = primary[key];
+    const b = secondary[key];
+    if (a && b) {
+      out[key] = compareSemVer(a.version, b.version) >= 0 ? a : b;
+    } else if (a || b) {
+      out[key] = a || b;
+    }
+  }
+  if (primary.web && secondary.web) {
+    out.web = compareSemVer(primary.web, secondary.web) >= 0 ? primary.web : secondary.web;
+  } else if (primary.web || secondary.web) {
+    out.web = primary.web || secondary.web;
+  }
+  return out;
+}
+
+async function fetchBundledVersionsIndex(
   repo: string,
-  token: string | undefined
+  env: DesktopReleaseEnv | undefined,
+  requestOrigin: string | undefined
 ): Promise<VersionsIndex | null> {
-  // Keep private-repo authenticated mode purely on GitHub API unless versions.json is publicly readable.
-  if (token) {
+  if (repo !== DEFAULT_DESKTOP_RELEASE_REPO || !env?.ASSETS?.fetch || !requestOrigin) {
     return null;
   }
-  const url = `https://raw.githubusercontent.com/${repo}/main/versions.json`;
   try {
-    const res = await fetch(url, {
-      method: 'GET',
-      headers: {
-        'User-Agent': UPDATER_USER_AGENT,
-        Accept: 'application/json',
-      },
-      signal: createTimeoutSignal(VERSIONS_FETCH_TIMEOUT_MS),
-    });
+    const res = await env.ASSETS.fetch(new Request(`${requestOrigin}/versions.json`, { method: 'GET' }));
     if (!res.ok) {
       await res.body?.cancel?.();
       return null;
@@ -689,6 +708,44 @@ async function fetchVersionsIndex(
   } catch {
     return null;
   }
+}
+
+async function fetchVersionsIndex(
+  repo: string,
+  token: string | undefined,
+  env?: DesktopReleaseEnv,
+  requestOrigin?: string
+): Promise<VersionsIndex | null> {
+  // Keep private-repo authenticated mode purely on GitHub API unless versions.json is publicly readable.
+  if (token) {
+    return null;
+  }
+  const url = `https://raw.githubusercontent.com/${repo}/main/versions.json`;
+  const [remote, bundled] = await Promise.all([
+    (async (): Promise<VersionsIndex | null> => {
+      try {
+        const res = await fetch(url, {
+          method: 'GET',
+          headers: {
+            'User-Agent': UPDATER_USER_AGENT,
+            Accept: 'application/json',
+            'Cache-Control': 'no-cache',
+          },
+          signal: createTimeoutSignal(VERSIONS_FETCH_TIMEOUT_MS),
+        });
+        if (!res.ok) {
+          await res.body?.cancel?.();
+          return null;
+        }
+        const text = await res.text();
+        return parseVersionsIndex(JSON.parse(text));
+      } catch {
+        return null;
+      }
+    })(),
+    fetchBundledVersionsIndex(repo, env, requestOrigin),
+  ]);
+  return mergeVersionsIndex(remote, bundled);
 }
 
 async function fetchManifestAssetForTag(
@@ -900,11 +957,13 @@ async function fetchUpstreamManifest(
   repo: string,
   token: string | undefined,
   requestHost: string,
-  target: UpdaterTarget
+  target: UpdaterTarget,
+  env?: DesktopReleaseEnv,
+  requestOrigin?: string
 ): Promise<UpstreamFetchOutcome> {
   // 1. Try per-platform versions.json first so independent releases (android-v*, macos-v*,
   //    windows-v*, linux-v*, desktop-v*) resolve cleanly to their own release tag.
-  const versions = await fetchVersionsIndex(repo, token);
+  const versions = await fetchVersionsIndex(repo, token, env, requestOrigin);
   if (versions) {
     return fetchManifestViaVersionsIndex(repo, token, requestHost, target, versions);
   }
@@ -1034,7 +1093,7 @@ async function fetchUpstreamManifest(
 function buildManifestResponse(
   method: string,
   payloadJson: string,
-  cacheStatus: 'HIT' | 'STALE' | 'STALE-FALLBACK' | 'MISS',
+  cacheStatus: 'HIT' | 'STALE-FALLBACK' | 'MISS',
   target: UpdaterTarget
 ): Response {
   const body = method === 'HEAD' ? null : payloadJson;
@@ -1043,7 +1102,9 @@ function buildManifestResponse(
     headers: {
       ...CORS_HEADERS,
       'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': 'public, max-age=60, s-maxage=60, stale-while-revalidate=3600',
+      'Cache-Control': 'no-cache, no-store, must-revalidate',
+      'CDN-Cache-Control': 'no-store',
+      Pragma: 'no-cache',
       'X-Updater-Status': 'ok',
       'X-Updater-Cache': cacheStatus,
       'X-Updater-Target': target,
@@ -1118,7 +1179,9 @@ function fetchAndUpdateCacheDeduplicated(
   repo: string,
   token: string | undefined,
   requestHost: string,
-  target: UpdaterTarget
+  target: UpdaterTarget,
+  env?: DesktopReleaseEnv,
+  requestOrigin?: string
 ): Promise<UpstreamFetchOutcome> {
   const existing = inFlightManifestFetches.get(cacheKey);
   if (existing) {
@@ -1126,7 +1189,7 @@ function fetchAndUpdateCacheDeduplicated(
   }
 
   const promise = (async (): Promise<UpstreamFetchOutcome> => {
-    const outcome = await fetchUpstreamManifest(repo, token, requestHost, target);
+    const outcome = await fetchUpstreamManifest(repo, token, requestHost, target, env, requestOrigin);
     if (outcome.kind === 'ok') {
       await writeCachedManifest(cacheKey, edgeCacheRequest, outcome.payloadJson);
     }
@@ -1184,20 +1247,9 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
       if (ageMs < MANIFEST_FRESH_TTL_MS) {
         return buildManifestResponse(method, cached.payloadJson, 'HIT', target);
       }
-      if (ageMs < MANIFEST_STALE_TTL_MS) {
-        const refreshTask = fetchAndUpdateCacheDeduplicated(
-          cacheKey,
-          edgeCacheRequest,
-          repo,
-          token,
-          requestUrl.host,
-          target
-        ).catch(() => {});
-        if (typeof context.waitUntil === 'function') {
-          context.waitUntil(refreshTask);
-        }
-        return buildManifestResponse(method, cached.payloadJson, 'STALE', target);
-      }
+      // Once past the short fresh window, synchronously fetch the latest release instead of
+      // serving stale-while-revalidate on the first click (which forced users to click twice).
+      // Keep `cached` only as an error fallback if GitHub is unreachable.
     }
   }
 
@@ -1207,7 +1259,9 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
     repo,
     token,
     requestUrl.host,
-    target
+    target,
+    env,
+    requestUrl.origin
   );
 
   if (outcome.kind === 'ok') {
@@ -1218,9 +1272,9 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
     return noManifestResponse();
   }
 
-  // Upstream hiccup (timeout / 5xx / GitHub rate limit): fall back to last good cached manifest if available
+  // Upstream hiccup (timeout / 5xx / GitHub rate limit): fall back to last good cached manifest if still within 24h
   const fallback = cached || (await readCachedManifest(cacheKey, edgeCacheRequest));
-  if (fallback) {
+  if (fallback && Date.now() - fallback.cachedAt < MANIFEST_STALE_TTL_MS) {
     return buildManifestResponse(method, fallback.payloadJson, 'STALE-FALLBACK', target);
   }
 

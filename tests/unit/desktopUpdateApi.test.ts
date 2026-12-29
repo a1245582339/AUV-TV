@@ -86,7 +86,7 @@ describe('Cloudflare Pages Desktop Updater Feed (/api/desktop/latest.json)', () 
     });
 
     expect(res.status).toBe(200);
-    expect(res.headers.get('Cache-Control')).toContain('max-age=60');
+    expect(res.headers.get('Cache-Control')).toContain('no-store');
     expect(res.headers.get('X-Updater-Cache')).toBe('MISS');
     expect(res.headers.get('Content-Type')).toContain('application/json');
     expect(fetchMock).toHaveBeenCalledTimes(3);
@@ -307,6 +307,92 @@ describe('Cloudflare Pages Desktop Updater Feed (/api/desktop/latest.json)', () 
     const body = await third.json();
     expect(body.version).toBe('1.5.1');
     expect(manifestCallCount).toBe(2);
+  });
+
+  it('synchronously fetches the newest release on the FIRST click after fresh TTL expires (no double-click stale response) and merges bundled Pages versions.json', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-12-29T06:00:00Z'));
+      let releaseStep = 1;
+
+      installFetchMock(async (input) => {
+        const url = String(input);
+        if (url === 'https://raw.githubusercontent.com/a1245582339/AUV-TV/main/versions.json') {
+          // Simulate raw.githubusercontent.com 5-min Fastly cache still holding 1.5.24 on step 2
+          return new Response(
+            JSON.stringify({ android: { version: '1.5.24', tag: 'android-v1.5.24' } }),
+            { status: 200 }
+          );
+        }
+        if (url.includes('/android-v1.5.24/android-latest.json')) {
+          return new Response(
+            JSON.stringify({
+              version: '1.5.24',
+              tag: 'android-v1.5.24',
+              android: {
+                'mobile-arm64': {
+                  url: 'https://github.com/a1245582339/AUV-TV/releases/download/android-v1.5.24/AUV-v1.5.24-Android-Phone-Tablet-arm64.apk',
+                },
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes('/android-v1.5.25/android-latest.json')) {
+          return new Response(
+            JSON.stringify({
+              version: '1.5.25',
+              tag: 'android-v1.5.25',
+              android: {
+                'mobile-arm64': {
+                  url: 'https://github.com/a1245582339/AUV-TV/releases/download/android-v1.5.25/AUV-v1.5.25-Android-Phone-Tablet-arm64.apk',
+                },
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      });
+
+      const envWithAssets = {
+        ASSETS: {
+          fetch: async () =>
+            new Response(
+              JSON.stringify({
+                android:
+                  releaseStep === 1
+                    ? { version: '1.5.24', tag: 'android-v1.5.24' }
+                    : { version: '1.5.25', tag: 'android-v1.5.25' },
+              }),
+              { status: 200 }
+            ),
+        },
+      };
+
+      const first = await latestOnRequest({
+        request: new Request('https://auvtv.bbroot.com/api/desktop/latest.json?target=android'),
+        env: envWithAssets,
+      });
+      expect(first.status).toBe(200);
+      expect(first.headers.get('Cache-Control')).toContain('no-store');
+      expect((await first.json()).version).toBe('1.5.24');
+
+      // Advance past 30s fresh TTL after new release v1.5.25 deploys
+      releaseStep = 2;
+      vi.advanceTimersByTime(35_000);
+
+      // Single click (no ?refresh=1) must return v1.5.25 immediately on the FIRST try!
+      const afterRelease = await latestOnRequest({
+        request: new Request('https://auvtv.bbroot.com/api/desktop/latest.json?target=android'),
+        env: envWithAssets,
+      });
+      expect(afterRelease.status).toBe(200);
+      expect(afterRelease.headers.get('X-Updater-Cache')).toBe('MISS');
+      expect((await afterRelease.json()).version).toBe('1.5.25');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('routes independent per-platform tags via versions.json (?target=android|darwin|windows|linux & legacy okhttp UA)', async () => {

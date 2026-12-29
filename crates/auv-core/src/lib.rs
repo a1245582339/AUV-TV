@@ -187,6 +187,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_humanize_cloud_transfer_error_replaces_stoken_jargon() {
+        let err = netdisk::humanize_cloud_transfer_error(
+            CloudProvider::Quark,
+            Some(41008),
+            Some("分享的stoken过期"),
+        );
+        let msg = err.to_string();
+        assert!(!msg.to_ascii_lowercase().contains("stoken"), "raw stoken leaked: {}", msg);
+        assert!(msg.contains("分享链接已过期"), "unexpected message: {}", msg);
+
+        let fid_err = netdisk::humanize_cloud_transfer_error(
+            CloudProvider::Quark,
+            Some(41017),
+            Some("share_fid_token invalid"),
+        );
+        let fid_msg = fid_err.to_string();
+        assert!(!fid_msg.to_ascii_lowercase().contains("token"), "raw token leaked: {}", fid_msg);
+        assert!(fid_msg.contains("分享链接已过期"), "unexpected message: {}", fid_msg);
+    }
+
     #[tokio::test]
     async fn test_spider_host_callback_and_maccms_matrix() {
         struct FakeSpiderHost;

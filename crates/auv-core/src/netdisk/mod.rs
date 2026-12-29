@@ -858,6 +858,51 @@ pub fn is_cloud_share_dead(code_num: Option<i64>, code_str: Option<&str>, messag
     re.is_match(msg)
 }
 
+/// Converts raw netdisk share transfer errors (including technical messages like
+/// `"分享的stoken过期"` / `"share_fid_token invalid"` / `"file not found"`) into
+/// clear, plain-Chinese user-facing messages.
+pub fn humanize_cloud_transfer_error(
+    provider: CloudProvider,
+    code: Option<i64>,
+    message: Option<&str>,
+) -> AuvError {
+    let provider_label = match provider {
+        CloudProvider::Quark => "夸克网盘",
+        CloudProvider::Uc => "UC 网盘",
+        CloudProvider::Baidu => "百度网盘",
+        CloudProvider::Ali => "阿里云盘",
+        CloudProvider::Pan123 => "123 云盘",
+        CloudProvider::Bili => "哔哩哔哩",
+    };
+    if is_quota_error(code, message) {
+        return AuvError::Other(format!(
+            "{}剩余空间不足，请清理空间或切换其他线路",
+            provider_label
+        ));
+    }
+    if is_cloud_share_dead(code, None, message) {
+        return AuvError::ShareDead("该分享链接已失效，请切换其他线路".into());
+    }
+    if is_cloud_share_token_expired(code, None, message) {
+        return AuvError::ShareDead("该资源分享链接已过期，请返回重新进入或切换其他线路".into());
+    }
+    let raw = message.unwrap_or("").trim();
+    if !raw.is_empty() {
+        let lower = raw.to_ascii_lowercase();
+        if raw.contains("提取码") || lower.contains("passcode") || lower.contains("pwd error") {
+            return AuvError::ShareDead("该网盘分享需要提取码或提取码已变更，请切换其他线路".into());
+        }
+        if is_file_not_found_error(code, Some(raw)) {
+            return AuvError::ShareDead("网盘中未找到该视频文件，可能已被分享者删除，请切换其他线路".into());
+        }
+        if lower.contains("timeout") || raw.contains("超时") {
+            return AuvError::Other("网盘响应超时，请稍后重试或切换其他线路".into());
+        }
+        return AuvError::Other(format!("转存失败：{}", raw));
+    }
+    AuvError::Other("转存未成功，请检查网盘剩余空间或切换其他线路".into())
+}
+
 pub fn is_upstream_auth_failure(
     http_status: u16,
     code: Option<i64>,

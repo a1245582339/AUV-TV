@@ -2,6 +2,7 @@ package com.auv.tv
 
 import android.app.Activity
 import android.graphics.Bitmap
+import android.os.Build
 import android.view.SurfaceView
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -306,6 +307,22 @@ fun TvPlayerScreen(
         }
     }
 
+    val displaySupportsHdr = remember(activity) {
+        PlayerHdrWindowPolicy.isDisplayHdrCapable(activity?.window)
+    }
+    val canToggleHdr = PlayerHdrWindowPolicy.canToggleHdrSmoothly(
+        sdkInt = Build.VERSION.SDK_INT,
+        isHdrVideo = pState.isHdrVideo,
+        isDolbyVision = pState.isDolbyVision,
+        displaySupportsHdr = displaySupportsHdr,
+    )
+    val useTextureViewForSdr = PlayerHdrWindowPolicy.shouldUseTextureViewForSdrOverride(
+        sdkInt = Build.VERSION.SDK_INT,
+        isHdrVideo = pState.isHdrVideo,
+        hdrEnabled = hdrEnabled,
+        isDolbyVision = pState.isDolbyVision,
+    )
+
     LaunchedEffect(pState.isHdrVideo, hdrEnabled, playerViewRef) {
         val win = activity?.window ?: return@LaunchedEffect
         PlayerHdrWindowPolicy.applyWindowHdrPolicy(
@@ -421,43 +438,48 @@ fun TvPlayerScreen(
                 }
             },
     ) {
-        AndroidView(
-            factory = { ctx ->
-                PlayerView(ctx).apply {
-                    useController = false
-                    keepScreenOn = true
-                    PlayerHdrWindowPolicy.configureComposePlayerView(this)
-                    layoutParams = FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                    )
-                    this.player = player.exoPlayer
-                    this.resizeMode = resizeMode
-                    subtitleView?.apply {
-                        setApplyEmbeddedStyles(true)
-                        setApplyEmbeddedFontSizes(false)
-                        setFractionalTextSize(0.056f)
-                        setBottomPaddingFraction(0.07f)
-                        setStyle(
-                            CaptionStyleCompat(
-                                android.graphics.Color.WHITE,
-                                android.graphics.Color.TRANSPARENT,
-                                android.graphics.Color.TRANSPARENT,
-                                CaptionStyleCompat.EDGE_TYPE_OUTLINE,
-                                android.graphics.Color.argb(220, 0, 0, 0),
-                                null,
-                            ),
+        androidx.compose.runtime.key(useTextureViewForSdr) {
+            AndroidView(
+                factory = { ctx ->
+                    PlayerHdrWindowPolicy.createPlayerView(ctx, useTextureViewForSdr).apply {
+                        useController = false
+                        keepScreenOn = true
+                        layoutParams = FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT,
                         )
-                    }
-                }.also { playerViewRef = it }
-            },
-            update = {
-                if (it.player !== player.exoPlayer) it.player = player.exoPlayer
-                it.resizeMode = resizeMode
-                playerViewRef = it
-            },
-            modifier = Modifier.fillMaxSize(),
-        )
+                        this.player = player.exoPlayer
+                        this.resizeMode = resizeMode
+                        subtitleView?.apply {
+                            setApplyEmbeddedStyles(true)
+                            setApplyEmbeddedFontSizes(false)
+                            setFractionalTextSize(0.056f)
+                            setBottomPaddingFraction(0.07f)
+                            setStyle(
+                                CaptionStyleCompat(
+                                    android.graphics.Color.WHITE,
+                                    android.graphics.Color.TRANSPARENT,
+                                    android.graphics.Color.TRANSPARENT,
+                                    CaptionStyleCompat.EDGE_TYPE_OUTLINE,
+                                    android.graphics.Color.argb(220, 0, 0, 0),
+                                    null,
+                                ),
+                            )
+                        }
+                    }.also { playerViewRef = it }
+                },
+                update = {
+                    if (it.player !== player.exoPlayer) it.player = player.exoPlayer
+                    it.resizeMode = resizeMode
+                    playerViewRef = it
+                },
+                onRelease = { pv ->
+                    pv.player = null
+                    if (playerViewRef === pv) playerViewRef = null
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
 
         if (danmakuEnabled && danmakuComments.isNotEmpty()) {
             TvDanmakuOverlay(
@@ -976,7 +998,7 @@ fun TvPlayerScreen(
                                         }
                                     }
                                 }
-                                if (pState.isHdrVideo) {
+                                if (canToggleHdr) {
                                     item {
                                         Text("HDR", color = TvCinema.TextMuted, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                                         Spacer(Modifier.height(8.dp))

@@ -36,11 +36,11 @@ dependencies {
     api("androidx.core:core-ktx:1.15.0")
     api("androidx.lifecycle:lifecycle-viewmodel-ktx:2.8.7")
 
-    // Media3 (ExoPlayer) native playback engine
-    api("androidx.media3:media3-exoplayer:1.5.1")
-    api("androidx.media3:media3-exoplayer-hls:1.5.1")
-    api("androidx.media3:media3-ui:1.5.1")
-    api("androidx.media3:media3-datasource-okhttp:1.5.1")
+    // Media3 (ExoPlayer) native playback engine (1.9.5: MKV bitstream ColorInfo HDR parsing + API 35 SurfaceView fixes)
+    api("androidx.media3:media3-exoplayer:1.9.5")
+    api("androidx.media3:media3-exoplayer-hls:1.9.5")
+    api("androidx.media3:media3-ui:1.9.5")
+    api("androidx.media3:media3-datasource-okhttp:1.9.5")
 
     // Shared runtime libs also exposed to TVBox DEX `.jar` spiders via DexClassLoader parent delegation
     api("com.squareup.okhttp3:okhttp:4.12.0")

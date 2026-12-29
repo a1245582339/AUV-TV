@@ -5,7 +5,6 @@ import android.app.Activity
 import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
-import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.media.AudioManager
 import android.os.Build
@@ -130,9 +129,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -262,9 +258,21 @@ fun MobilePlayerScreen(
     var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
     val lifecycleOwner = LocalLifecycleOwner.current
     val configuration = LocalConfiguration.current
-    var surfaceRebuildEpoch by remember { mutableIntStateOf(0) }
-    var surfaceCreatedOrientation by remember { mutableIntStateOf(configuration.orientation) }
-    var pendingHdrSurfaceRebind by remember { mutableStateOf(false) }
+    val displaySupportsHdr = remember(activity) {
+        PlayerHdrWindowPolicy.isDisplayHdrCapable(activity?.window)
+    }
+    val canToggleHdr = PlayerHdrWindowPolicy.canToggleHdrSmoothly(
+        sdkInt = Build.VERSION.SDK_INT,
+        isHdrVideo = playbackState.isHdrVideo,
+        isDolbyVision = playbackState.isDolbyVision,
+        displaySupportsHdr = displaySupportsHdr,
+    )
+    val useTextureViewForSdr = PlayerHdrWindowPolicy.shouldUseTextureViewForSdrOverride(
+        sdkInt = Build.VERSION.SDK_INT,
+        isHdrVideo = playbackState.isHdrVideo,
+        hdrEnabled = hdrEnabled,
+        isDolbyVision = playbackState.isDolbyVision,
+    )
 
     val applyHdrToggle: (Boolean) -> Unit = { next ->
         vm.setHdrEnabled(next)
@@ -456,11 +464,6 @@ fun MobilePlayerScreen(
 
     LaunchedEffect(isFullscreen) {
         if (activity != null) {
-            if (isFullscreen) {
-                // Hide translucent Compose controls immediately when entering fullscreen so OEM
-                // HWC (ColorOS / HyperOS) enters pure single-layer HDR video scanout cleanly.
-                controlsVisible = false
-            }
             PlayerHdrWindowPolicy.applyWindowHdrPolicy(
                 window = activity.window,
                 surfaceView = playerViewRef?.videoSurfaceView as? SurfaceView,
@@ -472,21 +475,13 @@ fun MobilePlayerScreen(
             } else {
                 ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             }
-            val controller = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
-            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            if (isFullscreen) {
-                controller.hide(WindowInsetsCompat.Type.systemBars())
-            } else {
-                controller.show(WindowInsetsCompat.Type.systemBars())
-            }
+            PlayerHdrWindowPolicy.applyFullscreenSystemUi(activity.window, isFullscreen)
         }
     }
 
-    // Keep Window in SDR default mode and drive HDR headroom strictly on the SurfaceView.
-    // Rebuilds PlayerView/SurfaceView once after orientation settles whenever an HDR video's
-    // SurfaceView was created in the opposite orientation, forcing a fresh orientation-native
-    // SurfaceControl + MediaCodec HDR dataspace/metadata handshake on Android 14/15 & ColorOS.
-    LaunchedEffect(playbackState.isHdrVideo, hdrEnabled, playerViewRef) {
+    // Re-apply immersive system bars and window HDR policy after orientation settles (matching
+    // FongMi/TV's onConfigurationChanged), WITHOUT destroying or recreating the live SurfaceView.
+    LaunchedEffect(configuration.orientation, isFullscreen, playbackState.isHdrVideo, hdrEnabled, playerViewRef) {
         val win = activity?.window ?: return@LaunchedEffect
         val sv = playerViewRef?.videoSurfaceView as? SurfaceView
         PlayerHdrWindowPolicy.applyWindowHdrPolicy(
@@ -495,30 +490,34 @@ fun MobilePlayerScreen(
             isHdrVideo = playbackState.isHdrVideo,
             hdrEnabled = hdrEnabled,
         )
+        if (isFullscreen) {
+            PlayerHdrWindowPolicy.applyFullscreenSystemUi(win, true)
+        }
     }
 
-    LaunchedEffect(configuration.orientation, playbackState.isHdrVideo, hdrEnabled) {
-        val settledOrientation = configuration.orientation
-        if (!PlayerHdrWindowPolicy.shouldRebuildSurfaceAfterOrientationChange(
-                isHdrVideo = playbackState.isHdrVideo,
-                surfaceCreatedOrientation = surfaceCreatedOrientation,
-                settledOrientation = settledOrientation,
-            )
-        ) {
-            return@LaunchedEffect
-        }
-        // Wait for the system rotation transition animation to complete before allocating the new
-        // orientation-native SurfaceControl so SurfaceFlinger never caches mid-rotation state.
-        delay(240)
-        if (PlayerHdrWindowPolicy.shouldRebuildSurfaceAfterOrientationChange(
-                isHdrVideo = player.state.value.isHdrVideo,
-                surfaceCreatedOrientation = surfaceCreatedOrientation,
-                settledOrientation = settledOrientation,
-            )
-        ) {
-            pendingHdrSurfaceRebind = player.state.value.hdrEnabled
-            surfaceCreatedOrientation = settledOrientation
-            surfaceRebuildEpoch += 1
+    // ColorOS / OxygenOS / RealmeOS fullscreen landscape HWC HDR anchor: keeps multi-window HDR
+    // luminance active after system bars hide (same mechanism as Portrait status bar / Volume OSD).
+    DisposableEffect(activity, isFullscreen, configuration.orientation, playbackState.isHdrVideo, hdrEnabled) {
+        var anchorPopup: android.widget.PopupWindow? = null
+        val shouldAnchor = isFullscreen &&
+            playbackState.isHdrVideo &&
+            hdrEnabled &&
+            PlayerHdrWindowPolicy.requiresOplusFullscreenHdrAnchor()
+        if (shouldAnchor && activity != null) {
+            val decor = activity.window?.decorView
+            val attachRunnable = Runnable {
+                if (anchorPopup == null) {
+                    anchorPopup = PlayerHdrWindowPolicy.attachOplusFullscreenHdrAnchor(activity)
+                }
+            }
+            decor?.postDelayed(attachRunnable, 120L)
+            onDispose {
+                decor?.removeCallbacks(attachRunnable)
+                PlayerHdrWindowPolicy.dismissOplusFullscreenHdrAnchor(anchorPopup)
+                anchorPopup = null
+            }
+        } else {
+            onDispose {}
         }
     }
 
@@ -541,8 +540,7 @@ fun MobilePlayerScreen(
                     activity.window.attributes = lp
                 }
                 PlayerHdrWindowPolicy.restoreDefaultWindowPolicy(activity.window)
-                val controller = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
-                controller.show(WindowInsetsCompat.Type.systemBars())
+                PlayerHdrWindowPolicy.applyFullscreenSystemUi(activity.window, false)
             }
         }
     }
@@ -821,15 +819,12 @@ fun MobilePlayerScreen(
                         )
                     },
             ) {
-                key(surfaceRebuildEpoch) {
-                    val activeSurfaceEpoch = surfaceRebuildEpoch
+                key(useTextureViewForSdr) {
                     AndroidView(
                         factory = { ctx ->
-                            surfaceCreatedOrientation = ctx.resources.configuration.orientation
-                            PlayerView(ctx).apply {
+                            PlayerHdrWindowPolicy.createPlayerView(ctx, useTextureViewForSdr).apply {
                                 useController = false
                                 keepScreenOn = true
-                                PlayerHdrWindowPolicy.configureComposePlayerView(this)
                                 layoutParams = FrameLayout.LayoutParams(
                                     ViewGroup.LayoutParams.MATCH_PARENT,
                                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -846,10 +841,6 @@ fun MobilePlayerScreen(
                                                         isHdrVideo = st.isHdrVideo,
                                                         hdrEnabled = st.hdrEnabled,
                                                     )
-                                                }
-                                                if (activeSurfaceEpoch > 0 && pendingHdrSurfaceRebind && st.isHdrVideo && st.hdrEnabled) {
-                                                    pendingHdrSurfaceRebind = false
-                                                    sv.postDelayed({ player.rebindVideoDecoderForSurface() }, 60L)
                                                 }
                                             }
 
@@ -1335,7 +1326,7 @@ fun MobilePlayerScreen(
                                         ) {
                                             vm.toggleDanmakuEnabled()
                                         }
-                                        if (playbackState.isHdrVideo) {
+                                        if (canToggleHdr) {
                                             Spacer(Modifier.width(4.dp))
                                             CompactPlayerAction(
                                                 if (hdrEnabled) Icons.Rounded.HdrOn else Icons.Rounded.HdrOff,
@@ -1354,7 +1345,7 @@ fun MobilePlayerScreen(
                                     horizontalArrangement = Arrangement.spacedBy(if (isFullscreen) 6.dp else 4.dp),
                                 ) {
                                     if (!isFullscreen) {
-                                        if (playbackState.isHdrVideo) {
+                                        if (canToggleHdr) {
                                             CompactPlayerAction(
                                                 if (hdrEnabled) Icons.Rounded.HdrOn else Icons.Rounded.HdrOff,
                                                 "HDR",
@@ -1800,7 +1791,7 @@ fun MobilePlayerScreen(
                                 }
                             }
 
-                            if (playbackState.isHdrVideo) {
+                            if (canToggleHdr) {
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         Icon(

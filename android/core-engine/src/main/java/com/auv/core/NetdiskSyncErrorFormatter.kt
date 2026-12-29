@@ -23,7 +23,19 @@ data class SyncFailureNotice(
  */
 object NetdiskSyncErrorFormatter {
     private val QUOTA_REGEX = Regex(
-        """\[QUOTA_EXCEEDED|空间不足|容量不足|空间已满|容量已满|剩余空间|超出容量|超出空间|存储空间|quota\s*exhausted|capacity\s*not\s*enough|space\s*not\s*enough|not\s*enough\s*space|insufficient\s*storage|no\s*space\s*left|exceed.*quota|disk\s*full|errno=-10\b|\b32003\b|\b41008\b|\b41016\b|\b31112\b|\b5113\b|\b507\b""",
+        """\[QUOTA_EXCEEDED|空间不足|容量不足|空间已满|容量已满|剩余空间|超出容量|超出空间|存储空间|quota\s*exhausted|capacity\s*not\s*enough|space\s*not\s*enough|not\s*enough\s*space|insufficient\s*storage|no\s*space\s*left|exceed.*quota|disk\s*full|errno=-10\b|\b32003\b|\b41016\b|\b31112\b|\b5113\b|\b507\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val SHARE_TOKEN_EXPIRED_REGEX = Regex(
+        """stoken|fid_?token|share_?token|ShareLinkTokenInvalid|InvalidParameter\.ShareToken|分享.*令牌.*(?:过期|失效|无效)|令牌.*(?:过期|失效|无效)|分享链接已过期|\b41004\b|\b41005\b|\b41008\b|\b41010\b|\b41011\b|\b41017\b|\b41028\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val FILE_NOT_FOUND_REGEX = Regex(
+        """file\s*not\s*found|文件不存在|文件已删除""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val PASSCODE_REGEX = Regex(
+        """提取码|passcode|pwd\s*error""",
         RegexOption.IGNORE_CASE,
     )
     private val AUTH_REGEX = Regex(
@@ -59,6 +71,31 @@ object NetdiskSyncErrorFormatter {
     fun isQuotaError(t: Throwable): Boolean = isQuotaMessage(extractRawMessage(t))
 
     fun isQuotaMessage(raw: String): Boolean = QUOTA_REGEX.containsMatchIn(raw)
+
+    fun isShareTokenExpiredError(raw: String?): Boolean {
+        val text = raw?.trim().orEmpty()
+        if (text.isEmpty()) return false
+        return SHARE_TOKEN_EXPIRED_REGEX.containsMatchIn(text)
+    }
+
+    /**
+     * Translates raw upstream netdisk/spider error strings (e.g. `"转存失败：分享的stoken过期"`,
+     * `"share_fid_token invalid"`, `"file not found [...]"`) into plain, understandable Chinese.
+     */
+    fun humanizePlaybackError(raw: String?, fallback: String = "解析播放流失败"): String {
+        val clean = raw?.removePrefix("reason=")?.trim().orEmpty()
+        if (clean.isEmpty()) return fallback
+        if (isShareTokenExpiredError(clean)) {
+            return "该资源分享链接已过期，请返回重新进入或切换其他线路"
+        }
+        if (PASSCODE_REGEX.containsMatchIn(clean)) {
+            return "该网盘分享需要提取码或提取码已变更，请切换其他线路"
+        }
+        if (FILE_NOT_FOUND_REGEX.containsMatchIn(clean)) {
+            return "网盘中未找到该视频文件，可能已被分享者删除，请切换其他线路"
+        }
+        return clean
+    }
 
     fun classify(t: Throwable, provider: String?): SyncFailureNotice {
         val raw = extractRawMessage(t)

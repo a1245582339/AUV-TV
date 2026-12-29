@@ -72,6 +72,36 @@ class CoreModelsAndUpdaterTest {
     }
 
     @Test
+    fun raceEndpointsGraceWindowPrefersNewerProxyOverFasterStaleMirror() = runBlocking {
+        val winner = ApkUpdater.raceEndpoints(
+            endpoints = listOf(
+                "mirror://https://ghproxy.io/",
+                "https://auvtv.bbroot.com/api/desktop/latest.json?target=android&refresh=1",
+                "https://stalled.invalid/latest.json",
+            ),
+            fetchOne = { ep ->
+                when {
+                    ep.startsWith("mirror://") -> {
+                        delay(20)
+                        LatestUpdateManifest(version = "1.5.24")
+                    }
+                    ep.contains("auvtv.bbroot.com") -> {
+                        delay(120)
+                        LatestUpdateManifest(version = "1.5.25")
+                    }
+                    else -> {
+                        delay(3000)
+                        LatestUpdateManifest(version = "1.5.20")
+                    }
+                }
+            },
+            graceWindowMs = 350L,
+        )
+        assertEquals("https://auvtv.bbroot.com/api/desktop/latest.json?target=android&refresh=1", winner?.first)
+        assertEquals("1.5.25", winner?.second?.version)
+    }
+
+    @Test
     fun decodesSubscriptionEnvelopeFromRustCoreJson() {
         val raw = """
             {
@@ -833,6 +863,13 @@ class CoreModelsAndUpdaterTest {
         )
         assertEquals(NetdiskSyncErrorKind.UNAVAILABLE, netNotice.kind)
         assertTrue(netNotice.message.contains("夸克网盘连接异常"))
+
+        // 41008 is Quark's expired stoken error code, NOT quota exceeded
+        assertFalse(NetdiskSyncErrorFormatter.isQuotaMessage("转存失败：分享的stoken过期 (41008)"))
+        assertTrue(NetdiskSyncErrorFormatter.isShareTokenExpiredError("转存失败：分享的stoken过期"))
+        val humanized = NetdiskSyncErrorFormatter.humanizePlaybackError("转存失败：分享的stoken过期")
+        assertFalse("Humanized error must not expose raw stoken jargon", humanized.contains("stoken", ignoreCase = true))
+        assertTrue(humanized.contains("分享链接已过期"))
     }
 
     @Test

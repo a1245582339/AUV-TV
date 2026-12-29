@@ -1,7 +1,7 @@
 use super::{
     cleanup, compact_cookie_for_url, dedupe_external_subtitles, extras_dir_re,
     extract_quark_pwd_id, format_episode_label, format_subtitle_display_name,
-    infer_subtitle_format, infer_subtitle_lang, is_cloud_share_dead,
+    humanize_cloud_transfer_error, infer_subtitle_format, infer_subtitle_lang, is_cloud_share_dead,
     is_cloud_share_token_expired, is_file_not_found_error, is_quota_error,
     is_upstream_auth_failure, match_subtitles_for_video, sort_share_files, subtitle_ext_re,
     url_dec, url_enc, video_ext_re, NetdiskRuntime, ShareListOutcome, ShareSubtitleEntry,
@@ -390,7 +390,14 @@ async fn refresh_share_file_token(
         share_pdir_fid
     };
     visited.insert(initial.to_string());
-    let (own0, list0) = fetch_share_dir(rt, pwd_id, stoken, initial, cookie).await;
+    let (mut own0, mut list0) = fetch_share_dir(rt, pwd_id, stoken, initial, cookie).await;
+    if list0.is_empty() && cookie.is_some() {
+        let (own_anon, anon_list) = fetch_share_dir(rt, pwd_id, stoken, initial, None).await;
+        if !anon_list.is_empty() {
+            own0 = own_anon;
+            list0 = anon_list;
+        }
+    }
     let mut sub_dirs = Vec::new();
     for e in list0 {
         if e.is_dir() {
@@ -447,7 +454,14 @@ async fn refresh_share_file_token(
         extra_count += batch.len();
         let mut next = Vec::new();
         for dir in batch {
-            let (own, list) = fetch_share_dir(rt, pwd_id, stoken, &dir, cookie).await;
+            let (mut own, mut list) = fetch_share_dir(rt, pwd_id, stoken, &dir, cookie).await;
+            if list.is_empty() && cookie.is_some() {
+                let (own_anon, anon_list) = fetch_share_dir(rt, pwd_id, stoken, &dir, None).await;
+                if !anon_list.is_empty() {
+                    own = own_anon;
+                    list = anon_list;
+                }
+            }
             for e in list {
                 if e.is_dir() {
                     if !visited.contains(&e.fid) && !extras_dir_re().is_match(e.file_name.trim()) {
@@ -1589,8 +1603,23 @@ pub async fn resolve_play_playback(
         && is_cloud_share_token_expired(out.code, None, out.message.as_deref())
     {
         let pass = rt.get_passcode(CloudProvider::Quark, &pwd_id);
-        let (fresh_stoken, t_code, t_msg) =
+        let (mut fresh_stoken, mut t_code, mut t_msg) =
             request_stoken_detailed(rt, &pwd_id, &pass, Some(&cookie)).await;
+        if fresh_stoken.is_empty() || fresh_stoken == stoken {
+            // Force-refresh session cookie once and retry anonymous/authed token exchange so
+            // stale __puus or cached stoken never strands a previously-opened share.
+            cookie = ensure_fresh_session_cookie(rt, &cookie, true).await;
+            let (retry_tok, retry_code, retry_msg) =
+                request_stoken_detailed(rt, &pwd_id, &pass, Some(&cookie)).await;
+            if !retry_tok.is_empty() {
+                fresh_stoken = retry_tok;
+                t_code = retry_code;
+                t_msg = retry_msg;
+            } else if fresh_stoken.is_empty() {
+                t_code = retry_code.or(t_code);
+                t_msg = retry_msg.or(t_msg);
+            }
+        }
         if !fresh_stoken.is_empty() {
             let changed = fresh_stoken != stoken;
             stoken = fresh_stoken;
@@ -1628,7 +1657,7 @@ pub async fn resolve_play_playback(
                         return resolve_owned_file_playback(rt, &nfid, &file_name, prefer_raw)
                             .await;
                     }
-                    if ntk != fid_token || nfid != fid || npdir != share_pdir_fid {
+                    if ntk != fid_token || nfid != fid || npdir != share_pdir_fid || !changed {
                         fid = nfid;
                         fid_token = ntk;
                         share_pdir_fid = npdir;
@@ -1649,6 +1678,12 @@ pub async fn resolve_play_playback(
             }
         } else if is_cloud_share_dead(t_code, None, t_msg.as_deref()) {
             return Err(AuvError::ShareDead("该分享链接已失效，请切换其他线路".into()));
+        } else {
+            return Err(humanize_cloud_transfer_error(
+                CloudProvider::Quark,
+                t_code.or(out.code),
+                t_msg.as_deref().or(out.message.as_deref()),
+            ));
         }
     }
 
@@ -1672,18 +1707,11 @@ pub async fn resolve_play_playback(
     }
 
     if out.saved_fid.is_empty() {
-        if is_quota_error(out.code, out.message.as_deref()) {
-            return Err(AuvError::Other(
-                "夸克网盘剩余空间不足，请清理空间或切换其他线路".into(),
-            ));
-        }
-        if is_cloud_share_dead(out.code, None, out.message.as_deref()) {
-            return Err(AuvError::ShareDead("该分享链接已失效，请切换其他线路".into()));
-        }
-        return Err(AuvError::Other(match out.message {
-            Some(m) if !m.is_empty() => format!("转存失败：{}", m),
-            _ => "转存未成功，请检查网盘剩余空间或切换其他线路".to_string(),
-        }));
+        return Err(humanize_cloud_transfer_error(
+            CloudProvider::Quark,
+            out.code,
+            out.message.as_deref(),
+        ));
     }
 
     rt.clear_temp_deleted(CloudProvider::Quark, &out.saved_fid);

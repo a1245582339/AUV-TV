@@ -352,7 +352,11 @@ async fn refresh_share_file_token(
     visited.insert(initial.to_string());
     let mut by_name = None;
 
-    for e in fetch_share_dir(rt, pwd_id, stoken, initial, cookie).await {
+    let mut entries = fetch_share_dir(rt, pwd_id, stoken, initial, cookie).await;
+    if entries.is_empty() && cookie.is_some() {
+        entries = fetch_share_dir(rt, pwd_id, stoken, initial, None).await;
+    }
+    for e in entries {
         if e.is_dir() {
             continue;
         }

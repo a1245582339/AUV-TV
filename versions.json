@@ -1,7 +1,7 @@
 {
   "android": {
-    "version": "1.5.24",
-    "tag": "android-v1.5.24"
+    "version": "1.5.25",
+    "tag": "android-v1.5.25"
   },
   "macos": {
     "version": "1.5.25",
@@ -15,5 +15,5 @@
     "version": "1.5.25",
     "tag": "desktop-v1.5.25"
   },
-  "web": "1.5.26"
+  "web": "1.5.27"
 }

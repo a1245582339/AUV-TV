@@ -27,6 +27,7 @@ import com.auv.core.LiveChannel
 import com.auv.core.LiveGroup
 import com.auv.core.LiveSourceLoadPolicy
 import com.auv.core.LoggedInSyncDrive
+import com.auv.core.MediaTitleNormalizer
 import com.auv.core.MultiRepoEntry
 import com.auv.core.NetdiskProviderResolver
 import com.auv.core.NetdiskSyncStatus
@@ -1384,12 +1385,13 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         if (NetdiskSyncErrorFormatter.isQuotaError(t)) {
             return NetdiskSyncErrorFormatter.classify(t, repo.getSyncStatus().syncDriveProvider).message
         }
-        return when (t) {
+        val raw = when (t) {
             is NativeCoreException.AuthRequired -> t.reason
             is NativeCoreException.ShareDead -> t.reason
             is NativeCoreException.Failure -> t.reason
-            else -> t.message?.removePrefix("reason=")?.ifBlank { fallback } ?: fallback
+            else -> t.message?.removePrefix("reason=").orEmpty()
         }
+        return NetdiskSyncErrorFormatter.humanizePlaybackError(raw, fallback)
     }
 
     private fun cancelLiveLoad() {
@@ -1903,8 +1905,46 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         val sourceKind = AuvAnalytics.classifyVodSourceKind(ep.url, line.cloudProvider, ep.netdiskType)
         _playerResolve.value = PlayerResolveState(loading = true, resolveSeq = seq)
         playerResolveJob = viewModelScope.launch {
+            suspend fun tryRefreshAndRetryOnExpiredToken(firstError: Throwable): ResolvedStream? {
+                val rawErr = NetdiskSyncErrorFormatter.extractRawMessage(firstError)
+                if (!NetdiskSyncErrorFormatter.isShareTokenExpiredError(rawErr)) return null
+                if (detail.siteKey.isBlank() || detail.vodId.isBlank()) return null
+                _playerResolve.value = PlayerResolveState(
+                    loading = true,
+                    stageHint = "分享凭证已过期，正在自动刷新...",
+                    resolveSeq = seq,
+                )
+                val freshDetail = runCatching {
+                    repo.vodDetail(detail.siteKey, detail.vodId, forceRefresh = true)
+                }.getOrNull() ?: return null
+                if (freshDetail.playLines.isEmpty()) return null
+                _currentDetail.value = freshDetail
+                val targetLine = freshDetail.playLines.firstOrNull { it.name == line.name }
+                    ?: freshDetail.playLines.getOrNull(lineIndex)
+                    ?: freshDetail.playLines.firstOrNull()
+                    ?: return null
+                val targetEpIdx = MediaTitleNormalizer.findMatchingEpisodeIndex(
+                    targetLine.episodes,
+                    episodeIndex,
+                    ep.name,
+                )
+                val freshEp = targetLine.episodes.getOrNull(targetEpIdx) ?: return null
+                if (freshEp.url.isBlank() || freshEp.url == ep.url) return null
+                val freshSiteKey = targetLine.siteKey.ifBlank { freshDetail.siteKey }
+                val freshPreferRaw = !targetLine.name.contains("普画") && !freshEp.url.contains(":hls:")
+                activePlayingEpisodeUrl = freshEp.url
+                return repo.resolvePlayableStream(freshEp.url, freshSiteKey, freshPreferRaw)
+            }
+
             try {
-                val stream = repo.resolvePlayableStream(ep.url, effectiveSiteKey, preferRaw)
+                val stream = try {
+                    repo.resolvePlayableStream(ep.url, effectiveSiteKey, preferRaw)
+                } catch (firstErr: Throwable) {
+                    if (firstErr is CancellationException || firstErr is NativeCoreException.AuthRequired) {
+                        throw firstErr
+                    }
+                    tryRefreshAndRetryOnExpiredToken(firstErr) ?: throw firstErr
+                }
                 _playerResolve.value = PlayerResolveState(loading = false, stream = stream, resolveSeq = seq)
             } catch (e: NativeCoreException.AuthRequired) {
                 AuvAnalytics.track(
@@ -1918,36 +1958,38 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                     resolveSeq = seq,
                 )
             } catch (e: NativeCoreException.ShareDead) {
+                val friendly = NetdiskSyncErrorFormatter.humanizePlaybackError(e.reason)
                 AuvAnalytics.track(
                     "vod_play_failed",
                     mapOf(
                         "source_kind" to sourceKind,
                         "core_mode" to "exoplayer",
-                        "error_kind" to AuvAnalytics.classifyErrorKind(e.reason),
+                        "error_kind" to AuvAnalytics.classifyErrorKind(friendly),
                     ),
                 )
                 _playerResolve.value = PlayerResolveState(
                     loading = false,
-                    error = e.reason,
+                    error = friendly,
                     resolveSeq = seq,
                 )
             } catch (e: NativeCoreException.Failure) {
+                val friendly = NetdiskSyncErrorFormatter.humanizePlaybackError(e.reason)
                 AuvAnalytics.track(
                     "vod_play_failed",
                     mapOf(
                         "source_kind" to sourceKind,
                         "core_mode" to "exoplayer",
-                        "error_kind" to AuvAnalytics.classifyErrorKind(e.reason),
+                        "error_kind" to AuvAnalytics.classifyErrorKind(friendly),
                     ),
                 )
                 _playerResolve.value = PlayerResolveState(
                     loading = false,
-                    error = e.reason,
+                    error = friendly,
                     resolveSeq = seq,
                 )
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                val msg = t.message ?: "解析播放流失败"
+                val msg = NetdiskSyncErrorFormatter.humanizePlaybackError(t.message, "解析播放流失败")
                 AuvAnalytics.track(
                     "vod_play_failed",
                     mapOf(
@@ -2694,7 +2736,13 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             _checkingUpdate.value = true
             try {
-                when (val res = ApkUpdater.checkForUpdateDetailed(BuildConfig.VERSION_NAME, "mobile-arm64")) {
+                when (
+                    val res = ApkUpdater.checkForUpdateDetailed(
+                        currentVersion = BuildConfig.VERSION_NAME,
+                        variantKey = "mobile-arm64",
+                        forceRefresh = !silent,
+                    )
+                ) {
                     is UpdateCheckResult.Available -> {
                         repo.store.lastUpdateCheckAtMs = System.currentTimeMillis()
                         val skipped = silent && repo.store.skippedUpdateVersion == res.update.version
