@@ -1,7 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Bell, BellRing } from 'lucide-react';
 import { inferCloudProviderFromHint } from '../engine/adapters/netdiskAdapter';
-import { matchCrossSourcePlayLines, mergeUniquePlayLines } from '../engine/spiderRouter';
+import {
+  matchCrossSourcePlayLines,
+  matchRelayLineIndex,
+  mergeUniquePlayLines,
+} from '../engine/spiderRouter';
 import {
   probeDetailPlayLines,
   selectBestPlayLineIndex,
@@ -32,12 +36,19 @@ export interface PendingPlayAfterLogin {
   resumeSec?: number;
 }
 
+export interface DetailSavedSelection {
+  lineIndex: number;
+  episodeIndex: number | null;
+}
+
 interface DetailModalViewProps {
   detail: VodDetail | null;
   loading: boolean;
   canUseNetdisk?: boolean;
   sites?: TvBoxSite[];
   historyRecord?: WatchHistoryItem;
+  savedSelection?: DetailSavedSelection;
+  onSelectedLineChange?: (lineIndex: number) => void;
   onDetailLinesMerged?: (nextDetail: VodDetail) => void;
   onPlayEpisode: (lineIndex: number, episodeIndex: number, resumeSec?: number) => void;
   onSearchOtherSites?: () => void;
@@ -116,6 +127,8 @@ export const DetailModalView: React.FC<DetailModalViewProps> = ({
   canUseNetdisk = true,
   sites,
   historyRecord,
+  savedSelection,
+  onSelectedLineChange,
   onDetailLinesMerged,
   onPlayEpisode,
   onSearchOtherSites,
@@ -172,8 +185,47 @@ export const DetailModalView: React.FC<DetailModalViewProps> = ({
 
     if (initializedDetailKeyRef.current !== detailKey) {
       initializedDetailKeyRef.current = detailKey;
-      userManuallyPickedLineRef.current = false;
       setProbeMap(new Map());
+
+      // 1. Restore exact line + episode chunk when returning from video player
+      if (
+        savedSelection &&
+        savedSelection.lineIndex >= 0 &&
+        savedSelection.lineIndex < detail.playLines.length
+      ) {
+        const restoredLine = detail.playLines[savedSelection.lineIndex];
+        const restoredEpIdx =
+          savedSelection.episodeIndex != null &&
+          savedSelection.episodeIndex >= 0 &&
+          savedSelection.episodeIndex < (restoredLine?.episodes.length || 0)
+            ? savedSelection.episodeIndex
+            : 0;
+        userManuallyPickedLineRef.current = true;
+        setSelectedLineIdx(savedSelection.lineIndex);
+        setChunkIdx(Math.floor(restoredEpIdx / CHUNK_SIZE));
+        return;
+      }
+
+      // 2. Otherwise align with existing watch history line + episode chunk if available
+      if (historyRecord) {
+        const histLineIdx = matchRelayLineIndex(
+          detail.playLines,
+          historyRecord.lineIndex,
+          historyRecord.lineName
+        );
+        const safeHistLineIdx =
+          histLineIdx >= 0 && histLineIdx < detail.playLines.length ? histLineIdx : 0;
+        const matched = resolveMatchingEpisodeForLine(
+          detail.playLines[safeHistLineIdx],
+          historyRecord
+        );
+        userManuallyPickedLineRef.current = histLineIdx > 0;
+        setSelectedLineIdx(safeHistLineIdx);
+        setChunkIdx(Math.floor(matched.epIdx / CHUNK_SIZE));
+        return;
+      }
+
+      userManuallyPickedLineRef.current = false;
       setChunkIdx(0);
 
       const firstLine = detail.playLines[0];
@@ -194,7 +246,7 @@ export const DetailModalView: React.FC<DetailModalViewProps> = ({
         setSelectedLineIdx(0);
       }
     }
-  }, [detail, detailKey, loading]);
+  }, [detail, detailKey, historyRecord, loading, savedSelection]);
 
   // Discover cross-source play lines when current detail has few online lines so user gets multi-line speed comparison & backup failover
   useEffect(() => {
@@ -373,11 +425,35 @@ export const DetailModalView: React.FC<DetailModalViewProps> = ({
   const hasMatchedHistory = Boolean(
     historyRecord && activeLine && matchedResume.epIdx < activeLine.episodes.length
   );
+  const savedEpForActiveLine =
+    savedSelection &&
+    savedSelection.lineIndex === safeLineIdx &&
+    savedSelection.episodeIndex != null &&
+    savedSelection.episodeIndex >= 0 &&
+    savedSelection.episodeIndex < (activeLine?.episodes.length || 0)
+      ? savedSelection.episodeIndex
+      : null;
+  const highlightedEpIdx =
+    savedEpForActiveLine !== null
+      ? savedEpForActiveLine
+      : hasMatchedHistory
+        ? matchedResume.epIdx
+        : -1;
+
+  const primaryEpIdx =
+    savedEpForActiveLine !== null
+      ? savedEpForActiveLine
+      : hasMatchedHistory
+        ? matchedResume.epIdx
+        : 0;
+  const primaryUsesHistory = Boolean(
+    hasMatchedHistory && historyRecord && matchedResume.epIdx === primaryEpIdx
+  );
 
   const handlePrimaryPlay = () => {
     if (!canPlay) return;
-    const targetEpIdx = hasMatchedHistory ? matchedResume.epIdx : 0;
-    const targetResumeSec = hasMatchedHistory ? matchedResume.resumeSec : 0;
+    const targetEpIdx = primaryEpIdx;
+    const targetResumeSec = primaryUsesHistory ? matchedResume.resumeSec : 0;
 
     if (activeCloudProvider && !canUseNetdisk && onOpenAppDownloadGate) {
       onOpenAppDownloadGate(detail.vod_name);
@@ -406,7 +482,12 @@ export const DetailModalView: React.FC<DetailModalViewProps> = ({
     }
     userManuallyPickedLineRef.current = true;
     setSelectedLineIdx(idx);
-    setChunkIdx(0);
+    const preservedEp =
+      savedSelection && savedSelection.lineIndex === idx && savedSelection.episodeIndex != null
+        ? savedSelection.episodeIndex
+        : 0;
+    setChunkIdx(Math.floor(preservedEp / CHUNK_SIZE));
+    onSelectedLineChange?.(idx);
   };
 
   const handleClickEpisode = (epOriginalIdx: number) => {
@@ -511,13 +592,15 @@ export const DetailModalView: React.FC<DetailModalViewProps> = ({
                 disabled={!canPlay}
                 onClick={handlePrimaryPlay}
               >
-                {hasMatchedHistory && historyRecord
-                  ? `▶ 继续播放 ${activeLine?.episodes[matchedResume.epIdx]?.name || historyRecord.episodeName} · ${formatDurationClock(matchedResume.resumeSec)}`
-                  : canPlay
-                    ? '▶ 立即播放'
-                    : allProbedDead
-                      ? '当前线路不可用'
-                      : '暂无片源'}
+                {primaryUsesHistory && historyRecord
+                  ? `▶ 继续播放 ${activeLine?.episodes[primaryEpIdx]?.name || historyRecord.episodeName} · ${formatDurationClock(matchedResume.resumeSec)}`
+                  : savedEpForActiveLine !== null && canPlay
+                    ? `▶ 立即播放 ${activeLine?.episodes[savedEpForActiveLine]?.name || ''}`.trim()
+                    : canPlay
+                      ? '▶ 立即播放'
+                      : allProbedDead
+                        ? '当前线路不可用'
+                        : '暂无片源'}
               </button>
 
               <button
@@ -649,8 +732,7 @@ export const DetailModalView: React.FC<DetailModalViewProps> = ({
 
               <div className="tv-episodes-grid" data-testid="detail-episodes-grid">
                 {(activeChunk?.items || []).map((ep) => {
-                  const isWatchedEp =
-                    hasMatchedHistory && matchedResume.epIdx === ep.originalIndex;
+                  const isWatchedEp = highlightedEpIdx === ep.originalIndex;
                   return (
                     <button
                       key={`${ep.originalIndex}-${ep.name}`}

@@ -17,7 +17,11 @@ import { AppDownloadGateModal } from './components/AppDownloadGateModal';
 import { CategoryHubView } from './components/CategoryHubView';
 import { CloudSettingsView } from './components/CloudSettingsView';
 import { ConfigModal } from './components/ConfigModal';
-import { DetailModalView, type PendingPlayAfterLogin } from './components/DetailModalView';
+import {
+  DetailModalView,
+  type DetailSavedSelection,
+  type PendingPlayAfterLogin,
+} from './components/DetailModalView';
 import { HistoryView } from './components/HistoryView';
 import { HomeVodView } from './components/HomeVodView';
 import { LiveTvView } from './components/LiveTvView';
@@ -411,6 +415,20 @@ export const App: React.FC = () => {
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailReloadNonce, setDetailReloadNonce] = useState(0);
   const directDetailCacheRef = useRef<Map<string, VodDetail>>(new Map());
+  const detailSelectionMapRef = useRef<Map<string, DetailSavedSelection>>(new Map());
+  const rememberDetailSelection = useCallback(
+    (siteKey: string, vodId: string, lineIndex: number, episodeIndex: number | null) => {
+      if (!siteKey || !vodId) return;
+      const key = `${siteKey}::${vodId}`;
+      const map = detailSelectionMapRef.current;
+      if (map.size >= 64 && !map.has(key)) {
+        const oldest = map.keys().next().value;
+        if (oldest) map.delete(oldest);
+      }
+      map.set(key, { lineIndex, episodeIndex });
+    },
+    []
+  );
   const loadedDetailKeyRef = useRef<string>('');
   const visitedPanDrivesRef = useRef<Set<string>>(new Set());
 
@@ -2571,12 +2589,37 @@ export const App: React.FC = () => {
                   )
                 : undefined
             }
+            savedSelection={
+              effectiveDetail
+                ? detailSelectionMapRef.current.get(
+                    `${effectiveDetail.siteKey}::${effectiveDetail.vod_id}`
+                  )
+                : undefined
+            }
+            onSelectedLineChange={(lineIndex) => {
+              if (!effectiveDetail) return;
+              const existing = detailSelectionMapRef.current.get(
+                `${effectiveDetail.siteKey}::${effectiveDetail.vod_id}`
+              );
+              rememberDetailSelection(
+                effectiveDetail.siteKey,
+                effectiveDetail.vod_id,
+                lineIndex,
+                existing?.lineIndex === lineIndex ? existing.episodeIndex : null
+              );
+            }}
             onDetailLinesMerged={(mergedDetail) => {
               setActiveDetail(mergedDetail);
               writeVodDetailCache(mergedDetail.siteKey, mergedDetail.vod_id, mergedDetail);
             }}
             onPlayEpisode={(lineIndex, episodeIndex, resumeSec = 0) => {
               if (!effectiveDetail) return;
+              rememberDetailSelection(
+                effectiveDetail.siteKey,
+                effectiveDetail.vod_id,
+                lineIndex,
+                episodeIndex
+              );
               navigate(
                 {
                   view: 'play',
@@ -2651,6 +2694,12 @@ export const App: React.FC = () => {
           pendingEpisodeName={playerRelayState?.item.episodeName}
           subscription={subscription}
           onRouteSelectionChange={(lineIndex, episodeIndex) => {
+            rememberDetailSelection(
+              effectiveDetail.siteKey,
+              effectiveDetail.vod_id,
+              lineIndex,
+              episodeIndex
+            );
             navigate(
               {
                 view: 'play',
@@ -2662,6 +2711,24 @@ export const App: React.FC = () => {
               },
               { replace: true, fromTab: route.tab }
             );
+          }}
+          onRefreshStaleDetail={async () => {
+            if (!effectiveDetail.siteKey || !effectiveDetail.vod_id) return null;
+            const targetSite = subscription?.sites.find((s) => s.key === effectiveDetail.siteKey);
+            if (!targetSite) return null;
+            const cKey = `${effectiveDetail.siteKey}::${effectiveDetail.vod_id}`;
+            directDetailCacheRef.current.delete(cKey);
+            const fresh = await fetchSiteDetail(targetSite, effectiveDetail.vod_id);
+            if (fresh && fresh.playLines.length > 0) {
+              if (!fresh.vod_pic && effectiveDetail.vod_pic) {
+                fresh.vod_pic = effectiveDetail.vod_pic;
+              }
+              loadedDetailKeyRef.current = cKey;
+              setActiveDetail(fresh);
+              writeVodDetailCache(effectiveDetail.siteKey, effectiveDetail.vod_id, fresh);
+              return fresh;
+            }
+            return null;
           }}
           onRetryRelay={
             playerRelayState?.item

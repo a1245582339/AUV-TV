@@ -206,6 +206,10 @@ mod tests {
         let fid_msg = fid_err.to_string();
         assert!(!fid_msg.to_ascii_lowercase().contains("token"), "raw token leaked: {}", fid_msg);
         assert!(fid_msg.contains("分享链接已过期"), "unexpected message: {}", fid_msg);
+
+        // Quark 41011 ("分享地址已失效") is a dead share, NOT an expired stoken
+        assert!(netdisk::is_cloud_share_dead(Some(41011), None, Some("分享地址已失效")));
+        assert!(!netdisk::is_cloud_share_token_expired(Some(41011), None, Some("分享地址已失效")));
     }
 
     #[tokio::test]

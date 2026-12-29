@@ -4274,6 +4274,7 @@ private fun MobileDetailScreen(vm: MobileViewModel, titleHint: String, onBack: (
     val lineProbes by vm.lineProbes.collectAsState()
     val lineProbing by vm.lineProbing.collectAsState()
     val follows by vm.follows.collectAsState()
+    val selectionTick by vm.detailSelectionTick.collectAsState()
 
     val context = LocalContext.current
     val notifPermLauncher = rememberLauncherForActivityResult(
@@ -4283,8 +4284,9 @@ private fun MobileDetailScreen(vm: MobileViewModel, titleHint: String, onBack: (
     val detailKey = remember(detail?.siteKey, detail?.vodId) {
         "${detail?.siteKey.orEmpty()}::${detail?.vodId.orEmpty()}"
     }
-    var selectedLineIdx by remember(detailKey) { mutableIntStateOf(vm.getDetailSelectedLine(detailKey).first) }
-    var userManuallyPickedLine by remember(detailKey) { mutableStateOf(vm.getDetailSelectedLine(detailKey).second) }
+    val savedSelection = remember(detailKey, selectionTick) { vm.getDetailSelection(detailKey) }
+    var selectedLineIdx by remember(detailKey, selectionTick) { mutableIntStateOf(savedSelection.lineIdx) }
+    var userManuallyPickedLine by remember(detailKey, selectionTick) { mutableStateOf(savedSelection.manual) }
 
     // Auto-select fastest alive probed line unless user manually chose one
     LaunchedEffect(lineProbes, detail?.playLines?.size, userManuallyPickedLine) {
@@ -4426,13 +4428,21 @@ private fun MobileDetailScreen(vm: MobileViewModel, titleHint: String, onBack: (
                                 Text(it, color = CinemaTheme.TextSecondary, fontSize = 11.5.sp, maxLines = 1)
                             }
                             Spacer(Modifier.height(12.dp))
+                            val activeSelectedEpIdx = savedSelection.episodeIdx
+                                ?.takeIf { savedSelection.lineIdx == safeLineIdx && it in firstLineEps.indices }
                             Row(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 if (firstLineEps.isNotEmpty()) {
-                                    WhitePrimaryPill("立即播放", icon = Icons.Rounded.PlayArrow) {
-                                        vm.openPlayer(det, safeLineIdx, 0)
+                                    val playIdx = activeSelectedEpIdx ?: 0
+                                    val playLabel = if (activeSelectedEpIdx != null) {
+                                        "继续播放 · ${firstLineEps[playIdx].name}"
+                                    } else {
+                                        "立即播放"
+                                    }
+                                    WhitePrimaryPill(playLabel, icon = Icons.Rounded.PlayArrow) {
+                                        vm.openPlayer(det, safeLineIdx, playIdx)
                                     }
                                 }
                                 CinemaFollowButton(
@@ -4513,10 +4523,14 @@ private fun MobileDetailScreen(vm: MobileViewModel, titleHint: String, onBack: (
                                 items = firstLineEps,
                                 key = { epIdx, ep -> "${detailLineScope}_${epIdx}_${ep.url.hashCode()}" },
                             ) { epIdx, ep ->
+                                val isSelectedEp =
+                                    savedSelection.episodeIdx != null &&
+                                        savedSelection.lineIdx == safeLineIdx &&
+                                        epIdx == savedSelection.episodeIdx
                                 MobileEpisodeRow(
                                     name = ep.name,
                                     subLabel = ep.subLabel,
-                                    selected = false,
+                                    selected = isSelectedEp,
                                     expanded = expandedDetailEps[epIdx] == true,
                                     onToggleExpand = {
                                         expandedDetailEps[epIdx] = !(expandedDetailEps[epIdx] == true)

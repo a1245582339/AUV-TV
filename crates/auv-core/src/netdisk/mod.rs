@@ -832,7 +832,7 @@ pub fn dedupe_external_subtitles(subs: Vec<ExternalSubtitle>) -> Vec<ExternalSub
 
 pub fn is_cloud_share_token_expired(code_num: Option<i64>, code_str: Option<&str>, message: Option<&str>) -> bool {
     if let Some(c) = code_num {
-        if matches!(c, 41002 | 41004 | 41005 | 41008 | 41010 | 41011 | 41017 | 41020 | 41028) {
+        if matches!(c, 41002 | 41004 | 41005 | 41008 | 41010 | 41017 | 41020 | 41028) {
             return true;
         }
     }
@@ -867,7 +867,7 @@ pub fn is_cloud_share_dead(code_num: Option<i64>, code_str: Option<&str>, messag
         return false;
     }
     if let Some(c) = code_num {
-        if matches!(c, 41006 | 41007) {
+        if matches!(c, 41006 | 41007 | 41011) {
             return true;
         }
     }
@@ -886,7 +886,7 @@ pub fn is_cloud_share_dead(code_num: Option<i64>, code_str: Option<&str>, messag
     }
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
-        Regex::new(r"(?i)分享(?:链接)?(?:已)?(?:失效|取消|删除|不存在|违规)|share.*(?:not\s*found|cancel|delete|forbid|violat)").unwrap()
+        Regex::new(r"(?i)分享(?:链接|地址)?(?:已)?(?:失效|取消|删除|不存在|违规)|share.*(?:not\s*found|cancel|delete|forbid|violat)").unwrap()
     });
     re.is_match(msg)
 }

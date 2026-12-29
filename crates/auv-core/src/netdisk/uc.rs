@@ -181,7 +181,7 @@ async fn fetch_share_dir(
             .unwrap_or_default();
         let count = list.len();
         for mut item in list {
-            if item.pdir_fid.as_deref().unwrap_or("").is_empty() {
+            if pdir_fid == "0" || item.pdir_fid.as_deref().unwrap_or("").is_empty() {
                 item.pdir_fid = Some(pdir_fid.to_string());
             }
             combined.push(item);

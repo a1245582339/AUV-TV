@@ -545,7 +545,6 @@ const CLOUD_SHARE_TOKEN_EXPIRED_CODES = new Set([
   41005, // stoken expired
   41008, // 分享的stoken过期 (Quark / UC)
   41010, // stoken expired / mismatch
-  41011, // stoken / share_fid_token expired
   41017, // share_fid_token invalid / expired
   41020, // share token expired
   41028, // stoken verification failed
@@ -557,10 +556,11 @@ const CLOUD_SHARE_TOKEN_EXPIRED_RE =
 const CLOUD_SHARE_DEAD_CODES = new Set([
   41006, // share deleted / cancelled / expired link
   41007, // share forbidden / violation
+  41011, // 分享地址已失效 (Quark / UC 404 dead share)
 ]);
 
 const CLOUD_SHARE_DEAD_RE =
-  /分享(?:链接)?(?:已)?(?:失效|取消|删除|不存在|违规)|ShareLink\.NotFound|ShareLink\.Cancelled|share.*(?:not\s*found|cancel|delete|forbid|violat)/i;
+  /分享(?:链接|地址)?(?:已)?(?:失效|取消|删除|不存在|违规)|ShareLink\.NotFound|ShareLink\.Cancelled|share.*(?:not\s*found|cancel|delete|forbid|violat)/i;
 
 export function isCloudShareTokenExpired(code?: number | string, message?: string): boolean {
   if (typeof code === 'number' && CLOUD_SHARE_TOKEN_EXPIRED_CODES.has(code)) {
@@ -580,7 +580,7 @@ export function isCloudShareTokenExpired(code?: number | string, message?: strin
   return CLOUD_SHARE_TOKEN_EXPIRED_RE.test(msg);
 }
 
-function isCloudShareDead(code?: number | string, message?: string): boolean {
+export function isCloudShareDead(code?: number | string, message?: string): boolean {
   const msg = (message || '').trim();
   if (msg && CLOUD_SHARE_TOKEN_EXPIRED_RE.test(msg)) {
     return false;
@@ -592,6 +592,17 @@ function isCloudShareDead(code?: number | string, message?: string): boolean {
     return true;
   }
   return Boolean(msg && CLOUD_SHARE_DEAD_RE.test(msg));
+}
+
+export function isCloudShareExpiredOrDeadError(message?: string | null): boolean {
+  const msg = (message || '').trim();
+  if (!msg || isCloudAuthRequiredError(msg)) return false;
+  if (/空间不足|容量不足|空间已满|quota/i.test(msg)) return false;
+  return (
+    isCloudShareDead(undefined, msg) ||
+    isCloudShareTokenExpired(undefined, msg) ||
+    /分享(?:链接|地址)?已过期|未找到该视频文件|文件没有被分享|\b41038\b/i.test(msg)
+  );
 }
 
 function isUpstreamAuthFailure(
@@ -1274,14 +1285,14 @@ async function requestQuarkStokenDetailed(
   pwdId: string,
   passcode: string,
   cookie?: string
-): Promise<{ stoken: string; code?: number; message?: string }> {
+): Promise<{ stoken: string; code?: number; message?: string; cookie?: string }> {
   const tokenUrl = new URL('share/sharepage/token', QUARK_DRIVE_BASE);
   tokenUrl.searchParams.set('pr', 'ucpro');
   tokenUrl.searchParams.set('fr', 'pc');
 
   const tryFetch = async (
     ck?: string
-  ): Promise<{ stoken: string; code?: number; message?: string }> => {
+  ): Promise<{ stoken: string; code?: number; message?: string; cookie?: string }> => {
     const tokenRes = await proxyFetch(tokenUrl.toString(), {
       method: 'POST',
       ua: QUARK_CLIENT_UA,
@@ -1296,9 +1307,7 @@ async function requestQuarkStokenDetailed(
         support_visit_limit_private_share: true,
       }),
     });
-    if (ck) {
-      syncRotatedDriveCookie('quark', ck, tokenRes);
-    }
+    const nextCookie = ck ? syncRotatedDriveCookie('quark', ck, tokenRes) : undefined;
     const tokenJson = (await tokenRes.json().catch(() => ({}))) as {
       code?: number;
       message?: string;
@@ -1308,13 +1317,14 @@ async function requestQuarkStokenDetailed(
       stoken: tokenJson.data?.stoken || '',
       code: tokenJson.code,
       message: tokenJson.message,
+      cookie: nextCookie,
     };
   };
 
   const primary = await tryFetch(cookie);
-  if (primary.stoken || !cookie) return primary;
+  if (primary.stoken || !cookie || isCloudShareDead(primary.code, primary.message)) return primary;
   const fallback = await tryFetch(undefined);
-  return fallback.stoken ? fallback : primary;
+  return fallback.stoken ? { ...fallback, cookie: primary.cookie || cookie } : primary;
 }
 
 async function requestQuarkStoken(
@@ -1399,7 +1409,7 @@ async function refreshQuarkShareFileToken(
 
   let currentDirs = initialDir === '0' ? firstInspect.subDirs : ['0', ...firstInspect.subDirs];
   let visitedExtra = 0;
-  const MAX_EXTRA_DIRS = 12;
+  const MAX_EXTRA_DIRS = 24;
 
   for (let depth = 0; depth < 4 && currentDirs.length > 0 && visitedExtra < MAX_EXTRA_DIRS; depth++) {
     const batch = currentDirs
@@ -1480,7 +1490,10 @@ async function fetchQuarkShareDir(
     if (detailJson.data?.is_owner === 1) isOwner = true;
     const pageList = (detailJson.data?.list || []).map((item) => ({
       ...item,
-      parentFid: item.pdir_fid || pdirFid,
+      // When listing share root (`pdirFid === '0'`), Quark returns the sharer's private parent
+      // directory fid in `item.pdir_fid`, which causes HTTP 404 code 41038 ("文件没有被分享") if
+      // later queried via `share/sharepage/detail` or `save`. Always anchor root entries to `'0'`.
+      parentFid: pdirFid === '0' ? '0' : item.pdir_fid || pdirFid,
       folderLabel,
     }));
     combined.push(...pageList);
@@ -1631,7 +1644,7 @@ async function fetchUcShareDir(
     };
     const pageList = (json.data?.list || []).map((item) => ({
       ...item,
-      parentFid: item.pdir_fid || pdirFid,
+      parentFid: pdirFid === '0' ? '0' : item.pdir_fid || pdirFid,
       folderLabel,
     }));
     combined.push(...pageList);
@@ -1644,14 +1657,14 @@ async function requestUcStokenDetailed(
   pwdId: string,
   passcode: string,
   cookie?: string
-): Promise<{ stoken: string; code?: number; message?: string }> {
+): Promise<{ stoken: string; code?: number; message?: string; cookie?: string }> {
   const tokenUrl = new URL('/1/clouddrive/share/sharepage/token', UC_PC_API_BASE);
   tokenUrl.searchParams.set('pr', 'UCBrowser');
   tokenUrl.searchParams.set('fr', 'pc');
 
   const fetchToken = async (
     ck?: string
-  ): Promise<{ stoken: string; code?: number; message?: string }> => {
+  ): Promise<{ stoken: string; code?: number; message?: string; cookie?: string }> => {
     const tokenRes = await proxyFetch(tokenUrl.toString(), {
       method: 'POST',
       ua: UC_PC_UA,
@@ -1665,9 +1678,7 @@ async function requestUcStokenDetailed(
         passcode,
       }),
     });
-    if (ck) {
-      syncRotatedDriveCookie('uc', ck, tokenRes);
-    }
+    const nextCookie = ck ? syncRotatedDriveCookie('uc', ck, tokenRes) : undefined;
     const tokenJson = (await tokenRes.json().catch(() => ({}))) as {
       code?: number;
       message?: string;
@@ -1677,13 +1688,14 @@ async function requestUcStokenDetailed(
       stoken: tokenJson.data?.stoken || '',
       code: tokenJson.code,
       message: tokenJson.message,
+      cookie: nextCookie,
     };
   };
 
   const primary = await fetchToken(cookie);
-  if (primary.stoken || !cookie) return primary;
+  if (primary.stoken || !cookie || isCloudShareDead(primary.code, primary.message)) return primary;
   const fallback = await fetchToken(undefined);
-  return fallback.stoken ? fallback : primary;
+  return fallback.stoken ? { ...fallback, cookie: primary.cookie || cookie } : primary;
 }
 
 async function refreshUcShareFileToken(
@@ -1747,7 +1759,7 @@ async function refreshUcShareFileToken(
 
   let currentDirs = initialDir === '0' ? firstInspect.subDirs : ['0', ...firstInspect.subDirs];
   let visitedExtra = 0;
-  const MAX_EXTRA_DIRS = 12;
+  const MAX_EXTRA_DIRS = 24;
 
   for (let depth = 0; depth < 4 && currentDirs.length > 0 && visitedExtra < MAX_EXTRA_DIRS; depth++) {
     const batch = currentDirs
@@ -4209,18 +4221,43 @@ export async function resolveQuarkPlayPlayback(protoUrl: string): Promise<CloudR
 
     let saveOutcome = await executeSaveAndWait(stoken, fid, fidToken, sharePdirFid);
 
-    if (!saveOutcome.savedFid && pwdId && isCloudShareTokenExpired(saveOutcome.code, saveOutcome.message)) {
-      const tokenRes = await requestQuarkStokenDetailed(
+    const needsTokenOrFileRefresh =
+      !saveOutcome.savedFid &&
+      Boolean(pwdId) &&
+      (isCloudShareTokenExpired(saveOutcome.code, saveOutcome.message) ||
+        saveOutcome.code === 41038 ||
+        /文件没有被分享/i.test(saveOutcome.message || ''));
+
+    if (needsTokenOrFileRefresh) {
+      let tokenRes = await requestQuarkStokenDetailed(
         pwdId,
         getSharePasscode('quark', pwdId),
         cookie
       );
+      if (tokenRes.cookie) cookie = tokenRes.cookie;
+      if (
+        !isCloudShareDead(tokenRes.code, tokenRes.message) &&
+        (!tokenRes.stoken || tokenRes.stoken === stoken)
+      ) {
+        // Force-flush stale __puus once and re-exchange stoken so a stale session never strands a live share
+        cookie = await ensureFreshQuarkSessionCookie(cookie, true);
+        const retryTokenRes = await requestQuarkStokenDetailed(
+          pwdId,
+          getSharePasscode('quark', pwdId),
+          cookie
+        );
+        if (retryTokenRes.cookie) cookie = retryTokenRes.cookie;
+        if (retryTokenRes.stoken || isCloudShareDead(retryTokenRes.code, retryTokenRes.message)) {
+          tokenRes = retryTokenRes;
+        }
+      }
       if (tokenRes.stoken) {
         const stokenChanged = tokenRes.stoken !== stoken;
+        const effectivePdir = saveOutcome.code === 41038 ? '0' : sharePdirFid;
         stoken = tokenRes.stoken;
         setFreshShareSession('quark', pwdId, stoken);
         if (stokenChanged) {
-          saveOutcome = await executeSaveAndWait(stoken, fid, fidToken, sharePdirFid);
+          saveOutcome = await executeSaveAndWait(stoken, fid, fidToken, effectivePdir);
         }
         if (
           !saveOutcome.savedFid &&
@@ -4231,7 +4268,7 @@ export async function resolveQuarkPlayPlayback(protoUrl: string): Promise<CloudR
             pwdId,
             stoken,
             fid,
-            sharePdirFid,
+            effectivePdir,
             fileName,
             cookie
           );
@@ -4242,12 +4279,21 @@ export async function resolveQuarkPlayPlayback(protoUrl: string): Promise<CloudR
             refreshedFile &&
             (refreshedFile.fidToken !== fidToken ||
               refreshedFile.fid !== fid ||
-              refreshedFile.parentFid !== sharePdirFid)
+              refreshedFile.parentFid !== sharePdirFid ||
+              !stokenChanged)
           ) {
             fid = refreshedFile.fid;
             fidToken = refreshedFile.fidToken;
             sharePdirFid = refreshedFile.parentFid;
             saveOutcome = await executeSaveAndWait(stoken, fid, fidToken, sharePdirFid);
+            if (
+              !saveOutcome.savedFid &&
+              sharePdirFid !== '0' &&
+              (saveOutcome.code === 41038 || /文件没有被分享/i.test(saveOutcome.message || ''))
+            ) {
+              sharePdirFid = '0';
+              saveOutcome = await executeSaveAndWait(stoken, fid, fidToken, '0');
+            }
           }
         }
       } else if (isCloudShareDead(tokenRes.code, tokenRes.message)) {
@@ -4757,6 +4803,7 @@ export async function resolveUcPlayPlayback(protoUrl: string): Promise<CloudReso
         getSharePasscode('uc', pwdId),
         cookie
       );
+      if (tokenRes.cookie) cookie = tokenRes.cookie;
       if (tokenRes.stoken) {
         const stokenChanged = tokenRes.stoken !== stoken;
         stoken = tokenRes.stoken;
@@ -4943,9 +4990,18 @@ export async function resolveUcPlayPlayback(protoUrl: string): Promise<CloudReso
     };
 
     let ucSave = await attemptUcSaveWithUaFallback();
-    if (!ucSave.fid && pwdId && isCloudShareTokenExpired(ucSave.code, ucSave.message)) {
-      if (await refreshUcShareSession(false)) {
+    const isUcUnsharedFileError = (outcome: { code?: number; message?: string }) =>
+      outcome.code === 41038 || /文件没有被分享/i.test(outcome.message || '');
+    if (
+      !ucSave.fid &&
+      pwdId &&
+      (isCloudShareTokenExpired(ucSave.code, ucSave.message) || isUcUnsharedFileError(ucSave))
+    ) {
+      if (await refreshUcShareSession(isUcUnsharedFileError(ucSave))) {
         ucSave = await attemptUcSaveWithUaFallback();
+      }
+      if (ucShareDead) {
+        throw new Error('该分享链接已失效，请切换其他线路');
       }
       if (
         !ucSave.fid &&
@@ -4953,6 +5009,10 @@ export async function resolveUcPlayPlayback(protoUrl: string): Promise<CloudReso
         !isCloudShareDead(ucSave.code, ucSave.message) &&
         (await refreshUcShareSession(true))
       ) {
+        ucSave = await attemptUcSaveWithUaFallback();
+      }
+      if (!ucSave.fid && isUcUnsharedFileError(ucSave) && sharePdirFid !== '0') {
+        sharePdirFid = '0';
         ucSave = await attemptUcSaveWithUaFallback();
       }
     }

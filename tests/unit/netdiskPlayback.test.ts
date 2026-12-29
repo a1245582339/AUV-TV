@@ -3,6 +3,8 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   clearNetdiskPerfCaches,
+  isCloudShareDead,
+  isCloudShareExpiredOrDeadError,
   isCloudShareTokenExpired,
   listQuarkShareEpisodes,
   resolveAliPlayPlayback,
@@ -11,6 +13,7 @@ import {
   resolveQuarkPlayPlayback,
   resolveUcPlayPlayback,
 } from '../../src/engine/adapters/netdiskAdapter';
+import { DetailModalView } from '../../src/components/DetailModalView';
 import { DualCorePlayer } from '../../src/player/DualCorePlayer';
 import {
   isEbmlUnknownSize,
@@ -1034,5 +1037,290 @@ describe('Netdisk 原画 strict mode & playback resilience', () => {
     expect(r4.rawUrl).toBe('https://dl-c-hz.quark.cn/stage2_fast.mkv');
     expect(batchSendCalls).toBe(1);
     expect(tokenAcquireCalls).toBe(3);
+  });
+
+  it('classifies Quark 41011 分享地址已失效 as dead share, anchors root pdir_fid to 0, and DualCorePlayer auto-refreshes stale detail to live 夸父原画', async () => {
+    // 1) Quark 41011 ("分享地址已失效") is a dead share link, NOT an expired stoken
+    expect(isCloudShareDead(41011, '分享地址已失效')).toBe(true);
+    expect(isCloudShareTokenExpired(41011, '分享地址已失效')).toBe(false);
+    expect(isCloudShareExpiredOrDeadError('该分享链接已失效，请切换其他线路')).toBe(true);
+    expect(isCloudShareExpiredOrDeadError('该资源分享链接已过期，请返回重新进入或切换其他线路')).toBe(true);
+    expect(isCloudShareExpiredOrDeadError('夸克网盘剩余空间不足，请清理空间或切换其他线路')).toBe(false);
+
+    saveCloudCredentials({ quarkCookie: '__pus=quark_pus_ok; __puus=quark_puus_ok' });
+
+    const seenDetailPdirs: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const reqStr = typeof input === 'string' ? input : input.toString();
+        if (reqStr.includes('stats=1')) {
+          return new Response(JSON.stringify({ bps: 0, activeWorkers: 0 }), { status: 200 });
+        }
+        const qPos = reqStr.indexOf('?');
+        const sp = new URLSearchParams(qPos >= 0 ? reqStr.slice(qPos + 1) : '');
+        const target = sp.get('url') || reqStr;
+        const bodyObj =
+          typeof init?.body === 'string' && init.body.startsWith('{')
+            ? (JSON.parse(init.body) as Record<string, unknown>)
+            : {};
+
+        if (target.includes('auth/pc/flush')) {
+          return new Response(JSON.stringify({ status: 200, code: 0 }), {
+            status: 200,
+            headers: { 'X-TVBox-Set-Cookie': '__puus=fresh_puus_ok' },
+          });
+        }
+        if (target.includes('share/sharepage/token')) {
+          if (bodyObj.pwd_id === 'c25cc5e624f1') {
+            return new Response(
+              JSON.stringify({ status: 404, code: 41011, message: '分享地址已失效' }),
+              { status: 404 }
+            );
+          }
+          return new Response(
+            JSON.stringify({ status: 200, code: 0, data: { stoken: 'live_stoken_d0cb' } }),
+            { status: 200 }
+          );
+        }
+        if (target.includes('share/sharepage/detail')) {
+          const u = new URL(target);
+          seenDetailPdirs.push(u.searchParams.get('pdir_fid') || '');
+          // Return sharer's private pdir_fid at share root — must be anchored to '0', NOT leaked!
+          return new Response(
+            JSON.stringify({
+              status: 200,
+              code: 0,
+              data: {
+                list: [
+                  {
+                    fid: 'ep1_live_fid',
+                    file_name: 'E01.mov',
+                    dir: false,
+                    file: true,
+                    pdir_fid: 'sharer_private_root_fid_should_not_leak',
+                    share_fid_token: 'live_fid_tok_1',
+                    size: 3_000_000_000,
+                  },
+                ],
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        if (target.includes('file/sort')) {
+          return new Response(
+            JSON.stringify({
+              status: 200,
+              code: 0,
+              data: {
+                list: target.includes('temp_dir')
+                  ? []
+                  : [{ fid: 'temp_dir', file_name: 'TVBox缓存', dir: true }],
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        if (target.includes('share/sharepage/save')) {
+          if (bodyObj.pwd_id === 'c25cc5e624f1') {
+            return new Response(
+              JSON.stringify({ status: 404, code: 41011, message: '分享地址已失效' }),
+              { status: 404 }
+            );
+          }
+          return new Response(
+            JSON.stringify({ status: 200, code: 0, data: { task_id: 'live_task_1' } }),
+            { status: 200 }
+          );
+        }
+        if (target.includes('/1/clouddrive/task')) {
+          return new Response(
+            JSON.stringify({
+              status: 200,
+              code: 0,
+              data: { status: 2, save_as: { save_as_top_fids: ['saved_live_fid_1'] } },
+            }),
+            { status: 200 }
+          );
+        }
+        if (target.includes('file/download')) {
+          return new Response(
+            JSON.stringify({
+              status: 200,
+              code: 0,
+              data: [{ download_url: 'https://dl-pc.quark.cn/tomorrow_land_e01.mp4' }],
+            }),
+            { status: 200 }
+          );
+        }
+        if (target === 'https://dl-pc.quark.cn/tomorrow_land_e01.mp4') {
+          return new Response(new Uint8Array(64), { status: 206 });
+        }
+        return new Response('{}', { status: 200 });
+      })
+    );
+
+    // 2) Root-level Quark listing anchors parentFid to '0' instead of sharer private fid
+    const eps = await listQuarkShareEpisodes('https://pan.quark.cn/s/d0cb871e444f');
+    expect(eps).toHaveLength(1);
+    expect(eps[0].url).toContain(':0:E01.mov');
+    expect(eps[0].url).not.toContain('sharer_private_root_fid_should_not_leak');
+
+    // 3) DualCorePlayer auto-refreshes stale cached detail (dead c25cc5e624f1 -> live d0cb871e444f)
+    const staleDetail: VodDetail = {
+      vod_id: '519352',
+      vod_name: '明日乐园（臻彩）',
+      vod_pic: '',
+      siteKey: 'wogg',
+      siteName: '玩偶哥哥',
+      playLines: [
+        {
+          name: '夸父原画',
+          siteKey: 'wogg',
+          siteName: '玩偶哥哥',
+          cloudProvider: 'quark',
+          episodes: [
+            {
+              name: '第01集',
+              url: 'nd:quark:raw:c25cc5e624f1:dead_stoken:old_fid:old_tok:0:E01.mov',
+              netdiskType: 'quark',
+            },
+          ],
+        },
+        {
+          name: '夸父普画',
+          siteKey: 'wogg',
+          siteName: '玩偶哥哥',
+          cloudProvider: 'quark',
+          episodes: [
+            {
+              name: '第01集',
+              url: 'nd:quark:hls:c25cc5e624f1:dead_stoken:old_fid:old_tok:0:E01.mov',
+              netdiskType: 'quark',
+            },
+          ],
+        },
+      ],
+    };
+
+    const freshDetail: VodDetail = {
+      ...staleDetail,
+      playLines: [
+        {
+          name: '夸父原画',
+          siteKey: 'wogg',
+          siteName: '玩偶哥哥',
+          cloudProvider: 'quark',
+          episodes: [
+            {
+              name: '第01集',
+              url: 'nd:quark:raw:d0cb871e444f:live_stoken_d0cb:ep1_live_fid:live_fid_tok_1:0:E01.mov',
+              netdiskType: 'quark',
+            },
+          ],
+        },
+      ],
+    };
+
+    let refreshCalls = 0;
+    const Wrapper: React.FC = () => {
+      const [det, setDet] = React.useState<VodDetail>(staleDetail);
+      const [sel, setSel] = React.useState({ l: 0, e: 0 });
+      return React.createElement(DualCorePlayer, {
+        detail: det,
+        initialLineIndex: sel.l,
+        initialEpisodeIndex: sel.e,
+        subscription: null,
+        onRouteSelectionChange: (l, e) => setSel({ l, e }),
+        onRefreshStaleDetail: async () => {
+          refreshCalls += 1;
+          setDet(freshDetail);
+          return freshDetail;
+        },
+        onClose: () => {},
+      });
+    };
+
+    root = createRoot(container);
+    act(() => {
+      root?.render(React.createElement(Wrapper));
+    });
+    await flushAsync(14);
+
+    expect(refreshCalls).toBe(1);
+    const video = container.querySelector('video') as HTMLVideoElement | null;
+    expect(video?.src || '').toContain('tomorrow_land_e01.mp4');
+    expect(container.textContent || '').not.toContain('分享链接已过期');
+    expect(container.textContent || '').not.toContain('分享链接已失效');
+    expect(seenDetailPdirs[0]).toBe('0');
+  });
+
+  it('DetailModalView restores exact selected line, episode highlight, and chunk when returning from player', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        new Response('#EXTM3U\n#EXTINF:6.0,\nseg0.ts\n', {
+          status: 200,
+          headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+        })
+      )
+    );
+
+    const episodesLine0 = Array.from({ length: 45 }, (_, i) => ({
+      name: `第${String(i + 1).padStart(2, '0')}集`,
+      url: `https://cdn0.example.com/ep${i + 1}.m3u8`,
+    }));
+    const episodesLine1 = Array.from({ length: 45 }, (_, i) => ({
+      name: `第${String(i + 1).padStart(2, '0')}集`,
+      url: `https://cdn1.example.com/ep${i + 1}.m3u8`,
+    }));
+    const detail: VodDetail = {
+      vod_id: 'vod_sel_1',
+      vod_name: '测试剧集',
+      vod_pic: '',
+      siteKey: 'site_a',
+      siteName: '站点A',
+      playLines: [
+        { name: '站点A · 线路A+', siteKey: 'site_a', siteName: '站点A', episodes: episodesLine0 },
+        { name: '站点A · 线路QS+', siteKey: 'site_a', siteName: '站点A', episodes: episodesLine1 },
+      ],
+    };
+
+    const playedArgs: Array<[number, number, number | undefined]> = [];
+    root = createRoot(container);
+    act(() => {
+      root?.render(
+        React.createElement(DetailModalView, {
+          detail,
+          loading: false,
+          savedSelection: { lineIndex: 1, episodeIndex: 42 },
+          onPlayEpisode: (l, e, r) => playedArgs.push([l, e, r]),
+          onOpenQrLogin: () => {},
+          onBack: () => {},
+        })
+      );
+    });
+    await flushAsync(8);
+
+    // Line 1 pill must remain active even after stream probes complete (NOT reset to Line 0)
+    const line0Btn = container.querySelector('[data-testid="detail-line-pill-0"]');
+    const line1Btn = container.querySelector('[data-testid="detail-line-pill-1"]');
+    expect(line0Btn?.className).not.toContain('is-active');
+    expect(line1Btn?.className).toContain('is-active');
+
+    // Episode 42 (in 2nd chunk: 41-45) must be visible AND highlighted as active!
+    const ep42Btn = container.querySelector('[data-testid="episode-btn-42"]');
+    expect(ep42Btn).not.toBeNull();
+    expect(ep42Btn?.className).toContain('is-active');
+
+    // Clicking primary play CTA resumes the preserved line 1 + episode 42 and shows its label
+    const primaryBtn = container.querySelector('[data-testid="detail-play-btn"]') as HTMLButtonElement | null;
+    expect(primaryBtn).not.toBeNull();
+    expect(primaryBtn?.textContent || '').toContain('第43集');
+    act(() => {
+      primaryBtn?.click();
+    });
+    expect(playedArgs).toEqual([[1, 42, 0]]);
   });
 });

@@ -3808,12 +3808,14 @@ private fun TvDetailStage(vm: TvViewModel, titleHint: String, onBack: () -> Unit
     val lineProbes by vm.lineProbes.collectAsState()
     val lineProbing by vm.lineProbing.collectAsState()
     val follows by vm.follows.collectAsState()
+    val selectionTick by vm.detailSelectionTick.collectAsState()
 
     val detailKey = remember(detail?.siteKey, detail?.vodId) {
         "${detail?.siteKey.orEmpty()}::${detail?.vodId.orEmpty()}"
     }
-    var lineIdx by remember(detailKey) { mutableIntStateOf(vm.getDetailSelectedLine(detailKey).first) }
-    var userManuallyPickedLine by remember(detailKey) { mutableStateOf(vm.getDetailSelectedLine(detailKey).second) }
+    val savedSelection = remember(detailKey, selectionTick) { vm.getDetailSelection(detailKey) }
+    var lineIdx by remember(detailKey, selectionTick) { mutableIntStateOf(savedSelection.lineIdx) }
+    var userManuallyPickedLine by remember(detailKey, selectionTick) { mutableStateOf(savedSelection.manual) }
 
     BackHandler { onBack() }
 
@@ -3967,9 +3969,13 @@ private fun TvDetailStage(vm: TvViewModel, titleHint: String, onBack: () -> Unit
                         Spacer(Modifier.height(18.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
                             val firstEps = det.playLines.getOrNull(safeLineIdx)?.episodes.orEmpty()
+                            val activeSelectedEpIdx = savedSelection.episodeIdx
+                                ?.takeIf { savedSelection.lineIdx == safeLineIdx && it in firstEps.indices }
                             if (firstEps.isNotEmpty()) {
+                                val playIdx = activeSelectedEpIdx ?: 0
+                                val playPrefix = if (activeSelectedEpIdx != null) "继续播放" else "立即播放"
                                 TvFocusCard(
-                                    onClick = { vm.openPlayer(det, safeLineIdx, 0) },
+                                    onClick = { vm.openPlayer(det, safeLineIdx, playIdx) },
                                     style = TvFocusStyle.PrimaryCta,
                                     cornerRadius = 999.dp,
                                 ) {
@@ -3979,7 +3985,7 @@ private fun TvDetailStage(vm: TvViewModel, titleHint: String, onBack: () -> Unit
                                     ) {
                                         Icon(Icons.Rounded.PlayArrow, null, tint = TvCinema.OnPrimaryCta, modifier = Modifier.size(18.dp))
                                         Spacer(Modifier.width(6.dp))
-                                        Text("立即播放 · ${firstEps.first().name}", color = TvCinema.OnPrimaryCta, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                                        Text("$playPrefix · ${firstEps[playIdx].name}", color = TvCinema.OnPrimaryCta, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                                     }
                                 }
                             }
@@ -4050,10 +4056,22 @@ private fun TvDetailStage(vm: TvViewModel, titleHint: String, onBack: () -> Unit
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                             chunk.forEachIndexed { colIdx, ep ->
                                 val epIdx = rowIdx * 6 + colIdx
+                                val isSelectedEp =
+                                    savedSelection.episodeIdx != null &&
+                                        savedSelection.lineIdx == safeLineIdx &&
+                                        epIdx == savedSelection.episodeIdx
                                 TvFocusCard(
                                     onClick = { vm.openPlayer(det, safeLineIdx, epIdx) },
                                     cornerRadius = 11.dp,
-                                    modifier = Modifier.weight(1f),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .then(
+                                            if (isSelectedEp) {
+                                                Modifier.border(1.4.dp, TvCinema.AccentCyan, RoundedCornerShape(11.dp))
+                                            } else {
+                                                Modifier
+                                            },
+                                        ),
                                 ) { focused ->
                                     Column(
                                         modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp, horizontal = 10.dp),
@@ -4061,9 +4079,9 @@ private fun TvDetailStage(vm: TvViewModel, titleHint: String, onBack: () -> Unit
                                     ) {
                                         Text(
                                             ep.name,
-                                            color = if (focused) TvCinema.AccentCyan else TvCinema.TextPrimary,
+                                            color = if (focused || isSelectedEp) TvCinema.AccentCyan else TvCinema.TextPrimary,
                                             fontSize = 14.sp,
-                                            fontWeight = if (focused) FontWeight.Bold else FontWeight.Medium,
+                                            fontWeight = if (focused || isSelectedEp) FontWeight.Bold else FontWeight.Medium,
                                             maxLines = 1,
                                         )
                                         ep.subLabel?.takeIf { it.isNotBlank() }?.let {

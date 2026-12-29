@@ -870,6 +870,41 @@ class CoreModelsAndUpdaterTest {
         val humanized = NetdiskSyncErrorFormatter.humanizePlaybackError("转存失败：分享的stoken过期")
         assertFalse("Humanized error must not expose raw stoken jargon", humanized.contains("stoken", ignoreCase = true))
         assertTrue(humanized.contains("分享链接已过期"))
+
+        // 41011 is Quark/UC's dead share link error ("分享地址已失效"), NOT merely an expired stoken
+        assertFalse(NetdiskSyncErrorFormatter.isShareTokenExpiredError("分享地址已失效 (41011)"))
+        assertTrue(
+            NetdiskSyncErrorFormatter.isShareDeadOrExpiredError(
+                uniffi.auv_core_ffi.NativeCoreException.ShareDead("分享地址已失效")
+            )
+        )
+        assertTrue(
+            NetdiskSyncErrorFormatter.isShareDeadOrExpiredError(
+                uniffi.auv_core_ffi.NativeCoreException.Failure("分享地址已失效 (41011)")
+            )
+        )
+        assertTrue(
+            NetdiskSyncErrorFormatter.isShareDeadOrExpiredError(
+                uniffi.auv_core_ffi.NativeCoreException.Failure("转存失败：分享的stoken过期 (41008)")
+            )
+        )
+        assertTrue(
+            NetdiskSyncErrorFormatter.isShareDeadOrExpiredError(
+                uniffi.auv_core_ffi.NativeCoreException.Failure("文件没有被分享 (41038)")
+            )
+        )
+        assertFalse(
+            NetdiskSyncErrorFormatter.isShareDeadOrExpiredError(
+                uniffi.auv_core_ffi.NativeCoreException.AuthRequired("quark", "请先登录夸克网盘")
+            )
+        )
+        assertFalse(
+            NetdiskSyncErrorFormatter.isShareDeadOrExpiredError(
+                RuntimeException("夸克网盘空间不足 (32003)")
+            )
+        )
+        val deadHumanized = NetdiskSyncErrorFormatter.humanizePlaybackError("分享地址已失效 (41011)")
+        assertTrue("Dead share should humanize to 分享链接已失效, got: $deadHumanized", deadHumanized.contains("分享链接已失效"))
     }
 
     @Test

@@ -37,6 +37,7 @@ import {
   extractCloudAuthProvider,
   inferCloudProviderFromHint,
   isCloudAuthRequiredError,
+  isCloudShareExpiredOrDeadError,
   releaseActiveNetdiskTempForPlayback,
   stripCloudAuthTag,
 } from '../engine/adapters/netdiskAdapter';
@@ -46,7 +47,10 @@ import {
   type DanmakuEpisodeSession,
   resolveDanmakuSession,
 } from '../engine/danmaku';
-import { resolveEpisodePlayback } from '../engine/spiderRouter';
+import {
+  matchRelayEpisodeIndex,
+  resolveEpisodePlayback,
+} from '../engine/spiderRouter';
 import { desktopOfflineCacheManager } from '../engine/desktopOfflineCache';
 import {
   getFollowRecordByTitle,
@@ -220,6 +224,7 @@ interface DualCorePlayerProps {
   offlineEntryId?: string | null;
   subscription: TvBoxSubscription | null;
   onRouteSelectionChange?: (lineIndex: number, episodeIndex: number) => void;
+  onRefreshStaleDetail?: () => Promise<VodDetail | null>;
   onRetryRelay?: () => void;
   onSearchOtherSites?: (title: string) => void;
   onOpenQrLogin?: (provider: CloudProviderKey) => void;
@@ -310,6 +315,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
   offlineEntryId = null,
   subscription,
   onRouteSelectionChange,
+  onRefreshStaleDetail,
   onRetryRelay,
   onSearchOtherSites,
   onOpenQrLogin,
@@ -336,6 +342,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
   const pendingSeekSecRef = useRef<number>(initialPositionSec);
   const mp4ProxyRetriedRef = useRef<boolean>(false);
   const mkvFallbackTriedRef = useRef<boolean>(false);
+  const staleDetailRefreshedUrlRef = useRef<string>('');
   const triedOnlineLinesRef = useRef<Set<number>>(new Set());
   const resolvedStreamUrlRef = useRef<string>('');
   const resolvedFormatRef = useRef<'hls' | 'mp4' | 'mkv' | 'flv' | 'magnet'>('hls');
@@ -1393,6 +1400,63 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
       } catch (err) {
         if (!cancelled) {
           const msg = err instanceof Error ? err.message : '播放失败';
+          // If a cached netdisk share link died or its stoken expired, silently force-refresh the
+          // site detail ONCE to pick up any updated share link from the portal while strictly
+          // preserving the user's chosen cloud provider & quality mode (NEVER downgrading 原画 -> 普画).
+          if (
+            isCurrentNetdiskLine &&
+            onRefreshStaleDetail &&
+            isCloudShareExpiredOrDeadError(msg) &&
+            staleDetailRefreshedUrlRef.current !== effectiveEpisodeUrl
+          ) {
+            staleDetailRefreshedUrlRef.current = effectiveEpisodeUrl;
+            try {
+              const freshDetail = await onRefreshStaleDetail();
+              if (cancelled) return;
+              if (freshDetail && freshDetail.playLines.length > 0) {
+                const curLineName = currentLine?.name || '';
+                const curCloudProv =
+                  currentLine?.cloudProvider ||
+                  currentEpisode?.netdiskType ||
+                  inferCloudProviderFromHint(curLineName, effectiveEpisodeUrl);
+                const curIsHls =
+                  /普画/.test(curLineName) || /:hls:|:directhls:/i.test(effectiveEpisodeUrl);
+                let nextLineIdx = freshDetail.playLines.findIndex(
+                  (ln) => ln.name === curLineName
+                );
+                if (nextLineIdx < 0 && curCloudProv) {
+                  nextLineIdx = freshDetail.playLines.findIndex((ln) => {
+                    const prov =
+                      ln.cloudProvider ||
+                      ln.episodes[0]?.netdiskType ||
+                      inferCloudProviderFromHint(ln.name, ln.episodes[0]?.url);
+                    if (prov !== curCloudProv) return false;
+                    const lnIsHls =
+                      /普画/.test(ln.name) ||
+                      /:hls:|:directhls:/i.test(ln.episodes[0]?.url || '');
+                    return lnIsHls === curIsHls;
+                  });
+                }
+                if (nextLineIdx >= 0) {
+                  const nextLine = freshDetail.playLines[nextLineIdx];
+                  const nextEpIdx = matchRelayEpisodeIndex(
+                    nextLine.episodes,
+                    safeEpIdx,
+                    currentEpisode?.name
+                  );
+                  const nextEp = nextLine.episodes[nextEpIdx];
+                  if (nextEp?.url && nextEp.url !== effectiveEpisodeUrl) {
+                    setLineIdx(nextLineIdx);
+                    setEpIdx(nextEpIdx);
+                    onRouteSelectionChange?.(nextLineIdx, nextEpIdx);
+                    return;
+                  }
+                }
+              }
+            } catch {
+              // Fall through to surface the original humanized error
+            }
+          }
           if (tryAutoOnlineLineFailover()) {
             return;
           }
@@ -1851,6 +1915,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
   };
 
   const handleManualRetry = () => {
+    staleDetailRefreshedUrlRef.current = '';
     setErrorMsg(null);
     setLoading(true);
     setManualRetryNonce((n) => n + 1);

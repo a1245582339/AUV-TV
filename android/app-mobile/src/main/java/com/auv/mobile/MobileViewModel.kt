@@ -230,7 +230,10 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     val aggDriveListState = LazyListState()
     private val aggItemsListStates = LinkedHashMap<Int, LazyListState>()
     private val detailEpisodeListStates = LinkedHashMap<String, LazyListState>()
-    private val detailSelectedLines = LinkedHashMap<String, Pair<Int, Boolean>>()
+    data class DetailSelection(val lineIdx: Int = 0, val episodeIdx: Int? = null, val manual: Boolean = false)
+    private val detailSelections = LinkedHashMap<String, DetailSelection>()
+    private val _detailSelectionTick = MutableStateFlow(0)
+    val detailSelectionTick: StateFlow<Int> = _detailSelectionTick.asStateFlow()
 
     fun getHomeListState(siteKey: String, categoryId: String?): LazyListState {
         val key = "$siteKey::${categoryId ?: "__recommend__"}"
@@ -295,14 +298,33 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun getDetailSelectedLine(detailKey: String): Pair<Int, Boolean> {
-        return detailSelectedLines[detailKey] ?: (0 to false)
+        val sel = detailSelections[detailKey] ?: return 0 to false
+        return sel.lineIdx to sel.manual
+    }
+
+    fun getDetailSelection(detailKey: String): DetailSelection {
+        return detailSelections[detailKey] ?: DetailSelection()
     }
 
     fun setDetailSelectedLine(detailKey: String, lineIdx: Int, manual: Boolean) {
-        if (detailSelectedLines.size >= 24 && !detailSelectedLines.containsKey(detailKey)) {
-            detailSelectedLines.entries.firstOrNull()?.let { detailSelectedLines.remove(it.key) }
+        if (detailKey.isBlank()) return
+        if (detailSelections.size >= 32 && !detailSelections.containsKey(detailKey)) {
+            detailSelections.entries.firstOrNull()?.let { detailSelections.remove(it.key) }
         }
-        detailSelectedLines[detailKey] = lineIdx to manual
+        val prev = detailSelections[detailKey]
+        val preservedEp = if (prev != null && prev.lineIdx == lineIdx) prev.episodeIdx else null
+        detailSelections[detailKey] = DetailSelection(lineIdx = lineIdx, episodeIdx = preservedEp, manual = manual)
+        _detailSelectionTick.value = _detailSelectionTick.value + 1
+    }
+
+    fun recordDetailSelection(detail: VodDetail, lineIdx: Int, episodeIdx: Int) {
+        if (detail.siteKey.isBlank() || detail.vodId.isBlank()) return
+        val detailKey = "${detail.siteKey}::${detail.vodId}"
+        if (detailSelections.size >= 32 && !detailSelections.containsKey(detailKey)) {
+            detailSelections.entries.firstOrNull()?.let { detailSelections.remove(it.key) }
+        }
+        detailSelections[detailKey] = DetailSelection(lineIdx = lineIdx, episodeIdx = episodeIdx, manual = true)
+        _detailSelectionTick.value = _detailSelectionTick.value + 1
     }
 
     fun findSiteByKey(siteKey: String): TvBoxSite? {
@@ -1739,6 +1761,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun openPlayer(detail: VodDetail, lineIndex: Int, episodeIndex: Int, startPositionMs: Long = 0L) {
+        recordDetailSelection(detail, lineIndex, episodeIndex)
         activePlayerSessionSeq += 1L
         playerResolveJob?.cancel()
         // Synchronously reset resolve state BEFORE pushing the Player composable so Frame 0
@@ -1918,6 +1941,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     fun resolveCurrentEpisode(detail: VodDetail, lineIndex: Int, episodeIndex: Int) {
         val line = detail.playLines.getOrNull(lineIndex) ?: return
         val ep = line.episodes.getOrNull(episodeIndex) ?: return
+        recordDetailSelection(detail, lineIndex, episodeIndex)
         val effectiveSiteKey = line.siteKey.ifBlank { detail.siteKey }
         val preferRaw = !line.name.contains("普画") && !ep.url.contains(":hls:")
         val prevEpisodeUrl = activePlayingEpisodeUrl
@@ -1933,12 +1957,11 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         _playerResolve.value = PlayerResolveState(loading = true, resolveSeq = seq)
         playerResolveJob = viewModelScope.launch {
             suspend fun tryRefreshAndRetryOnExpiredToken(firstError: Throwable): ResolvedStream? {
-                val rawErr = NetdiskSyncErrorFormatter.extractRawMessage(firstError)
-                if (!NetdiskSyncErrorFormatter.isShareTokenExpiredError(rawErr)) return null
+                if (!NetdiskSyncErrorFormatter.isShareDeadOrExpiredError(firstError)) return null
                 if (detail.siteKey.isBlank() || detail.vodId.isBlank()) return null
                 _playerResolve.value = PlayerResolveState(
                     loading = true,
-                    stageHint = "分享凭证已过期，正在自动刷新...",
+                    stageHint = "分享链接已更新，正在自动刷新...",
                     resolveSeq = seq,
                 )
                 val freshDetail = runCatching {
@@ -1946,10 +1969,25 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                 }.getOrNull() ?: return null
                 if (freshDetail.playLines.isEmpty()) return null
                 _currentDetail.value = freshDetail
-                val targetLine = freshDetail.playLines.firstOrNull { it.name == line.name }
-                    ?: freshDetail.playLines.getOrNull(lineIndex)
-                    ?: freshDetail.playLines.firstOrNull()
+                val curProvider = line.cloudProvider?.takeIf { it.isNotBlank() }
+                    ?: ep.netdiskType?.takeIf { it.isNotBlank() }
+                val targetLineIdx = freshDetail.playLines.indexOfFirst { it.name == line.name }
+                    .takeIf { it >= 0 }
+                    ?: if (curProvider != null) {
+                        freshDetail.playLines.indexOfFirst { cand ->
+                            val candProv = cand.cloudProvider?.takeIf { it.isNotBlank() }
+                                ?: cand.episodes.firstOrNull()?.netdiskType?.takeIf { it.isNotBlank() }
+                            val candRaw = !cand.name.contains("普画") &&
+                                !(cand.episodes.firstOrNull()?.url?.contains(":hls:") == true)
+                            candProv.equals(curProvider, ignoreCase = true) && candRaw == preferRaw
+                        }
+                    } else {
+                        -1
+                    }
+                    .takeIf { it >= 0 }
+                    ?: lineIndex.takeIf { it in freshDetail.playLines.indices }
                     ?: return null
+                val targetLine = freshDetail.playLines[targetLineIdx]
                 val targetEpIdx = MediaTitleNormalizer.findMatchingEpisodeIndex(
                     targetLine.episodes,
                     episodeIndex,
@@ -1957,6 +1995,19 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                 )
                 val freshEp = targetLine.episodes.getOrNull(targetEpIdx) ?: return null
                 if (freshEp.url.isBlank() || freshEp.url == ep.url) return null
+                recordDetailSelection(freshDetail, targetLineIdx, targetEpIdx)
+                val curOverlay = _overlayRoute.value
+                if (curOverlay is MobileOverlayRoute.Player &&
+                    curOverlay.detail.siteKey == freshDetail.siteKey &&
+                    curOverlay.detail.vodId == freshDetail.vodId
+                ) {
+                    _overlayRoute.value = curOverlay.copy(
+                        detail = freshDetail,
+                        lineIndex = targetLineIdx,
+                        episodeIndex = targetEpIdx,
+                        hydrationSeq = curOverlay.hydrationSeq + 1,
+                    )
+                }
                 val freshSiteKey = targetLine.siteKey.ifBlank { freshDetail.siteKey }
                 val freshPreferRaw = !targetLine.name.contains("普画") && !freshEp.url.contains(":hls:")
                 val freshFlag = freshEp.headers["X-Auv-Play-Flag"]

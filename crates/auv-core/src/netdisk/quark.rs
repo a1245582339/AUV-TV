@@ -138,7 +138,10 @@ pub async fn request_stoken_detailed(
     };
 
     let primary = try_once(cookie.map(|s| s.to_string())).await;
-    if !primary.0.is_empty() || cookie.is_none() {
+    if !primary.0.is_empty()
+        || cookie.is_none()
+        || is_cloud_share_dead(primary.1, None, primary.2.as_deref())
+    {
         return primary;
     }
     let fallback = try_once(None).await;
@@ -192,7 +195,7 @@ async fn fetch_share_dir(
             .unwrap_or_default();
         let count = list.len();
         for mut item in list {
-            if item.pdir_fid.as_deref().unwrap_or("").is_empty() {
+            if pdir_fid == "0" || item.pdir_fid.as_deref().unwrap_or("").is_empty() {
                 item.pdir_fid = Some(pdir_fid.to_string());
             }
             combined.push(item);
@@ -1609,18 +1612,30 @@ pub async fn resolve_play_playback(
 
     if out.saved_fid.is_empty()
         && !pwd_id.is_empty()
-        && is_cloud_share_token_expired(out.code, None, out.message.as_deref())
+        && (is_cloud_share_token_expired(out.code, None, out.message.as_deref())
+            || out.code == Some(41038)
+            || out.message.as_deref().unwrap_or("").contains("文件没有被分享"))
     {
         let pass = rt.get_passcode(CloudProvider::Quark, &pwd_id);
         let (mut fresh_stoken, mut t_code, mut t_msg) =
             request_stoken_detailed(rt, &pwd_id, &pass, Some(&cookie)).await;
-        if fresh_stoken.is_empty() || fresh_stoken == stoken {
+        let latest_ck = rt.credentials().quark_cookie;
+        if !latest_ck.trim().is_empty() {
+            cookie = latest_ck;
+        }
+        if !is_cloud_share_dead(t_code, None, t_msg.as_deref())
+            && (fresh_stoken.is_empty() || fresh_stoken == stoken)
+        {
             // Force-refresh session cookie once and retry anonymous/authed token exchange so
             // stale __puus or cached stoken never strands a previously-opened share.
             cookie = ensure_fresh_session_cookie(rt, &cookie, true).await;
             let (retry_tok, retry_code, retry_msg) =
                 request_stoken_detailed(rt, &pwd_id, &pass, Some(&cookie)).await;
-            if !retry_tok.is_empty() {
+            let latest_ck2 = rt.credentials().quark_cookie;
+            if !latest_ck2.trim().is_empty() {
+                cookie = latest_ck2;
+            }
+            if !retry_tok.is_empty() || is_cloud_share_dead(retry_code, None, retry_msg.as_deref()) {
                 fresh_stoken = retry_tok;
                 t_code = retry_code;
                 t_msg = retry_msg;
@@ -1631,6 +1646,11 @@ pub async fn resolve_play_playback(
         }
         if !fresh_stoken.is_empty() {
             let changed = fresh_stoken != stoken;
+            let effective_pdir = if out.code == Some(41038) {
+                "0"
+            } else {
+                share_pdir_fid.as_str()
+            };
             stoken = fresh_stoken;
             rt.set_fresh_share_session(CloudProvider::Quark, &pwd_id, &stoken, None);
             if changed {
@@ -1642,7 +1662,7 @@ pub async fn resolve_play_playback(
                     &stoken,
                     &fid,
                     &fid_token,
-                    &share_pdir_fid,
+                    effective_pdir,
                     &file_name,
                 )
                 .await?;
@@ -1656,7 +1676,7 @@ pub async fn resolve_play_playback(
                     &pwd_id,
                     &stoken,
                     &fid,
-                    &share_pdir_fid,
+                    effective_pdir,
                     &file_name,
                     Some(&cookie),
                 )
@@ -1682,6 +1702,24 @@ pub async fn resolve_play_playback(
                             &file_name,
                         )
                         .await?;
+                        if out.saved_fid.is_empty()
+                            && share_pdir_fid != "0"
+                            && out.code == Some(41038)
+                        {
+                            share_pdir_fid = "0".to_string();
+                            out = execute_save(
+                                rt,
+                                &mut cookie,
+                                &temp_dir_fid,
+                                &pwd_id,
+                                &stoken,
+                                &fid,
+                                &fid_token,
+                                "0",
+                                &file_name,
+                            )
+                            .await?;
+                        }
                     }
                 }
             }

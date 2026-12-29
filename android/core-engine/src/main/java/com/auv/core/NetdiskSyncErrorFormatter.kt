@@ -27,7 +27,11 @@ object NetdiskSyncErrorFormatter {
         RegexOption.IGNORE_CASE,
     )
     private val SHARE_TOKEN_EXPIRED_REGEX = Regex(
-        """stoken|fid_?token|share_?token|ShareLinkTokenInvalid|InvalidParameter\.ShareToken|分享.*令牌.*(?:过期|失效|无效)|令牌.*(?:过期|失效|无效)|分享链接已过期|\b41004\b|\b41005\b|\b41008\b|\b41010\b|\b41011\b|\b41017\b|\b41028\b""",
+        """stoken|fid_?token|share_?token|ShareLinkTokenInvalid|InvalidParameter\.ShareToken|分享.*令牌.*(?:过期|失效|无效)|令牌.*(?:过期|失效|无效)|分享链接已过期|\b41004\b|\b41005\b|\b41008\b|\b41010\b|\b41017\b|\b41028\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val SHARE_DEAD_REGEX = Regex(
+        """分享(?:链接|地址)?(?:已)?(?:失效|取消|删除|不存在|违规)|\b41006\b|\b41007\b|\b41011\b""",
         RegexOption.IGNORE_CASE,
     )
     private val FILE_NOT_FOUND_REGEX = Regex(
@@ -98,6 +102,18 @@ object NetdiskSyncErrorFormatter {
         return SHARE_TOKEN_EXPIRED_REGEX.containsMatchIn(text)
     }
 
+    fun isShareDeadOrExpiredError(t: Throwable): Boolean {
+        if (t is NativeCoreException.AuthRequired) return false
+        if (t is NativeCoreException.ShareDead) return true
+        val raw = extractRawMessage(t)
+        if (raw.isBlank() || isQuotaMessage(raw)) return false
+        return isShareTokenExpiredError(raw) ||
+            SHARE_DEAD_REGEX.containsMatchIn(raw) ||
+            FILE_NOT_FOUND_REGEX.containsMatchIn(raw) ||
+            raw.contains("41038") ||
+            raw.contains("文件没有被分享")
+    }
+
     /**
      * Translates raw upstream netdisk/spider error strings (e.g. `"转存失败：分享的stoken过期"`,
      * `"share_fid_token invalid"`, `"file not found [...]"`) into plain, understandable Chinese.
@@ -105,6 +121,9 @@ object NetdiskSyncErrorFormatter {
     fun humanizePlaybackError(raw: String?, fallback: String = "解析播放流失败"): String {
         val clean = raw?.removePrefix("reason=")?.trim().orEmpty()
         if (clean.isEmpty()) return fallback
+        if (SHARE_DEAD_REGEX.containsMatchIn(clean) && !isShareTokenExpiredError(clean)) {
+            return "该分享链接已失效，请切换其他线路"
+        }
         if (isShareTokenExpiredError(clean)) {
             return "该资源分享链接已过期，请返回重新进入或切换其他线路"
         }
