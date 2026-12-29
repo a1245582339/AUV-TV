@@ -72,10 +72,13 @@ import {
 import { CLOUD_PROVIDER_META } from './cloudQrAuth';
 import {
   decodeJavaSpiderEpisodeUrl,
+  extractJavaSpiderPlayUrl,
+  extractSpiderHeadersFromResponse,
   javaSpiderCategory,
   javaSpiderDetail,
   javaSpiderHome,
   javaSpiderSearch,
+  parseSpiderSubtitles,
   resolveJavaSpiderPlay,
 } from './javaSpiderBridge';
 import { filterAndRankVodItems, scoreVodRelevance } from './searchRelevance';
@@ -1154,6 +1157,33 @@ export async function resolveEpisodePlayback(
     }
     if (resolved.subtitles && resolved.subtitles.length > 0) {
       collectedRawSubtitles.push(...resolved.subtitles);
+    }
+  } else if (episode.headers?.['X-Auv-T4-Api']) {
+    const t4Api = episode.headers['X-Auv-T4-Api'].trim();
+    const t4Flag = episode.headers['X-Auv-Play-Flag']?.trim() || '';
+    const t4Ext = episode.headers['X-Auv-T4-Ext']?.trim() || '';
+    try {
+      const t4Url = new URL(t4Api);
+      t4Url.searchParams.set('play', raw);
+      if (t4Flag) t4Url.searchParams.set('flag', t4Flag);
+      if (t4Ext) t4Url.searchParams.set('extend', t4Ext);
+      const t4Res = await proxyFetch(t4Url.toString(), { ua: 'okhttp/3.15', cacheTtl: 0 });
+      const t4Text = (await t4Res.text()).trim();
+      if (t4Text.startsWith('{')) {
+        const t4Json = JSON.parse(t4Text) as Record<string, unknown>;
+        const extracted = extractJavaSpiderPlayUrl(t4Json.url);
+        if (extracted?.url) {
+          raw = extracted.url.trim();
+          spiderQualityLabel = extracted.qualityLabel;
+          const t4Headers = extractSpiderHeadersFromResponse(t4Json);
+          const t4Profile = buildHeaderProfileFromRecord(t4Headers);
+          if (t4Profile) preferredProfile = t4Profile;
+          const t4Subs = parseSpiderSubtitles(t4Json.subs, t4Json.subt);
+          if (t4Subs.length > 0) collectedRawSubtitles.push(...t4Subs);
+        }
+      }
+    } catch {
+      // Fall back to direct URL if T4 play endpoint failed and raw URL is already HTTP(S)
     }
   }
 

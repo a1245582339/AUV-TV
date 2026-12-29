@@ -38,6 +38,26 @@ object NetdiskSyncErrorFormatter {
         """提取码|passcode|pwd\s*error""",
         RegexOption.IGNORE_CASE,
     )
+    private val HTTP_FORBIDDEN_REGEX = Regex(
+        """防盗链|鉴权.*校验失败|\bHTTP\s*40[13]\b|\b403\s*Forbidden\b|\bAccess\s*Denied\b|Response\s*code:\s*40[13]\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val HTTP_NOT_FOUND_REGEX = Regex(
+        """\bHTTP\s*4(?:04|10)\b|\b404\s*Not\s*Found\b|Response\s*code:\s*4(?:04|10)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val HTTP_RATE_LIMIT_REGEX = Regex(
+        """\bHTTP\s*429\b|Too\s*Many\s*Requests|Response\s*code:\s*429\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val HTTP_SERVER_ERROR_REGEX = Regex(
+        """\bHTTP\s*5\d\d\b|Bad\s*Gateway|Service\s*Unavailable|Gateway\s*Timeout|Response\s*code:\s*5\d\d\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val LOGIN_PROMPT_REGEX = Regex(
+        """\[AUTH_REQUIRED|请先登录|请重新登录|请重新扫码登录|登录已过期|登录已失效""",
+        RegexOption.IGNORE_CASE,
+    )
     private val AUTH_REGEX = Regex(
         """\[AUTH_REQUIRED|登录已过期|登录已失效|请先登录|请重新登录|请重新扫码登录|\b401\b|AccessTokenInvalid|AccessTokenExpired""",
         RegexOption.IGNORE_CASE,
@@ -93,6 +113,20 @@ object NetdiskSyncErrorFormatter {
         }
         if (FILE_NOT_FOUND_REGEX.containsMatchIn(clean)) {
             return "网盘中未找到该视频文件，可能已被分享者删除，请切换其他线路"
+        }
+        if (!LOGIN_PROMPT_REGEX.containsMatchIn(clean)) {
+            if (HTTP_FORBIDDEN_REGEX.containsMatchIn(clean)) {
+                return "当前线路暂时无法播放或链接已过期，请切换其他线路"
+            }
+            if (HTTP_NOT_FOUND_REGEX.containsMatchIn(clean)) {
+                return "当前线路资源已失效或已下架，请切换其他线路"
+            }
+            if (HTTP_RATE_LIMIT_REGEX.containsMatchIn(clean)) {
+                return "当前线路观看人数较多，请稍后重试或切换其他线路"
+            }
+            if (HTTP_SERVER_ERROR_REGEX.containsMatchIn(clean)) {
+                return "当前线路片源服务器开小差了，请稍后重试或切换其他线路"
+            }
         }
         return clean
     }

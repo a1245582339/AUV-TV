@@ -39,12 +39,13 @@ use crate::sync::{
     SyncedDeviceInfo,
 };
 use auv_proxy::{
-    build_proxied_url, spawn_lan_config_push, spawn_local_proxy_with_profile, LanConfigPushHandle,
-    LanPushCallback, ProxyHandle, ProxyProfile, ProxyStats, ProxyUrlOptions,
+    build_proxied_url_with_extra, spawn_lan_config_push,
+    spawn_local_proxy_with_profile, LanConfigPushHandle, LanPushCallback, ProxyHandle,
+    ProxyProfile, ProxyStats, ProxyUrlOptions,
 };
 use futures_util::future::join_all;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{
     atomic::{AtomicU16, Ordering},
     Arc, Mutex,
@@ -128,7 +129,7 @@ impl AuvEngine {
         cookie: Option<String>,
         is_live: bool,
     ) -> String {
-        self.build_media_proxy_url_full(raw_url, ua, referer, None, cookie, None, is_live)
+        self.build_media_proxy_url_full(raw_url, ua, referer, None, cookie, None, None, is_live)
     }
 
     fn build_media_proxy_url_full(
@@ -139,6 +140,7 @@ impl AuvEngine {
         origin: Option<String>,
         cookie: Option<String>,
         hosts: Option<String>,
+        extra_headers: Option<&BTreeMap<String, String>>,
         is_live: bool,
     ) -> String {
         if is_loopback_http_url(raw_url) {
@@ -148,7 +150,7 @@ impl AuvEngine {
         if port == 0 {
             return raw_url.to_string();
         }
-        build_proxied_url(
+        build_proxied_url_with_extra(
             port,
             raw_url,
             &ProxyUrlOptions {
@@ -162,6 +164,7 @@ impl AuvEngine {
                 is_cloud_netdisk: false,
                 strip_ts: false,
             },
+            extra_headers,
         )
     }
 
@@ -717,6 +720,15 @@ impl AuvEngine {
         }
         if matches!(site.site_type, 0 | 1 | 4) && site.api.starts_with("http") {
             if let Some(det) = maccms_detail(self.transport.as_ref(), &site, vod_id).await? {
+                if site.site_type == 4 {
+                    for line in &det.play_lines {
+                        for ep in &line.episodes {
+                            if let Some(flag) = ep.headers.get(AUV_PLAY_FLAG_HEADER) {
+                                self.record_spider_episode_flag(&site.key, &ep.url, flag);
+                            }
+                        }
+                    }
+                }
                 return Ok(det);
             }
         }
@@ -1035,12 +1047,14 @@ impl AuvEngine {
         let mut spider_returned_url = false;
         let mut raw_spider_subs: Vec<ParsedSpiderSubtitle> = Vec::new();
 
-        // Per TVBox / FongMi protocol, `csp_*` spiders ALWAYS receive `playerContent(flag, id, vipFlags)`
-        // so they can attach anti-hotlink headers, sign URLs, return local proxy URLs, or indicate parse/jx.
+        // Per TVBox / FongMi protocol, both `csp_*` DEX spiders AND `type=4` T4 remote HTTP
+        // spiders receive `(flag, id)` so they can sign URLs, attach anti-hotlink headers, or
+        // resolve opaque episode IDs.
         let should_call_spider_player = site.api.starts_with("csp_")
             || (!target_url.starts_with("http://") && !target_url.starts_with("https://"));
+        let mut spider_player_val: Option<Value> = None;
         if should_call_spider_player && site.api.starts_with("csp_") {
-            if let Some(val) = self
+            spider_player_val = self
                 .try_invoke_native_spider_async(
                     &site,
                     "player",
@@ -1050,42 +1064,46 @@ impl AuvEngine {
                         "vipFlags": vip_flags,
                     }),
                 )
-                .await
-            {
-                let (extracted_url, extracted_label) = extract_spider_play_url(&val);
-                if let Some(u) = extracted_url {
-                    target_url = u;
-                    spider_returned_url = true;
-                }
-                if extracted_label.is_some() {
-                    resolution_label = extracted_label;
-                }
-                for (k, v) in parse_spider_headers(&val) {
-                    custom_headers.insert(k, v);
-                }
-                raw_spider_subs = parse_spider_subtitles(&val);
-                parse_flag = parse_tvbox_bool_flag(val.get("parse"));
-                jx_flag = parse_tvbox_bool_flag(val.get("jx"));
-                spider_play_url = val
-                    .get("playUrl")
-                    .and_then(json_val_to_string)
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-                click_js = val
-                    .get("click")
-                    .and_then(json_val_to_string)
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-                explicit_format = val
-                    .get("format")
-                    .and_then(json_val_to_string)
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-                spider_is_video_format = val
-                    .get("_auvIsVideoFormat")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
+                .await;
+        } else if site.site_type == 4 && site.api.starts_with("http") {
+            spider_player_val = self
+                .try_invoke_t4_player_async(&site, &resolved_flag, &raw_id)
+                .await;
+        }
+        if let Some(val) = spider_player_val {
+            let (extracted_url, extracted_label) = extract_spider_play_url(&val);
+            if let Some(u) = extracted_url {
+                target_url = u;
+                spider_returned_url = true;
             }
+            if extracted_label.is_some() {
+                resolution_label = extracted_label;
+            }
+            for (k, v) in parse_spider_headers(&val) {
+                custom_headers.insert(k, v);
+            }
+            raw_spider_subs = parse_spider_subtitles(&val);
+            parse_flag = parse_tvbox_bool_flag(val.get("parse"));
+            jx_flag = parse_tvbox_bool_flag(val.get("jx"));
+            spider_play_url = val
+                .get("playUrl")
+                .and_then(json_val_to_string)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            click_js = val
+                .get("click")
+                .and_then(json_val_to_string)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            explicit_format = val
+                .get("format")
+                .and_then(json_val_to_string)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            spider_is_video_format = val
+                .get("_auvIsVideoFormat")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
         }
 
         // Split TVBox inline `url|User-Agent=...&Referer=...` headers if present
@@ -1232,6 +1250,7 @@ impl AuvEngine {
         let referer = get_header_ci(&custom_headers, "referer");
         let origin = get_header_ci(&custom_headers, "origin");
         let cookie = get_header_ci(&custom_headers, "cookie");
+        let extra_passthrough = extract_extra_proxy_headers(&custom_headers);
 
         let proxied = self.build_media_proxy_url_full(
             &target_url,
@@ -1240,6 +1259,11 @@ impl AuvEngine {
             origin,
             cookie,
             hosts_header,
+            if extra_passthrough.is_empty() {
+                None
+            } else {
+                Some(&extra_passthrough)
+            },
             false,
         );
         Ok(ResolvedStream {
@@ -1252,6 +1276,40 @@ impl AuvEngine {
             headers: custom_headers,
             subtitles: proxied_spider_subs,
         })
+    }
+
+    async fn try_invoke_t4_player_async(
+        &self,
+        site: &TvBoxSite,
+        flag: &str,
+        raw_id: &str,
+    ) -> Option<Value> {
+        let mut parsed = url::Url::parse(site.api.trim()).ok()?;
+        {
+            let mut q = parsed.query_pairs_mut();
+            q.append_pair("play", raw_id);
+            if !flag.trim().is_empty() {
+                q.append_pair("flag", flag.trim());
+            }
+            if let Some(ref ext) = site.ext {
+                let ext_trim = ext.trim();
+                if !ext_trim.is_empty() {
+                    q.append_pair("extend", ext_trim);
+                }
+            }
+        }
+        let mut req = HttpRequest::get(parsed.to_string());
+        req.timeout_ms = Some(8_000);
+        let res = self.transport.send(req).await.ok()?;
+        if res.status < 200 || res.status >= 400 {
+            return None;
+        }
+        let text = res.text();
+        let trimmed = text.trim();
+        if !trimmed.starts_with('{') {
+            return None;
+        }
+        serde_json::from_str::<Value>(trimmed).ok()
     }
 
     fn build_proxied_external_subtitles(
@@ -1270,6 +1328,7 @@ impl AuvEngine {
             let referer = get_header_ci(&merged, "referer");
             let origin = get_header_ci(&merged, "origin");
             let cookie = get_header_ci(&merged, "cookie");
+            let extra_passthrough = extract_extra_proxy_headers(&merged);
             let url = if is_loopback_http_url(&sub.url) {
                 sub.url.clone()
             } else {
@@ -1280,6 +1339,11 @@ impl AuvEngine {
                     origin,
                     cookie,
                     hosts_header.map(|s| s.to_string()),
+                    if extra_passthrough.is_empty() {
+                        None
+                    } else {
+                        Some(&extra_passthrough)
+                    },
                     false,
                 )
             };
@@ -2186,33 +2250,59 @@ fn parse_header_map_value(raw: &Value, out: &mut HashMap<String, String>) {
 
 fn parse_spider_headers(val: &Value) -> HashMap<String, String> {
     let mut headers = HashMap::new();
-    if let Some(h) = val.get("header") {
-        parse_header_map_value(h, &mut headers);
+    let Some(obj) = val.as_object() else {
+        return headers;
+    };
+    for (k, v) in obj {
+        let kl = k.trim().to_ascii_lowercase();
+        if kl == "header" || kl == "headers" {
+            parse_header_map_value(v, &mut headers);
+        }
     }
-    if let Some(h) = val.get("headers") {
-        parse_header_map_value(h, &mut headers);
-    }
-    for (field, canonical) in [
-        ("ua", "User-Agent"),
-        ("user-agent", "User-Agent"),
-        ("User-Agent", "User-Agent"),
-        ("referer", "Referer"),
-        ("Referer", "Referer"),
-        ("origin", "Origin"),
-        ("Origin", "Origin"),
-        ("cookie", "Cookie"),
-        ("Cookie", "Cookie"),
-    ] {
-        if !has_header_ci(&headers, canonical) {
-            if let Some(v) = val.get(field).and_then(json_val_to_string) {
-                let t = v.trim();
-                if !t.is_empty() {
-                    headers.insert(canonical.to_string(), t.to_string());
+    for (k, v) in obj {
+        let canonical = match k.trim().to_ascii_lowercase().as_str() {
+            "ua" | "user-agent" | "useragent" => Some("User-Agent"),
+            "referer" | "referrer" => Some("Referer"),
+            "origin" => Some("Origin"),
+            "cookie" => Some("Cookie"),
+            "authorization" => Some("Authorization"),
+            _ => None,
+        };
+        if let Some(canon) = canonical {
+            if !has_header_ci(&headers, canon) {
+                if let Some(vs) = json_val_to_string(v) {
+                    let t = vs.trim();
+                    if !t.is_empty() {
+                        headers.insert(canon.to_string(), t.to_string());
+                    }
                 }
             }
         }
     }
     headers
+}
+
+fn extract_extra_proxy_headers(headers: &HashMap<String, String>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (k, v) in headers {
+        let kt = k.trim();
+        let vt = v.trim();
+        if kt.is_empty() || vt.is_empty() {
+            continue;
+        }
+        if kt.eq_ignore_ascii_case("user-agent")
+            || kt.eq_ignore_ascii_case("referer")
+            || kt.eq_ignore_ascii_case("origin")
+            || kt.eq_ignore_ascii_case("cookie")
+            || kt.eq_ignore_ascii_case("host")
+            || kt.eq_ignore_ascii_case("content-length")
+            || kt.eq_ignore_ascii_case(AUV_PLAY_FLAG_HEADER)
+        {
+            continue;
+        }
+        out.insert(kt.to_string(), vt.to_string());
+    }
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -2775,5 +2865,146 @@ mod vod_spider_playback_tests {
         assert_eq!(subs[2].url, "https://cdn.example.com/cht.srt");
         assert_eq!(subs[2].name, "繁中");
         assert_eq!(subs[2].format.as_deref(), Some("srt"));
+    }
+
+    #[test]
+    fn parse_spider_headers_handles_uppercase_ua_nested_header_and_extra_headers_in_proxy_url() {
+        let payload = json!({
+            "UA": "okhttp-okgo/jeasonlzy",
+            "Header": {
+                "Referer": "https://tt.example.com/",
+                "Authorization": "Bearer secret-tok",
+                "X-Custom-Sign": "sig-42"
+            },
+            "Origin": "https://tt.example.com"
+        });
+        let headers = parse_spider_headers(&payload);
+        assert_eq!(get_header_ci(&headers, "User-Agent").as_deref(), Some("okhttp-okgo/jeasonlzy"));
+        assert_eq!(get_header_ci(&headers, "Referer").as_deref(), Some("https://tt.example.com/"));
+        assert_eq!(get_header_ci(&headers, "Origin").as_deref(), Some("https://tt.example.com"));
+        let extra = extract_extra_proxy_headers(&headers);
+        assert_eq!(extra.get("Authorization").map(String::as_str), Some("Bearer secret-tok"));
+        assert_eq!(extra.get("X-Custom-Sign").map(String::as_str), Some("sig-42"));
+        assert!(!extra.contains_key("User-Agent"));
+        assert!(!extra.contains_key("Referer"));
+        assert!(!extra.contains_key("Origin"));
+
+        let proxied = auv_proxy::build_proxied_url_with_extra(
+            45678,
+            "https://cdn.example.com/play.m3u8",
+            &auv_proxy::ProxyUrlOptions {
+                ua: get_header_ci(&headers, "User-Agent"),
+                referer: get_header_ci(&headers, "Referer"),
+                origin: get_header_ci(&headers, "Origin"),
+                is_media_stream: true,
+                ..Default::default()
+            },
+            Some(&extra),
+        );
+        assert!(proxied.contains("ua=okhttp-okgo%2Fjeasonlzy"), "missing UA: {}", proxied);
+        assert!(proxied.contains("eh="), "missing encoded extra headers eh=: {}", proxied);
+        assert!(proxied.contains("X-Custom-Sign"), "missing X-Custom-Sign in eh: {}", proxied);
+    }
+
+    #[tokio::test]
+    async fn t4_site_preserves_all_lines_and_resolves_play_endpoint_with_headers() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let t4_site = TvBoxSite {
+            key: "jumao_t4".to_string(),
+            name: "橘猫｜多线".to_string(),
+            site_type: 4,
+            api: "https://t4.example.com/vod".to_string(),
+            ext: Some("ext_demo".to_string()),
+            ..Default::default()
+        };
+        let http_urls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let http_urls_clone = http_urls.clone();
+        let engine = make_engine(
+            seen,
+            |_action, _args| "{}".to_string(),
+            move |req| {
+                http_urls_clone.lock().unwrap().push(req.url.clone());
+                if req.url.contains("ac=detail") {
+                    let body = json!({
+                        "list": [{
+                            "vod_id": "v999",
+                            "vod_name": "测试剧",
+                            "vod_play_from": "线路A+$$$线路QS+",
+                            "vod_play_url": "第1集$opaque_a_1$$$第1集$https://cdn.example.com/qs.m3u8"
+                        }]
+                    })
+                    .to_string();
+                    HttpResponse {
+                        status: 200,
+                        final_url: req.url,
+                        headers: HashMap::new(),
+                        set_cookies: String::new(),
+                        body: body.into_bytes(),
+                    }
+                } else if req.url.contains("play=opaque_a_1") {
+                    let body = json!({
+                        "parse": 0,
+                        "url": "https://cdn-a.example.com/live/index.m3u8",
+                        "UA": "T4Player/2.0",
+                        "header": {
+                            "Referer": "https://ref-a.example.com/",
+                            "X-T4-Auth": "ok123"
+                        }
+                    })
+                    .to_string();
+                    HttpResponse {
+                        status: 200,
+                        final_url: req.url,
+                        headers: HashMap::new(),
+                        set_cookies: String::new(),
+                        body: body.into_bytes(),
+                    }
+                } else {
+                    HttpResponse {
+                        status: 404,
+                        final_url: req.url,
+                        headers: HashMap::new(),
+                        set_cookies: String::new(),
+                        body: Vec::new(),
+                    }
+                }
+            },
+        );
+        engine.set_active_subscription(TvBoxSubscription {
+            sites: vec![t4_site.clone()],
+            ..Default::default()
+        });
+
+        let detail = engine.vod_detail("jumao_t4", "v999").await.expect("t4 detail");
+        assert_eq!(detail.play_lines.len(), 2, "T4 must keep both 线路A+ and 线路QS+");
+        assert_eq!(detail.play_lines[0].name, "橘猫｜多线 · 线路A+");
+        assert_eq!(detail.play_lines[1].name, "橘猫｜多线 · 线路QS+");
+
+        let ep_a_url = detail.play_lines[0].episodes[0].url.clone();
+        let resolved = engine
+            .resolve_playable_stream(&ep_a_url, "jumao_t4", true)
+            .await
+            .expect("t4 resolve");
+        assert_eq!(resolved.raw_url, "https://cdn-a.example.com/live/index.m3u8");
+        assert!(
+            resolved.stream_url.contains("https%3A%2F%2Fcdn-a.example.com%2Flive%2Findex.m3u8")
+                && resolved.stream_url.contains("eh="),
+            "expected proxied stream_url with extra headers: {}",
+            resolved.stream_url
+        );
+        assert_eq!(
+            resolved.headers.get("User-Agent").map(String::as_str),
+            Some("T4Player/2.0")
+        );
+        assert_eq!(
+            resolved.headers.get("X-T4-Auth").map(String::as_str),
+            Some("ok123")
+        );
+        let urls = http_urls.lock().unwrap();
+        assert!(
+            urls.iter().any(|u| u.contains("play=opaque_a_1") && u.contains("flag=")),
+            "Expected T4 ?play=&flag= request, saw: {:?}",
+            *urls
+        );
     }
 }

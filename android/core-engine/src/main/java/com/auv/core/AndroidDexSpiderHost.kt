@@ -15,6 +15,10 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import com.github.catvod.crawler.Spider
 import dalvik.system.DexClassLoader
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
@@ -45,7 +49,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Also hosts the TVBox-compatible local spider proxy server (`http://127.0.0.1:9978/proxy?do=...`)
  * and headless WebView video sniffer for `parse=1` web-player lines.
  */
-class AndroidDexSpiderHost(private val appContext: Context) : NativeSpiderCallback {
+class AndroidDexSpiderHost(context: Context) : NativeSpiderCallback {
+    private val appContext: Context = context.applicationContext ?: context
     private val http = OkHttpClient.Builder()
         .dns(Ipv4FirstDns)
         .connectTimeout(12, TimeUnit.SECONDS)
@@ -794,10 +799,10 @@ class AndroidDexSpiderHost(private val appContext: Context) : NativeSpiderCallba
 
     /**
      * When a spider's `do=m3u8` ad-stripping proxy returns a fake HTTP 200 error placeholder
-     * (e.g. `"upstream unavailable"` instead of `#EXTM3U`), fetch `params["url"]` directly
-     * through our IPv4-first OkHttp client. If the upstream actually serves `#EXTM3U`, pass it
-     * through cleanly; otherwise return the real HTTP status code (e.g. 404/403) so ExoPlayer
-     * reports an accurate HTTP error instead of a misleading manifest-format error.
+     * (e.g. `"upstream unavailable"` instead of `#EXTM3U`) OR fails with HTTP 403/5xx, fetch
+     * `params["url"]` directly through our IPv4-first OkHttp client with full decoded
+     * `params["headers"]` (Base64 `Key:UrlEncodedValue` or JSON) and automatic 403 retry
+     * (dropping mismatched `Referer`/`Origin` and upgrading `okhttp/3.15` to Chrome UA).
      */
     private fun fallbackM3u8ProxyIfUnavailable(
         params: Map<String, String>,
@@ -808,42 +813,88 @@ class AndroidDexSpiderHost(private val appContext: Context) : NativeSpiderCallba
         if (!upstreamUrl.startsWith("http://") && !upstreamUrl.startsWith("https://")) return proxyRes
 
         val code = (proxyRes.getOrNull(0) as? Number)?.toInt() ?: 200
-        if (code != 200) return proxyRes
-
-        val bodyObj = proxyRes.getOrNull(2)
-        val rawBytes: ByteArray = when (bodyObj) {
-            is ByteArray -> bodyObj
-            is String -> bodyObj.toByteArray(Charsets.UTF_8)
-            is InputStream -> runCatching { bodyObj.use { it.readBytes() } }.getOrElse { return proxyRes }
-            else -> return proxyRes
+        if (code == 200) {
+            val bodyObj = proxyRes.getOrNull(2)
+            val rawBytes: ByteArray = when (bodyObj) {
+                is ByteArray -> bodyObj
+                is String -> bodyObj.toByteArray(Charsets.UTF_8)
+                is InputStream -> runCatching { bodyObj.use { it.readBytes() } }.getOrElse { return proxyRes }
+                else -> return proxyRes
+            }
+            val textTrim = String(rawBytes, Charsets.UTF_8).trimStart()
+            if (textTrim.startsWith("#EXTM3U")) {
+                return arrayOf(code, proxyRes.getOrNull(1), rawBytes, proxyRes.getOrNull(3))
+            }
+        } else if (code !in setOf(401, 403, 500, 502, 503)) {
+            return proxyRes
         }
-        val textTrim = String(rawBytes, Charsets.UTF_8).trimStart()
-        if (textTrim.startsWith("#EXTM3U")) {
-            return arrayOf(code, proxyRes.getOrNull(1), rawBytes, proxyRes.getOrNull(3))
+
+        val mergedHeaders = LinkedHashMap<String, String>()
+        mergedHeaders.putAll(decodeSpiderProxyHeadersParam(params["headers"]))
+        fun putIfMissing(canonical: String, value: String?) {
+            val v = value?.trim().orEmpty()
+            if (v.isNotEmpty() && mergedHeaders.keys.none { it.equals(canonical, ignoreCase = true) }) {
+                mergedHeaders[canonical] = v
+            }
+        }
+        putIfMissing("User-Agent", params["user-agent"])
+        putIfMissing("Referer", params["referer"])
+        putIfMissing("Origin", params["origin"])
+        putIfMissing("Cookie", params["cookie"])
+
+        fun fetchDirectM3u8(hdrs: Map<String, String>): Pair<Int, ByteArray>? {
+            return runCatching {
+                val rb = Request.Builder().url(upstreamUrl)
+                var hasUa = false
+                for ((hk, hv) in hdrs) {
+                    if (hk.isBlank() || hv.isBlank()) continue
+                    if (hk.equals("Host", ignoreCase = true) || hk.equals("Content-Length", ignoreCase = true)) continue
+                    if (hk.equals("User-Agent", ignoreCase = true)) hasUa = true
+                    rb.header(hk, hv)
+                }
+                if (!hasUa) {
+                    rb.header("User-Agent", "okhttp/3.15")
+                }
+                http.newCall(rb.build()).execute().use { resp ->
+                    resp.code to (resp.body?.bytes() ?: ByteArray(0))
+                }
+            }.getOrNull()
         }
 
-        // Spider returned a non-M3U8 error body (e.g. "upstream unavailable") with status 200.
-        return runCatching {
-            val rb = Request.Builder()
-                .url(upstreamUrl)
-                .header("User-Agent", params["user-agent"]?.ifBlank { null } ?: "okhttp/3.15")
-            params["referer"]?.takeIf { it.isNotBlank() }?.let { rb.header("Referer", it) }
-            params["cookie"]?.takeIf { it.isNotBlank() }?.let { rb.header("Cookie", it) }
-            http.newCall(rb.build()).execute().use { resp ->
-                val directBytes = resp.body?.bytes() ?: ByteArray(0)
-                val directText = String(directBytes, Charsets.UTF_8).trimStart()
-                if (resp.isSuccessful && directText.startsWith("#EXTM3U")) {
-                    Log.i(TAG, "do=m3u8 fallback recovered live M3U8 directly for ${upstreamUrl.take(120)}")
-                    arrayOf<Any?>(200, "application/vnd.apple.mpegurl", directBytes)
-                } else {
-                    val statusCode = if (resp.code in 400..599) resp.code else 502
-                    Log.w(TAG, "do=m3u8 upstream failed with HTTP $statusCode for ${upstreamUrl.take(120)}")
-                    arrayOf<Any?>(statusCode, "text/plain; charset=utf-8", "Upstream HTTP $statusCode".toByteArray())
+        val first = fetchDirectM3u8(mergedHeaders)
+            ?: return arrayOf<Any?>(502, "text/plain; charset=utf-8", "Upstream unreachable".toByteArray())
+        val (firstCode, firstBytes) = first
+        if (firstCode in 200..299 && String(firstBytes, Charsets.UTF_8).trimStart().startsWith("#EXTM3U")) {
+            Log.i(TAG, "do=m3u8 fallback recovered live M3U8 directly for ${upstreamUrl.take(120)}")
+            return arrayOf<Any?>(200, "application/vnd.apple.mpegurl", firstBytes)
+        }
+
+        // If upstream returned HTTP 401/403, retry once without Referer/Origin and with Chrome UA
+        if (firstCode == 401 || firstCode == 403) {
+            val cleanHeaders = LinkedHashMap<String, String>()
+            for ((hk, hv) in mergedHeaders) {
+                if (hk.equals("Referer", ignoreCase = true) ||
+                    hk.equals("Origin", ignoreCase = true) ||
+                    hk.equals("User-Agent", ignoreCase = true)
+                ) {
+                    continue
+                }
+                cleanHeaders[hk] = hv
+            }
+            cleanHeaders["User-Agent"] = AuvHttpClients.CHROME_UA
+            val second = fetchDirectM3u8(cleanHeaders)
+            if (second != null) {
+                val (secondCode, secondBytes) = second
+                if (secondCode in 200..299 && String(secondBytes, Charsets.UTF_8).trimStart().startsWith("#EXTM3U")) {
+                    Log.i(TAG, "do=m3u8 403 recovery succeeded (Chrome UA, no Referer) for ${upstreamUrl.take(120)}")
+                    return arrayOf<Any?>(200, "application/vnd.apple.mpegurl", secondBytes)
                 }
             }
-        }.getOrElse {
-            arrayOf<Any?>(502, "text/plain; charset=utf-8", rawBytes)
         }
+
+        val statusCode = if (firstCode in 400..599) firstCode else 502
+        Log.w(TAG, "do=m3u8 upstream failed with HTTP $statusCode for ${upstreamUrl.take(120)}")
+        return arrayOf<Any?>(statusCode, "text/plain; charset=utf-8", "Upstream HTTP $statusCode".toByteArray())
     }
 
     private fun invokeSpiderProxy(params: Map<String, String>): Array<Any?>? {
@@ -1126,6 +1177,88 @@ class AndroidDexSpiderHost(private val appContext: Context) : NativeSpiderCallba
                 return false
             }
             return VIDEO_URL_REGEX.containsMatchIn(u)
+        }
+
+        private fun canonicalProxyHeaderName(rawKey: String): String =
+            when (rawKey.trim().lowercase()) {
+                "ua", "user-agent", "useragent" -> "User-Agent"
+                "referer", "referrer" -> "Referer"
+                "origin" -> "Origin"
+                "cookie" -> "Cookie"
+                "authorization" -> "Authorization"
+                else -> rawKey.trim()
+            }
+
+        private fun decodeBase64Flexible(input: String): ByteArray? {
+            val cleaned = input.filter { !it.isWhitespace() }
+            if (cleaned.isEmpty()) return null
+            val out = java.io.ByteArrayOutputStream((cleaned.length * 3) / 4)
+            var buf = 0
+            var bits = 0
+            for (ch in cleaned) {
+                if (ch == '=') break
+                val v = when (ch) {
+                    in 'A'..'Z' -> ch.code - 'A'.code
+                    in 'a'..'z' -> ch.code - 'a'.code + 26
+                    in '0'..'9' -> ch.code - '0'.code + 52
+                    '+', '-' -> 62
+                    '/', '_' -> 63
+                    else -> return null
+                }
+                buf = (buf shl 6) or v
+                bits += 6
+                if (bits >= 8) {
+                    bits -= 8
+                    out.write((buf ushr bits) and 0xFF)
+                }
+            }
+            val bytes = out.toByteArray()
+            return if (bytes.isEmpty()) null else bytes
+        }
+
+        fun decodeSpiderProxyHeadersParam(raw: String?): LinkedHashMap<String, String> {
+            val out = LinkedHashMap<String, String>()
+            val trimmed = raw?.trim().orEmpty()
+            if (trimmed.isEmpty()) return out
+
+            fun ingestDecodedText(text: String) {
+                val t = text.trim()
+                if (t.isEmpty()) return
+                if (t.startsWith("{")) {
+                    runCatching {
+                        val parsedJson = Json.parseToJsonElement(t) as? JsonObject ?: return@runCatching
+                        for ((rawKey, rawVal) in parsedJson) {
+                            val k = canonicalProxyHeaderName(rawKey)
+                            val v = (rawVal as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+                            if (k.isNotEmpty() && v.isNotEmpty()) out[k] = v
+                        }
+                    }
+                    if (out.isNotEmpty()) return
+                }
+                val sep = if (t.contains('\n')) '\n' else '&'
+                for (entry in t.split(sep)) {
+                    val colon = entry.indexOf(':')
+                    if (colon <= 0) continue
+                    val k = canonicalProxyHeaderName(entry.substring(0, colon))
+                    val rawVal = entry.substring(colon + 1).trim()
+                    val v = runCatching { URLDecoder.decode(rawVal, "UTF-8") }.getOrDefault(rawVal).trim()
+                    if (k.isNotEmpty() && v.isNotEmpty()) {
+                        out[k] = v
+                    }
+                }
+            }
+
+            if (trimmed.startsWith("{") || trimmed.contains(":")) {
+                ingestDecodedText(trimmed)
+                if (out.isNotEmpty()) return out
+            }
+
+            // Try standard & URL-safe Base64 decoding (e.g. `ftyguard` `do=m3u8&headers=VXNlci1BZ2VudDp...`)
+            val decodedBytes = decodeBase64Flexible(trimmed)
+            if (decodedBytes != null && decodedBytes.isNotEmpty()) {
+                ingestDecodedText(String(decodedBytes, Charsets.UTF_8))
+            }
+            return out
         }
 
         fun parseQueryParams(query: String): LinkedHashMap<String, String> {

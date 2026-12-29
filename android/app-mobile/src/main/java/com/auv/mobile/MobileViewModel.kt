@@ -1774,7 +1774,14 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
             } else {
                 instantTarget.detail
             }
-            startDetailCandidateProbing(detailWithPic)
+            if (!instantTarget.needsBackgroundHydration) {
+                _currentDetail.value = detailWithPic
+                startDetailCandidateProbing(detailWithPic)
+            } else {
+                detailProbeJob?.cancel()
+                _lineProbes.value = emptyMap()
+                _lineProbing.value = false
+            }
             openPlayer(
                 detail = detailWithPic,
                 lineIndex = instantTarget.lineIndex,
@@ -1804,7 +1811,9 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                             item.episodeIndex,
                             item.episodeName,
                         )
-                        // Silently populate full episode & line lists and sync UI selection without restarting playback
+                        // Sync both overlay and live detail flow BEFORE probing so cross-site enrichment
+                        // never overwrites hydrated lines with a stale 1-line placeholder.
+                        _currentDetail.value = hydrated
                         _overlayRoute.value = curOverlay.copy(
                             detail = hydrated,
                             lineIndex = matchedLine,
@@ -1877,6 +1886,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                             triggerSync = false,
                         )
                     }
+                    _currentDetail.value = detailWithPic
                     _overlayRoute.value = curOverlay.copy(
                         detail = detailWithPic,
                         lineIndex = target.lineIndex,
@@ -1949,13 +1959,19 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                 if (freshEp.url.isBlank() || freshEp.url == ep.url) return null
                 val freshSiteKey = targetLine.siteKey.ifBlank { freshDetail.siteKey }
                 val freshPreferRaw = !targetLine.name.contains("普画") && !freshEp.url.contains(":hls:")
+                val freshFlag = freshEp.headers["X-Auv-Play-Flag"]
+                    ?.takeIf { it.isNotBlank() }
+                    ?: targetLine.name.substringAfter(" · ", targetLine.name).trim()
                 activePlayingEpisodeUrl = freshEp.url
-                return repo.resolvePlayableStream(freshEp.url, freshSiteKey, freshPreferRaw)
+                return repo.resolvePlayableStream(freshEp.url, freshSiteKey, freshPreferRaw, playFlag = freshFlag)
             }
 
             try {
+                val playFlag = ep.headers["X-Auv-Play-Flag"]
+                    ?.takeIf { it.isNotBlank() }
+                    ?: line.name.substringAfter(" · ", line.name).trim()
                 val stream = try {
-                    repo.resolvePlayableStream(ep.url, effectiveSiteKey, preferRaw)
+                    repo.resolvePlayableStream(ep.url, effectiveSiteKey, preferRaw, playFlag = playFlag)
                 } catch (firstErr: Throwable) {
                     if (firstErr is CancellationException || firstErr is NativeCoreException.AuthRequired) {
                         throw firstErr

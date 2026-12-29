@@ -5,7 +5,8 @@ pub use lan_push::{
     detect_lan_ipv4, spawn_lan_config_push, LanConfigPushHandle, LanPushCallback, LanPushPayload,
 };
 pub use proxy::{
-    build_proxied_url, create_proxy_router, create_proxy_router_with_profile, sort_addrs_ipv4_first,
-    spawn_local_proxy, spawn_local_proxy_with_profile, Ipv4FirstDnsResolver, ProxyHandle,
-    ProxyProfile, ProxyProfileConfig, ProxyQuery, ProxyState, ProxyStats, ProxyUrlOptions,
+    build_proxied_url, build_proxied_url_with_extra, create_proxy_router,
+    create_proxy_router_with_profile, sort_addrs_ipv4_first, spawn_local_proxy,
+    spawn_local_proxy_with_profile, Ipv4FirstDnsResolver, ProxyHandle, ProxyProfile,
+    ProxyProfileConfig, ProxyQuery, ProxyState, ProxyStats, ProxyUrlOptions,
 };

@@ -691,7 +691,7 @@ class CoreModelsAndUpdaterTest {
             null,
             isLive = true,
         )
-        assertTrue(liveMsg.contains("直播流"))
+        assertTrue(liveMsg.contains("直播") && !liveMsg.contains("媒体流"))
 
         // 2. Background-to-foreground recovery: already-ready or decoder error retries same stream once without MIME flip
         assertTrue(

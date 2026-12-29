@@ -74,22 +74,49 @@ export function computeStreamFingerprint(rawUrl: string): string {
   }
   try {
     const parsed = new URL(trimmed);
-    return `${parsed.hostname.toLowerCase()}${parsed.pathname.replace(/\/+$/, '').toLowerCase()}`;
+    const base = `${parsed.hostname.toLowerCase()}${parsed.pathname.replace(/\/+$/, '').toLowerCase()}`;
+    if (parsed.search && !/\.(m3u8|mp4|mkv|flv|ts|webm|mov)$/i.test(parsed.pathname)) {
+      return `${base}${parsed.search.toLowerCase()}`;
+    }
+    return base;
   } catch {
-    return trimmed.split('?')[0].toLowerCase();
+    if (/\.(m3u8|mp4|mkv|flv|ts|webm|mov)(\?|#|$)/i.test(trimmed)) {
+      return trimmed.split('?')[0].toLowerCase();
+    }
+    return trimmed.toLowerCase();
   }
+}
+
+function isHtmlWrapperPlayUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return true;
+  if (isDirectPlayableStreamUrl(trimmed)) return false;
+  const lower = trimmed.toLowerCase();
+  const pathOnly = lower.split(/[?#]/)[0];
+  if (
+    pathOnly.endsWith('.html') ||
+    pathOnly.endsWith('.htm') ||
+    pathOnly.endsWith('.shtml') ||
+    pathOnly.includes('/share/')
+  ) {
+    return true;
+  }
+  return !(lower.startsWith('http://') || lower.startsWith('https://'));
 }
 
 export function parseVodPlayMatrix(
   playFromRaw: string,
   playUrlRaw: string,
   siteKey: string,
-  siteName: string
+  siteName: string,
+  options?: { preserveAllLines?: boolean; t4ApiUrl?: string; t4Ext?: unknown }
 ): VodPlayLine[] {
+  const preserveAll = Boolean(options?.preserveAllLines);
+  const t4ApiUrl = options?.t4ApiUrl?.trim() || '';
   const fromArr = (playFromRaw || '默认线路').split('$$$').map((s) => s.trim() || '线路');
   const urlGroups = (playUrlRaw || '').split('$$$');
 
-  const candidateLines: Array<VodPlayLine & { isDirectMedia: boolean }> = [];
+  const candidateLines: Array<VodPlayLine & { playable: boolean; dedupKey: string }> = [];
 
   for (let i = 0; i < urlGroups.length; i++) {
     const groupStr = (urlGroups[i] || '').trim();
@@ -115,6 +142,15 @@ export function parseVodPlayMatrix(
       if (/公众号|加微信|下载APP|网址发布/i.test(epName)) continue;
 
       const lower = epUrl.toLowerCase();
+      const headers: Record<string, string> = {};
+      if (rawLineName) headers['X-Auv-Play-Flag'] = rawLineName;
+      if (t4ApiUrl) {
+        headers['X-Auv-T4-Api'] = t4ApiUrl;
+        if (options?.t4Ext !== undefined && options?.t4Ext !== null && String(options.t4Ext).trim()) {
+          headers['X-Auv-T4-Ext'] =
+            typeof options.t4Ext === 'string' ? options.t4Ext : JSON.stringify(options.t4Ext);
+        }
+      }
       episodes.push({
         name: epName,
         url: epUrl,
@@ -130,15 +166,23 @@ export function parseVodPlayMatrix(
               : lower.includes('baidu')
                 ? 'baidu'
                 : undefined,
+        ...(Object.keys(headers).length > 0 ? { headers } : {}),
       });
     }
 
     if (episodes.length > 0) {
       const firstUrl = episodes[0].url;
       const isDirectMedia =
-        isDirectPlayableStreamUrl(firstUrl) || Boolean(episodes[0].netdiskType);
+        preserveAll || isDirectPlayableStreamUrl(firstUrl) || Boolean(episodes[0].netdiskType);
+      const isWrapperOnly = !preserveAll && !isDirectMedia && isHtmlWrapperPlayUrl(firstUrl);
       const upstreamHost = extractStreamHostname(firstUrl);
-      const streamFingerprint = computeStreamFingerprint(firstUrl);
+      const baseFingerprint = computeStreamFingerprint(firstUrl);
+      const streamFingerprint = preserveAll
+        ? `${siteKey}::${rawLineName.toLowerCase()}::${firstUrl.toLowerCase()}::${episodes.length}`
+        : baseFingerprint;
+      const dedupKey = preserveAll
+        ? `${rawLineName.toLowerCase()}::${firstUrl.toLowerCase()}::${episodes.length}`
+        : `${rawLineName.toLowerCase()}::${baseFingerprint}`;
       const displayLineName = rawLineName.startsWith(siteName)
         ? rawLineName
         : `${siteName} · ${rawLineName}`;
@@ -150,23 +194,24 @@ export function parseVodPlayMatrix(
         upstreamHost,
         streamFingerprint,
         episodes,
-        isDirectMedia,
+        playable: !isWrapperOnly,
+        dedupKey,
       });
     }
   }
 
-  const hasDirectGroup = candidateLines.some((l) => l.isDirectMedia);
-  const filtered = hasDirectGroup
-    ? candidateLines.filter((l) => l.isDirectMedia)
+  const hasPlayableGroup = !preserveAll && candidateLines.some((l) => l.playable);
+  const filtered = hasPlayableGroup
+    ? candidateLines.filter((l) => l.playable)
     : candidateLines;
 
   const seenFingerprints = new Set<string>();
   const deduped: VodPlayLine[] = [];
   for (const line of filtered) {
-    const fp = line.streamFingerprint || line.name;
+    const fp = line.dedupKey || line.name;
     if (seenFingerprints.has(fp)) continue;
     seenFingerprints.add(fp);
-    const { isDirectMedia: _drop, ...cleanLine } = line;
+    const { playable: _drop, dedupKey: _dropKey, ...cleanLine } = line;
     deduped.push(cleanLine);
   }
 
@@ -432,7 +477,10 @@ export async function macCmsDetail(
     String(item.vod_play_from ?? ''),
     String(item.vod_play_url ?? ''),
     site.key,
-    site.name
+    site.name,
+    site.type === 4
+      ? { preserveAllLines: true, t4ApiUrl: site.api, t4Ext: site.ext }
+      : undefined
   );
 
   return {

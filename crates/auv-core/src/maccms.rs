@@ -234,13 +234,41 @@ pub fn compute_stream_fingerprint(raw_url: &str) -> String {
         return lower;
     }
     if let Ok(u) = Url::parse(trimmed) {
-        return format!(
-            "{}{}",
-            u.host_str().unwrap_or("").to_ascii_lowercase(),
-            u.path().trim_end_matches('/').to_ascii_lowercase()
-        );
+        let host = u.host_str().unwrap_or("").to_ascii_lowercase();
+        let path = u.path().trim_end_matches('/').to_ascii_lowercase();
+        if let Some(q) = u.query() {
+            if !q.is_empty() && !direct_media_re().is_match(&path) {
+                return format!("{}{}?{}", host, path, q.to_ascii_lowercase());
+            }
+        }
+        return format!("{}{}", host, path);
     }
-    trimmed.split('?').next().unwrap_or(trimmed).to_ascii_lowercase()
+    if direct_media_re().is_match(&lower) {
+        trimmed.split('?').next().unwrap_or(trimmed).to_ascii_lowercase()
+    } else {
+        lower
+    }
+}
+
+fn is_html_wrapper_play_url(raw_url: &str) -> bool {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if direct_media_re().is_match(&lower) || is_direct_playable_stream_url(trimmed) {
+        return false;
+    }
+    let path_only = lower.split(['?', '#']).next().unwrap_or(&lower);
+    if path_only.ends_with(".html")
+        || path_only.ends_with(".htm")
+        || path_only.ends_with(".shtml")
+        || path_only.contains("/share/")
+    {
+        return true;
+    }
+    // Relative non-media paths (e.g. `/share/html_wrapper_101`) are classic MacCMS wrapper pages.
+    !(lower.starts_with("http://") || lower.starts_with("https://"))
 }
 
 pub fn parse_vod_play_matrix(
@@ -415,15 +443,21 @@ fn parse_vod_play_matrix_impl(
             let first_raw = first_raw_ep_url.as_deref().unwrap_or(&first.url);
             let is_direct =
                 is_spider || is_direct_playable_stream_url(first_raw) || first.netdisk_type.is_some();
+            let is_wrapper_only = !is_spider && !is_direct && is_html_wrapper_play_url(first_raw);
             let upstream_host = extract_stream_hostname(&first.url);
             let fp = if is_spider {
+                format!(
+                    "{}::{}::{}",
+                    raw_line_name.to_ascii_lowercase(),
+                    first_raw.trim().to_ascii_lowercase(),
+                    episodes.len()
+                )
+            } else {
                 format!(
                     "{}::{}",
                     raw_line_name.to_ascii_lowercase(),
                     compute_stream_fingerprint(first_raw)
                 )
-            } else {
-                compute_stream_fingerprint(first_raw)
             };
             let display_name = if raw_line_name.starts_with(site_name) {
                 raw_line_name
@@ -441,16 +475,16 @@ fn parse_vod_play_matrix_impl(
                     share_url: None,
                     episodes,
                 },
-                is_direct,
+                !is_wrapper_only,
             ));
         }
     }
 
-    let has_direct = !is_spider && candidates.iter().any(|(_, d)| *d);
+    let has_playable = !is_spider && candidates.iter().any(|(_, playable)| *playable);
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    for (line, is_direct) in candidates {
-        if has_direct && !is_direct {
+    for (line, playable) in candidates {
+        if has_playable && !playable {
             continue;
         }
         let fp = line
@@ -803,12 +837,21 @@ pub async fn maccms_detail(
         return Ok(None);
     };
 
-    let play_lines = parse_vod_play_matrix(
-        &val_str(item.get("vod_play_from")),
-        &val_str(item.get("vod_play_url")),
-        &site.key,
-        &site.name,
-    );
+    let play_lines = if site.site_type == 4 {
+        parse_spider_play_matrix(
+            &val_str(item.get("vod_play_from")),
+            &val_str(item.get("vod_play_url")),
+            &site.key,
+            &site.name,
+        )
+    } else {
+        parse_vod_play_matrix(
+            &val_str(item.get("vod_play_from")),
+            &val_str(item.get("vod_play_url")),
+            &site.key,
+            &site.name,
+        )
+    };
     let score = val_str(item.get("vod_score"));
 
     Ok(Some(VodDetail {
@@ -1001,6 +1044,42 @@ mod tests {
         assert_eq!(
             detect_netdisk_provider_from_text("https://cdn.example.com/v.m3u8", "uc"),
             None
+        );
+    }
+
+    #[test]
+    fn parse_vod_play_matrix_keeps_distinct_query_lines_and_filters_html_wrappers() {
+        let play_from = "html页$$$线路A+$$$线路QS+";
+        let play_url = concat!(
+            "第1集$/share/html_wrapper_101",
+            "$$$",
+            "第1集$https://api.example.com/play?id=100&line=A",
+            "$$$",
+            "第1集$https://api.example.com/play?id=100&line=QS"
+        );
+        let lines = parse_vod_play_matrix(play_from, play_url, "jumao", "橘猫｜多线");
+        assert_eq!(lines.len(), 2, "must preserve both 线路A+ and 线路QS+ while dropping /share/ HTML wrapper");
+        assert_eq!(lines[0].name, "橘猫｜多线 · 线路A+");
+        assert_eq!(lines[1].name, "橘猫｜多线 · 线路QS+");
+        assert_ne!(lines[0].stream_fingerprint, lines[1].stream_fingerprint);
+    }
+
+    #[test]
+    fn parse_spider_play_matrix_preserves_t4_mixed_opaque_and_m3u8_lines() {
+        let play_from = "线路A+$$$线路QS+";
+        let play_url = concat!(
+            "第1集$opaque_a_01#第2集$opaque_a_02",
+            "$$$",
+            "第1集$https://cdn.example.com/qs/01.m3u8#第2集$https://cdn.example.com/qs/02.m3u8"
+        );
+        let lines = parse_spider_play_matrix(play_from, play_url, "t4_jumao", "橘猫｜多线");
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].name, "橘猫｜多线 · 线路A+");
+        assert_eq!(lines[1].name, "橘猫｜多线 · 线路QS+");
+        assert!(lines[0].episodes[0].url.starts_with(SPIDER_FLAG_PREFIX));
+        assert_eq!(
+            lines[1].episodes[0].headers.get(AUV_PLAY_FLAG_HEADER).map(String::as_str),
+            Some("线路QS+")
         );
     }
 }

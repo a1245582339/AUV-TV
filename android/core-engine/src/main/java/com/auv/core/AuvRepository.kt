@@ -495,9 +495,11 @@ class AuvRepository(
         episodeUrl: String,
         siteKey: String,
         preferRaw: Boolean = true,
+        playFlag: String? = null,
     ): ResolvedStream = withContext(Dispatchers.IO) {
         ensureProxyStarted()
-        val raw = core.resolvePlayableStreamJson(episodeUrl, siteKey, preferRaw)
+        val effectiveUrl = attachPlayFlagIfNeeded(episodeUrl, playFlag)
+        val raw = core.resolvePlayableStreamJson(effectiveUrl, siteKey, preferRaw)
         json.decodeFromString(raw)
     }
 
@@ -604,7 +606,7 @@ class AuvRepository(
             matched.map { hit ->
                 async {
                     runCatching { vodDetail(hit.siteKey, hit.vodId) }.getOrNull()?.let { otherDet ->
-                        otherDet.playLines.take(2).map { ln ->
+                        otherDet.playLines.take(6).map { ln ->
                             val sName = ln.siteName.ifBlank { otherDet.siteName.ifBlank { hit.siteName } }
                             val displayName = if (sName.isNotBlank() && !ln.name.contains(sName)) {
                                 "$sName · ${ln.name}"
@@ -1770,6 +1772,29 @@ class AuvRepository(
         private const val NETDISK_SYNC_TIMEOUT_MS = 25_000L
         private const val SYNC_ERROR_TOAST_THROTTLE_MS = 60_000L
         private val CLOUD_PROVIDER_KEYS = setOf("quark", "uc", "baidu", "ali", "pan123", "bili")
+
+        internal fun attachPlayFlagIfNeeded(episodeUrl: String, playFlag: String?): String {
+            val raw = episodeUrl.trim()
+            val flag = playFlag?.trim().orEmpty()
+            if (raw.isEmpty() || flag.isEmpty()) return raw
+            val lower = raw.lowercase()
+            if (lower.startsWith("spiderflag::") ||
+                lower.startsWith("nd:") ||
+                lower.startsWith("ndshare::") ||
+                lower.startsWith("quark:") ||
+                lower.startsWith("quark-direct:") ||
+                lower.startsWith("quark-share:") ||
+                lower.startsWith("push://") ||
+                lower.startsWith("push:") ||
+                lower.startsWith("magnet:") ||
+                lower.endsWith(".torrent") ||
+                lower.startsWith("auvcache://")
+            ) {
+                return raw
+            }
+            val encodedFlag = java.net.URLEncoder.encode(flag, "UTF-8").replace("+", "%20")
+            return "spiderflag::$encodedFlag::$raw"
+        }
 
         internal fun formatReadableDeviceName(
             manufacturer: String?,

@@ -24,6 +24,7 @@ import {
 } from '../../src/engine/adapters/cspVodAdapter';
 import { formatCleanLineLabel } from '../../src/components/DetailModalView';
 import { parseVodPlayMatrix } from '../../src/engine/adapters/maccmsAdapter';
+import { extractSpiderHeadersFromResponse } from '../../src/engine/javaSpiderBridge';
 import {
   buildMultiCloudPlayLines,
   cleanPortalPeopleList,
@@ -1235,5 +1236,44 @@ describe('OK影视-Grade Multi-Connection Streaming Accelerator (32x 512KiB Rang
     expect(sawAliPreviewApi).toBe(true);
     expect(aliRes.format).toBe('hls');
     expect(aliRes.resolutionLabel).toBe('1080P');
+  });
+
+  it('preserves T4 mixed lines (线路A+ + 线路QS+), distinguishes query-parameterized lines, and parses uppercase UA headers', () => {
+    const t4Lines = parseVodPlayMatrix(
+      '线路A+$$$线路QS+',
+      '第1集$opaque_a_1$$$第1集$https://cdn.example.com/qs/01.m3u8',
+      'jumao',
+      '橘猫｜多线',
+      { preserveAllLines: true, t4ApiUrl: 'https://t4.example.com/vod', t4Ext: 'demo' }
+    );
+    expect(t4Lines).toHaveLength(2);
+    expect(t4Lines.map((l) => l.name)).toEqual(['橘猫｜多线 · 线路A+', '橘猫｜多线 · 线路QS+']);
+    expect(t4Lines[0].episodes[0].headers?.['X-Auv-Play-Flag']).toBe('线路A+');
+    expect(t4Lines[0].episodes[0].headers?.['X-Auv-T4-Api']).toBe('https://t4.example.com/vod');
+
+    // mergeUniquePlayLines must keep both T4 lines intact
+    const mergedT4 = mergeUniquePlayLines([], t4Lines);
+    expect(mergedT4).toHaveLength(2);
+
+    // Distinct query-parameterized MacCMS lines must not collide while /share/ HTML wrappers are still filtered
+    const queryLines = parseVodPlayMatrix(
+      'html页$$$线路A+$$$线路QS+',
+      '第1集$/share/html_wrapper_1$$$第1集$https://api.example.com/play?id=1&line=A$$$第1集$https://api.example.com/play?id=1&line=QS',
+      'qsite',
+      '多线站'
+    );
+    expect(queryLines).toHaveLength(2);
+    expect(queryLines.map((l) => l.name)).toEqual(['多线站 · 线路A+', '多线站 · 线路QS+']);
+
+    // Uppercase UA & Header keys from Java/T4 spiders are preserved
+    const hdrs = extractSpiderHeadersFromResponse({
+      UA: 'okhttp-okgo/jeasonlzy',
+      Header: { Referer: 'https://ref.example.com/', 'X-Custom': 'v1' },
+      Origin: 'https://ref.example.com',
+    });
+    expect(hdrs['User-Agent']).toBe('okhttp-okgo/jeasonlzy');
+    expect(hdrs.Referer).toBe('https://ref.example.com/');
+    expect(hdrs.Origin).toBe('https://ref.example.com');
+    expect(hdrs['X-Custom']).toBe('v1');
   });
 });

@@ -675,6 +675,42 @@ export async function javaSpiderDetail(
   };
 }
 
+export function extractSpiderHeadersFromResponse(
+  parsed: Record<string, unknown>
+): Record<string, string> {
+  const headers: Record<string, string> = {};
+  for (const [k, v] of Object.entries(parsed)) {
+    const kl = k.trim().toLowerCase();
+    if (kl === 'header' || kl === 'headers') {
+      Object.assign(headers, parseSpiderHeaderField(v));
+    }
+  }
+  const hasKeyCi = (target: string) =>
+    Object.keys(headers).some((hk) => hk.toLowerCase() === target.toLowerCase());
+  for (const [k, v] of Object.entries(parsed)) {
+    if (v === undefined || v === null) continue;
+    const val = String(v).trim();
+    if (!val) continue;
+    const kl = k.trim().toLowerCase();
+    const canonical =
+      kl === 'ua' || kl === 'user-agent' || kl === 'useragent'
+        ? 'User-Agent'
+        : kl === 'referer' || kl === 'referrer'
+          ? 'Referer'
+          : kl === 'origin'
+            ? 'Origin'
+            : kl === 'cookie'
+              ? 'Cookie'
+              : kl === 'authorization'
+                ? 'Authorization'
+                : null;
+    if (canonical && !hasKeyCi(canonical)) {
+      headers[canonical] = val;
+    }
+  }
+  return headers;
+}
+
 export async function resolveJavaSpiderPlay(
   encodedEpisodeUrl: string
 ): Promise<JavaSpiderResolvedMedia | null> {
@@ -694,7 +730,7 @@ export async function resolveJavaSpiderPlay(
       const subtitles = parseSpiderSubtitles(parsed.subs, parsed.subt);
       return {
         url: extracted.url,
-        headers: parseSpiderHeaderField(parsed.header),
+        headers: extractSpiderHeadersFromResponse(parsed),
         parse: Number(parsed.parse ?? 0) || 0,
         resolutionLabel: extracted.qualityLabel,
         ...(subtitles.length > 0 ? { subtitles } : {}),

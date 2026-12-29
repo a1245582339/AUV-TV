@@ -157,6 +157,15 @@ pub fn build_proxied_url_with_origin(
     target_url: &str,
     opts: &ProxyUrlOptions,
 ) -> String {
+    build_proxied_url_with_origin_and_extra(proxy_origin, target_url, opts, None)
+}
+
+pub fn build_proxied_url_with_origin_and_extra(
+    proxy_origin: &str,
+    target_url: &str,
+    opts: &ProxyUrlOptions,
+    extra_headers: Option<&BTreeMap<String, String>>,
+) -> String {
     if target_url.is_empty()
         || target_url.starts_with("data:")
         || target_url.starts_with("blob:")
@@ -191,6 +200,15 @@ pub fn build_proxied_url_with_origin(
             serializer.append_pair("hosts", hosts);
         }
     }
+    if let Some(extra) = extra_headers {
+        if !extra.is_empty() {
+            if let Ok(encoded) = serde_json::to_string(extra) {
+                if !encoded.is_empty() && encoded != "{}" {
+                    serializer.append_pair("eh", &encoded);
+                }
+            }
+        }
+    }
     if opts.is_live_stream {
         serializer.append_pair("live", "1");
     } else if opts.is_media_stream {
@@ -213,12 +231,29 @@ pub fn build_proxied_url(proxy_port: u16, target_url: &str, opts: &ProxyUrlOptio
     build_proxied_url_with_origin(&format!("http://127.0.0.1:{}", proxy_port), target_url, opts)
 }
 
-fn rewrite_m3u8_uri_attr(
+pub fn build_proxied_url_with_extra(
+    proxy_port: u16,
+    target_url: &str,
+    opts: &ProxyUrlOptions,
+    extra_headers: Option<&BTreeMap<String, String>>,
+) -> String {
+    build_proxied_url_with_origin_and_extra(
+        &format!("http://127.0.0.1:{}", proxy_port),
+        target_url,
+        opts,
+        extra_headers,
+    )
+}
+
+fn rewrite_m3u8_uri_attr_with_extra(
     line: &str,
     base: &Url,
     proxy_origin: &str,
     opts: &ProxyUrlOptions,
+    extra_headers: Option<&BTreeMap<String, String>>,
 ) -> String {
+    let mut key_opts = opts.clone();
+    key_opts.strip_ts = false;
     let mut out = String::with_capacity(line.len() + 64);
     let mut rest = line;
     while let Some(idx) = rest.find("URI=\"") {
@@ -232,10 +267,11 @@ fn rewrite_m3u8_uri_attr(
             {
                 if let Ok(resolved) = base.join(raw_uri) {
                     if matches!(resolved.scheme(), "http" | "https") {
-                        out.push_str(&build_proxied_url_with_origin(
+                        out.push_str(&build_proxied_url_with_origin_and_extra(
                             proxy_origin,
                             resolved.as_str(),
-                            opts,
+                            &key_opts,
+                            extra_headers,
                         ));
                     } else {
                         out.push_str(raw_uri);
@@ -263,6 +299,16 @@ pub fn rewrite_m3u8_for_local_proxy(
     proxy_origin: &str,
     opts: &ProxyUrlOptions,
 ) -> String {
+    rewrite_m3u8_for_local_proxy_with_extra(raw_text, base_url, proxy_origin, opts, None)
+}
+
+pub fn rewrite_m3u8_for_local_proxy_with_extra(
+    raw_text: &str,
+    base_url: &str,
+    proxy_origin: &str,
+    opts: &ProxyUrlOptions,
+    extra_headers: Option<&BTreeMap<String, String>>,
+) -> String {
     let Ok(base) = Url::parse(base_url) else {
         return raw_text.to_string();
     };
@@ -275,7 +321,13 @@ pub fn rewrite_m3u8_for_local_proxy(
         }
         if trimmed.starts_with('#') {
             if trimmed.contains("URI=\"") {
-                lines_out.push(rewrite_m3u8_uri_attr(trimmed, &base, proxy_origin, opts));
+                lines_out.push(rewrite_m3u8_uri_attr_with_extra(
+                    trimmed,
+                    &base,
+                    proxy_origin,
+                    opts,
+                    extra_headers,
+                ));
             } else {
                 lines_out.push(trimmed.to_string());
             }
@@ -283,10 +335,11 @@ pub fn rewrite_m3u8_for_local_proxy(
         }
         if let Ok(resolved) = base.join(trimmed) {
             if matches!(resolved.scheme(), "http" | "https") {
-                lines_out.push(build_proxied_url_with_origin(
+                lines_out.push(build_proxied_url_with_origin_and_extra(
                     proxy_origin,
                     resolved.as_str(),
                     opts,
+                    extra_headers,
                 ));
                 continue;
             }
@@ -918,6 +971,7 @@ struct HlsPlan {
     origin: Option<String>,
     cookie: Option<String>,
     hosts: Option<String>,
+    extra_headers: BTreeMap<String, String>,
     strip_ts: bool,
     is_cloud: bool,
 }
@@ -1069,6 +1123,7 @@ pub struct ProxyQuery {
     pub origin: Option<String>,
     pub cookie: Option<String>,
     pub hosts: Option<String>,
+    pub eh: Option<String>,
     pub strip_ts: Option<String>,
     pub media: Option<String>,
     pub live: Option<String>,
@@ -1086,10 +1141,56 @@ struct HlsPlanPayload {
     origin: Option<String>,
     cookie: Option<String>,
     hosts: Option<String>,
+    #[serde(rename = "extraHeaders", default)]
+    extra_headers: BTreeMap<String, String>,
     #[serde(rename = "stripTs", default)]
     strip_ts: bool,
     #[serde(rename = "isCloud", default)]
     is_cloud: bool,
+}
+
+const FALLBACK_BROWSER_UA: &str =
+    "Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
+
+fn looks_like_disguised_image_segment(content_type: &str, bytes: &[u8]) -> bool {
+    if content_type.to_ascii_lowercase().starts_with("image/") {
+        return true;
+    }
+    if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        return true;
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return true;
+    }
+    if bytes.len() >= 6 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        return true;
+    }
+    if bytes.len() >= 2 && &bytes[0..2] == b"BM" {
+        return true;
+    }
+    false
+}
+
+fn looks_like_m3u8_target_url(raw_url: &str) -> bool {
+    let lower = raw_url.to_ascii_lowercase();
+    lower.contains(".m3u8")
+        || lower.contains("getm3u8")
+        || lower.contains("type=m3u8")
+        || lower.contains("format=m3u8")
+        || lower.contains("/api/streaming")
+}
+
+fn looks_like_progressive_binary_url(raw_url: &str) -> bool {
+    let lower = raw_url.to_ascii_lowercase();
+    let path = lower.split(['?', '#']).next().unwrap_or(&lower);
+    path.ends_with(".mp4")
+        || path.ends_with(".mkv")
+        || path.ends_with(".mov")
+        || path.ends_with(".webm")
+        || path.ends_with(".flv")
+        || path.ends_with(".avi")
+        || path.ends_with(".m4v")
+        || path.ends_with(".bin")
 }
 
 pub fn strip_disguised_ts_header(chunk: &[u8]) -> (&[u8], bool) {
@@ -2077,15 +2178,16 @@ async fn fetch_hls_seg_tauri(
     let Some(raw_url) = plan.segments.get(seq) else {
         return Err("Segment out of range".to_string());
     };
-    let ctx = BinaryReqContext {
+    let mut ctx = BinaryReqContext {
         ua: plan.ua.clone(),
         referer: plan.referer.clone(),
         origin: plan.origin.clone(),
         cookie: plan.cookie.clone(),
         hosts: plan.hosts.clone(),
         is_cloud: plan.is_cloud,
-        extra: BTreeMap::new(),
+        extra: plan.extra_headers.clone(),
     };
+    let mut tried_403_recovery = false;
 
     let mut last_err = String::from("Failed fetching HLS segment");
     for attempt in 0..4 {
@@ -2099,6 +2201,20 @@ async fn fetch_hls_seg_tauri(
         match send_binary_following_redirects(client, raw_url, None, &ctx, use_fresh).await {
             Ok((res, final_url)) => {
                 let code = res.status().as_u16();
+                if !plan.is_cloud
+                    && matches!(code, 401 | 403)
+                    && !tried_403_recovery
+                    && attempt < 3
+                {
+                    tried_403_recovery = true;
+                    ctx.referer = None;
+                    ctx.origin = None;
+                    if ctx.ua == "okhttp/3.15" || ctx.ua.is_empty() {
+                        ctx.ua = FALLBACK_BROWSER_UA.to_string();
+                    }
+                    last_err = format!("HTTP {}", code);
+                    continue;
+                }
                 if matches!(code, 429 | 502 | 503 | 504) && attempt < 3 {
                     if code == 429 {
                         state.meter.http_429_count.fetch_add(1, Ordering::Relaxed);
@@ -2126,7 +2242,9 @@ async fn fetch_hls_seg_tauri(
                 };
                 match read_response_metered_with_idle_timeout(res, state.meter.clone(), seg_idle).await {
                     Ok(full) => {
-                        let out_bytes = if plan.strip_ts {
+                        let should_strip =
+                            plan.strip_ts || looks_like_disguised_image_segment(&ct, &full);
+                        let out_bytes = if should_strip {
                             let (sliced, did_strip) = strip_disguised_ts_header(&full);
                             if did_strip {
                                 ct = "video/mp2t".to_string();
@@ -2568,6 +2686,11 @@ async fn try_parallel_media_range_tauri(
 
         let code = probe_payload.status;
         if matches!(code, 401 | 403 | 404 | 410 | 412 | 451) {
+            if !is_cloud_hint && matches!(code, 401 | 403 | 412) {
+                // Non-cloud anti-hotlink CDNs may reject synthetic Range probes with 403/412;
+                // fall through cleanly to standard single-GET handling & 403 header recovery.
+                return None;
+            }
             let st = StatusCode::from_u16(code).unwrap_or(StatusCode::FORBIDDEN);
             return Some((st, cors_headers()).into_response());
         }
@@ -3246,6 +3369,7 @@ async fn proxy_handler(
                     origin: payload.origin,
                     cookie: payload.cookie,
                     hosts: payload.hosts,
+                    extra_headers: payload.extra_headers,
                     strip_ts: payload.strip_ts,
                     is_cloud: payload.is_cloud,
                 };
@@ -3274,11 +3398,20 @@ async fn proxy_handler(
             .map(|s| s.to_string())
     };
 
-    let custom_ua = header_str("x-tvbox-ua")
+    let explicit_ua_supplied = header_str("x-tvbox-ua")
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+        || query
+            .ua
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+    let mut custom_ua = header_str("x-tvbox-ua")
         .or(query.ua)
         .unwrap_or_else(|| "okhttp/3.15".to_string());
-    let custom_referer = header_str("x-tvbox-referer").or(query.referer);
-    let custom_origin = header_str("x-tvbox-origin").or(query.origin);
+    let mut custom_referer = header_str("x-tvbox-referer").or(query.referer);
+    let mut custom_origin = header_str("x-tvbox-origin").or(query.origin);
     let custom_cookie = header_str("x-tvbox-cookie").or(query.cookie);
     let extra_headers_json = header_str("x-tvbox-extra-headers");
     let hosts_rule = header_str("x-tvbox-hosts").or(query.hosts);
@@ -3291,10 +3424,19 @@ async fn proxy_handler(
     let range_hdr = header_str("range");
     let content_type_hdr = header_str("content-type");
 
-    let parsed_extra_headers: BTreeMap<String, String> = extra_headers_json
+    let mut parsed_extra_headers: BTreeMap<String, String> = query
+        .eh
         .as_deref()
-        .and_then(|s| serde_json::from_str(s).ok())
+        .and_then(|s| serde_json::from_str::<BTreeMap<String, String>>(s).ok())
         .unwrap_or_default();
+    if let Some(hdr_map) = extra_headers_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<BTreeMap<String, String>>(s).ok())
+    {
+        for (k, v) in hdr_map {
+            parsed_extra_headers.insert(k, v);
+        }
+    }
 
     // Fast Path A: Multi-Worker HLS Prefetch Cache (supports libmpv/FFmpeg `Range: bytes=0-` and byte-range reads!)
     if method == Method::GET || method == Method::HEAD {
@@ -3358,9 +3500,15 @@ async fn proxy_handler(
         }
     }
 
-    // Fast Path B: Adaptive Multi-Socket HTTP/1.1 Range Chunk Streamer (up to 32x on Cloud Netdisks)
+    // Fast Path B: Adaptive Multi-Socket HTTP/1.1 Range Chunk Streamer (up to 32x on Cloud Netdisks).
+    // Never fire a synthetic Range cold probe on M3U8 playlists or non-Range dynamic/signed URLs
+    // (which can burn single-use anti-hotlink tokens or trigger spurious Range-rejected HTTP 403s).
+    let allow_range_accel = is_cloud
+        || (!looks_like_m3u8_target_url(&normalized_target)
+            && (range_hdr.is_some() || looks_like_progressive_binary_url(&normalized_target)));
     if (method == Method::GET || method == Method::HEAD)
         && is_media
+        && allow_range_accel
         && !strip_ts
         && !capture_cookies
         && query.hls_plan.is_none()
@@ -3392,6 +3540,7 @@ async fn proxy_handler(
         merge_cookie_str(&mut cookie_jar, ck);
     }
 
+    let orig_normalized_target = normalized_target.clone();
     let mut current_url = normalized_target;
     let mut current_method = match method.as_str() {
         "HEAD" => reqwest::Method::HEAD,
@@ -3400,8 +3549,10 @@ async fn proxy_handler(
         _ => reqwest::Method::GET,
     };
 
-    let manual_redirects =
-        capture_cookies || ((is_media || is_cloud) && !cookie_jar.is_empty());
+    let manual_redirects = capture_cookies
+        || ((is_media || is_cloud) && !cookie_jar.is_empty())
+        || hosts_rule.is_some()
+        || !parsed_extra_headers.is_empty();
     let max_hops = if manual_redirects { 8 } else { 1 };
     let active_client = if capture_cookies {
         &state.manual_client
@@ -3528,7 +3679,7 @@ async fn proxy_handler(
         }
     }
 
-    let Some(up_res) = last_res else {
+    let Some(mut up_res) = last_res else {
         return (
             StatusCode::BAD_GATEWAY,
             cors_headers(),
@@ -3537,7 +3688,62 @@ async fn proxy_handler(
             .into_response();
     };
 
-    let status = StatusCode::from_u16(up_res.status().as_u16()).unwrap_or(StatusCode::OK);
+    let mut status = StatusCode::from_u16(up_res.status().as_u16()).unwrap_or(StatusCode::OK);
+
+    // Smart HTTP 403/401 recovery for non-cloud VOD/live streams:
+    // Many third-party CDNs return 403 when a spider attaches a mismatched Referer/Origin OR
+    // when no custom UA was given and our default `okhttp/3.15` hits a WAF rule.
+    if (is_media || is_live)
+        && !is_cloud
+        && !capture_cookies
+        && method == Method::GET
+        && matches!(status, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED)
+    {
+        let mut candidates: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+        if custom_referer.is_some() || custom_origin.is_some() {
+            candidates.push((custom_ua.clone(), None, None));
+        }
+        if !explicit_ua_supplied
+            || custom_ua.eq_ignore_ascii_case("okhttp/3.15")
+            || custom_referer.is_some()
+        {
+            candidates.push((FALLBACK_BROWSER_UA.to_string(), None, None));
+        }
+        for (try_ua, try_ref, try_org) in candidates {
+            let retry_ctx = BinaryReqContext {
+                ua: try_ua.clone(),
+                referer: try_ref.clone(),
+                origin: try_org.clone(),
+                cookie: if cookie_jar.is_empty() {
+                    None
+                } else {
+                    Some(serialize_cookie_jar(&cookie_jar))
+                },
+                hosts: hosts_rule.clone(),
+                is_cloud: false,
+                extra: parsed_extra_headers.clone(),
+            };
+            if let Ok((retry_res, _)) = send_binary_following_redirects(
+                &state.media_pool_client,
+                &orig_normalized_target,
+                range_hdr.as_deref(),
+                &retry_ctx,
+                false,
+            )
+            .await
+            {
+                let retry_code = retry_res.status().as_u16();
+                if (200..300).contains(&retry_code) {
+                    custom_ua = try_ua;
+                    custom_referer = try_ref;
+                    custom_origin = try_org;
+                    status = StatusCode::from_u16(retry_code).unwrap_or(StatusCode::OK);
+                    up_res = retry_res;
+                    break;
+                }
+            }
+        }
+    }
     let mut out_headers = cors_headers();
     for key in [
         "content-type",
@@ -3800,8 +4006,13 @@ async fn proxy_handler(
                     is_cloud_netdisk: is_cloud,
                     strip_ts: false,
                 };
+                let extra_opt = if parsed_extra_headers.is_empty() {
+                    None
+                } else {
+                    Some(&parsed_extra_headers)
+                };
                 // Auto-register a parallel HLS prefetch plan for VOD playlists (especially Android/TV
-                // Quark/UC/Baidu/Ali cloud HLS streams that don't invoke POST ?hls_plan from JS).
+                // Quark/UC/Baidu/Ali cloud HLS streams and disguised-PNG TS CDNs).
                 let is_master_playlist = raw_playlist.contains("#EXT-X-STREAM-INF");
                 let rewritten = if !is_live && is_media && !is_master_playlist {
                     if let Ok(base) = Url::parse(&final_upstream_url) {
@@ -3840,13 +4051,16 @@ async fn proxy_handler(
                                 origin: custom_origin.clone(),
                                 cookie: rewrite_opts.cookie.clone(),
                                 hosts: hosts_rule.clone(),
-                                strip_ts: false,
+                                extra_headers: parsed_extra_headers.clone(),
+                                strip_ts: !detected_cloud,
                                 is_cloud: detected_cloud,
                             };
                             if let Ok(mut guard) = state.hls_store.lock() {
                                 guard.put_plan(plan);
                             }
                             spawn_hls_lookahead_tauri(state.clone(), plan_id.clone(), 0);
+                            let mut seg_opts = rewrite_opts.clone();
+                            seg_opts.strip_ts = !detected_cloud;
                             let mut seq_cursor = 0usize;
                             let mut lines_out = Vec::new();
                             for raw_line in raw_playlist.lines() {
@@ -3857,11 +4071,12 @@ async fn proxy_handler(
                                 }
                                 if t.starts_with('#') {
                                     if t.contains("URI=\"") {
-                                        lines_out.push(rewrite_m3u8_uri_attr(
+                                        lines_out.push(rewrite_m3u8_uri_attr_with_extra(
                                             t,
                                             &base,
                                             &proxy_origin,
                                             &rewrite_opts,
+                                            extra_opt,
                                         ));
                                     } else {
                                         lines_out.push(t.to_string());
@@ -3870,10 +4085,11 @@ async fn proxy_handler(
                                 }
                                 if let Ok(resolved) = base.join(t) {
                                     if matches!(resolved.scheme(), "http" | "https") {
-                                        let mut proxied = build_proxied_url_with_origin(
+                                        let mut proxied = build_proxied_url_with_origin_and_extra(
                                             &proxy_origin,
                                             resolved.as_str(),
-                                            &rewrite_opts,
+                                            &seg_opts,
+                                            extra_opt,
                                         );
                                         if seq_cursor < 6000 {
                                             proxied.push_str(&format!(
@@ -3890,27 +4106,32 @@ async fn proxy_handler(
                             }
                             lines_out.join("\n")
                         } else {
-                            rewrite_m3u8_for_local_proxy(
+                            let mut seg_opts = rewrite_opts.clone();
+                            seg_opts.strip_ts = !is_cloud && !is_live;
+                            rewrite_m3u8_for_local_proxy_with_extra(
                                 &raw_playlist,
                                 &final_upstream_url,
                                 &proxy_origin,
-                                &rewrite_opts,
+                                &seg_opts,
+                                extra_opt,
                             )
                         }
                     } else {
-                        rewrite_m3u8_for_local_proxy(
+                        rewrite_m3u8_for_local_proxy_with_extra(
                             &raw_playlist,
                             &final_upstream_url,
                             &proxy_origin,
                             &rewrite_opts,
+                            extra_opt,
                         )
                     }
                 } else {
-                    rewrite_m3u8_for_local_proxy(
+                    rewrite_m3u8_for_local_proxy_with_extra(
                         &raw_playlist,
                         &final_upstream_url,
                         &proxy_origin,
                         &rewrite_opts,
+                        extra_opt,
                     )
                 };
                 out_headers.remove("content-length");
@@ -6702,5 +6923,143 @@ mod tests {
             "Hedged cloud cold probe must recover from stalled edge node in < 3s (not 12s), took {:?}",
             elapsed
         );
+    }
+
+    #[tokio::test]
+    async fn test_non_cloud_m3u8_skips_range_probe_recovers_403_forwards_extra_headers_and_strips_png_ts() {
+        // Simulates three real-world TVBox VOD issues in one end-to-end proxy test:
+        // 1) Playlist URL is single-use unless Range-probe is skipped -> count hits on `/once.m3u8`.
+        // 2) Upstream returns HTTP 403 when a bad Referer or okhttp/3.15 UA is sent, and ONLY
+        //    returns 200 `#EXTM3U` when Referer is dropped, Chrome UA is used, AND `X-Auth-Token: ok42`
+        //    (passed via `eh=`) is preserved!
+        // 3) The HLS segment is a disguised PNG (`\x89PNG\r\n\x1a\n` prefix + 3 valid 188-byte `0x47` TS
+        //    packets, served with `Content-Type: image/png`) and also requires `X-Auth-Token: ok42`.
+        let m3u8_hits = Arc::new(AtomicUsize::new(0));
+        let seg_saw_extra = Arc::new(AtomicUsize::new(0));
+
+        // Build disguised PNG + 3x188-byte MPEG-TS payload (sync byte 0x47 every 188 bytes)
+        let mut disguised_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D];
+        let ts_offset = disguised_png.len();
+        for pkt in 0..3u8 {
+            let mut packet = vec![0x11 + pkt; 188];
+            packet[0] = 0x47;
+            disguised_png.extend_from_slice(&packet);
+        }
+        let expected_ts = disguised_png[ts_offset..].to_vec();
+        let disguised_arc = Arc::new(disguised_png);
+
+        let hits_c = m3u8_hits.clone();
+        let extra_c = seg_saw_extra.clone();
+        let seg_bytes_c = disguised_arc.clone();
+
+        let app = Router::new()
+            .route(
+                "/once.m3u8",
+                any(move |headers: HeaderMap| {
+                    let hits = hits_c.clone();
+                    async move {
+                        let range_present = headers.get("range").is_some();
+                        assert!(!range_present, "must NOT send blind Range probe on .m3u8 playlist!");
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let tok = headers
+                            .get("x-auth-token")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        let ua = headers
+                            .get("user-agent")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        let has_ref = headers.get("referer").is_some();
+                        if tok != "ok42" || has_ref || ua.contains("okhttp") {
+                            return (StatusCode::FORBIDDEN, "403 hotlink blocked").into_response();
+                        }
+                        let mut h = HeaderMap::new();
+                        h.insert("content-type", HeaderValue::from_static("application/vnd.apple.mpegurl"));
+                        let body = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg0.png\n#EXT-X-ENDLIST\n";
+                        (StatusCode::OK, h, body).into_response()
+                    }
+                }),
+            )
+            .route(
+                "/seg0.png",
+                any(move |headers: HeaderMap| {
+                    let extra_c = extra_c.clone();
+                    let bytes = seg_bytes_c.clone();
+                    async move {
+                        let tok = headers
+                            .get("x-auth-token")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        let has_ref = headers.get("referer").is_some();
+                        if tok != "ok42" || has_ref {
+                            return (StatusCode::FORBIDDEN, "403 seg blocked").into_response();
+                        }
+                        extra_c.fetch_add(1, Ordering::SeqCst);
+                        let mut h = HeaderMap::new();
+                        h.insert("content-type", HeaderValue::from_static("image/png"));
+                        (StatusCode::OK, h, Bytes::copy_from_slice(&bytes)).into_response()
+                    }
+                }),
+            );
+
+        let up_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let up_port = up_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(up_listener, app).await;
+        });
+
+        let (proxy_app, _state) = create_proxy_router_with_profile(ProxyProfile::Mobile).unwrap();
+        let proxy_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(proxy_listener, proxy_app).await;
+        });
+
+        let mut extra = BTreeMap::new();
+        extra.insert("X-Auth-Token".to_string(), "ok42".to_string());
+        let target = format!("http://127.0.0.1:{}/once.m3u8", up_port);
+        let proxy_url = build_proxied_url_with_extra(
+            proxy_port,
+            &target,
+            &ProxyUrlOptions {
+                ua: Some("okhttp/3.15".to_string()),
+                referer: Some("https://wrong-ref.example.com/".to_string()),
+                is_media_stream: true,
+                is_cloud_netdisk: false,
+                ..Default::default()
+            },
+            Some(&extra),
+        );
+
+        let client = reqwest::Client::new();
+        let res = client.get(&proxy_url).send().await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "403 recovery must succeed on playlist");
+        let rewritten_m3u8 = res.text().await.unwrap();
+        assert!(rewritten_m3u8.contains("#EXTM3U"));
+
+        // Find the rewritten segment URL inside the M3U8 and fetch it!
+        let seg_line = rewritten_m3u8
+            .lines()
+            .find(|l| !l.starts_with('#') && !l.trim().is_empty())
+            .expect("rewritten m3u8 must contain segment URL");
+        let seg_full_url = if seg_line.starts_with("http://") {
+            seg_line.to_string()
+        } else {
+            format!("http://127.0.0.1:{}{}", proxy_port, seg_line)
+        };
+        let seg_res = client.get(&seg_full_url).send().await.unwrap();
+        assert_eq!(seg_res.status(), StatusCode::OK, "rewritten segment must succeed with winning headers + eh");
+        assert_eq!(
+            seg_res.headers().get("content-type").and_then(|v| v.to_str().ok()),
+            Some("video/mp2t"),
+            "disguised PNG segment must be normalized to video/mp2t"
+        );
+        let seg_body = seg_res.bytes().await.unwrap();
+        assert_eq!(seg_body.as_ref(), expected_ts.as_slice(), "PNG disguise header must be stripped to exact TS sync 0x47");
+        assert!(seg_saw_extra.load(Ordering::SeqCst) >= 1, "extra header X-Auth-Token must reach segment fetch");
     }
 }

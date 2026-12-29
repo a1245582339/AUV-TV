@@ -33,6 +33,10 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
@@ -454,7 +458,7 @@ class AuvMediaPlayer(
         props["Accept"] = "*/*"
         for ((k, v) in extra) {
             if (k.isBlank() || v.isBlank()) continue
-            if (k.equals("User-Agent", ignoreCase = true) || k.equals("X-Auv-Play-Flag", ignoreCase = true)) {
+            if (k.equals("User-Agent", ignoreCase = true) || k.startsWith("X-Auv-", ignoreCase = true)) {
                 continue
             }
             props[k] = v
@@ -485,7 +489,7 @@ class AuvMediaPlayer(
                 k.equals("Referer", ignoreCase = true) ||
                 k.equals("Origin", ignoreCase = true) ||
                 k.equals("Cookie", ignoreCase = true) ||
-                k.equals("X-Auv-Play-Flag", ignoreCase = true)
+                k.startsWith("X-Auv-", ignoreCase = true)
             ) {
                 continue
             }
@@ -639,7 +643,14 @@ class AuvMediaPlayer(
         lastDirectReferer = effectiveReferer
         lastDirectOrigin = effectiveOrigin
         lastDirectCookie = effectiveCookie
-        lastExtraHeaders = headers
+        lastExtraHeaders = if (proxyParams.extraHeaders.isEmpty()) {
+            headers
+        } else {
+            LinkedHashMap<String, String>(proxyParams.extraHeaders.size + headers.size).apply {
+                putAll(proxyParams.extraHeaders)
+                putAll(headers)
+            }
+        }
         lastExternalSubtitles = externalSubtitles.filter { it.url.isNotBlank() }
         lastIsLive = isLive
         retriedMimeFlip = false
@@ -1126,6 +1137,7 @@ class AuvMediaPlayer(
             val referer: String? = null,
             val origin: String? = null,
             val cookie: String? = null,
+            val extraHeaders: Map<String, String> = emptyMap(),
             val isCloud: Boolean = false,
         )
 
@@ -1135,12 +1147,26 @@ class AuvMediaPlayer(
                 if (parsed.path?.contains("/api/proxy") != true) return ProxyUrlMetadata()
                 val query = parsed.rawQuery ?: return ProxyUrlMetadata()
                 val params = AndroidDexSpiderHost.parseQueryParams(query)
+                val extra = LinkedHashMap<String, String>()
+                params["eh"]?.takeIf { it.isNotBlank() }?.let { rawEh ->
+                    runCatching {
+                        val parsedJson = Json.parseToJsonElement(rawEh) as? JsonObject ?: return@runCatching
+                        for ((rawK, rawV) in parsedJson) {
+                            val k = rawK.trim()
+                            val v = (rawV as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+                            if (k.isNotEmpty() && v.isNotEmpty() && !k.startsWith("X-Auv-", ignoreCase = true)) {
+                                extra[k] = v
+                            }
+                        }
+                    }
+                }
                 ProxyUrlMetadata(
                     targetUrl = params["url"]?.takeIf { it.isNotBlank() },
                     ua = params["ua"]?.takeIf { it.isNotBlank() },
                     referer = params["referer"]?.takeIf { it.isNotBlank() },
                     origin = params["origin"]?.takeIf { it.isNotBlank() },
                     cookie = params["cookie"]?.takeIf { it.isNotBlank() },
+                    extraHeaders = extra,
                     isCloud = params["cloud"] == "1",
                 )
             }.getOrDefault(ProxyUrlMetadata())
@@ -1157,34 +1183,34 @@ class AuvMediaPlayer(
                 PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ->
                     "网络连接超时，请重试或切换线路"
                 PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS -> {
-                    val subject = if (isLive) "当前直播频道" else "当前视频线路"
+                    val subject = if (isLive) "当前直播频道" else "当前线路"
                     when (httpStatusCode) {
-                        401, 403 -> "${subject}鉴权或防盗链校验失败 (HTTP $httpStatusCode)，请切换其他线路"
-                        404, 410 -> "${subject}播放地址已失效 (HTTP $httpStatusCode)，请切换其他线路"
-                        429 -> "${subject}访问频次受限 (HTTP 429)，请稍后重试或切换线路"
-                        in 500..599 -> "${subject}源服务器暂时异常 (HTTP $httpStatusCode)，请重试或切换线路"
-                        null -> "${subject}无法访问或已失效，请切换其他线路"
-                        else -> "${subject}返回异常状态 (HTTP $httpStatusCode)，请切换其他线路"
+                        401, 403 -> "${subject}暂时无法播放或链接已过期，请切换其他线路"
+                        404, 410 -> "${subject}资源已失效或已下架，请切换其他线路"
+                        429 -> "${subject}当前观看人数较多，请稍后重试或切换其他线路"
+                        in 500..599 -> "${subject}片源服务器开小差了，请稍后重试或切换其他线路"
+                        null -> "${subject}暂时无法播放，请切换其他线路"
+                        else -> "${subject}暂时无法播放，请切换其他线路"
                     }
                 }
                 PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
                 PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
                 PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED,
                 PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED ->
-                    if (isLive) "当前直播流格式暂不支持，请切换线路" else "当前视频格式暂不支持或非可播媒体流，请切换其他线路"
+                    if (isLive) "当前直播画面暂时无法加载，请切换其他线路" else "当前视频暂时无法加载，请切换其他线路"
                 PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
                 PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
                 PlaybackException.ERROR_CODE_DECODING_FAILED,
                 PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
                 PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSOR_INIT_FAILED,
                 PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSING_FAILED ->
-                    "视频解码器恢复失败，请重试或切换线路"
+                    "视频画面加载失败，请重试或切换其他线路"
                 else -> {
                     val raw = localizedMessage.orEmpty()
                     if (raw.isBlank() || raw.contains("Source error", ignoreCase = true)) {
                         "当前线路无法播放，请切换其他线路重试"
                     } else {
-                        "播放失败：$raw"
+                        NetdiskSyncErrorFormatter.humanizePlaybackError(raw, "当前线路无法播放，请切换其他线路重试")
                     }
                 }
             }
