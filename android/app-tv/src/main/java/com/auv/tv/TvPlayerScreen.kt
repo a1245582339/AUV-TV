@@ -33,6 +33,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.DownloadForOffline
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -73,6 +74,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.C
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
@@ -87,12 +89,16 @@ import com.auv.core.DanmakuSmoothClock
 import com.auv.core.DanmakuStageEngine
 import com.auv.core.MediaTitleNormalizer
 import com.auv.core.NetdiskProviderResolver
+import com.auv.core.OfflineCacheController
+import com.auv.core.OfflineStreamKind
 import com.auv.core.PlayerHdrWindowPolicy
 import com.auv.core.VodDetail
 import com.auv.core.WatchHistoryItem
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
-private enum class TvPlayerDrawer { NONE, EPISODES, LINES, SETTINGS }
+private enum class TvPlayerDrawer { NONE, EPISODES, LINES, SETTINGS, CACHE }
 
 @androidx.annotation.OptIn(UnstableApi::class)
 @Composable
@@ -105,10 +111,12 @@ fun TvPlayerScreen(
     pendingEpisodeName: String = "",
     hydrationSeq: Int = 0,
     pendingHistoryItem: WatchHistoryItem? = null,
+    offlineEntryId: String? = null,
     onSearchOtherSites: (String) -> Unit = {},
     onRequestDriveLogin: (String) -> Unit = { vm.startCloudQr(it) },
     onBack: () -> Unit,
 ) {
+    val isOfflineMode = offlineEntryId != null
     val context = LocalContext.current
     val activity = context as? Activity
     val resolve by vm.resolveState.collectAsState()
@@ -117,6 +125,7 @@ fun TvPlayerScreen(
     val follows by vm.follows.collectAsState()
     val danmakuEnabled by vm.danmakuEnabled.collectAsState()
     val hdrEnabled by vm.hdrEnabled.collectAsState()
+    val offlineEntries by vm.offlineCacheEntries.collectAsState()
 
     val activeDetail = remember(liveDetail, detail) {
         liveDetail?.takeIf {
@@ -167,6 +176,14 @@ fun TvPlayerScreen(
 
     val currentLine = activeDetail.playLines.getOrNull(lineIndex)
     val currentEp = currentLine?.episodes?.getOrNull(episodeIndex)
+    val activeOfflineEntry = remember(isOfflineMode, offlineEntries, currentEp?.url, offlineEntryId) {
+        if (!isOfflineMode) null
+        else {
+            val targetId = currentEp?.url?.takeIf { it.isNotBlank() } ?: offlineEntryId
+            offlineEntries.firstOrNull { it.entryId == targetId }
+        }
+    }
+    val latestOfflineEntryId by rememberUpdatedState(activeOfflineEntry?.entryId)
     val isCurrentLinePlaying = pState.isPlaying || pState.videoWidth > 0
 
     var danmakuSession by remember { mutableStateOf<DanmakuEpisodeSession?>(null) }
@@ -178,6 +195,8 @@ fun TvPlayerScreen(
     }
 
     LaunchedEffect(
+        isOfflineMode,
+        activeOfflineEntry?.entryId,
         danmakuEnabled,
         activeDetail.vodName,
         danmakuEpisodeName,
@@ -186,7 +205,13 @@ fun TvPlayerScreen(
     ) {
         danmakuSession = null
         danmakuComments = emptyList()
-        if (!danmakuEnabled || activeDetail.vodName.isBlank()) return@LaunchedEffect
+        if (!danmakuEnabled) return@LaunchedEffect
+        if (isOfflineMode) {
+            val entryId = activeOfflineEntry?.entryId ?: return@LaunchedEffect
+            danmakuComments = withContext(Dispatchers.IO) { vm.loadOfflineDanmaku(entryId) }
+            return@LaunchedEffect
+        }
+        if (activeDetail.vodName.isBlank()) return@LaunchedEffect
         val initPos = player.exoPlayer.currentPosition.coerceAtLeast(pendingResumeMs).coerceAtLeast(0L)
         val durSec = (player.exoPlayer.duration.takeIf { it > 0L } ?: 0L) / 1000L
         val session = DanmakuRepository.shared.resolveSession(
@@ -277,7 +302,12 @@ fun TvPlayerScreen(
             when (event) {
                 Lifecycle.Event.ON_STOP -> {
                     val st = player.state.value
-                    if (latestDetail.playLines.isNotEmpty() && st.positionMs > 2_000L && latestPendingResumeMs == 0L) {
+                    if (isOfflineMode) {
+                        val eid = latestOfflineEntryId
+                        if (eid != null && st.positionMs > 2_000L && latestPendingResumeMs == 0L) {
+                            vm.updateOfflineWatchProgress(eid, st.positionMs, st.durationMs)
+                        }
+                    } else if (latestDetail.playLines.isNotEmpty() && st.positionMs > 2_000L && latestPendingResumeMs == 0L) {
                         vm.recordPlaybackProgress(latestDetail, latestLineIndex, latestEpisodeIndex, st.positionMs, st.durationMs, triggerSync = true)
                     }
                     player.onAppBackgrounded(inPictureInPicture = false)
@@ -299,7 +329,12 @@ fun TvPlayerScreen(
         player.togglePlayPause()
         if (wasPlaying) {
             val st = player.state.value
-            if (activeDetail.playLines.isNotEmpty() && st.positionMs > 2_000L && pendingResumeMs == 0L) {
+            if (isOfflineMode) {
+                val eid = activeOfflineEntry?.entryId
+                if (eid != null && st.positionMs > 2_000L && pendingResumeMs == 0L) {
+                    vm.updateOfflineWatchProgress(eid, st.positionMs, st.durationMs)
+                }
+            } else if (activeDetail.playLines.isNotEmpty() && st.positionMs > 2_000L && pendingResumeMs == 0L) {
                 vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, st.positionMs, st.durationMs, triggerSync = true)
             } else {
                 vm.onPlayerPausedOrSwitched()
@@ -336,13 +371,20 @@ fun TvPlayerScreen(
     DisposableEffect(Unit) {
         onDispose {
             val st = player.state.value
-            if (latestDetail.playLines.isNotEmpty() && st.positionMs > 3_000L && latestPendingResumeMs == 0L) {
-                vm.recordPlaybackProgress(latestDetail, latestLineIndex, latestEpisodeIndex, st.positionMs, st.durationMs, triggerSync = true)
+            if (isOfflineMode) {
+                val eid = latestOfflineEntryId
+                if (eid != null && st.positionMs > 2_000L && latestPendingResumeMs == 0L) {
+                    vm.updateOfflineWatchProgress(eid, st.positionMs, st.durationMs)
+                }
             } else {
-                vm.onPlayerPausedOrSwitched()
+                if (latestDetail.playLines.isNotEmpty() && st.positionMs > 3_000L && latestPendingResumeMs == 0L) {
+                    vm.recordPlaybackProgress(latestDetail, latestLineIndex, latestEpisodeIndex, st.positionMs, st.durationMs, triggerSync = true)
+                } else {
+                    vm.onPlayerPausedOrSwitched()
+                }
+                val leavingEpUrl = latestDetail.playLines.getOrNull(latestLineIndex)?.episodes?.getOrNull(latestEpisodeIndex)?.url
+                vm.onPlayerExited(leavingEpUrl)
             }
-            val leavingEpUrl = latestDetail.playLines.getOrNull(latestLineIndex)?.episodes?.getOrNull(latestEpisodeIndex)?.url
-            vm.onPlayerExited(leavingEpUrl)
             player.release()
             activity?.window?.let { PlayerHdrWindowPolicy.restoreDefaultWindowPolicy(it) }
         }
@@ -358,7 +400,27 @@ fun TvPlayerScreen(
         }
     }
 
-    LaunchedEffect(resolve.resolveSeq, resolve.stream?.streamUrl) {
+    LaunchedEffect(isOfflineMode, activeOfflineEntry?.entryId) {
+        if (!isOfflineMode) return@LaunchedEffect
+        val entry = activeOfflineEntry ?: return@LaunchedEffect
+        val resumeMs = pendingResumeMs
+        pendingResumeMs = 0L
+        val mime = if (entry.streamKind == OfflineStreamKind.HLS) {
+            MimeTypes.APPLICATION_M3U8
+        } else {
+            entry.mimeType.takeIf { it.isNotBlank() }
+        }
+        player.open(
+            url = OfflineCacheController.buildOfflinePlaybackUri(entry),
+            startPositionMs = resumeMs,
+            headers = emptyMap(),
+            externalSubtitles = OfflineCacheController.buildOfflineSubtitles(entry),
+            mimeTypeOverride = mime,
+        )
+    }
+
+    LaunchedEffect(isOfflineMode, resolve.resolveSeq, resolve.stream?.streamUrl) {
+        if (isOfflineMode) return@LaunchedEffect
         val stream = resolve.stream ?: return@LaunchedEffect
         val url = stream.streamUrl
         if (url.isBlank()) return@LaunchedEffect
@@ -373,18 +435,26 @@ fun TvPlayerScreen(
     }
 
     // 1s progress poll & throughput telemetry (strictly honors user-selected line; NEVER auto-switches lines)
-    LaunchedEffect(activeDetail.playLines.size, lineIndex, episodeIndex) {
+    LaunchedEffect(isOfflineMode, activeOfflineEntry?.entryId, activeDetail.playLines.size, lineIndex, episodeIndex) {
         while (true) {
             delay(1000)
             player.pollProgress()
-            val stats = vm.repo.getProxyStats()
-            throughputText = formatTvSpeed(stats.bps.toLong())
             val st = player.state.value
-            if (activeDetail.playLines.isNotEmpty() && st.isPlaying && st.positionMs > 5_000L && pendingResumeMs == 0L) {
-                vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, st.positionMs, st.durationMs, triggerSync = false)
-            }
-            if ((st.isPlaying || st.videoWidth > 0) && stats.bps > 0uL) {
-                vm.markLinePlaybackHealthy(lineIndex, stats.bps.toLong())
+            if (isOfflineMode) {
+                throughputText = ""
+                val eid = activeOfflineEntry?.entryId
+                if (eid != null && st.isPlaying && st.positionMs > 3_000L && pendingResumeMs == 0L) {
+                    vm.updateOfflineWatchProgress(eid, st.positionMs, st.durationMs)
+                }
+            } else {
+                val stats = vm.repo.getProxyStats()
+                throughputText = formatTvSpeed(stats.bps.toLong())
+                if (activeDetail.playLines.isNotEmpty() && st.isPlaying && st.positionMs > 5_000L && pendingResumeMs == 0L) {
+                    vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, st.positionMs, st.durationMs, triggerSync = false)
+                }
+                if ((st.isPlaying || st.videoWidth > 0) && stats.bps > 0uL) {
+                    vm.markLinePlaybackHealthy(lineIndex, stats.bps.toLong())
+                }
             }
         }
     }
@@ -702,6 +772,17 @@ fun TvPlayerScreen(
                                         )
                                     }
                                 }
+                                if (isOfflineMode) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(TvCinema.AccentCyanSoft)
+                                            .border(0.8.dp, TvCinema.AccentCyanBorder, RoundedCornerShape(6.dp))
+                                            .padding(horizontal = 8.dp, vertical = 2.dp),
+                                    ) {
+                                        Text("本地离线", color = TvCinema.AccentCyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                }
                                 if (throughputText.isNotEmpty()) {
                                     Text(
                                         throughputText,
@@ -847,6 +928,7 @@ fun TvPlayerScreen(
                                 TvPlayerDrawer.EPISODES -> "选择剧集"
                                 TvPlayerDrawer.LINES -> "切换线路"
                                 TvPlayerDrawer.SETTINGS -> "播放设置"
+                                TvPlayerDrawer.CACHE -> "离线缓存选集"
                                 TvPlayerDrawer.NONE -> ""
                             },
                             color = TvCinema.TextPrimary,
@@ -864,10 +946,16 @@ fun TvPlayerScreen(
                                     val isSelected = idx == episodeIndex
                                     TvFocusCard(
                                         onClick = {
-                                            episodeIndex = idx
-                                            pendingResumeMs = 0L
-                                            vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, 0L, 0L, triggerSync = true)
-                                            vm.resolveEpisode(activeDetail, lineIndex, episodeIndex)
+                                            if (isOfflineMode) {
+                                                val nextEntry = offlineEntries.firstOrNull { it.entryId == ep.url }
+                                                episodeIndex = idx
+                                                pendingResumeMs = nextEntry?.lastPositionMs ?: 0L
+                                            } else {
+                                                episodeIndex = idx
+                                                pendingResumeMs = 0L
+                                                vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, 0L, 0L, triggerSync = true)
+                                                vm.resolveEpisode(activeDetail, lineIndex, episodeIndex)
+                                            }
                                             drawer = TvPlayerDrawer.NONE
                                         },
                                         selected = isSelected,
@@ -965,16 +1053,51 @@ fun TvPlayerScreen(
                         }
                         TvPlayerDrawer.SETTINGS -> {
                             LazyColumn(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                                item {
-                                    Text("剧集追更", color = TvCinema.TextMuted, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                                    Spacer(Modifier.height(8.dp))
-                                    TvCinemaFollowButton(
-                                        isFollowed = isFollowed,
-                                        followedLabel = "已追更（点击取消）",
-                                        unfollowedLabel = "追更本剧",
-                                        onClick = { vm.toggleFollow(activeDetail) },
-                                        modifier = Modifier.fillMaxWidth(),
-                                    )
+                                if (!isOfflineMode) {
+                                    item {
+                                        Text("剧集追更", color = TvCinema.TextMuted, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                                        Spacer(Modifier.height(8.dp))
+                                        TvCinemaFollowButton(
+                                            isFollowed = isFollowed,
+                                            followedLabel = "已追更（点击取消）",
+                                            unfollowedLabel = "追更本剧",
+                                            onClick = { vm.toggleFollow(activeDetail) },
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                    }
+                                    if ((currentLine?.episodes?.size ?: 0) > 0) {
+                                        item {
+                                            TvFocusCard(
+                                                onClick = { drawer = TvPlayerDrawer.CACHE },
+                                                cornerRadius = 12.dp,
+                                                scaleOnFocus = 1.03f,
+                                                modifier = Modifier.fillMaxWidth(),
+                                            ) { focused ->
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth().padding(14.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                ) {
+                                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                                        Icon(
+                                                            Icons.Rounded.DownloadForOffline,
+                                                            null,
+                                                            tint = TvCinema.AccentCyan,
+                                                            modifier = Modifier.size(18.dp),
+                                                        )
+                                                        Spacer(Modifier.width(8.dp))
+                                                        Text(
+                                                            "缓存视频到本机",
+                                                            color = if (focused) TvCinema.AccentCyan else TvCinema.TextPrimary,
+                                                            fontSize = 15.sp,
+                                                            fontWeight = FontWeight.Medium,
+                                                        )
+                                                    }
+                                                    Text("选集", color = TvCinema.TextMuted, fontSize = 13.sp)
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                                 item {
                                     Text("弹幕", color = TvCinema.TextMuted, fontSize = 13.sp, fontWeight = FontWeight.Medium)
@@ -1083,20 +1206,22 @@ fun TvPlayerScreen(
                                         }
                                     }
                                 }
-                                item {
-                                    TvFocusCard(
-                                        onClick = { drawer = TvPlayerDrawer.LINES },
-                                        cornerRadius = 12.dp,
-                                        scaleOnFocus = 1.03f,
-                                        modifier = Modifier.fillMaxWidth(),
-                                    ) { focused ->
-                                        Text(
-                                            "切换播放线路 (${activeDetail.playLines.size} 条)",
-                                            color = if (focused) TvCinema.AccentCyan else TvCinema.TextPrimary,
-                                            fontSize = 15.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            modifier = Modifier.padding(14.dp),
-                                        )
+                                if (!isOfflineMode) {
+                                    item {
+                                        TvFocusCard(
+                                            onClick = { drawer = TvPlayerDrawer.LINES },
+                                            cornerRadius = 12.dp,
+                                            scaleOnFocus = 1.03f,
+                                            modifier = Modifier.fillMaxWidth(),
+                                        ) { focused ->
+                                            Text(
+                                                "切换播放线路 (${activeDetail.playLines.size} 条)",
+                                                color = if (focused) TvCinema.AccentCyan else TvCinema.TextPrimary,
+                                                fontSize = 15.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                modifier = Modifier.padding(14.dp),
+                                            )
+                                        }
                                     }
                                 }
                                 if (pState.audioTracks.size > 1) {
@@ -1166,6 +1291,16 @@ fun TvPlayerScreen(
                                     }
                                 }
                             }
+                        }
+                        TvPlayerDrawer.CACHE -> {
+                            TvCachePickerDrawerContent(
+                                vm = vm,
+                                detail = activeDetail,
+                                lineIndex = lineIndex,
+                                currentEpisodeIndex = episodeIndex,
+                                onDismiss = { drawer = TvPlayerDrawer.NONE },
+                                onOpenCacheManager = { vm.openOfflineCacheManager() },
+                            )
                         }
                         TvPlayerDrawer.NONE -> {}
                     }

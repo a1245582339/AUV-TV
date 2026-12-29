@@ -680,6 +680,78 @@ class DanmakuEpisodeSession(
             return comments
         }
     }
+
+    /**
+     * Fetches ALL danmaku segments for the entire episode (bounded 4-way concurrency) so offline
+     * video caches play back full-episode danmaku cleanly without any network connection.
+     */
+    suspend fun fetchAllComments(durationSecHint: Int = 0): List<DanmakuComment> {
+        val durSec = max(match.durationSec, durationSecHint).let { if (it > 0) it else 3600 }
+        val allSegKeys: List<String> = when (match.platform) {
+            "bili" -> listOf("all")
+            "iqiyi" -> {
+                val maxSeg = ((durSec / 300) + 2).coerceIn(1, 60)
+                (1..maxSeg).map { it.toString() }
+            }
+            "qq" -> match.qqSegments.entries.sortedBy { it.key }.map { it.value }
+            "mgtv" -> {
+                val maxMin = ((durSec / 60) + 1).coerceIn(1, 240)
+                (0..maxMin).map { it.toString() }
+            }
+            else -> emptyList()
+        }
+        if (allSegKeys.isEmpty()) return comments
+
+        val missing = mutex.withLock {
+            allSegKeys.filter { it !in loadedSegKeys && it !in inFlightSegKeys }.also {
+                inFlightSegKeys.addAll(it)
+            }
+        }
+        if (missing.isEmpty()) return comments
+
+        try {
+            for (batch in missing.chunked(4)) {
+                val pairs = coroutineScope {
+                    batch.map { segKey ->
+                        async(Dispatchers.IO) {
+                            segKey to runCatching { fetcher.fetchSegmentComments(match, segKey) }
+                                .getOrDefault(emptyList())
+                        }
+                    }.awaitAll()
+                }
+                mutex.withLock {
+                    for ((segKey, list) in pairs) {
+                        inFlightSegKeys.remove(segKey)
+                        loadedSegKeys.add(segKey)
+                        if (list.isNotEmpty()) {
+                            commentsBySeg[segKey] = list
+                        }
+                    }
+                }
+            }
+            return mutex.withLock {
+                val seen = HashSet<String>()
+                val merged = ArrayList<DanmakuComment>(commentsBySeg.values.sumOf { it.size })
+                for (segList in commentsBySeg.values) {
+                    for (item in segList) {
+                        val dedup = "${item.timeMs / 500L}:${item.mode}:${item.text}"
+                        if (seen.add(dedup)) {
+                            merged.add(item)
+                        }
+                    }
+                }
+                merged.sortBy { it.timeMs }
+                comments = merged
+                merged
+            }
+        } catch (ce: CancellationException) {
+            mutex.withLock { inFlightSegKeys.removeAll(missing.toSet()) }
+            throw ce
+        } catch (_: Throwable) {
+            mutex.withLock { inFlightSegKeys.removeAll(missing.toSet()) }
+            return comments
+        }
+    }
 }
 
 class DanmakuRepository(

@@ -67,6 +67,7 @@ import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.Audiotrack
 import androidx.compose.material.icons.rounded.Brightness6
+import androidx.compose.material.icons.rounded.DownloadForOffline
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.FastRewind
 import androidx.compose.material.icons.rounded.Forward10
@@ -130,6 +131,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.media3.common.C
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
@@ -146,15 +148,20 @@ import com.auv.core.DanmakuStageEngine
 import com.auv.core.ExternalSubtitle
 import com.auv.core.MediaTitleNormalizer
 import com.auv.core.NetdiskProviderResolver
+import com.auv.core.OfflineCacheController
+import com.auv.core.OfflineCacheStatus
+import com.auv.core.OfflineStreamKind
 import com.auv.core.PlayerGestureMath
 import com.auv.core.PlayerHdrWindowPolicy
 import com.auv.core.PlayerSlideGestureMode
 import com.auv.core.StreamProbeResult
 import com.auv.core.VodDetail
 import com.auv.core.WatchHistoryItem
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
-private enum class PlayerSheet { NONE, EPISODES, LINES, SPEED, TRACKS, MORE }
+private enum class PlayerSheet { NONE, EPISODES, LINES, SPEED, TRACKS, MORE, CACHE }
 
 private data class SlideGestureHudState(
     val mode: PlayerSlideGestureMode = PlayerSlideGestureMode.NONE,
@@ -176,10 +183,12 @@ fun MobilePlayerScreen(
     pendingEpisodeName: String = "",
     hydrationSeq: Int = 0,
     pendingHistoryItem: WatchHistoryItem? = null,
+    offlineEntryId: String? = null,
     onSearchOtherSites: (String) -> Unit = {},
     onRequestDriveLogin: (String) -> Unit = { vm.startCloudQr(it) },
     onBack: () -> Unit,
 ) {
+    val isOfflineMode = offlineEntryId != null
     val context = LocalContext.current
     val activity = context as? Activity
     val resolveState by vm.playerResolve.collectAsState()
@@ -188,6 +197,7 @@ fun MobilePlayerScreen(
     val follows by vm.follows.collectAsState()
     val danmakuEnabled by vm.danmakuEnabled.collectAsState()
     val hdrEnabled by vm.hdrEnabled.collectAsState()
+    val offlineEntries by vm.offlineCacheEntries.collectAsState()
     val notifPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { _ -> }
@@ -318,6 +328,18 @@ fun MobilePlayerScreen(
 
     val currentLine = activeDetail.playLines.getOrNull(lineIndex)
     val currentEp = currentLine?.episodes?.getOrNull(episodeIndex)
+    val activeOfflineEntry = remember(isOfflineMode, offlineEntries, currentEp?.url, offlineEntryId) {
+        if (!isOfflineMode) null
+        else {
+            val targetId = currentEp?.url?.takeIf { it.isNotBlank() } ?: offlineEntryId
+            offlineEntries.firstOrNull { it.entryId == targetId }
+        }
+    }
+    val latestOfflineEntryId by rememberUpdatedState(activeOfflineEntry?.entryId)
+    val currentEpCacheEntry = remember(isOfflineMode, offlineEntries, currentEp?.url, activeDetail.vodName) {
+        if (isOfflineMode || currentEp == null) null
+        else offlineEntries.firstOrNull { it.episodeUrl == currentEp.url }
+    }
     val isCurrentLinePlaying = playbackState.isPlaying || playbackState.videoWidth > 0
 
     val playerLineScope = "${activeDetail.siteKey}:${activeDetail.vodId}:$lineIndex"
@@ -348,6 +370,8 @@ fun MobilePlayerScreen(
     }
 
     LaunchedEffect(
+        isOfflineMode,
+        activeOfflineEntry?.entryId,
         danmakuEnabled,
         activeDetail.vodName,
         danmakuEpisodeName,
@@ -356,7 +380,13 @@ fun MobilePlayerScreen(
     ) {
         danmakuSession = null
         danmakuComments = emptyList()
-        if (!danmakuEnabled || activeDetail.vodName.isBlank()) return@LaunchedEffect
+        if (!danmakuEnabled) return@LaunchedEffect
+        if (isOfflineMode) {
+            val entryId = activeOfflineEntry?.entryId ?: return@LaunchedEffect
+            danmakuComments = withContext(Dispatchers.IO) { vm.loadOfflineDanmaku(entryId) }
+            return@LaunchedEffect
+        }
+        if (activeDetail.vodName.isBlank()) return@LaunchedEffect
         val initPos = player.exoPlayer.currentPosition.coerceAtLeast(pendingResumeMs).coerceAtLeast(0L)
         val durSec = (player.exoPlayer.duration.takeIf { it > 0L } ?: 0L) / 1000L
         val session = DanmakuRepository.shared.resolveSession(
@@ -449,7 +479,12 @@ fun MobilePlayerScreen(
                     val inPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
                         activity?.isInPictureInPictureMode == true
                     val st = player.state.value
-                    if (latestDetail.playLines.isNotEmpty() && st.positionMs > 2_000L && latestPendingResumeMs == 0L) {
+                    if (isOfflineMode) {
+                        val eid = latestOfflineEntryId
+                        if (eid != null && st.positionMs > 2_000L && latestPendingResumeMs == 0L) {
+                            vm.updateOfflineWatchProgress(eid, st.positionMs, st.durationMs)
+                        }
+                    } else if (latestDetail.playLines.isNotEmpty() && st.positionMs > 2_000L && latestPendingResumeMs == 0L) {
                         vm.recordPlaybackProgress(latestDetail, latestLineIndex, latestEpisodeIndex, st.positionMs, st.durationMs, triggerSync = true)
                     }
                     player.onAppBackgrounded(inPictureInPicture = inPip)
@@ -473,7 +508,12 @@ fun MobilePlayerScreen(
         player.togglePlayPause()
         if (wasPlaying) {
             val st = player.state.value
-            if (activeDetail.playLines.isNotEmpty() && st.positionMs > 2_000L && pendingResumeMs == 0L) {
+            if (isOfflineMode) {
+                val eid = activeOfflineEntry?.entryId
+                if (eid != null && st.positionMs > 2_000L && pendingResumeMs == 0L) {
+                    vm.updateOfflineWatchProgress(eid, st.positionMs, st.durationMs)
+                }
+            } else if (activeDetail.playLines.isNotEmpty() && st.positionMs > 2_000L && pendingResumeMs == 0L) {
                 vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, st.positionMs, st.durationMs, triggerSync = true)
             } else {
                 vm.onPlayerPausedOrSwitched()
@@ -543,13 +583,20 @@ fun MobilePlayerScreen(
     DisposableEffect(Unit) {
         onDispose {
             val st = player.state.value
-            if (latestDetail.playLines.isNotEmpty() && st.positionMs > 3_000L && latestPendingResumeMs == 0L) {
-                vm.recordPlaybackProgress(latestDetail, latestLineIndex, latestEpisodeIndex, st.positionMs, st.durationMs, triggerSync = true)
+            if (isOfflineMode) {
+                val eid = latestOfflineEntryId
+                if (eid != null && st.positionMs > 2_000L && latestPendingResumeMs == 0L) {
+                    vm.updateOfflineWatchProgress(eid, st.positionMs, st.durationMs)
+                }
             } else {
-                vm.onPlayerPausedOrSwitched()
+                if (latestDetail.playLines.isNotEmpty() && st.positionMs > 3_000L && latestPendingResumeMs == 0L) {
+                    vm.recordPlaybackProgress(latestDetail, latestLineIndex, latestEpisodeIndex, st.positionMs, st.durationMs, triggerSync = true)
+                } else {
+                    vm.onPlayerPausedOrSwitched()
+                }
+                val leavingEpUrl = latestDetail.playLines.getOrNull(latestLineIndex)?.episodes?.getOrNull(latestEpisodeIndex)?.url
+                vm.onPlayerExited(leavingEpUrl)
             }
-            val leavingEpUrl = latestDetail.playLines.getOrNull(latestLineIndex)?.episodes?.getOrNull(latestEpisodeIndex)?.url
-            vm.onPlayerExited(leavingEpUrl)
             player.release()
             if (activity != null) {
                 activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
@@ -572,7 +619,27 @@ fun MobilePlayerScreen(
         }
     }
 
-    LaunchedEffect(resolveState.resolveSeq, resolveState.stream?.streamUrl) {
+    LaunchedEffect(isOfflineMode, activeOfflineEntry?.entryId) {
+        if (!isOfflineMode) return@LaunchedEffect
+        val entry = activeOfflineEntry ?: return@LaunchedEffect
+        val resumeMs = pendingResumeMs
+        pendingResumeMs = 0L
+        val mime = if (entry.streamKind == OfflineStreamKind.HLS) {
+            MimeTypes.APPLICATION_M3U8
+        } else {
+            entry.mimeType.takeIf { it.isNotBlank() }
+        }
+        player.open(
+            url = OfflineCacheController.buildOfflinePlaybackUri(entry),
+            startPositionMs = resumeMs,
+            headers = emptyMap(),
+            externalSubtitles = OfflineCacheController.buildOfflineSubtitles(entry),
+            mimeTypeOverride = mime,
+        )
+    }
+
+    LaunchedEffect(isOfflineMode, resolveState.resolveSeq, resolveState.stream?.streamUrl) {
+        if (isOfflineMode) return@LaunchedEffect
         val stream = resolveState.stream ?: return@LaunchedEffect
         val url = stream.streamUrl
         if (url.isBlank()) return@LaunchedEffect
@@ -587,18 +654,26 @@ fun MobilePlayerScreen(
     }
 
     // Progress polling & throughput telemetry (strictly honors user-selected line; NEVER auto-switches lines)
-    LaunchedEffect(activeDetail.playLines.size, lineIndex, episodeIndex) {
+    LaunchedEffect(isOfflineMode, activeOfflineEntry?.entryId, activeDetail.playLines.size, lineIndex, episodeIndex) {
         while (true) {
             delay(1000)
             player.pollProgress()
-            val stats = vm.repo.getProxyStats()
-            throughputText = formatSpeed(stats.bps.toLong())
             val st = player.state.value
-            if (activeDetail.playLines.isNotEmpty() && st.positionMs > 5_000L && st.isPlaying && pendingResumeMs == 0L) {
-                vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, st.positionMs, st.durationMs, triggerSync = false)
-            }
-            if ((st.isPlaying || st.videoWidth > 0) && stats.bps > 0uL) {
-                vm.markLinePlaybackHealthy(lineIndex, stats.bps.toLong())
+            if (isOfflineMode) {
+                throughputText = ""
+                val eid = activeOfflineEntry?.entryId
+                if (eid != null && st.positionMs > 3_000L && st.isPlaying && pendingResumeMs == 0L) {
+                    vm.updateOfflineWatchProgress(eid, st.positionMs, st.durationMs)
+                }
+            } else {
+                val stats = vm.repo.getProxyStats()
+                throughputText = formatSpeed(stats.bps.toLong())
+                if (activeDetail.playLines.isNotEmpty() && st.positionMs > 5_000L && st.isPlaying && pendingResumeMs == 0L) {
+                    vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, st.positionMs, st.durationMs, triggerSync = false)
+                }
+                if ((st.isPlaying || st.videoWidth > 0) && stats.bps > 0uL) {
+                    vm.markLinePlaybackHealthy(lineIndex, stats.bps.toLong())
+                }
             }
         }
     }
@@ -1152,6 +1227,17 @@ fun MobilePlayerScreen(
                                             )
                                         }
                                     }
+                                    if (isOfflineMode) {
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(5.dp))
+                                                .background(CinemaTheme.AccentCyanSoft)
+                                                .border(0.65.dp, CinemaTheme.AccentCyanBorder, RoundedCornerShape(5.dp))
+                                                .padding(horizontal = 6.dp, vertical = 1.dp),
+                                        ) {
+                                            Text("本地离线", color = CinemaTheme.AccentCyan, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                        }
+                                    }
                                     if (throughputText.isNotEmpty()) {
                                         Text(throughputText, color = CinemaTheme.AccentCyan, fontSize = 11.sp)
                                     }
@@ -1161,7 +1247,22 @@ fun MobilePlayerScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(2.dp),
                             ) {
-                                if (isFullscreen) {
+                                if (isFullscreen && !isOfflineMode) {
+                                    if ((currentLine?.episodes?.size ?: 0) > 0) {
+                                        IconButton(
+                                            onClick = { activeSheet = PlayerSheet.CACHE },
+                                            modifier = Modifier.size(38.dp),
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.DownloadForOffline,
+                                                "缓存视频",
+                                                tint = if (currentEpCacheEntry?.isCompleted == true) CinemaTheme.Success
+                                                else if (activeSheet == PlayerSheet.CACHE) CinemaTheme.AccentCyan
+                                                else CinemaTheme.TextPrimary,
+                                                modifier = Modifier.size(20.dp),
+                                            )
+                                        }
+                                    }
                                     CinemaFollowButton(
                                         isFollowed = isFollowed,
                                         compact = true,
@@ -1324,10 +1425,18 @@ fun MobilePlayerScreen(
                                     if (hasNext) {
                                         IconButton(
                                             onClick = {
-                                                episodeIndex += 1
-                                                pendingResumeMs = 0L
-                                                vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, 0L, 0L, triggerSync = true)
-                                                vm.resolveCurrentEpisode(activeDetail, lineIndex, episodeIndex)
+                                                val nextIdx = episodeIndex + 1
+                                                if (isOfflineMode) {
+                                                    val nextEntryId = currentLine?.episodes?.getOrNull(nextIdx)?.url
+                                                    val nextEntry = offlineEntries.firstOrNull { it.entryId == nextEntryId }
+                                                    episodeIndex = nextIdx
+                                                    pendingResumeMs = nextEntry?.lastPositionMs ?: 0L
+                                                } else {
+                                                    episodeIndex = nextIdx
+                                                    pendingResumeMs = 0L
+                                                    vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, 0L, 0L, triggerSync = true)
+                                                    vm.resolveCurrentEpisode(activeDetail, lineIndex, episodeIndex)
+                                                }
                                             },
                                             modifier = Modifier.size(36.dp),
                                         ) {
@@ -1487,50 +1596,98 @@ fun MobilePlayerScreen(
                                 }
                             }
                         }
-                        Spacer(Modifier.width(12.dp))
-                        CinemaFollowButton(
-                            isFollowed = isFollowed,
-                            compact = true,
-                            onClick = handleToggleFollow,
-                        )
+                        if (!isOfflineMode) {
+                            Spacer(Modifier.width(8.dp))
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                if ((currentLine?.episodes?.size ?: 0) > 0) {
+                                    val cacheLbl = when (currentEpCacheEntry?.status) {
+                                        OfflineCacheStatus.COMPLETED -> "已缓存"
+                                        OfflineCacheStatus.DOWNLOADING,
+                                        OfflineCacheStatus.RESOLVING,
+                                        OfflineCacheStatus.QUEUED -> "缓存中"
+                                        else -> "缓存"
+                                    }
+                                    val cacheHighlighted = currentEpCacheEntry?.isCompleted == true || currentEpCacheEntry?.isActive == true
+                                    Row(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .then(
+                                                if (cacheHighlighted) Modifier.cyanSelectedGlass(RoundedCornerShape(999.dp))
+                                                else Modifier.frostedGlass(RoundedCornerShape(999.dp)),
+                                            )
+                                            .clickable { activeSheet = PlayerSheet.CACHE }
+                                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.DownloadForOffline,
+                                            contentDescription = "缓存视频",
+                                            tint = if (currentEpCacheEntry?.isCompleted == true) CinemaTheme.Success
+                                            else if (cacheHighlighted) CinemaTheme.AccentCyan
+                                            else CinemaTheme.TextPrimary,
+                                            modifier = Modifier.size(15.dp),
+                                        )
+                                        Spacer(Modifier.width(4.dp))
+                                        Text(
+                                            cacheLbl,
+                                            color = if (currentEpCacheEntry?.isCompleted == true) CinemaTheme.Success
+                                            else if (cacheHighlighted) CinemaTheme.AccentCyan
+                                            else CinemaTheme.TextPrimary,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                    }
+                                }
+                                CinemaFollowButton(
+                                    isFollowed = isFollowed,
+                                    compact = true,
+                                    onClick = handleToggleFollow,
+                                )
+                            }
+                        }
                     }
 
-                    Spacer(Modifier.height(14.dp))
+                    if (!isOfflineMode) {
+                        Spacer(Modifier.height(14.dp))
 
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        itemsIndexed(activeDetail.playLines) { idx, line ->
-                            val probe = lineProbes[idx]
-                            val playingThisLine = idx == lineIndex && isCurrentLinePlaying
-                            val failedThisLine = idx in failedLines && !playingThisLine
-                            val isDead = AuvMediaPlayer.shouldShowLineUnavailable(
-                                probe = probe,
-                                playbackFailed = failedThisLine,
-                                isPlayingNow = playingThisLine,
-                            )
-                            val label = AuvMediaPlayer.formatLinePillLabel(
-                                lineName = line.name,
-                                probe = probe,
-                                playbackFailed = failedThisLine,
-                                isPlayingNow = playingThisLine,
-                            )
-                            Box(modifier = Modifier.alpha(if (isDead) 0.55f else 1f)) {
-                                CinemaFilterPill(
-                                    label = label,
-                                    selected = idx == lineIndex,
-                                    onClick = {
-                                        val savedPos = player.state.value.positionMs.takeIf { it > 2_000L } ?: 0L
-                                        val matchedEp = MediaTitleNormalizer.findMatchingEpisodeIndex(
-                                            line.episodes,
-                                            episodeIndex,
-                                            currentEp?.name.orEmpty(),
-                                        )
-                                        failedLines.remove(idx)
-                                        pendingResumeMs = savedPos
-                                        lineIndex = idx
-                                        episodeIndex = matchedEp
-                                        vm.resolveCurrentEpisode(activeDetail, lineIndex, episodeIndex)
-                                    },
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            itemsIndexed(activeDetail.playLines) { idx, line ->
+                                val probe = lineProbes[idx]
+                                val playingThisLine = idx == lineIndex && isCurrentLinePlaying
+                                val failedThisLine = idx in failedLines && !playingThisLine
+                                val isDead = AuvMediaPlayer.shouldShowLineUnavailable(
+                                    probe = probe,
+                                    playbackFailed = failedThisLine,
+                                    isPlayingNow = playingThisLine,
                                 )
+                                val label = AuvMediaPlayer.formatLinePillLabel(
+                                    lineName = line.name,
+                                    probe = probe,
+                                    playbackFailed = failedThisLine,
+                                    isPlayingNow = playingThisLine,
+                                )
+                                Box(modifier = Modifier.alpha(if (isDead) 0.55f else 1f)) {
+                                    CinemaFilterPill(
+                                        label = label,
+                                        selected = idx == lineIndex,
+                                        onClick = {
+                                            val savedPos = player.state.value.positionMs.takeIf { it > 2_000L } ?: 0L
+                                            val matchedEp = MediaTitleNormalizer.findMatchingEpisodeIndex(
+                                                line.episodes,
+                                                episodeIndex,
+                                                currentEp?.name.orEmpty(),
+                                            )
+                                            failedLines.remove(idx)
+                                            pendingResumeMs = savedPos
+                                            lineIndex = idx
+                                            episodeIndex = matchedEp
+                                            vm.resolveCurrentEpisode(activeDetail, lineIndex, episodeIndex)
+                                        },
+                                    )
+                                }
                             }
                         }
                     }
@@ -1568,10 +1725,16 @@ fun MobilePlayerScreen(
                                     expandedPortraitEpisodes[idx] = !(expandedPortraitEpisodes[idx] == true)
                                 },
                                 onClick = {
-                                    episodeIndex = idx
-                                    pendingResumeMs = 0L
-                                    vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, 0L, 0L, triggerSync = true)
-                                    vm.resolveCurrentEpisode(activeDetail, lineIndex, episodeIndex)
+                                    if (isOfflineMode) {
+                                        val nextEntry = offlineEntries.firstOrNull { it.entryId == ep.url }
+                                        episodeIndex = idx
+                                        pendingResumeMs = nextEntry?.lastPositionMs ?: 0L
+                                    } else {
+                                        episodeIndex = idx
+                                        pendingResumeMs = 0L
+                                        vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, 0L, 0L, triggerSync = true)
+                                        vm.resolveCurrentEpisode(activeDetail, lineIndex, episodeIndex)
+                                    }
                                 },
                                 shape = RoundedCornerShape(12.dp),
                             )
@@ -1710,10 +1873,16 @@ fun MobilePlayerScreen(
                                         expandedSheetEps[idx] = !(expandedSheetEps[idx] == true)
                                     },
                                     onClick = {
-                                        episodeIndex = idx
-                                        pendingResumeMs = 0L
-                                        vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, 0L, 0L, triggerSync = true)
-                                        vm.resolveCurrentEpisode(activeDetail, lineIndex, episodeIndex)
+                                        if (isOfflineMode) {
+                                            val nextEntry = offlineEntries.firstOrNull { it.entryId == ep.url }
+                                            episodeIndex = idx
+                                            pendingResumeMs = nextEntry?.lastPositionMs ?: 0L
+                                        } else {
+                                            episodeIndex = idx
+                                            pendingResumeMs = 0L
+                                            vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, 0L, 0L, triggerSync = true)
+                                            vm.resolveCurrentEpisode(activeDetail, lineIndex, episodeIndex)
+                                        }
                                         activeSheet = PlayerSheet.NONE
                                     },
                                     shape = RoundedCornerShape(10.dp),
@@ -1884,7 +2053,30 @@ fun MobilePlayerScreen(
                                 }
                             }
 
-                            if (!isFullscreen && activeDetail.playLines.size > 1) {
+                            if (!isOfflineMode && (currentLine?.episodes?.size ?: 0) > 0) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .frostedGlass(RoundedCornerShape(12.dp))
+                                        .clickable { activeSheet = PlayerSheet.CACHE }
+                                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(Icons.Rounded.DownloadForOffline, null, tint = CinemaTheme.AccentCyan, modifier = Modifier.size(17.dp))
+                                        Spacer(Modifier.width(8.dp))
+                                        Text("缓存视频", color = CinemaTheme.TextPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                                    }
+                                    Text(
+                                        if (currentEpCacheEntry?.isCompleted == true) "本集已缓存" else "选集离线观看",
+                                        color = if (currentEpCacheEntry?.isCompleted == true) CinemaTheme.Success else CinemaTheme.TextMuted,
+                                        fontSize = 12.sp,
+                                    )
+                                }
+                            }
+
+                            if (!isOfflineMode && !isFullscreen && activeDetail.playLines.size > 1) {
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -1909,6 +2101,16 @@ fun MobilePlayerScreen(
                                 }
                             }
                         }
+                    }
+                    PlayerSheet.CACHE -> {
+                        MobileCachePickerSheetContent(
+                            vm = vm,
+                            detail = activeDetail,
+                            lineIndex = lineIndex,
+                            currentEpisodeIndex = episodeIndex,
+                            onDismiss = { activeSheet = PlayerSheet.NONE },
+                            onOpenCacheManager = { vm.openOfflineCacheManager() },
+                        )
                     }
                     PlayerSheet.NONE -> {}
                 }

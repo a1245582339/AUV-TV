@@ -1314,6 +1314,64 @@ export class DanmakuEpisodeSession {
       for (const k of needed) this.inFlight.delete(k);
     }
   }
+
+  /**
+   * Pulls every danmaku segment across the full episode (with bounded 4-way concurrency)
+   * so offline video caching can persist complete episode danmaku locally.
+   */
+  async fetchAllComments(durationSecHint = 0, signal?: AbortSignal): Promise<DanmakuComment[]> {
+    const durationSec = Math.max(durationSecHint, this.match.durationSec || 0, 3600);
+    let allKeys: string[] = [];
+    if (this.match.platform === 'bili') {
+      allKeys = ['all'];
+    } else if (this.match.platform === 'iqiyi') {
+      const maxPart = Math.min(Math.max(Math.ceil(durationSec / 300), 1), 40);
+      for (let p = 1; p <= maxPart; p++) allKeys.push(String(p));
+    } else if (this.match.platform === 'qq') {
+      allKeys = Object.entries(this.match.qqSegments || {})
+        .map(([k, v]) => [Number(k), v] as const)
+        .sort((a, b) => a[0] - b[0])
+        .map(([, name]) => name);
+    } else if (this.match.platform === 'mgtv') {
+      const maxMin = Math.min(Math.max(Math.ceil(durationSec / 60), 1), 180);
+      for (let m = 0; m <= maxMin; m++) allKeys.push(String(m));
+    }
+
+    const pending = allKeys.filter((k) => !this.loaded.has(k));
+    const concurrency = 4;
+    let cursor = 0;
+
+    const worker = async () => {
+      while (cursor < pending.length) {
+        if (signal?.aborted) return;
+        const segKey = pending[cursor++];
+        if (!segKey || this.loaded.has(segKey)) continue;
+        this.inFlight.add(segKey);
+        try {
+          const items = await fetchSegmentComments(this.match, segKey, signal).catch(() => []);
+          if (!signal?.aborted) {
+            this.loaded.add(segKey);
+            if (items.length > 0) this.segComments.set(segKey, items);
+          }
+        } finally {
+          this.inFlight.delete(segKey);
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: Math.min(concurrency, pending.length) }, () => worker()));
+
+    const dedup = new Map<string, DanmakuComment>();
+    for (const arr of this.segComments.values()) {
+      for (const item of arr) {
+        const key = `${Math.floor(item.timeMs / 200)}:${item.text}`;
+        if (!dedup.has(key)) dedup.set(key, item);
+      }
+    }
+    const merged = Array.from(dedup.values()).sort((a, b) => a.timeMs - b.timeMs);
+    this.comments = merged;
+    return merged;
+  }
 }
 
 const sessionCache = new Map<string, DanmakuEpisodeSession>();

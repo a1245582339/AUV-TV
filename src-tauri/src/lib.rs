@@ -2,9 +2,14 @@ pub mod java_spider;
 pub mod local_proxy;
 pub mod mpv_ffi;
 pub mod mpv_player;
+pub mod offline_vault;
 
 use java_spider::{JavaSpiderInvokeRequest, JavaSpiderState, JavaSpiderStatus};
 use mpv_player::{MpvAvailability, MpvExternalSubtitle, MpvPlaybackState, MpvState};
+use offline_vault::{
+    OfflineCacheEnqueueInput, OfflineCacheEntry, OfflineCacheStats, OfflineDanmakuItem,
+    OfflinePlaybackInfo, OfflineResolvedStreamInput, OfflineVaultState,
+};
 use serde::Serialize;
 use std::sync::{
     atomic::{AtomicU16, Ordering},
@@ -343,6 +348,137 @@ async fn java_spider_invoke(
     state.invoke(&app, req).await
 }
 
+// --- Desktop App-Private Encrypted Offline Video Vault commands ---
+
+#[tauri::command]
+async fn offline_cache_list(
+    state: tauri::State<'_, OfflineVaultState>,
+) -> Result<Vec<OfflineCacheEntry>, String> {
+    state.list()
+}
+
+#[tauri::command]
+async fn offline_cache_stats(
+    state: tauri::State<'_, OfflineVaultState>,
+) -> Result<OfflineCacheStats, String> {
+    state.stats()
+}
+
+#[tauri::command]
+async fn offline_cache_enqueue(
+    state: tauri::State<'_, OfflineVaultState>,
+    entries: Vec<OfflineCacheEnqueueInput>,
+) -> Result<Vec<OfflineCacheEntry>, String> {
+    state.enqueue(entries)
+}
+
+#[tauri::command]
+async fn offline_cache_mark_resolving(
+    state: tauri::State<'_, OfflineVaultState>,
+    entry_id: String,
+) -> Result<Vec<OfflineCacheEntry>, String> {
+    state.mark_resolving(&entry_id)
+}
+
+#[tauri::command]
+async fn offline_cache_mark_failed(
+    state: tauri::State<'_, OfflineVaultState>,
+    entry_id: String,
+    error: String,
+) -> Result<Vec<OfflineCacheEntry>, String> {
+    state.mark_failed(&entry_id, error)
+}
+
+#[tauri::command]
+async fn offline_cache_start_download(
+    state: tauri::State<'_, OfflineVaultState>,
+    entry_id: String,
+    resolved: OfflineResolvedStreamInput,
+) -> Result<OfflineCacheEntry, String> {
+    state.run_download(entry_id, resolved).await
+}
+
+#[tauri::command]
+async fn offline_cache_pause(
+    state: tauri::State<'_, OfflineVaultState>,
+    entry_id: String,
+) -> Result<Vec<OfflineCacheEntry>, String> {
+    state.pause(&entry_id)
+}
+
+#[tauri::command]
+async fn offline_cache_resume(
+    state: tauri::State<'_, OfflineVaultState>,
+    entry_id: String,
+) -> Result<Vec<OfflineCacheEntry>, String> {
+    state.resume(&entry_id)
+}
+
+#[tauri::command]
+async fn offline_cache_pause_all(
+    state: tauri::State<'_, OfflineVaultState>,
+) -> Result<Vec<OfflineCacheEntry>, String> {
+    state.pause_all()
+}
+
+#[tauri::command]
+async fn offline_cache_resume_all(
+    state: tauri::State<'_, OfflineVaultState>,
+) -> Result<Vec<OfflineCacheEntry>, String> {
+    state.resume_all()
+}
+
+#[tauri::command]
+async fn offline_cache_delete(
+    state: tauri::State<'_, OfflineVaultState>,
+    entry_ids: Vec<String>,
+) -> Result<Vec<OfflineCacheEntry>, String> {
+    state.delete_entries(entry_ids)
+}
+
+#[tauri::command]
+async fn offline_cache_delete_series(
+    state: tauri::State<'_, OfflineVaultState>,
+    series_key: String,
+) -> Result<Vec<OfflineCacheEntry>, String> {
+    state.delete_series(&series_key)
+}
+
+#[tauri::command]
+async fn offline_cache_save_danmaku(
+    state: tauri::State<'_, OfflineVaultState>,
+    entry_id: String,
+    comments: Vec<OfflineDanmakuItem>,
+) -> Result<u32, String> {
+    state.vault()?.save_danmaku(&entry_id, &comments)
+}
+
+#[tauri::command]
+async fn offline_cache_load_danmaku(
+    state: tauri::State<'_, OfflineVaultState>,
+    entry_id: String,
+) -> Result<Vec<OfflineDanmakuItem>, String> {
+    state.vault()?.load_danmaku(&entry_id)
+}
+
+#[tauri::command]
+async fn offline_cache_update_progress(
+    state: tauri::State<'_, OfflineVaultState>,
+    entry_id: String,
+    position_ms: u64,
+    duration_ms: u64,
+) -> Result<(), String> {
+    state.update_progress(&entry_id, position_ms, duration_ms)
+}
+
+#[tauri::command]
+async fn offline_cache_get_playback(
+    state: tauri::State<'_, OfflineVaultState>,
+    entry_id: String,
+) -> Result<OfflinePlaybackInfo, String> {
+    state.get_playback(&entry_id)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -352,6 +488,7 @@ pub fn run() {
         .manage(LocalProxyState::default())
         .manage(MpvState::default())
         .manage(JavaSpiderState::default())
+        .manage(OfflineVaultState::default())
         .setup(|app| {
             let proxy_state = app.state::<LocalProxyState>().inner().clone();
             tauri::async_runtime::spawn(async move {
@@ -359,6 +496,14 @@ pub fn run() {
                     proxy_state.set_port(port);
                 }
             });
+
+            if let Ok(data_dir) = app.path().app_data_dir() {
+                let vault_state = app.state::<OfflineVaultState>().inner().clone();
+                let _ = vault_state.init_with_dir(&data_dir);
+                tauri::async_runtime::spawn(async move {
+                    let _ = vault_state.spawn_loopback_server(data_dir).await;
+                });
+            }
 
             if let Some(main_win) = app
                 .get_webview_window("main")
@@ -381,6 +526,8 @@ pub fn run() {
                         st.shutdown_cleanly(&app_handle_evt);
                         let jst = app_handle_evt.state::<JavaSpiderState>();
                         jst.shutdown_cleanly();
+                        let vst = app_handle_evt.state::<OfflineVaultState>();
+                        vst.shutdown_cleanly();
                     }
                     _ => {}
                 });
@@ -420,7 +567,23 @@ pub fn run() {
             mpv_add_sub_content,
             mpv_get_state,
             java_spider_status,
-            java_spider_invoke
+            java_spider_invoke,
+            offline_cache_list,
+            offline_cache_stats,
+            offline_cache_enqueue,
+            offline_cache_mark_resolving,
+            offline_cache_mark_failed,
+            offline_cache_start_download,
+            offline_cache_pause,
+            offline_cache_resume,
+            offline_cache_pause_all,
+            offline_cache_resume_all,
+            offline_cache_delete,
+            offline_cache_delete_series,
+            offline_cache_save_danmaku,
+            offline_cache_load_danmaku,
+            offline_cache_update_progress,
+            offline_cache_get_playback
         ])
         .run(tauri::generate_context!())
         .expect("error while running AUV desktop application");

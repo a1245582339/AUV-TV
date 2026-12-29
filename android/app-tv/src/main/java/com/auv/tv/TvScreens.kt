@@ -52,6 +52,7 @@ import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Devices
+import androidx.compose.material.icons.rounded.DownloadForOffline
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.GridView
@@ -291,6 +292,9 @@ fun TvRootScreen(vm: TvViewModel) {
             .background(TvCinema.BgCanvas),
     ) {
         when (val ov = overlay) {
+            is TvOverlay.OfflineCache -> {
+                TvOfflineCacheStage(vm = vm, onBack = { vm.dismissOverlay() })
+            }
             is TvOverlay.Player -> {
                 TvPlayerScreen(
                     vm = vm,
@@ -301,6 +305,7 @@ fun TvRootScreen(vm: TvViewModel) {
                     pendingEpisodeName = ov.pendingEpisodeName,
                     hydrationSeq = ov.hydrationSeq,
                     pendingHistoryItem = ov.pendingHistoryItem,
+                    offlineEntryId = ov.offlineEntryId,
                     onSearchOtherSites = { title -> vm.searchOtherSitesFromPlayer(title) },
                     onRequestDriveLogin = { rawKey ->
                         val syncProv = NetdiskProviderResolver.resolve(rawKey)
@@ -4688,6 +4693,8 @@ private fun TvSettingsStage(
     val siteProbing by vm.siteProbing.collectAsState()
     val checkingUpdate by vm.checkingUpdate.collectAsState()
     val follows by vm.follows.collectAsState()
+    val offlineEntries by vm.offlineCacheEntries.collectAsState()
+    val offlineVaultUsedBytes by vm.offlineVaultUsedBytes.collectAsState()
 
     var confirmClearCache by remember { mutableStateOf(false) }
     var confirmUnlinkDevice by remember { mutableStateOf<SyncedDeviceInfo?>(null) }
@@ -4957,6 +4964,43 @@ private fun TvSettingsStage(
                 }
             }
             item {
+                val activeOfflineCount = offlineEntries.count { it.isActive }
+                val completedOfflineCount = offlineEntries.count { it.isCompleted }
+                val cacheHint = when {
+                    activeOfflineCount > 0 -> "正在缓存 $activeOfflineCount 集"
+                    completedOfflineCount > 0 -> "已缓存 $completedOfflineCount 集 · ${com.auv.core.OfflineCacheFormatting.formatBytes(offlineVaultUsedBytes)}"
+                    else -> "无网观看"
+                }
+                TvFocusCard(
+                    onClick = { vm.openOfflineCacheManager() },
+                    cornerRadius = 14.dp,
+                    scaleOnFocus = 1.03f,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { focused ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Rounded.DownloadForOffline, null, tint = TvCinema.AccentCyan)
+                            Spacer(Modifier.width(12.dp))
+                            Text(
+                                "缓存管理",
+                                color = if (focused) TvCinema.AccentCyan else TvCinema.TextPrimary,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                        Text(
+                            cacheHint,
+                            color = TvCinema.TextMuted,
+                            fontSize = 13.sp,
+                        )
+                    }
+                }
+            }
+            item {
                 TvFocusCard(
                     onClick = { confirmClearCache = true },
                     cornerRadius = 14.dp,
@@ -5089,8 +5133,8 @@ private fun TvSettingsStage(
             onDismissRequest = { confirmClearCache = false },
             containerColor = TvCinema.SurfaceCard,
             shape = RoundedCornerShape(20.dp),
-            title = { Text("确认清空本地缓存？", color = TvCinema.TextPrimary, fontWeight = FontWeight.Bold) },
-            text = { Text("将清除已缓存的首页片单、详情和直播列表，下次打开重新拉取。", color = TvCinema.TextSecondary) },
+            title = { Text("确认清空本地页面缓存？", color = TvCinema.TextPrimary, fontWeight = FontWeight.Bold) },
+            text = { Text("将清除已缓存的首页片单、详情和直播列表，下次打开重新拉取。不会影响「缓存管理」中已下载的离线视频。", color = TvCinema.TextSecondary) },
             confirmButton = {
                 TextButton(onClick = { confirmClearCache = false; vm.clearPageCache() }) {
                     Text("确认清空", color = TvCinema.Danger, fontWeight = FontWeight.Bold)

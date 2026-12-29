@@ -12,5 +12,9 @@
             android:name="com.auv.core.ApkUpdateDownloadService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+        <service
+            android:name="com.auv.core.OfflineCacheService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
     </application>
 </manifest>

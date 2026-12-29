@@ -29,9 +29,16 @@ import com.auv.core.MediaTitleNormalizer
 import com.auv.core.MultiRepoEntry
 import com.auv.core.NetdiskProviderResolver
 import com.auv.core.NetdiskSyncStatus
+import com.auv.core.OfflineCacheController
+import com.auv.core.OfflineCacheEnqueueRequest
+import com.auv.core.OfflineCacheEntry
+import com.auv.core.OfflineCacheFormatting
+import com.auv.core.OfflineCacheStatus
 import com.auv.core.PairingCodeSession
 import com.auv.core.PendingPairingOverwriteSession
+import com.auv.core.VodPlayLine
 import com.auv.core.ResolvedStream
+import com.auv.core.VodEpisode
 import com.auv.core.SearchHistoryStore
 import com.auv.core.SearchSiteCandidatePlanner
 import com.auv.core.SearchSuggestProvider
@@ -74,6 +81,7 @@ enum class TvTab(val label: String) {
 
 sealed interface TvOverlay {
     data object None : TvOverlay
+    data object OfflineCache : TvOverlay
     data class Detail(val siteKey: String, val vodId: String, val titleHint: String) : TvOverlay
     data class AggregatePan(val siteKey: String, val siteName: String, val keyword: String) : TvOverlay
     data class Player(
@@ -84,6 +92,7 @@ sealed interface TvOverlay {
         val pendingEpisodeName: String = "",
         val hydrationSeq: Int = 0,
         val pendingHistoryItem: WatchHistoryItem? = null,
+        val offlineEntryId: String? = null,
     ) : TvOverlay
 }
 
@@ -503,7 +512,14 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     private var generatePairJob: Job? = null
     private var claimPairJob: Job? = null
 
+    // --- Offline Encrypted Video Cache ---
+    val offlineCacheEntries: StateFlow<List<OfflineCacheEntry>> = OfflineCacheController.entries
+    val offlineVaultUsedBytes: StateFlow<Long> = OfflineCacheController.vaultUsedBytes
+    val offlineDeviceAvailableBytes: StateFlow<Long> = OfflineCacheController.deviceAvailableBytes
+    val offlineWifiOnly: StateFlow<Boolean> = OfflineCacheController.wifiOnly
+
     init {
+        OfflineCacheController.init(app.applicationContext, repo)
         AuvAnalytics.init(
             store = repo.store,
             appPlatform = AuvAnalytics.PLATFORM_TV,
@@ -1861,6 +1877,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
             releaseNetdiskTempAsync(prevEpisodeUrl)
         }
         activePlayingEpisodeUrl = ep.url
+        OfflineCacheController.setActivePlayerEpisodeUrl(ep.url)
         lastTvResolveArgs = Triple(detail, lineIndex, episodeIndex)
         tvResolveJob?.cancel()
         val seq = ++tvResolveSeq
@@ -1966,6 +1983,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
         _resolveState.value = TvResolveState()
         val tracked = activePlayingEpisodeUrl
         activePlayingEpisodeUrl = null
+        OfflineCacheController.setActivePlayerEpisodeUrl(null)
         if (releasedPlayerSessionSeq == activePlayerSessionSeq && tracked == null) {
             return
         }
@@ -1977,11 +1995,122 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     private fun releaseNetdiskTempForActiveEpisode() {
         val tracked = activePlayingEpisodeUrl
         activePlayingEpisodeUrl = null
+        OfflineCacheController.setActivePlayerEpisodeUrl(null)
         if (releasedPlayerSessionSeq == activePlayerSessionSeq && tracked == null) {
             return
         }
         releasedPlayerSessionSeq = activePlayerSessionSeq
         releaseNetdiskTempAsync(tracked)
+    }
+
+    // --- Offline Encrypted Cache Actions ---
+
+    fun openOfflineCacheManager() {
+        OfflineCacheController.refreshStorageStats()
+        if (_overlay.value != TvOverlay.OfflineCache) {
+            pushOverlay(TvOverlay.OfflineCache)
+        }
+    }
+
+    fun enqueueOfflineCache(
+        detail: VodDetail,
+        lineIndex: Int,
+        episodeIndices: List<Int>,
+        includeDanmaku: Boolean,
+    ): Int {
+        val added = OfflineCacheController.enqueue(
+            OfflineCacheEnqueueRequest(
+                detail = detail,
+                lineIndex = lineIndex,
+                episodeIndices = episodeIndices,
+                includeDanmaku = includeDanmaku,
+            ),
+        )
+        if (added > 0) {
+            AuvAnalytics.track(
+                "offline_cache_enqueued",
+                mapOf("count" to added.toString(), "danmaku" to includeDanmaku.toString()),
+            )
+            showBanner("已加入缓存队列（共 $added 集）")
+        } else {
+            showBanner("所选剧集均已在缓存列表")
+        }
+        return added
+    }
+
+    fun pauseOfflineCache(entryId: String) = OfflineCacheController.pauseEntry(entryId)
+    fun resumeOfflineCache(entryId: String) = OfflineCacheController.resumeEntry(entryId)
+    fun pauseAllOfflineCaches() = OfflineCacheController.pauseAll()
+    fun resumeAllOfflineCaches() = OfflineCacheController.resumeAll()
+
+    fun deleteOfflineCacheEntries(entryIds: Set<String>) {
+        if (entryIds.isEmpty()) return
+        OfflineCacheController.deleteEntries(entryIds)
+        showBanner("已删除 ${entryIds.size} 集离线缓存")
+    }
+
+    fun deleteOfflineCacheSeries(seriesKey: String) {
+        OfflineCacheController.deleteSeries(seriesKey)
+        showBanner("已删除该剧集离线缓存")
+    }
+
+    fun setOfflineWifiOnly(enabled: Boolean) {
+        OfflineCacheController.setWifiOnly(enabled)
+        showBanner(if (enabled) "已开启仅 Wi-Fi 缓存" else "已允许使用任意网络缓存")
+    }
+
+    fun loadOfflineDanmaku(entryId: String) = OfflineCacheController.loadOfflineDanmaku(entryId)
+    fun loadOfflineCoverBytes(entryId: String) = OfflineCacheController.loadOfflineCoverBytes(entryId)
+
+    fun updateOfflineWatchProgress(entryId: String, positionMs: Long, durationMs: Long) {
+        OfflineCacheController.updateOfflineWatchProgress(entryId, positionMs, durationMs)
+    }
+
+    fun openOfflineCachedEpisode(entry: OfflineCacheEntry) {
+        if (entry.status != OfflineCacheStatus.COMPLETED) {
+            showBanner("该集尚未缓存完成")
+            return
+        }
+        val seriesEpisodes = offlineCacheEntries.value
+            .filter { it.seriesKey == entry.seriesKey && it.status == OfflineCacheStatus.COMPLETED }
+            .sortedWith(compareBy<OfflineCacheEntry> { it.episodeIndex }.thenBy { it.createdAtMs })
+            .ifEmpty { listOf(entry) }
+        val targetIdx = seriesEpisodes.indexOfFirst { it.entryId == entry.entryId }.coerceAtLeast(0)
+        val syntheticLine = VodPlayLine(
+            name = "本地离线",
+            episodes = seriesEpisodes.map { ep ->
+                VodEpisode(
+                    name = ep.episodeName,
+                    url = ep.entryId,
+                    subLabel = OfflineCacheFormatting.formatBytes(ep.totalBytes),
+                )
+            },
+            siteKey = entry.siteKey,
+            siteName = "本地离线",
+        )
+        val syntheticDetail = VodDetail(
+            vodId = "offline::${entry.seriesKey}",
+            vodName = entry.vodName,
+            vodPic = entry.vodPic,
+            vodYear = entry.vodYear,
+            vodRemarks = "已缓存 ${seriesEpisodes.size} 集",
+            siteKey = "offline",
+            siteName = "本地离线",
+            playLines = listOf(syntheticLine),
+        )
+        tvResolveJob?.cancel()
+        activePlayerSessionSeq += 1L
+        _resolveState.value = TvResolveState()
+        pushOverlay(
+            TvOverlay.Player(
+                detail = syntheticDetail,
+                lineIndex = 0,
+                episodeIndex = targetIdx,
+                startPositionMs = entry.lastPositionMs,
+                pendingEpisodeName = entry.episodeName,
+                offlineEntryId = entry.entryId,
+            ),
+        )
     }
 
     private fun releaseNetdiskTempAsync(episodeUrl: String?) {

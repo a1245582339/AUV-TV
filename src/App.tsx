@@ -53,6 +53,11 @@ import {
   pickInitialCategoryId,
 } from './engine/categoryCatalog';
 import {
+  buildOfflinePlaybackDetail,
+  desktopOfflineCacheManager,
+  type OfflineCacheEntry,
+} from './engine/desktopOfflineCache';
+import {
   fetchSiteCategory,
   fetchSiteDetail,
   fetchSiteHome,
@@ -273,6 +278,27 @@ export const App: React.FC = () => {
 
   const webAccess = useWebAccess();
   const updater = useDesktopUpdater({ isDesktopClient: webAccess.isDesktopClient });
+  const [offlinePlayback, setOfflinePlayback] = useState<{
+    detail: VodDetail;
+    entryId: string;
+    episodeIndex: number;
+    startSec: number;
+  } | null>(null);
+
+  useEffect(() => {
+    desktopOfflineCacheManager.setSubscription(subscription);
+  }, [subscription]);
+
+  const handleOpenOfflineEpisode = useCallback((entry: OfflineCacheEntry) => {
+    const snap = desktopOfflineCacheManager.getSnapshot();
+    const { detail: offlineDetail, episodeIndex } = buildOfflinePlaybackDetail(entry, snap.entries);
+    setOfflinePlayback({
+      detail: offlineDetail,
+      entryId: entry.entryId,
+      episodeIndex,
+      startSec: entry.lastPositionMs > 2000 ? entry.lastPositionMs / 1000 : 0,
+    });
+  }, []);
   const [appGateContext, setAppGateContext] = useState<{ open: boolean; label?: string }>({
     open: false,
   });
@@ -2406,6 +2432,7 @@ export const App: React.FC = () => {
             onOpenUpdateModal={updater.openModal}
             onOpenAppDataDir={() => void updater.openAppDataDir()}
             onOpenExternalUrl={(url) => void updater.openExternalUrl(url)}
+            onPlayOfflineEpisode={handleOpenOfflineEpisode}
           />
         )}
 
@@ -2621,13 +2648,34 @@ export const App: React.FC = () => {
           }}
           onOpenQrLogin={(provider) => openOnDemandQrLogin(provider)}
           onOpenAppDownloadGate={(label) => openAppDownloadGate(label)}
+          onOpenOfflineCacheManager={() => {
+            relayAbortRef.current?.abort();
+            setPlayerRelayState(null);
+            navigate({ view: 'settings' }, { fromTab: 'settings' });
+          }}
           onClose={() => {
             relayAbortRef.current?.abort();
             setPlayerRelayState(null);
             setHistoryList(getWatchHistory());
+            desktopOfflineCacheManager.setActivePlayerEpisodeUrl(null);
             goBack('vod');
           }}
           onProgressSaved={() => setHistoryList(getWatchHistory())}
+        />
+      )}
+
+      {offlinePlayback && (
+        <DualCorePlayer
+          detail={offlinePlayback.detail}
+          initialLineIndex={0}
+          initialEpisodeIndex={offlinePlayback.episodeIndex}
+          initialPositionSec={offlinePlayback.startSec}
+          offlineEntryId={offlinePlayback.entryId}
+          subscription={null}
+          onClose={() => {
+            setOfflinePlayback(null);
+            void desktopOfflineCacheManager.refresh();
+          }}
         />
       )}
 

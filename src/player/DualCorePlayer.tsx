@@ -4,6 +4,7 @@ import {
   Bell,
   BellRing,
   ChevronLeft,
+  Download,
   FastForward,
   Gauge,
   ListVideo,
@@ -30,6 +31,7 @@ import {
   stripWebNetdiskClientOnlyTag,
 } from '../auth/webAccess';
 import { formatCleanLineLabel } from '../components/DetailModalView';
+import { OfflineCachePickerModal } from '../components/OfflineCacheManager';
 import {
   extractCloudAuthProvider,
   inferCloudProviderFromHint,
@@ -44,6 +46,7 @@ import {
   resolveDanmakuSession,
 } from '../engine/danmaku';
 import { resolveEpisodePlayback } from '../engine/spiderRouter';
+import { desktopOfflineCacheManager } from '../engine/desktopOfflineCache';
 import {
   getFollowRecordByTitle,
   markFollowUpdateRead,
@@ -213,12 +216,14 @@ interface DualCorePlayerProps {
   relayResolving?: boolean;
   relayError?: string | null;
   pendingEpisodeName?: string;
+  offlineEntryId?: string | null;
   subscription: TvBoxSubscription | null;
   onRouteSelectionChange?: (lineIndex: number, episodeIndex: number) => void;
   onRetryRelay?: () => void;
   onSearchOtherSites?: (title: string) => void;
   onOpenQrLogin?: (provider: CloudProviderKey) => void;
   onOpenAppDownloadGate?: (contextLabel?: string) => void;
+  onOpenOfflineCacheManager?: () => void;
   onClose: () => void;
   onProgressSaved?: () => void;
 }
@@ -300,15 +305,19 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
   relayResolving = false,
   relayError = null,
   pendingEpisodeName,
+  offlineEntryId = null,
   subscription,
   onRouteSelectionChange,
   onRetryRelay,
   onSearchOtherSites,
   onOpenQrLogin,
   onOpenAppDownloadGate,
+  onOpenOfflineCacheManager,
   onClose,
   onProgressSaved,
 }) => {
+  const isOfflineMode = Boolean(offlineEntryId);
+  const [cachePickerOpen, setCachePickerOpen] = useState(false);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -588,7 +597,21 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
   useEffect(() => {
     danmakuSessionRef.current = null;
     setDanmakuComments([]);
-    if (!danmakuEnabled || !detail.vod_name) return;
+    if (!danmakuEnabled) return;
+
+    if (isOfflineMode) {
+      const targetEntryId = currentEpisode?.url || offlineEntryId;
+      if (!targetEntryId) return;
+      let active = true;
+      void desktopOfflineCacheManager.loadDanmaku(targetEntryId).then((list) => {
+        if (active) setDanmakuComments(list);
+      });
+      return () => {
+        active = false;
+      };
+    }
+
+    if (!detail.vod_name) return;
 
     const controller = new AbortController();
     let active = true;
@@ -632,7 +655,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
       window.clearInterval(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [danmakuEnabled, detail.vod_name, detail.vod_year, danmakuEpisodeLabel, safeEpIdx]);
+  }, [isOfflineMode, offlineEntryId, currentEpisode?.url, danmakuEnabled, detail.vod_name, detail.vod_year, danmakuEpisodeLabel, safeEpIdx]);
 
   const getDanmakuTimeMs = useCallback(() => {
     if (activeCore === 'native-mpv' || activeCore === 'wasm-webcodecs') {
@@ -796,6 +819,13 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
   const persistProgress = useCallback(
     (pos: number, dur: number) => {
       if (!currentLine || !currentEpisode || pos <= 1 || pendingSeekSecRef.current > 3) return;
+      if (isOfflineMode) {
+        const targetId = currentEpisode.url || offlineEntryId;
+        if (targetId) {
+          void desktopOfflineCacheManager.updateProgress(targetId, pos * 1000, dur * 1000);
+        }
+        return;
+      }
       saveWatchProgress({
         vod_id: detail.vod_id,
         vod_name: detail.vod_name,
@@ -953,11 +983,41 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
 
     const run = async () => {
       try {
-        const episodeToResolve: VodEpisode =
-          effectiveEpisodeUrl === currentEpisode.url
-            ? currentEpisode
-            : { ...currentEpisode, url: effectiveEpisodeUrl };
-        const resolved = await resolveEpisodePlayback(episodeToResolve, subscription);
+        desktopOfflineCacheManager.setActivePlayerEpisodeUrl(
+          isOfflineMode ? null : effectiveEpisodeUrl
+        );
+        let resolved: Awaited<ReturnType<typeof resolveEpisodePlayback>>;
+        if (isOfflineMode) {
+          const targetEntryId = currentEpisode.url || offlineEntryId || '';
+          const offlineInfo = await desktopOfflineCacheManager.getPlayback(targetEntryId);
+          if (cancelled) return;
+          if (offlineInfo.lastPositionMs > 2000 && pendingSeekSecRef.current <= 0) {
+            pendingSeekSecRef.current = offlineInfo.lastPositionMs / 1000;
+          }
+          resolved = {
+            streamUrl: offlineInfo.playbackUrl,
+            rawUrl: offlineInfo.playbackUrl,
+            format:
+              offlineInfo.streamKind === 'HLS'
+                ? 'hls'
+                : offlineInfo.mimeType.includes('matroska')
+                  ? 'mkv'
+                  : 'mp4',
+            skipProxyRetry: true,
+            subtitles: offlineInfo.subtitles.map((s) => ({
+              url: s.url,
+              name: s.name,
+              lang: s.lang || undefined,
+              format: s.format || undefined,
+            })),
+          };
+        } else {
+          const episodeToResolve: VodEpisode =
+            effectiveEpisodeUrl === currentEpisode.url
+              ? currentEpisode
+              : { ...currentEpisode, url: effectiveEpisodeUrl };
+          resolved = await resolveEpisodePlayback(episodeToResolve, subscription);
+        }
         if (cancelled) return;
         if (resolved.streamUrl.startsWith('blob:')) {
           activeBlobUrlRef.current = resolved.streamUrl;
@@ -2641,10 +2701,16 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
                   ? ` · ${currentEpisode?.name || pendingEpisodeName}`
                   : ''}
               </h2>
-              {activeLineCleanName && (
-                <span className="tv-spec-badge is-accent" data-testid="player-active-line-badge">
-                  {activeLineCleanName}
+              {isOfflineMode ? (
+                <span className="tv-spec-badge is-accent" data-testid="player-offline-badge">
+                  本地离线
                 </span>
+              ) : (
+                activeLineCleanName && (
+                  <span className="tv-spec-badge is-accent" data-testid="player-active-line-badge">
+                    {activeLineCleanName}
+                  </span>
+                )
               )}
               {resolutionBadge && <span className="tv-spec-badge">{resolutionBadge}</span>}
               {mpvHdrBadge && (
@@ -2674,20 +2740,22 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
               )}
             </div>
             <div className="tv-osd-top-right">
-              <button
-                type="button"
-                className={`tv-pill-btn tv-follow-btn is-compact ${isFollowed ? 'is-active' : ''}`}
-                data-testid="player-follow-btn"
-                aria-pressed={isFollowed}
-                onClick={handleToggleFollow}
-                title={isFollowed ? '取消追更' : '加入追更列表'}
-              >
-                {isFollowed && <span className="tv-follow-dot" aria-hidden="true" />}
-                <span className="tv-follow-icon" aria-hidden="true">
-                  {isFollowed ? <BellRing size={14} /> : <Bell size={14} />}
-                </span>
-                <span>{isFollowed ? '已追更' : '追更'}</span>
-              </button>
+              {!isOfflineMode && (
+                <button
+                  type="button"
+                  className={`tv-pill-btn tv-follow-btn is-compact ${isFollowed ? 'is-active' : ''}`}
+                  data-testid="player-follow-btn"
+                  aria-pressed={isFollowed}
+                  onClick={handleToggleFollow}
+                  title={isFollowed ? '取消追更' : '加入追更列表'}
+                >
+                  {isFollowed && <span className="tv-follow-dot" aria-hidden="true" />}
+                  <span className="tv-follow-icon" aria-hidden="true">
+                    {isFollowed ? <BellRing size={14} /> : <Bell size={14} />}
+                  </span>
+                  <span>{isFollowed ? '已追更' : '追更'}</span>
+                </button>
+              )}
               {isMobilePlayback ? (
                 <button
                   type="button"
@@ -2797,7 +2865,23 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
                     <span className="tv-hide-xs">选集</span>
                   </button>
                 )}
-                {(!isMobilePlayback || effectiveFullscreen) && (
+                {!isOfflineMode &&
+                  desktopOfflineCacheManager.isAvailable() &&
+                  currentLine &&
+                  currentLine.episodes.length > 0 && (
+                    <button
+                      type="button"
+                      className={`tv-pill-btn tv-player-ctrl-btn ${cachePickerOpen ? 'is-active' : ''}`}
+                      data-testid="player-offline-cache-btn"
+                      onClick={() => setCachePickerOpen(true)}
+                      aria-label="缓存视频"
+                      title="缓存剧集到本机，断网可看"
+                    >
+                      <Download size={15} />
+                      <span>缓存</span>
+                    </button>
+                  )}
+                {!isOfflineMode && (!isMobilePlayback || effectiveFullscreen) && (
                   <button
                     type="button"
                     data-testid="player-lines-drawer-btn"
@@ -3107,6 +3191,16 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
             )}
           </div>
         </div>
+      )}
+
+      {cachePickerOpen && !isOfflineMode && currentLine && (
+        <OfflineCachePickerModal
+          detail={detail}
+          lineIndex={safeLineIdx}
+          currentEpisodeIndex={safeEpIdx}
+          onClose={() => setCachePickerOpen(false)}
+          onOpenCacheManager={onOpenOfflineCacheManager}
+        />
       )}
     </div>
   );

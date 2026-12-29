@@ -78,6 +78,7 @@ import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Devices
+import androidx.compose.material.icons.rounded.DownloadForOffline
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Fullscreen
@@ -342,6 +343,12 @@ fun MobileRootScreen(vm: MobileViewModel) {
             .cinemaAmbientCanvas(),
     ) {
         when (val route = overlay) {
+            is MobileOverlayRoute.OfflineCache -> {
+                MobileOfflineCacheScreen(
+                    vm = vm,
+                    onBack = { vm.dismissOverlay() },
+                )
+            }
             is MobileOverlayRoute.Player -> {
                 MobilePlayerScreen(
                     vm = vm,
@@ -352,6 +359,7 @@ fun MobileRootScreen(vm: MobileViewModel) {
                     pendingEpisodeName = route.pendingEpisodeName,
                     hydrationSeq = route.hydrationSeq,
                     pendingHistoryItem = route.pendingHistoryItem,
+                    offlineEntryId = route.offlineEntryId,
                     onSearchOtherSites = { title -> vm.searchOtherSitesFromPlayer(title) },
                     onRequestDriveLogin = { rawKey ->
                         val syncProv = NetdiskProviderResolver.resolve(rawKey)
@@ -4753,6 +4761,8 @@ private fun MobileSettingsScreen(
     val allSitesHealth by vm.allSitesHealth.collectAsState()
     val siteProbing by vm.siteProbing.collectAsState()
     val checkingUpdate by vm.checkingUpdate.collectAsState()
+    val offlineEntries by vm.offlineCacheEntries.collectAsState()
+    val offlineVaultUsedBytes by vm.offlineVaultUsedBytes.collectAsState()
 
     var vodInput by remember(sub?.sourceUrl, vm.repo.store.vodSubUrl, sourceResetEpoch) {
         mutableStateOf(vm.repo.store.vodSubUrl)
@@ -4995,7 +5005,18 @@ private fun MobileSettingsScreen(
             HorizontalDivider(thickness = 0.5.dp, color = CinemaTheme.Hairline, modifier = Modifier.padding(horizontal = 16.dp))
             SettingsClickableRow(Icons.Rounded.History, "观看历史", "${history.size} 条") { vm.selectTab(MobileTab.HISTORY) }
             HorizontalDivider(thickness = 0.5.dp, color = CinemaTheme.Hairline, modifier = Modifier.padding(horizontal = 16.dp))
-            SettingsClickableRow(Icons.Rounded.DeleteOutline, "清空本地缓存", "已缓存 $cacheCount 项", danger = true) { confirmClearCache = true }
+            val activeOfflineCount = offlineEntries.count { it.isActive }
+            val completedOfflineCount = offlineEntries.count { it.isCompleted }
+            val offlineTrailing = when {
+                activeOfflineCount > 0 -> "正在缓存 $activeOfflineCount 集"
+                completedOfflineCount > 0 -> "已缓存 $completedOfflineCount 集 · ${com.auv.core.OfflineCacheFormatting.formatBytes(offlineVaultUsedBytes)}"
+                else -> "无网观看"
+            }
+            SettingsClickableRow(Icons.Rounded.DownloadForOffline, "缓存管理", offlineTrailing) {
+                vm.openOfflineCacheManager()
+            }
+            HorizontalDivider(thickness = 0.5.dp, color = CinemaTheme.Hairline, modifier = Modifier.padding(horizontal = 16.dp))
+            SettingsClickableRow(Icons.Rounded.DeleteOutline, "清空页面缓存", "已缓存 $cacheCount 项", danger = true) { confirmClearCache = true }
         }
         Spacer(Modifier.height(104.dp))
     }
@@ -5054,8 +5075,8 @@ private fun MobileSettingsScreen(
             onDismissRequest = { confirmClearCache = false },
             containerColor = CinemaTheme.SurfacePanel,
             shape = RoundedCornerShape(22.dp),
-            title = { Text("确认清空本地缓存？", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold) },
-            text = { Text("将清除已缓存的首页片单、详情和直播列表，下次打开会重新拉取。", color = CinemaTheme.TextSecondary, fontSize = 13.5.sp) },
+            title = { Text("确认清空页面缓存？", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold) },
+            text = { Text("将清除已缓存的首页片单、详情和直播列表，下次打开会重新拉取。不会影响「缓存管理」中已下载的离线视频。", color = CinemaTheme.TextSecondary, fontSize = 13.5.sp) },
             confirmButton = {
                 TextButton(onClick = { confirmClearCache = false; vm.clearPageCache() }) {
                     Text("确认清空", color = CinemaTheme.Danger, fontWeight = FontWeight.Bold)

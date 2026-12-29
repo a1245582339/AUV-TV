@@ -19,8 +19,11 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.HttpDataSource
+import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
@@ -241,10 +244,39 @@ class AuvMediaPlayer(
             .setBackBuffer(if (isTvLowMem) 5_000 else 15_000, true)
             .build()
 
-        val mediaDataSourceFactory = DefaultDataSource.Factory(context.applicationContext, dataSourceFactory)
+        val defaultMediaFactory = DefaultDataSource.Factory(context.applicationContext, dataSourceFactory)
+        val vaultFactory = AuvVaultDataSource.Factory(AuvOfflineVault.getOrCreate(context.applicationContext))
+        val routingMediaFactory = DataSource.Factory {
+            object : DataSource {
+                private var active: DataSource? = null
+                private val listeners = ArrayList<TransferListener>()
+                override fun addTransferListener(transferListener: TransferListener) {
+                    listeners.add(transferListener)
+                }
+                override fun open(dataSpec: DataSpec): Long {
+                    val chosen = if (dataSpec.uri.scheme.equals(AuvOfflineVault.SCHEME, ignoreCase = true)) {
+                        vaultFactory.createDataSource()
+                    } else {
+                        defaultMediaFactory.createDataSource()
+                    }
+                    listeners.forEach { chosen.addTransferListener(it) }
+                    active = chosen
+                    return chosen.open(dataSpec)
+                }
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+                    active?.read(buffer, offset, length) ?: C.RESULT_END_OF_INPUT
+                override fun getUri(): Uri? = active?.uri
+                override fun getResponseHeaders(): Map<String, List<String>> =
+                    active?.responseHeaders ?: emptyMap()
+                override fun close() {
+                    active?.close()
+                    active = null
+                }
+            }
+        }
 
         exoPlayer = ExoPlayer.Builder(context.applicationContext, renderersFactory)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(mediaDataSourceFactory))
+            .setMediaSourceFactory(DefaultMediaSourceFactory(routingMediaFactory))
             .setLoadControl(loadControl)
             .build()
 
@@ -569,6 +601,7 @@ class AuvMediaPlayer(
         referer: String? = null,
         headers: Map<String, String> = emptyMap(),
         externalSubtitles: List<ExternalSubtitle> = emptyList(),
+        mimeTypeOverride: String? = null,
     ): Long {
         val token = ++currentOpenToken
         _state.value = _state.value.copy(
@@ -580,10 +613,15 @@ class AuvMediaPlayer(
             subtitleTracks = emptyList(),
             subtitlesDisabled = false,
         )
-        val proxyParams = extractProxyMetadata(url)
+        val isVaultOffline = url.startsWith("${AuvOfflineVault.SCHEME}://", ignoreCase = true)
+        val proxyParams = if (isVaultOffline) ProxyUrlMetadata() else extractProxyMetadata(url)
         val isCloudProxy = proxyParams.isCloud
-        val effectiveFallback = fallbackDirectUrl?.takeIf { it.isNotBlank() }
-            ?: proxyParams.targetUrl?.takeIf { !isCloudProxy && it != url }
+        val effectiveFallback = if (isVaultOffline) {
+            null
+        } else {
+            fallbackDirectUrl?.takeIf { it.isNotBlank() }
+                ?: proxyParams.targetUrl?.takeIf { !isCloudProxy && it != url }
+        }
         val effectiveUa = ua?.takeIf { it.isNotBlank() }
             ?: headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value?.takeIf { it.isNotBlank() }
             ?: proxyParams.ua
@@ -627,12 +665,14 @@ class AuvMediaPlayer(
             isDolbyVision = false,
             hdrFormatLabel = null,
         )
-        if (isLocalProxyEndpoint(url)) {
-            applyProxyHeaders(headers)
-        } else {
-            applyDirectHeaders(effectiveUa, effectiveReferer, effectiveOrigin, effectiveCookie, headers)
+        if (!isVaultOffline) {
+            if (isLocalProxyEndpoint(url)) {
+                applyProxyHeaders(headers)
+            } else {
+                applyDirectHeaders(effectiveUa, effectiveReferer, effectiveOrigin, effectiveCookie, headers)
+            }
         }
-        val mimeType = inferMimeType(url, isLive)
+        val mimeType = mimeTypeOverride?.takeIf { it.isNotBlank() } ?: inferMimeType(url, isLive)
         Log.i(TAG, "open(isLive=$isLive, mime=$mimeType, extSubs=${lastExternalSubtitles.size}, url=${url.take(180)})")
         prepareMediaItem(url, startPositionMs, mimeType)
         return token

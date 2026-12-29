@@ -48,7 +48,12 @@ import {
 } from '../updater/desktopUpdater';
 import { AppDownloadGateCard } from './AppDownloadGateModal';
 import { MultiDeviceSyncCard } from './MultiDeviceSyncCard';
+import { OfflineCacheManagerSection } from './OfflineCacheManager';
 import { DOCS_SITE_URL } from './TopNavBar';
+import {
+  desktopOfflineCacheManager,
+  type OfflineCacheEntry,
+} from '../engine/desktopOfflineCache';
 import { getJavaSpiderStatus, type JavaSpiderStatus } from '../engine/javaSpiderBridge';
 import { checkNativeMpvAvailability, type MpvAvailability } from '../player/nativeMpvBridge';
 
@@ -74,6 +79,7 @@ interface CloudSettingsViewProps {
   onOpenUpdateModal?: () => void;
   onOpenAppDataDir?: () => void | Promise<void>;
   onOpenExternalUrl?: (url: string) => void | Promise<void>;
+  onPlayOfflineEpisode?: (entry: OfflineCacheEntry) => void;
 }
 
 function formatBytes(bytes: number): string {
@@ -105,6 +111,7 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
   onOpenUpdateModal,
   onOpenAppDataDir,
   onOpenExternalUrl,
+  onPlayOfflineEpisode,
 }) => {
   const [creds, setCreds] = useState<CloudDriveCredentials>(getCloudCredentials);
   const [settings, setSettings] = useState<PlayerSettings>(getPlayerSettings);
@@ -1196,17 +1203,22 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
         </div>
       )}
 
+      {(webAccess.isDesktopClient || desktopOfflineCacheManager.isAvailable()) &&
+        onPlayOfflineEpisode && (
+          <OfflineCacheManagerSection onPlayOfflineEpisode={onPlayOfflineEpisode} />
+        )}
+
       <div className="tv-settings-card tv-settings-section-gap">
         <h2>数据与关于</h2>
 
         <div className="tv-settings-rows">
           <div className="tv-setting-row">
             <div className="tv-setting-info">
-              <strong>本地缓存清理</strong>
+              <strong>页面缓存与记录清理</strong>
               <span>
                 {cacheStats.entries > 0
-                  ? `已缓存 ${cacheStats.entries} 项（约 ${Math.max(1, Math.round(cacheStats.bytes / 1024))} KB）`
-                  : '清空缓存、搜索与观看记录'}
+                  ? `已缓存 ${cacheStats.entries} 项页面数据（约 ${Math.max(1, Math.round(cacheStats.bytes / 1024))} KB），不影响离线缓存视频`
+                  : '清空页面缓存、搜索与观看记录（不影响离线缓存视频）'}
               </span>
             </div>
             <div className="tv-row-btns">
