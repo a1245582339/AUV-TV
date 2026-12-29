@@ -927,4 +927,112 @@ describe('Netdisk 原画 strict mode & playback resilience', () => {
     expect(aliRes.rawUrl).toBe('https://cn-beijing-data.aliyundrive.net/ep1.mkv');
     expect(aliShareTokensSeen).toEqual(['ali_stale_share_token', 'ali_fresh_share_token']);
   });
+
+  it('uses Quark fast-transfer acquire_dl_token speedup channel, caches token, refreshes on expiry, and supports batch_send fallback', async () => {
+    saveCloudCredentials({ quarkCookie: '__pus=quark_sp_pus; __puus=quark_sp_puus' });
+
+    let tokenAcquireCalls = 0;
+    let cdnProbeCalls = 0;
+    let batchSendCalls = 0;
+    let rejectTok1 = false;
+    let forceStage2 = false;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const reqStr = typeof input === 'string' ? input : input.toString();
+        const qPos = reqStr.indexOf('?');
+        const sp = new URLSearchParams(qPos >= 0 ? reqStr.slice(qPos + 1) : '');
+        const target = sp.get('url') || reqStr;
+        const bodyText = typeof init?.body === 'string' ? init.body : '';
+
+        if (target.includes('auth/pc/flush')) {
+          return new Response(JSON.stringify({ status: 200, code: 0 }), {
+            status: 200,
+            headers: { 'X-TVBox-Set-Cookie': '__puus=fresh_puus' },
+          });
+        }
+        if (target.includes('chat/conv/msg/batch_send')) {
+          batchSendCalls += 1;
+          return new Response(
+            JSON.stringify({ code: 0, data: { msg_list: [{ store_msg_id: '77665544' }] } }),
+            { status: 200 }
+          );
+        }
+        if (target.includes('chat/conv/file/acquire_dl_token')) {
+          if (forceStage2 && !bodyText.includes('77665544')) {
+            return new Response(JSON.stringify({ code: 40001, message: 'need batch_send' }), {
+              status: 200,
+            });
+          }
+          tokenAcquireCalls += 1;
+          return new Response(
+            JSON.stringify({
+              code: 0,
+              data: {
+                token: `ts_speedup_tok_${tokenAcquireCalls}`,
+                expired_timestamp: 4_102_444_800,
+              },
+            }),
+            { status: 200, headers: { 'X-TVBox-Set-Cookie': `__puus=sp_puus_${tokenAcquireCalls}` } }
+          );
+        }
+        if (target.includes('drive-pc.quark.cn/1/clouddrive/file/download') && target.includes('ve=6.9.7.761')) {
+          const reqHeaders = new Headers(init?.headers);
+          expect(reqHeaders.get('X-TVBox-UA') || '').toContain('QuarkPC/6.9.7.761');
+          const parsed = JSON.parse(bodyText || '{}') as {
+            speedup_session?: string;
+            token?: string;
+          };
+          expect(parsed.speedup_session).toBe('');
+          if (rejectTok1 && parsed.token === 'ts_speedup_tok_1') {
+            return new Response(JSON.stringify({ code: 40300, message: 'token expired' }), {
+              status: 403,
+            });
+          }
+          const dlUrl =
+            parsed.token === 'ts_speedup_tok_3'
+              ? 'https://dl-c-hz.quark.cn/stage2_fast.mkv'
+              : parsed.token === 'ts_speedup_tok_2'
+                ? 'https://dl-c-zb-u.quark.cn/refreshed_fast.mkv'
+                : 'https://dl-c-zb-u.quark.cn/direct_fast.mkv';
+          return new Response(
+            JSON.stringify({ code: 0, data: [{ download_url: dlUrl }] }),
+            { status: 200, headers: { 'X-TVBox-Set-Cookie': '__puus=dl_rotated' } }
+          );
+        }
+        if (target.includes('dl-c-')) {
+          cdnProbeCalls += 1;
+          return new Response(new Uint8Array(64), { status: 206 });
+        }
+        return new Response('{}', { status: 200 });
+      })
+    );
+
+    // 1) Direct acquire_dl_token -> dl-c-* speedup URL without wasting pre-probe
+    const r1 = await resolveQuarkOwnedFilePlayback('fid_sp_1', 'movie.mkv', 'raw');
+    expect(r1.rawUrl).toBe('https://dl-c-zb-u.quark.cn/direct_fast.mkv');
+    expect(r1.streamUrl).toContain('QuarkPC%2F6.9.7.761');
+    expect(tokenAcquireCalls).toBe(1);
+    expect(cdnProbeCalls).toBe(0);
+
+    // 2) Cached grant reused on second call
+    const r2 = await resolveQuarkOwnedFilePlayback('fid_sp_2', 'movie2.mkv', 'raw');
+    expect(r2.rawUrl).toBe('https://dl-c-zb-u.quark.cn/direct_fast.mkv');
+    expect(tokenAcquireCalls).toBe(1);
+
+    // 3) Expired token rejected -> auto-refresh acquires tok_2
+    rejectTok1 = true;
+    const r3 = await resolveQuarkOwnedFilePlayback('fid_sp_3', 'movie3.mkv', 'raw');
+    expect(r3.rawUrl).toBe('https://dl-c-zb-u.quark.cn/refreshed_fast.mkv');
+    expect(tokenAcquireCalls).toBe(2);
+
+    // 4) Clear cache + fail Stage 1 -> Stage 2 batch_send fallback acquires tok_3
+    clearNetdiskPerfCaches();
+    forceStage2 = true;
+    const r4 = await resolveQuarkOwnedFilePlayback('fid_sp_4', 'movie4.mkv', 'raw');
+    expect(r4.rawUrl).toBe('https://dl-c-hz.quark.cn/stage2_fast.mkv');
+    expect(batchSendCalls).toBe(1);
+    expect(tokenAcquireCalls).toBe(3);
+  });
 });

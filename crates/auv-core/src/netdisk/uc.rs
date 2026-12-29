@@ -4,7 +4,7 @@ use super::{
     is_cloud_share_dead, is_cloud_share_token_expired, is_quota_error, is_upstream_auth_failure,
     match_subtitles_for_video, sort_share_files, subtitle_ext_re, url_dec, url_enc, video_ext_re,
     NetdiskRuntime, ShareListOutcome, ShareSubtitleEntry, TrackedTempFile, BROWSER_HTML_UA,
-    CLOUD_TEMP_DIR_NAME, UC_DRIVE_ORIGIN, UC_DRIVE_REFERER, UC_PC_API_BASE, UC_PC_UA,
+    CLOUD_TEMP_DIR_NAME, UC_CLOUD_UA, UC_DRIVE_ORIGIN, UC_DRIVE_REFERER, UC_PC_API_BASE, UC_PC_UA,
 };
 use crate::error::{AuvError, AuvResult};
 use crate::http::{merge_cookies, strip_cookie_key, HttpRequest};
@@ -625,72 +625,113 @@ async fn request_download_stream(
     active_cookie: Option<&str>,
     file_name: &str,
 ) -> (Option<ResolvedStream>, bool, Option<i64>, Option<String>) {
-    let mut req = HttpRequest::post_json(
-        format!(
-            "{}/1/clouddrive/file/download?entry=ft&pr=UCBrowser&fr=pc",
-            UC_PC_API_BASE
-        ),
-        body.to_string(),
-    );
-    req.ua = Some(UC_PC_UA.to_string());
-    req.origin = Some(UC_DRIVE_ORIGIN.to_string());
-    req.referer = Some(UC_DRIVE_REFERER.to_string());
-    req.cookie = active_cookie.map(|s| s.to_string());
-    req.capture_cookies = true;
-    let Ok(res) = rt.transport.send(req).await else {
-        return (None, false, None, None);
+    let is_owned_file = body.get("pwd_id").is_none();
+    // For owned files, prefer `sys=win32&ve=1.6.1` with native `uc-cloud-drive/1.6.1` UA
+    // (`Channel/ucpan_other_ch`, matching CloudDownloader), then fall back to `entry=ft` + `UC_PC_UA`.
+    let attempts: Vec<(String, &str)> = if is_owned_file {
+        vec![
+            (
+                format!(
+                    "{}/1/clouddrive/file/download?pr=UCBrowser&fr=pc&sys=win32&ve=1.6.1",
+                    UC_PC_API_BASE
+                ),
+                UC_CLOUD_UA,
+            ),
+            (
+                format!(
+                    "{}/1/clouddrive/file/download?entry=ft&pr=UCBrowser&fr=pc",
+                    UC_PC_API_BASE
+                ),
+                UC_PC_UA,
+            ),
+        ]
+    } else {
+        vec![(
+            format!(
+                "{}/1/clouddrive/file/download?entry=ft&pr=UCBrowser&fr=pc",
+                UC_PC_API_BASE
+            ),
+            UC_PC_UA,
+        )]
     };
-    let merged_ck = merge_cookies(active_cookie.unwrap_or(""), &res.set_cookies);
-    if active_cookie.is_some() && !res.set_cookies.is_empty() {
-        rt.sync_rotated_cookie(CloudProvider::Uc, active_cookie.unwrap_or(""), &res.set_cookies);
-    }
-    let val: Value = res.json().unwrap_or(Value::Null);
-    let code = val.get("code").and_then(|v| v.as_i64());
-    let status_f = val.get("status").and_then(|v| v.as_i64());
-    let msg = val.get("message").and_then(|v| v.as_str()).map(|s| s.to_string());
-    if is_upstream_auth_failure(res.status, code, status_f, msg.as_deref()) {
-        return (None, true, code, msg);
-    }
-    let Some(dl) = val.pointer("/data/0/download_url").and_then(|v| v.as_str()) else {
-        return (None, false, code, msg);
-    };
-    if dl.is_empty() {
-        return (None, false, code, msg);
-    }
-    let ck = compact_cookie_for_url(&merged_ck);
-    let proxied = rt.proxied_media_url(
-        dl,
-        &ProxyUrlOptions {
-            ua: Some(UC_PC_UA.to_string()),
-            referer: Some(UC_DRIVE_REFERER.to_string()),
-            cookie: Some(ck.clone()),
-            is_media_stream: true,
-            is_cloud_netdisk: true,
-            ..Default::default()
-        },
-    );
-    let mut headers = HashMap::new();
-    headers.insert("User-Agent".to_string(), UC_PC_UA.to_string());
-    headers.insert("Referer".to_string(), UC_DRIVE_REFERER.to_string());
-    headers.insert("Cookie".to_string(), ck);
-    (
-        Some(ResolvedStream {
-            stream_url: proxied,
-            raw_url: dl.to_string(),
-            upstream_host: "优汐云盘".to_string(),
-            format: if file_name.to_ascii_lowercase().ends_with(".mkv") {
-                "mkv".to_string()
-            } else {
-                "mp4".to_string()
+
+    let mut last_code = None;
+    let mut last_msg = None;
+    let mut working_cookie = active_cookie.map(|s| s.to_string());
+
+    for (endpoint, ua) in attempts {
+        let mut req = HttpRequest::post_json(endpoint, body.to_string());
+        req.ua = Some(ua.to_string());
+        req.origin = Some(UC_DRIVE_ORIGIN.to_string());
+        req.referer = Some(UC_DRIVE_REFERER.to_string());
+        req.cookie = working_cookie.clone();
+        req.capture_cookies = true;
+        let Ok(res) = rt.transport.send(req).await else {
+            continue;
+        };
+        let merged_ck = merge_cookies(working_cookie.as_deref().unwrap_or(""), &res.set_cookies);
+        if active_cookie.is_some() && !res.set_cookies.is_empty() {
+            let rotated = rt.sync_rotated_cookie(
+                CloudProvider::Uc,
+                working_cookie.as_deref().unwrap_or(""),
+                &res.set_cookies,
+            );
+            working_cookie = Some(rotated);
+        }
+        let val: Value = res.json().unwrap_or(Value::Null);
+        let code = val.get("code").and_then(|v| v.as_i64());
+        let status_f = val.get("status").and_then(|v| v.as_i64());
+        let msg = val
+            .get("message")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        if is_upstream_auth_failure(res.status, code, status_f, msg.as_deref()) {
+            return (None, true, code, msg);
+        }
+        last_code = code;
+        last_msg = msg;
+        let Some(dl) = val.pointer("/data/0/download_url").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if dl.is_empty() {
+            continue;
+        }
+        let ck = compact_cookie_for_url(&merged_ck);
+        let proxied = rt.proxied_media_url(
+            dl,
+            &ProxyUrlOptions {
+                ua: Some(ua.to_string()),
+                referer: Some(UC_DRIVE_REFERER.to_string()),
+                cookie: Some(ck.clone()),
+                is_media_stream: true,
+                is_cloud_netdisk: true,
+                ..Default::default()
             },
-            resolution_label: Some("原画".to_string()),
-            headers,
-            subtitles: Vec::new(),
-        }),
-        false,
-        code,
-        msg,
-    )
+        );
+        let mut headers = HashMap::new();
+        headers.insert("User-Agent".to_string(), ua.to_string());
+        headers.insert("Referer".to_string(), UC_DRIVE_REFERER.to_string());
+        headers.insert("Cookie".to_string(), ck);
+        return (
+            Some(ResolvedStream {
+                stream_url: proxied,
+                raw_url: dl.to_string(),
+                upstream_host: "优汐云盘".to_string(),
+                format: if file_name.to_ascii_lowercase().ends_with(".mkv") {
+                    "mkv".to_string()
+                } else {
+                    "mp4".to_string()
+                },
+                resolution_label: Some("原画".to_string()),
+                headers,
+                subtitles: Vec::new(),
+            }),
+            false,
+            code,
+            last_msg,
+        );
+    }
+    (None, false, last_code, last_msg)
 }
 
 pub async fn resolve_play_playback(

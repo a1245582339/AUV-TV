@@ -25,8 +25,10 @@ use url::Url;
 
 pub const QUARK_DRIVE_BASE: &str = "https://drive-pc.quark.cn/1/clouddrive/";
 pub const QUARK_DOWNLOAD_BASE: &str = "https://drive.quark.cn/1/clouddrive/";
+pub const QUARK_SOCIAL_BASE: &str = "https://drive-social-api.quark.cn/1/clouddrive/";
 pub const QUARK_ORIGIN: &str = "https://pan.quark.cn";
 pub const QUARK_REFERER: &str = "https://pan.quark.cn/";
+pub const QUARK_SPEEDUP_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 QuarkPC/6.9.7.761 QuarkCloudDrivePC/6.9.7.761 quark-cloud-drive/2.5.40";
 pub const QUARK_CLIENT_UA_2520: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch";
 pub const QUARK_CLIENT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.56 Chrome/100.0.4896.160 Electron/18.3.5.12-a038f7b798 Safari/537.36 Channel/pckk_other_ch";
 pub const QUARK_CLIENT_UA_V3: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/3.20.0 Chrome/112.0.5615.165 Electron/24.1.3.8 Safari/537.36 Channel/pckk_other_ch";
@@ -34,6 +36,7 @@ pub const QUARK_CLIENT_UA_V3: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) 
 pub const UC_PC_API_BASE: &str = "https://pc-api.uc.cn";
 pub const UC_DRIVE_ORIGIN: &str = "https://drive.uc.cn";
 pub const UC_DRIVE_REFERER: &str = "https://drive.uc.cn/";
+pub const UC_CLOUD_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) uc-cloud-drive/1.6.1 Chrome/100.0.4896.160 Electron/18.3.5.16-b62cf9c50d Safari/537.36 Channel/ucpan_other_ch";
 pub const UC_PC_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) uc-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch";
 
 pub const BAIDU_PAN_REF_URL: &str = "https://pan.baidu.com/share/pset";
@@ -120,6 +123,8 @@ pub struct NetdiskRuntime {
     pub temp_op_locks: Mutex<HashMap<CloudProvider, Arc<tokio::sync::Mutex<()>>>>,
     pub recently_deleted_temp_ids: Mutex<HashMap<(CloudProvider, String), Instant>>,
     pub share_subtitles_cache: Mutex<HashMap<String, (usize, Vec<ShareSubtitleEntry>)>>,
+    /// Cached Quark fast-transfer download token `(account_key, token, expires_at_unix_secs)`
+    pub quark_dl_grant: Mutex<Option<(String, String, u64)>>,
 }
 
 impl NetdiskRuntime {
@@ -143,6 +148,52 @@ impl NetdiskRuntime {
             temp_op_locks: Mutex::new(HashMap::new()),
             recently_deleted_temp_ids: Mutex::new(HashMap::new()),
             share_subtitles_cache: Mutex::new(HashMap::new()),
+            quark_dl_grant: Mutex::new(None),
+        }
+    }
+
+    fn quark_dl_account_key(cookie: &str) -> String {
+        for part in cookie.split(';') {
+            let trimmed = part.trim();
+            if let Some((k, v)) = trimmed.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("__pus") {
+                    let val = v.trim();
+                    if !val.is_empty() {
+                        return val.chars().take(64).collect();
+                    }
+                }
+            }
+        }
+        cookie.trim().chars().take(64).collect()
+    }
+
+    pub fn get_quark_dl_grant(&self, cookie: &str, now_secs: u64) -> Option<String> {
+        let acct = Self::quark_dl_account_key(cookie);
+        if acct.is_empty() {
+            return None;
+        }
+        let guard = self.quark_dl_grant.lock().ok()?;
+        let (cached_acct, token, expires_at) = guard.as_ref()?;
+        if cached_acct == &acct && !token.is_empty() && *expires_at > now_secs.saturating_add(60) {
+            Some(token.clone())
+        } else {
+            None
+        }
+    }
+
+    pub fn set_quark_dl_grant(&self, cookie: &str, token: String, expires_at_secs: u64) {
+        let acct = Self::quark_dl_account_key(cookie);
+        if acct.is_empty() || token.trim().is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.quark_dl_grant.lock() {
+            *guard = Some((acct, token, expires_at_secs));
+        }
+    }
+
+    pub fn clear_quark_dl_grant(&self) {
+        if let Ok(mut guard) = self.quark_dl_grant.lock() {
+            *guard = None;
         }
     }
 

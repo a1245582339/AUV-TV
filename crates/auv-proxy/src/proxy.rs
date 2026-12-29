@@ -1297,9 +1297,49 @@ fn is_cloud_netdisk_stream(
         || ctx.referer.as_deref().map(is_throttled_cloud_text).unwrap_or(false)
         || ctx.origin.as_deref().map(is_throttled_cloud_text).unwrap_or(false)
         || ua_lower.contains("quark-cloud-drive")
+        || ua_lower.contains("quarkpc/")
+        || ua_lower.contains("quarkclouddrivepc/")
         || ua_lower.contains("uc-cloud-drive")
         || ua_lower.starts_with("netdisk;")
         || ua_lower == "pan.baidu.com"
+}
+
+/// Detects Quark fast-transfer speedup CDN nodes (`dl-c-*` / `pds-c-*` or `QuarkPC/6.9.7` grant).
+/// Speedup nodes already deliver ~1–3 MB/s per socket and enforce tighter session/auth_key concurrency
+/// limits than legacy `dl-pc-*` nodes; capping concurrency to 8→16→24 (TV 6→10→12) saturates
+/// 10–30+ MB/s while avoiding 403/429 session eviction.
+fn is_quark_speedup_stream(orig_url: &str, final_url: &str, ctx: &BinaryReqContext) -> bool {
+    let has_speedup_host = |u: &str| {
+        let low = u.to_ascii_lowercase();
+        low.contains("dl-c-") || low.contains("pds-c-")
+    };
+    let ua_low = ctx.ua.to_ascii_lowercase();
+    has_speedup_host(orig_url)
+        || has_speedup_host(final_url)
+        || ua_low.contains("quarkpc/6.9.7")
+        || ua_low.contains("quarkclouddrivepc/")
+}
+
+fn resolve_cloud_worker_plan(
+    cfg: ProxyProfileConfig,
+    is_speedup: bool,
+) -> (usize, usize, usize, usize, &'static str) {
+    if is_speedup {
+        match cfg.profile {
+            ProxyProfile::TvLowMem => (6, 8, 10, 12, "cloud-speedup-adaptive-12x"),
+            ProxyProfile::Desktop | ProxyProfile::Mobile => {
+                (8, 12, 16, 24, "cloud-speedup-adaptive-24x")
+            }
+        }
+    } else {
+        (
+            cfg.cloud_initial_workers,
+            cfg.cloud_ramp_workers,
+            cfg.cloud_parallel_workers,
+            cfg.cloud_max_workers,
+            cfg.cloud_accel_label,
+        )
+    }
 }
 
 pub fn infer_media_content_type(
@@ -1532,6 +1572,7 @@ async fn read_response_metered(
 /// `cur_offset`. Targets ~4-6s per HTTP Range request to slash CDN QPS / TTFB overhead by 2x-16x
 /// while keeping first-frame latency tiny (`32 KiB` for steps 0..4, `64 KiB` for steps 4..12)
 /// and tapering down near EOF so the final few megabytes drain smoothly without a slow-tail stall.
+#[cfg(test)]
 fn next_cloud_range_span(
     cur_offset: u64,
     step_idx: u64,
@@ -1539,8 +1580,45 @@ fn next_cloud_range_span(
     steady_chunk_size: u64,
     per_worker_bps: u64,
 ) -> (u64, u64) {
+    next_cloud_range_span_for_mode(
+        cur_offset,
+        step_idx,
+        req_end,
+        steady_chunk_size,
+        per_worker_bps,
+        false,
+    )
+}
+
+fn next_cloud_range_span_for_mode(
+    cur_offset: u64,
+    step_idx: u64,
+    req_end: u64,
+    steady_chunk_size: u64,
+    per_worker_bps: u64,
+    is_speedup: bool,
+) -> (u64, u64) {
     let remaining = req_end.saturating_sub(cur_offset).saturating_add(1);
-    let mut span = if step_idx < 4 {
+    let mut span = if is_speedup {
+        if step_idx < 4 {
+            (64 * 1024).min(steady_chunk_size)
+        } else if step_idx < 8 {
+            (256 * 1024).min(steady_chunk_size)
+        } else if per_worker_bps > 0 && per_worker_bps < 160 * 1024 {
+            let adaptive = if per_worker_bps < 24 * 1024 {
+                96 * 1024
+            } else if per_worker_bps < 64 * 1024 {
+                192 * 1024
+            } else {
+                512 * 1024
+            };
+            adaptive.min(steady_chunk_size)
+        } else {
+            // Fast `dl-c-*` speedup sockets (~1-3 MB/s each) jump directly to full 1-2 MiB chunks
+            // instead of stalling on 64-128 KiB chunks waiting for >= 100ms EWMA samples.
+            steady_chunk_size
+        }
+    } else if step_idx < 4 {
         32 * 1024
     } else if step_idx < 12 {
         (64 * 1024).min(steady_chunk_size)
@@ -2383,6 +2461,8 @@ async fn try_parallel_media_range_tauri(
     }
 
     let is_cloud = is_cloud_netdisk_stream(normalized_target, &meta.final_url, &ctx);
+    let is_quark_speedup =
+        is_cloud && is_quark_speedup_stream(normalized_target, &meta.final_url, &ctx);
     let small_direct_limit = if is_cloud {
         RANGE_CLOUD_SMALL_DIRECT_MAX_BYTES
     } else {
@@ -2419,13 +2499,7 @@ async fn try_parallel_media_range_tauri(
     };
     let (init_workers, ramp_workers, base_workers, max_workers, accel_label) =
         if is_cloud {
-            (
-                cfg.cloud_initial_workers,
-                cfg.cloud_ramp_workers,
-                cfg.cloud_parallel_workers,
-                cfg.cloud_max_workers,
-                cfg.cloud_accel_label,
-            )
+            resolve_cloud_worker_plan(cfg, is_quark_speedup)
         } else {
             (
                 cfg.std_initial_workers,
@@ -2536,7 +2610,14 @@ async fn try_parallel_media_range_tauri(
                             .as_ref()
                             .map(|a| a.per_worker_bps())
                             .unwrap_or_else(|| state.meter.per_worker_bps());
-                        next_cloud_range_span(next_offset, step, req_end, chunk_size, per_w)
+                        next_cloud_range_span_for_mode(
+                            next_offset,
+                            step,
+                            req_end,
+                            chunk_size,
+                            per_w,
+                            is_quark_speedup,
+                        )
                     } else {
                         let end = std::cmp::min(req_end, next_offset.saturating_add(chunk_size - 1));
                         (next_offset, end)
@@ -6053,5 +6134,65 @@ mod tests {
             "Expected 4 KiB tail hedge to recover in < 4s (not 4.5s-12s stall), took {:?}",
             elapsed
         );
+    }
+
+    #[test]
+    fn test_quark_speedup_host_uses_capped_concurrency_while_legacy_scales_256x() {
+        let speedup_ctx = BinaryReqContext {
+            ua: "Mozilla/5.0 QuarkPC/6.9.7.761 QuarkCloudDrivePC/6.9.7.761 quark-cloud-drive/2.5.40"
+                .to_string(),
+            referer: Some("https://pan.quark.cn/".to_string()),
+            origin: None,
+            cookie: None,
+            hosts: None,
+            is_cloud: true,
+            extra: BTreeMap::new(),
+        };
+        let legacy_ctx = BinaryReqContext {
+            ua: "Mozilla/5.0 quark-cloud-drive/2.5.56".to_string(),
+            referer: Some("https://pan.quark.cn/".to_string()),
+            origin: None,
+            cookie: None,
+            hosts: None,
+            is_cloud: true,
+            extra: BTreeMap::new(),
+        };
+
+        assert!(is_quark_speedup_stream(
+            "https://dl-c-zb-u.quark.cn/file.mkv",
+            "https://dl-c-zb-u.quark.cn/file.mkv",
+            &legacy_ctx
+        ));
+        assert!(is_quark_speedup_stream(
+            "https://dl-fast.quark.cn/file.mkv",
+            "https://dl-fast.quark.cn/file.mkv",
+            &speedup_ctx
+        ));
+        assert!(!is_quark_speedup_stream(
+            "https://dl-pc-zb.quark.cn/file.mkv",
+            "https://dl-pc-zb.quark.cn/file.mkv",
+            &legacy_ctx
+        ));
+
+        let desktop_sp = resolve_cloud_worker_plan(ProxyProfile::Desktop.config(), true);
+        assert_eq!(desktop_sp, (8, 12, 16, 24, "cloud-speedup-adaptive-24x"));
+        let mobile_sp = resolve_cloud_worker_plan(ProxyProfile::Mobile.config(), true);
+        assert_eq!(mobile_sp, (8, 12, 16, 24, "cloud-speedup-adaptive-24x"));
+        let tv_sp = resolve_cloud_worker_plan(ProxyProfile::TvLowMem.config(), true);
+        assert_eq!(tv_sp, (6, 8, 10, 12, "cloud-speedup-adaptive-12x"));
+
+        let desktop_legacy = resolve_cloud_worker_plan(ProxyProfile::Desktop.config(), false);
+        assert_eq!(desktop_legacy.3, 256);
+        let mobile_legacy = resolve_cloud_worker_plan(ProxyProfile::Mobile.config(), false);
+        assert_eq!(mobile_legacy.3, 256);
+
+        // Speedup `dl-c-*` nodes jump directly to 1-2 MiB steady chunks at step 8 without waiting for >= 100ms EWMA
+        let big_end = 500 * 1024 * 1024u64 - 1;
+        let (sp0, ep0) =
+            next_cloud_range_span_for_mode(0, 0, big_end, 2 * 1024 * 1024, 0, true);
+        assert_eq!(ep0 - sp0 + 1, 64 * 1024);
+        let (sp8, ep8) =
+            next_cloud_range_span_for_mode(0, 8, big_end, 2 * 1024 * 1024, 0, true);
+        assert_eq!(ep8 - sp8 + 1, 2 * 1024 * 1024);
     }
 }

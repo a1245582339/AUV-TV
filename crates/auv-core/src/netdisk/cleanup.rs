@@ -2104,4 +2104,219 @@ mod tests {
         assert_eq!(bd_stream.raw_url, "https://d.pcs.baidu.com/file/bd_fresh");
         assert_eq!(bd_transfers.load(Ordering::SeqCst), 1);
     }
+
+    #[tokio::test]
+    async fn test_quark_speedup_acquire_dl_token_cached_and_refreshed_on_expiry() {
+        let token_calls = Arc::new(AtomicUsize::new(0));
+        let cdn_probe_calls = Arc::new(AtomicUsize::new(0));
+        let reject_tok1 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tc = token_calls.clone();
+        let cpc = cdn_probe_calls.clone();
+        let rt1 = reject_tok1.clone();
+
+        let transport = Arc::new(ScriptedTransport::new(move |req, _| {
+            let u = req.url.as_str();
+            let body = String::from_utf8_lossy(req.body.as_deref().unwrap_or(&[]));
+            if u.contains("auth/pc/flush") || u.contains("config?pr=ucpro") {
+                return HttpResponse {
+                    status: 200,
+                    set_cookies: "__puus=fresh_puus".into(),
+                    body: b"{}".to_vec(),
+                    ..Default::default()
+                };
+            }
+            if u.contains("drive-social-api.quark.cn/1/clouddrive/chat/conv/file/acquire_dl_token") {
+                let n = tc.fetch_add(1, Ordering::SeqCst) + 1;
+                return HttpResponse {
+                    status: 200,
+                    set_cookies: format!("__puus=social_puus_{}", n),
+                    body: json!({
+                        "code": 0,
+                        "data": {
+                            "token": format!("speedup_tok_{}", n),
+                            "expired_timestamp": 4_102_444_800u64,
+                        }
+                    })
+                    .to_string()
+                    .into_bytes(),
+                    ..Default::default()
+                };
+            }
+            if u.contains("drive-pc.quark.cn/1/clouddrive/file/download")
+                && u.contains("ve=6.9.7.761")
+            {
+                assert!(
+                    req.ua
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("QuarkPC/6.9.7.761"),
+                    "speedup download must send QuarkPC/6.9.7.761 UA"
+                );
+                assert!(
+                    body.contains(r#""speedup_session":"""#),
+                    "speedup download body must include speedup_session: {}",
+                    body
+                );
+                if rt1.load(Ordering::SeqCst) && body.contains("speedup_tok_1") {
+                    return json_resp(
+                        403,
+                        json!({"code": 40300, "message": "token expired"}),
+                    );
+                }
+                let node = if body.contains("speedup_tok_2") {
+                    "https://dl-c-zb-u.quark.cn/file_refreshed.mkv"
+                } else {
+                    "https://dl-c-zb-u.quark.cn/file_fast.mkv"
+                };
+                return HttpResponse {
+                    status: 200,
+                    set_cookies: "__puus=dl_puus_rotated".into(),
+                    body: json!({"code": 0, "data": [{"download_url": node}]})
+                        .to_string()
+                        .into_bytes(),
+                    ..Default::default()
+                };
+            }
+            if u.contains("dl-c-zb-u.quark.cn/") {
+                cpc.fetch_add(1, Ordering::SeqCst);
+                return HttpResponse {
+                    status: 206,
+                    body: vec![0x1A, 0x45, 0xDF, 0xA3],
+                    ..Default::default()
+                };
+            }
+            json_resp(200, json!({"code": 0}))
+        }));
+
+        let rt = make_runtime(
+            transport,
+            CloudCredentials {
+                quark_cookie: "__pus=m_speed; __puus=p_init".into(),
+                ..Default::default()
+            },
+        );
+
+        // 1) First call acquires speedup token & resolves `dl-c-*` URL WITHOUT wasting a pre-probe
+        let s1 = quark::resolve_owned_file_playback(&rt, "fid_1", "movie.mkv", true)
+            .await
+            .expect("speedup playback #1");
+        assert_eq!(s1.raw_url, "https://dl-c-zb-u.quark.cn/file_fast.mkv");
+        assert!(s1
+            .headers
+            .get("User-Agent")
+            .unwrap()
+            .contains("QuarkPC/6.9.7.761"));
+        assert!(s1
+            .headers
+            .get("Cookie")
+            .unwrap()
+            .contains("__puus=dl_puus_rotated"));
+        assert_eq!(token_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            cdn_probe_calls.load(Ordering::SeqCst),
+            0,
+            "must NOT burn an extra bytes=0-1023 pre-probe on dl-c-* speedup URL"
+        );
+
+        // 2) Second call reuses cached grant (0 extra acquire_dl_token calls even after __puus rotated!)
+        let s2 = quark::resolve_owned_file_playback(&rt, "fid_2", "movie2.mkv", true)
+            .await
+            .expect("speedup playback #2 (cached token)");
+        assert_eq!(s2.raw_url, "https://dl-c-zb-u.quark.cn/file_fast.mkv");
+        assert_eq!(token_calls.load(Ordering::SeqCst), 1);
+
+        // 3) When cached token expires upstream -> automatically clears, acquires tok_2, and succeeds!
+        reject_tok1.store(true, Ordering::SeqCst);
+        let s3 = quark::resolve_owned_file_playback(&rt, "fid_3", "movie3.mkv", true)
+            .await
+            .expect("speedup playback #3 after token refresh");
+        assert_eq!(s3.raw_url, "https://dl-c-zb-u.quark.cn/file_refreshed.mkv");
+        assert_eq!(token_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn test_quark_speedup_batch_send_fallback_and_uc_cloud_ua() {
+        let batch_send_hits = Arc::new(AtomicUsize::new(0));
+        let uc_cloud_ua_hits = Arc::new(AtomicUsize::new(0));
+        let bsh = batch_send_hits.clone();
+        let ucu = uc_cloud_ua_hits.clone();
+
+        let transport = Arc::new(ScriptedTransport::new(move |req, _| {
+            let u = req.url.as_str();
+            let body = String::from_utf8_lossy(req.body.as_deref().unwrap_or(&[]));
+            if u.contains("auth/pc/flush") || u.contains("config?pr=ucpro") {
+                return HttpResponse {
+                    status: 200,
+                    set_cookies: "__puus=fresh_puus".into(),
+                    body: b"{}".to_vec(),
+                    ..Default::default()
+                };
+            }
+            // Stage 1 direct acquire_dl_token fails -> triggers Stage 2 batch_send + acquire_dl_token
+            if u.contains("chat/conv/msg/batch_send") {
+                bsh.fetch_add(1, Ordering::SeqCst);
+                return json_resp(
+                    200,
+                    json!({"code": 0, "data": {"msg_list": [{"store_msg_id": "99887766"}]}}),
+                );
+            }
+            if u.contains("chat/conv/file/acquire_dl_token") {
+                if body.contains("99887766") {
+                    return json_resp(
+                        200,
+                        json!({"code": 0, "data": {"token": "batch_tok_1", "expired_timestamp": 4_102_444_800u64}}),
+                    );
+                }
+                return json_resp(200, json!({"code": 40001, "message": "need msg"}));
+            }
+            if u.contains("drive-pc.quark.cn/1/clouddrive/file/download")
+                && body.contains("batch_tok_1")
+            {
+                return json_resp(
+                    200,
+                    json!({"code": 0, "data": [{"download_url": "https://dl-c-hz.quark.cn/batch_fast.mp4"}]}),
+                );
+            }
+            if u.contains("pc-api.uc.cn/1/clouddrive/file/download")
+                && u.contains("sys=win32&ve=1.6.1")
+            {
+                if req.ua.as_deref().unwrap_or("").contains("uc-cloud-drive/1.6.1")
+                    && req.ua.as_deref().unwrap_or("").contains("Channel/ucpan_other_ch")
+                {
+                    ucu.fetch_add(1, Ordering::SeqCst);
+                    return json_resp(
+                        200,
+                        json!({"code": 0, "data": [{"download_url": "https://dl-uc-fast.uc.cn/owned.mkv"}]}),
+                    );
+                }
+            }
+            json_resp(200, json!({"code": 0}))
+        }));
+
+        let rt = make_runtime(
+            transport,
+            CloudCredentials {
+                quark_cookie: "__pus=q_b1; __puus=q_p1".into(),
+                uc_cookie: "__pus=u_b1; __puus=u_p1".into(),
+                ..Default::default()
+            },
+        );
+
+        let q = quark::resolve_owned_file_playback(&rt, "fid_b", "ep.mp4", true)
+            .await
+            .expect("Quark Stage 2 batch_send fallback succeeds");
+        assert_eq!(q.raw_url, "https://dl-c-hz.quark.cn/batch_fast.mp4");
+        assert_eq!(batch_send_hits.load(Ordering::SeqCst), 1);
+
+        let u = uc::resolve_play_playback(&rt, "nd:uc:direct:uc_fid_1:owned.mkv", true)
+            .await
+            .expect("UC owned file uses UC_CLOUD_UA");
+        assert_eq!(u.raw_url, "https://dl-uc-fast.uc.cn/owned.mkv");
+        assert!(u
+            .headers
+            .get("User-Agent")
+            .unwrap()
+            .contains("uc-cloud-drive/1.6.1"));
+        assert_eq!(uc_cloud_ua_hits.load(Ordering::SeqCst), 1);
+    }
 }

@@ -7,6 +7,7 @@ use super::{
     url_dec, url_enc, video_ext_re, NetdiskRuntime, ShareListOutcome, ShareSubtitleEntry,
     TrackedTempFile, CLOUD_TEMP_DIR_NAME, QUARK_CLIENT_UA, QUARK_CLIENT_UA_2520,
     QUARK_CLIENT_UA_V3, QUARK_DOWNLOAD_BASE, QUARK_DRIVE_BASE, QUARK_ORIGIN, QUARK_REFERER,
+    QUARK_SOCIAL_BASE, QUARK_SPEEDUP_UA,
 };
 use crate::error::{AuvError, AuvResult};
 use crate::http::{merge_cookies, strip_cookie_key, HttpRequest};
@@ -15,7 +16,7 @@ use auv_proxy::ProxyUrlOptions;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use url::Url;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -738,6 +739,230 @@ async fn ensure_temp_dir(rt: &NetdiskRuntime, cookie: &str) -> AuvResult<String>
     Ok("0".to_string())
 }
 
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn unix_now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn parse_json_u64(v: Option<&Value>) -> Option<u64> {
+    let val = v?;
+    if let Some(n) = val.as_u64() {
+        return Some(n);
+    }
+    if let Some(n) = val.as_i64() {
+        return (n > 0).then_some(n as u64);
+    }
+    val.as_str().and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+fn parse_json_id_str(v: Option<&Value>) -> Option<String> {
+    let val = v?;
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() && trimmed != "0" {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Some(n) = val.as_u64() {
+        if n > 0 {
+            return Some(n.to_string());
+        }
+    }
+    if let Some(n) = val.as_i64() {
+        if n > 0 {
+            return Some(n.to_string());
+        }
+    }
+    None
+}
+
+fn parse_dl_token_grant(val: &Value, now_secs: u64) -> Option<(String, u64)> {
+    let token = val
+        .pointer("/data/token")
+        .or_else(|| val.get("token"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let raw_exp = parse_json_u64(
+        val.pointer("/data/expired_timestamp")
+            .or_else(|| val.pointer("/data/expire_time"))
+            .or_else(|| val.pointer("/data/expired_at")),
+    );
+    let expires_at = match raw_exp {
+        Some(ts) if ts > 1_000_000_000_000 => ts / 1000,
+        Some(ts) if ts > now_secs => ts,
+        _ => now_secs.saturating_add(30 * 60),
+    };
+    Some((token, expires_at))
+}
+
+fn is_dl_token_rejected(status: u16, code: Option<i64>, msg: Option<&str>) -> bool {
+    if matches!(status, 401 | 403) {
+        return true;
+    }
+    if let Some(m) = msg {
+        let low = m.to_ascii_lowercase();
+        if low.contains("token")
+            || low.contains("expired")
+            || low.contains("invalid")
+            || low.contains("speedup")
+        {
+            return true;
+        }
+    }
+    matches!(code, Some(40100) | Some(40300) | Some(23018))
+}
+
+/// Acquires Quark's fast-transfer (`dl-c-*` high-speed CDN) download token via
+/// `drive-social-api.quark.cn`. Passing `"speedup_session": ""` + `"token": dl_token` to
+/// `drive-pc.quark.cn/.../file/download?ve=6.9.7.761` routes downloads onto Quark's accelerated
+/// `dl-c-*` CDN nodes (~7x faster per socket than legacy `dl-pc-*` nodes).
+async fn acquire_quark_dl_token(
+    rt: &NetdiskRuntime,
+    cookie: &mut String,
+    fid: &str,
+    file_name: &str,
+    force_refresh: bool,
+) -> Option<String> {
+    let now_secs = unix_now_secs();
+    if !force_refresh {
+        if let Some(cached) = rt.get_quark_dl_grant(cookie, now_secs) {
+            return Some(cached);
+        }
+    } else {
+        rt.clear_quark_dl_grant();
+    }
+
+    // Stage 1: Direct fast-transfer token grant (0 chat messages created)
+    let direct_attempts: [(String, Value); 2] = [
+        (
+            format!(
+                "{}chat/conv/file/acquire_dl_token?pr=ucpro&fr=pc&sys=win32&ve=6.9.7.761&la=zh-CN&ch=pckk@product_guanwan",
+                QUARK_SOCIAL_BASE
+            ),
+            json!({
+                "conversation_id": format!("300000{}", now_secs),
+                "conversation_type": 3,
+                "msg_id": format!("{}000", now_secs),
+            }),
+        ),
+        (
+            format!(
+                "{}chat/conv/file/acquire_dl_token?pr=ucpro&fr=pc&sys=darwin&ve=3.19",
+                QUARK_SOCIAL_BASE
+            ),
+            json!({
+                "conversation_id": "300000238288007742",
+                "conversation_type": 3,
+                "msg_id": "1789369843892000",
+            }),
+        ),
+    ];
+
+    for (endpoint, body) in direct_attempts {
+        let mut req = HttpRequest::post_json(endpoint, body.to_string());
+        req.ua = Some(QUARK_SPEEDUP_UA.to_string());
+        req.origin = Some(QUARK_ORIGIN.to_string());
+        req.referer = Some(QUARK_REFERER.to_string());
+        req.cookie = Some(cookie.clone());
+        req.capture_cookies = true;
+        req.timeout_ms = Some(4_500);
+        if let Ok(res) = rt.transport.send(req).await {
+            *cookie = rt.sync_rotated_cookie(CloudProvider::Quark, cookie, &res.set_cookies);
+            let val: Value = res.json().unwrap_or(Value::Null);
+            if let Some((token, expires_at)) = parse_dl_token_grant(&val, now_secs) {
+                rt.set_quark_dl_grant(cookie, token.clone(), expires_at);
+                return Some(token);
+            }
+        }
+    }
+
+    // Stage 2: Fallback via `batch_send` + `acquire_dl_token` when direct grant is unavailable
+    if fid.trim().is_empty() {
+        return None;
+    }
+    let now_ms = unix_now_millis();
+    let conv_id = "3000008641494773";
+    let mut send_req = HttpRequest::post_json(
+        format!(
+            "{}chat/conv/msg/batch_send?pr=ucpro&fr=pc&sys=win32&ve=3.19.0",
+            QUARK_SOCIAL_BASE
+        ),
+        json!({
+            "conversation_id": conv_id,
+            "conversation_type": 3,
+            "merge_file": 0,
+            "return_msg_as_list": 1,
+            "file_list": [{
+                "fid": fid,
+                "content": if file_name.trim().is_empty() { "video.mp4" } else { file_name },
+                "client_extra": {
+                    "device_model": "TVBOX",
+                    "group_id": now_ms.to_string(),
+                    "local_msg_id": format!("{}_1", now_ms),
+                }
+            }]
+        })
+        .to_string(),
+    );
+    send_req.ua = Some(QUARK_SPEEDUP_UA.to_string());
+    send_req.origin = Some(QUARK_ORIGIN.to_string());
+    send_req.referer = Some(QUARK_REFERER.to_string());
+    send_req.cookie = Some(cookie.clone());
+    send_req.capture_cookies = true;
+    send_req.timeout_ms = Some(4_500);
+    let Ok(send_res) = rt.transport.send(send_req).await else {
+        return None;
+    };
+    *cookie = rt.sync_rotated_cookie(CloudProvider::Quark, cookie, &send_res.set_cookies);
+    let send_val: Value = send_res.json().unwrap_or(Value::Null);
+    let msg_id = parse_json_id_str(send_val.pointer("/data/msg_list/0/store_msg_id"))
+        .or_else(|| parse_json_id_str(send_val.pointer("/data/msg_list/0/msg_id")))
+        .or_else(|| parse_json_id_str(send_val.pointer("/data/list/0/store_msg_id")))
+        .or_else(|| parse_json_id_str(send_val.pointer("/data/list/0/msg_id")))
+        .or_else(|| parse_json_id_str(send_val.pointer("/data/0/store_msg_id")))
+        .or_else(|| parse_json_id_str(send_val.pointer("/data/store_msg_id")))
+        .or_else(|| parse_json_id_str(send_val.pointer("/data/msg_id")))?;
+
+    let mut tok_req = HttpRequest::post_json(
+        format!(
+            "{}chat/conv/file/acquire_dl_token?pr=ucpro&fr=pc&sys=win32&ve=3.19.0",
+            QUARK_SOCIAL_BASE
+        ),
+        json!({
+            "conversation_id": conv_id,
+            "conversation_type": 3,
+            "msg_id": msg_id,
+        })
+        .to_string(),
+    );
+    tok_req.ua = Some(QUARK_SPEEDUP_UA.to_string());
+    tok_req.origin = Some(QUARK_ORIGIN.to_string());
+    tok_req.referer = Some(QUARK_REFERER.to_string());
+    tok_req.cookie = Some(cookie.clone());
+    tok_req.capture_cookies = true;
+    tok_req.timeout_ms = Some(4_500);
+    if let Ok(tok_res) = rt.transport.send(tok_req).await {
+        *cookie = rt.sync_rotated_cookie(CloudProvider::Quark, cookie, &tok_res.set_cookies);
+        let tok_val: Value = tok_res.json().unwrap_or(Value::Null);
+        if let Some((token, expires_at)) = parse_dl_token_grant(&tok_val, now_secs) {
+            rt.set_quark_dl_grant(cookie, token.clone(), expires_at);
+            return Some(token);
+        }
+    }
+    None
+}
+
 pub async fn resolve_owned_file_playback(
     rt: &NetdiskRuntime,
     fid: &str,
@@ -754,8 +979,102 @@ pub async fn resolve_owned_file_playback(
         let mut last_code = None;
         let mut last_msg = None;
         let mut saw_cdn_auth_reject = false;
-        // Try `drive.quark.cn` with 2.5.56 UA (QuarkLite full-speed combo) + 2.5.20 first,
-        // then fall back to `drive-pc.quark.cn` 2.5.56 / 3.20.0.
+
+        // Primary path: Quark Fast-Transfer Speedup Channel (`acquire_dl_token` + `speedup_session`
+        // + `QuarkPC/6.9.7.761`) -> routes to high-speed `dl-c-*` CDN nodes (~7x faster per socket).
+        for speedup_attempt in 0..2usize {
+            let Some(dl_token) =
+                acquire_quark_dl_token(rt, &mut cookie, fid, file_name, speedup_attempt > 0).await
+            else {
+                break;
+            };
+            let mut req = HttpRequest::post_json(
+                format!(
+                    "{}file/download?pr=ucpro&fr=pc&sys=win32&ve=6.9.7.761",
+                    QUARK_DRIVE_BASE
+                ),
+                json!({
+                    "fids": [fid],
+                    "speedup_session": "",
+                    "token": dl_token,
+                })
+                .to_string(),
+            );
+            req.ua = Some(QUARK_SPEEDUP_UA.to_string());
+            req.origin = Some(QUARK_ORIGIN.to_string());
+            req.referer = Some(QUARK_REFERER.to_string());
+            req.cookie = Some(cookie.clone());
+            req.capture_cookies = true;
+            let Ok(res) = rt.transport.send(req).await else {
+                break;
+            };
+            cookie = rt.sync_rotated_cookie(CloudProvider::Quark, &cookie, &res.set_cookies);
+            let val: Value = res.json().unwrap_or(Value::Null);
+            let code = val.get("code").and_then(|v| v.as_i64());
+            let status_f = val.get("status").and_then(|v| v.as_i64());
+            let msg = val
+                .get("message")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            if is_file_not_found_error(code, msg.as_deref()) {
+                return Err(AuvError::Other(match msg {
+                    Some(m) if !m.is_empty() => format!("无法获取夸克网盘原画直链：{}", m),
+                    _ => "无法获取夸克网盘原画直链，请重试或手动切换线路".to_string(),
+                }));
+            }
+            if let Some(dl) = val.pointer("/data/0/download_url").and_then(|v| v.as_str()) {
+                if !dl.is_empty() {
+                    let ck = compact_cookie_for_url(&cookie);
+                    // Skip extra `bytes=0-1023` pre-probe on speedup `dl-c-*` URLs so we don't burn
+                    // an `auth_key` hit; `auv-proxy`'s single `probe_head` serves both check & bytes 0..64K.
+                    let proxied = rt.proxied_media_url(
+                        dl,
+                        &ProxyUrlOptions {
+                            ua: Some(QUARK_SPEEDUP_UA.to_string()),
+                            referer: Some(QUARK_REFERER.to_string()),
+                            cookie: Some(ck.clone()),
+                            is_media_stream: true,
+                            is_cloud_netdisk: true,
+                            ..Default::default()
+                        },
+                    );
+                    let mut headers = HashMap::new();
+                    headers.insert("User-Agent".to_string(), QUARK_SPEEDUP_UA.to_string());
+                    headers.insert("Referer".to_string(), QUARK_REFERER.to_string());
+                    headers.insert("Cookie".to_string(), ck);
+                    return Ok(ResolvedStream {
+                        stream_url: proxied,
+                        raw_url: dl.to_string(),
+                        upstream_host: "夸父云盘".to_string(),
+                        format: if file_name.to_ascii_lowercase().ends_with(".mkv") {
+                            "mkv".to_string()
+                        } else {
+                            "mp4".to_string()
+                        },
+                        resolution_label: Some("原画".to_string()),
+                        headers,
+                        subtitles: Vec::new(),
+                    });
+                }
+            }
+            last_code = code;
+            last_msg = msg.clone();
+            if speedup_attempt == 0 && is_dl_token_rejected(res.status, code, msg.as_deref()) {
+                rt.clear_quark_dl_grant();
+                continue;
+            }
+            if is_upstream_auth_failure(res.status, code, status_f, msg.as_deref())
+                && !is_dl_token_rejected(0, code, msg.as_deref())
+            {
+                return Err(AuvError::auth_required(
+                    CloudProvider::Quark,
+                    "夸克网盘登录已失效，请重新扫码登录",
+                ));
+            }
+            break;
+        }
+
+        // Fallback path: legacy `drive.quark.cn` + `drive-pc.quark.cn` without fast-transfer token
         let variants: &[(&str, &str, Option<&str>)] = &[
             (QUARK_DOWNLOAD_BASE, QUARK_CLIENT_UA, None),
             (QUARK_DOWNLOAD_BASE, QUARK_CLIENT_UA_2520, None),

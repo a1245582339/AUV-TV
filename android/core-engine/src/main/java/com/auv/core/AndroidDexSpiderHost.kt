@@ -860,7 +860,8 @@ class AndroidDexSpiderHost(private val appContext: Context) : NativeSpiderCallba
                     output.write(sb.toString().toByteArray(Charsets.UTF_8))
                     output.flush()
                     if (!headOnly) {
-                        val buf = ByteArray(16 * 1024)
+                        val buf = ByteArray(64 * 1024)
+                        var flushedFirst = false
                         while (true) {
                             val n = stream.read(buf)
                             if (n <= 0) break
@@ -871,12 +872,15 @@ class AndroidDexSpiderHost(private val appContext: Context) : NativeSpiderCallba
                             } else {
                                 output.write(buf, 0, n)
                             }
-                            output.flush()
+                            if (!flushedFirst) {
+                                output.flush()
+                                flushedFirst = true
+                            }
                         }
                         if (useChunked) {
                             output.write("0\r\n\r\n".toByteArray(Charsets.US_ASCII))
-                            output.flush()
                         }
+                        output.flush()
                     }
                 }
             }

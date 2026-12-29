@@ -46,12 +46,15 @@ import type { CategoryPagePayload, HomeCategoryPayload } from './maccmsAdapter';
 
 const QUARK_DRIVE_BASE = 'https://drive-pc.quark.cn/1/clouddrive/';
 const QUARK_DOWNLOAD_BASE = 'https://drive.quark.cn/1/clouddrive/';
+const QUARK_SOCIAL_BASE = 'https://drive-social-api.quark.cn/1/clouddrive/';
 const QUARK_ORIGIN = 'https://pan.quark.cn';
 const QUARK_REFERER = 'https://pan.quark.cn/';
 
 const UC_PC_API_BASE = 'https://pc-api.uc.cn';
 const UC_DRIVE_ORIGIN = 'https://drive.uc.cn';
 const UC_DRIVE_REFERER = 'https://drive.uc.cn/';
+const UC_CLOUD_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) uc-cloud-drive/1.6.1 Chrome/100.0.4896.160 Electron/18.3.5.16-b62cf9c50d Safari/537.36 Channel/ucpan_other_ch';
 
 const BAIDU_PAN_REF_URL = 'https://pan.baidu.com/share/pset';
 
@@ -70,6 +73,8 @@ const PAN123_ORIGIN = 'https://www.123pan.com';
 
 const DEFAULT_PANSOU_BASES = ['https://so.252035.xyz'];
 
+const QUARK_SPEEDUP_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 QuarkPC/6.9.7.761 QuarkCloudDrivePC/6.9.7.761 quark-cloud-drive/2.5.40';
 const QUARK_CLIENT_UA_2520 =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch';
 const QUARK_CLIENT_UA =
@@ -848,6 +853,7 @@ export function clearNetdiskPerfCaches(): void {
   sharePasscodesHydrated = false;
   lastPuusFlushedAt.quark = 0;
   lastPuusFlushedAt.uc = 0;
+  cachedQuarkDlGrant = null;
   if (typeof sessionStorage !== 'undefined') {
     try {
       for (let i = sessionStorage.length - 1; i >= 0; i--) {
@@ -3392,6 +3398,239 @@ async function fetchAndRewriteCloudHlsManifest(
   return `data:application/vnd.apple.mpegurl;charset=utf-8,${encodeURIComponent(rewritten)}`;
 }
 
+interface CachedQuarkDlGrant {
+  accountKey: string;
+  token: string;
+  expiresAtSec: number;
+}
+
+let cachedQuarkDlGrant: CachedQuarkDlGrant | null = null;
+
+function quarkDlAccountKey(cookie: string): string {
+  for (const part of cookie.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    if (part.slice(0, idx).trim().toLowerCase() === '__pus') {
+      const val = part.slice(idx + 1).trim();
+      if (val) return val.slice(0, 64);
+    }
+  }
+  return cookie.trim().slice(0, 64);
+}
+
+function parseQuarkDlTokenGrant(
+  payload: unknown,
+  nowSec: number
+): { token: string; expiresAtSec: number } | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const obj = payload as {
+    token?: unknown;
+    data?: {
+      token?: unknown;
+      expired_timestamp?: unknown;
+      expire_time?: unknown;
+      expired_at?: unknown;
+    };
+  };
+  const rawTok =
+    typeof obj.data?.token === 'string'
+      ? obj.data.token.trim()
+      : typeof obj.token === 'string'
+        ? obj.token.trim()
+        : '';
+  if (!rawTok) return null;
+  const rawExp = obj.data?.expired_timestamp ?? obj.data?.expire_time ?? obj.data?.expired_at;
+  const parsedExp =
+    typeof rawExp === 'number' && Number.isFinite(rawExp)
+      ? Math.floor(rawExp)
+      : typeof rawExp === 'string' && /^\d+$/.test(rawExp.trim())
+        ? Number.parseInt(rawExp.trim(), 10)
+        : 0;
+  let expiresAtSec = nowSec + 30 * 60;
+  if (parsedExp > 1_000_000_000_000) {
+    expiresAtSec = Math.floor(parsedExp / 1000);
+  } else if (parsedExp > nowSec) {
+    expiresAtSec = parsedExp;
+  }
+  return { token: rawTok, expiresAtSec };
+}
+
+function isQuarkDlTokenRejected(status: number, code?: number, message?: string): boolean {
+  if (status === 401 || status === 403) return true;
+  if (message && /token|expired|invalid|speedup/i.test(message)) return true;
+  return code === 40100 || code === 40300 || code === 23018;
+}
+
+async function acquireQuarkDlToken(
+  cookie: string,
+  fid: string,
+  fileName: string,
+  forceRefresh = false
+): Promise<{ token: string | null; cookie: string }> {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const acct = quarkDlAccountKey(cookie);
+  if (
+    !forceRefresh &&
+    acct &&
+    cachedQuarkDlGrant &&
+    cachedQuarkDlGrant.accountKey === acct &&
+    cachedQuarkDlGrant.expiresAtSec > nowSec + 60
+  ) {
+    return { token: cachedQuarkDlGrant.token, cookie };
+  }
+  if (forceRefresh) {
+    cachedQuarkDlGrant = null;
+  }
+
+  let activeCookie = cookie;
+  const directAttempts: Array<{ url: string; body: Record<string, unknown> }> = [
+    {
+      url: `${QUARK_SOCIAL_BASE}chat/conv/file/acquire_dl_token?pr=ucpro&fr=pc&sys=win32&ve=6.9.7.761&la=zh-CN&ch=pckk@product_guanwan`,
+      body: {
+        conversation_id: `300000${nowSec}`,
+        conversation_type: 3,
+        msg_id: `${nowSec}000`,
+      },
+    },
+    {
+      url: `${QUARK_SOCIAL_BASE}chat/conv/file/acquire_dl_token?pr=ucpro&fr=pc&sys=darwin&ve=3.19`,
+      body: {
+        conversation_id: '300000238288007742',
+        conversation_type: 3,
+        msg_id: '1789369843892000',
+      },
+    },
+  ];
+
+  for (const attempt of directAttempts) {
+    try {
+      const res = await proxyFetch(attempt.url, {
+        method: 'POST',
+        ua: QUARK_SPEEDUP_UA,
+        origin: QUARK_ORIGIN,
+        referer: QUARK_REFERER,
+        cookie: activeCookie,
+        captureCookies: true,
+        contentType: 'application/json',
+        body: JSON.stringify(attempt.body),
+        signal: createTimeoutSignal(undefined, 4_500),
+      });
+      activeCookie = syncRotatedDriveCookie('quark', activeCookie, res);
+      const data = await res.json().catch(() => null);
+      const grant = parseQuarkDlTokenGrant(data, nowSec);
+      if (grant) {
+        if (acct) {
+          cachedQuarkDlGrant = {
+            accountKey: acct,
+            token: grant.token,
+            expiresAtSec: grant.expiresAtSec,
+          };
+        }
+        return { token: grant.token, cookie: activeCookie };
+      }
+    } catch {
+      // fall through to next attempt
+    }
+  }
+
+  // Stage 2: fallback via `batch_send` + `acquire_dl_token`
+  if (!fid.trim()) {
+    return { token: null, cookie: activeCookie };
+  }
+  try {
+    const nowMs = Date.now();
+    const convId = '3000008641494773';
+    const sendRes = await proxyFetch(
+      `${QUARK_SOCIAL_BASE}chat/conv/msg/batch_send?pr=ucpro&fr=pc&sys=win32&ve=3.19.0`,
+      {
+        method: 'POST',
+        ua: QUARK_SPEEDUP_UA,
+        origin: QUARK_ORIGIN,
+        referer: QUARK_REFERER,
+        cookie: activeCookie,
+        captureCookies: true,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          conversation_id: convId,
+          conversation_type: 3,
+          merge_file: 0,
+          return_msg_as_list: 1,
+          file_list: [
+            {
+              fid,
+              content: fileName.trim() || 'video.mp4',
+              client_extra: {
+                device_model: 'TVBOX',
+                group_id: String(nowMs),
+                local_msg_id: `${nowMs}_1`,
+              },
+            },
+          ],
+        }),
+        signal: createTimeoutSignal(undefined, 4_500),
+      }
+    );
+    activeCookie = syncRotatedDriveCookie('quark', activeCookie, sendRes);
+    const sendJson = (await sendRes.json().catch(() => null)) as {
+      data?: {
+        msg_list?: Array<{ store_msg_id?: string | number; msg_id?: string | number }>;
+        list?: Array<{ store_msg_id?: string | number; msg_id?: string | number }>;
+        store_msg_id?: string | number;
+        msg_id?: string | number;
+      } & Array<{ store_msg_id?: string | number; msg_id?: string | number }>;
+    } | null;
+    const rawMsgId =
+      sendJson?.data?.msg_list?.[0]?.store_msg_id ??
+      sendJson?.data?.msg_list?.[0]?.msg_id ??
+      sendJson?.data?.list?.[0]?.store_msg_id ??
+      sendJson?.data?.list?.[0]?.msg_id ??
+      sendJson?.data?.[0]?.store_msg_id ??
+      sendJson?.data?.store_msg_id ??
+      sendJson?.data?.msg_id;
+    const msgId = rawMsgId != null && String(rawMsgId).trim() !== '' && String(rawMsgId) !== '0'
+      ? String(rawMsgId).trim()
+      : '';
+    if (!msgId) {
+      return { token: null, cookie: activeCookie };
+    }
+    const tokRes = await proxyFetch(
+      `${QUARK_SOCIAL_BASE}chat/conv/file/acquire_dl_token?pr=ucpro&fr=pc&sys=win32&ve=3.19.0`,
+      {
+        method: 'POST',
+        ua: QUARK_SPEEDUP_UA,
+        origin: QUARK_ORIGIN,
+        referer: QUARK_REFERER,
+        cookie: activeCookie,
+        captureCookies: true,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          conversation_id: convId,
+          conversation_type: 3,
+          msg_id: msgId,
+        }),
+        signal: createTimeoutSignal(undefined, 4_500),
+      }
+    );
+    activeCookie = syncRotatedDriveCookie('quark', activeCookie, tokRes);
+    const tokJson = await tokRes.json().catch(() => null);
+    const grant = parseQuarkDlTokenGrant(tokJson, nowSec);
+    if (grant) {
+      if (acct) {
+        cachedQuarkDlGrant = {
+          accountKey: acct,
+          token: grant.token,
+          expiresAtSec: grant.expiresAtSec,
+        };
+      }
+      return { token: grant.token, cookie: activeCookie };
+    }
+  } catch {
+    // ignore social API failure and fall back cleanly
+  }
+
+  return { token: null, cookie: activeCookie };
+}
+
 export async function resolveQuarkOwnedFilePlayback(
   fid: string,
   fileNameHint = 'video.mp4',
@@ -3410,8 +3649,87 @@ export async function resolveQuarkOwnedFilePlayback(
   let rawAuthRejected = false;
 
   const tryRawDownload = async (): Promise<CloudResolvedStream | null> => {
-    // Match QuarkLite / OpenList full-speed `drive.quark.cn` + 2.5.56 / 2.5.20 UA first,
-    // then fall back to drive-pc.quark.cn 2.5.56 / 3.20.0 if 23018 or empty.
+    // Primary path: Quark Fast-Transfer Speedup Channel (`acquire_dl_token` + `speedup_session`
+    // + `QuarkPC/6.9.7.761`) -> routes to high-speed `dl-c-*` CDN nodes (~7x faster per socket).
+    for (let speedupAttempt = 0; speedupAttempt < 2; speedupAttempt++) {
+      const acquired = await acquireQuarkDlToken(
+        cookie,
+        fid,
+        fileNameHint,
+        speedupAttempt > 0
+      );
+      cookie = acquired.cookie;
+      if (!acquired.token) break;
+
+      const spUrl = new URL('file/download', QUARK_DRIVE_BASE);
+      spUrl.searchParams.set('pr', 'ucpro');
+      spUrl.searchParams.set('fr', 'pc');
+      spUrl.searchParams.set('sys', 'win32');
+      spUrl.searchParams.set('ve', '6.9.7.761');
+
+      const spRes = await proxyFetch(spUrl.toString(), {
+        method: 'POST',
+        ua: QUARK_SPEEDUP_UA,
+        origin: QUARK_ORIGIN,
+        referer: QUARK_REFERER,
+        cookie,
+        captureCookies: true,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          fids: [fid],
+          speedup_session: '',
+          token: acquired.token,
+        }),
+      });
+      cookie = syncRotatedDriveCookie('quark', cookie, spRes);
+      const spJson = (await spRes.json().catch(() => ({}))) as {
+        status?: number;
+        code?: number;
+        message?: string;
+        data?: Array<{ download_url?: string }>;
+      };
+
+      if (isFileNotFoundError(spJson.code, spJson.message)) {
+        lastDlCode = spJson.code;
+        lastDlMsg = spJson.message;
+        return null;
+      }
+
+      const spDirectUrl = spJson.data?.[0]?.download_url;
+      if (spDirectUrl) {
+        const compactedCk = compactCloudCookieForUrl(cookie);
+        // Skip extra pre-probe on speedup `dl-c-*` URLs so `auv-proxy`'s single `probe_head`
+        // handles both check & initial 64 KiB delivery without burning an `auth_key` hit.
+        return {
+          streamUrl: buildProxiedUrl(spDirectUrl, {
+            ua: QUARK_SPEEDUP_UA,
+            referer: QUARK_REFERER,
+            cookie: compactedCk,
+            isMediaStream: true,
+            isCloudNetdisk: true,
+          }),
+          rawUrl: spDirectUrl,
+          format: /\.mkv$/i.test(fileNameHint) ? 'mkv' : 'mp4',
+          resolutionLabel: '原画',
+        };
+      }
+
+      lastDlCode = spJson.code;
+      lastDlMsg = spJson.message;
+      if (speedupAttempt === 0 && isQuarkDlTokenRejected(spRes.status, spJson.code, spJson.message)) {
+        cachedQuarkDlGrant = null;
+        continue;
+      }
+      if (
+        isUpstreamAuthFailure(spRes.status, spJson.code, spJson.status, spJson.message) &&
+        !isQuarkDlTokenRejected(0, spJson.code, spJson.message)
+      ) {
+        throw makeCloudAuthError('quark', '夸克网盘登录已失效，请重新扫码登录');
+      }
+      break;
+    }
+
+    // Fallback: legacy `drive.quark.cn` + `drive-pc.quark.cn` without fast-transfer token
     const uaVariants: Array<{ base: string; ua: string; ve?: string }> = [
       { base: QUARK_DOWNLOAD_BASE, ua: QUARK_CLIENT_UA },
       { base: QUARK_DOWNLOAD_BASE, ua: QUARK_CLIENT_UA_2520 },
@@ -4669,86 +4987,98 @@ export async function resolveUcPlayPlayback(protoUrl: string): Promise<CloudReso
       code?: number;
       message?: string;
     }> => {
-      const dlUrl = new URL('/1/clouddrive/file/download', UC_PC_API_BASE);
-      dlUrl.searchParams.set('entry', 'ft');
-      dlUrl.searchParams.set('pr', 'UCBrowser');
-      dlUrl.searchParams.set('fr', 'pc');
+      const isOwnedFile = !('pwd_id' in dlBody);
+      const variants: Array<{ query: string; ua: string }> = isOwnedFile
+        ? [
+            { query: 'pr=UCBrowser&fr=pc&sys=win32&ve=1.6.1', ua: UC_CLOUD_UA },
+            { query: 'entry=ft&pr=UCBrowser&fr=pc', ua: UC_PC_UA },
+          ]
+        : [{ query: 'entry=ft&pr=UCBrowser&fr=pc', ua: UC_PC_UA }];
 
-      const directRes = await proxyFetch(dlUrl.toString(), {
-        method: 'POST',
-        ua: UC_PC_UA,
-        origin: UC_DRIVE_ORIGIN,
-        referer: UC_DRIVE_REFERER,
-        cookie: activeCookie,
-        captureCookies: true,
-        contentType: 'application/json',
-        body: JSON.stringify(dlBody),
-      });
-      const setCk = directRes.headers.get('X-TVBox-Set-Cookie') || '';
-      let mergedStreamCookie = activeCookie || '';
-      if (setCk) {
-        mergedStreamCookie = mergeCookies(mergedStreamCookie, setCk);
-        if (activeCookie) {
-          cookie = syncRotatedDriveCookie('uc', cookie, directRes);
+      let lastCode: number | undefined;
+      let lastMessage: string | undefined;
+      let sawAuthRejected = false;
+      let currentCookie = activeCookie;
+
+      for (const variant of variants) {
+        const dlUrl = `${UC_PC_API_BASE}/1/clouddrive/file/download?${variant.query}`;
+        const directRes = await proxyFetch(dlUrl, {
+          method: 'POST',
+          ua: variant.ua,
+          origin: UC_DRIVE_ORIGIN,
+          referer: UC_DRIVE_REFERER,
+          cookie: currentCookie,
+          captureCookies: true,
+          contentType: 'application/json',
+          body: JSON.stringify(dlBody),
+        });
+        const setCk = directRes.headers.get('X-TVBox-Set-Cookie') || '';
+        let mergedStreamCookie = currentCookie || '';
+        if (setCk) {
+          mergedStreamCookie = mergeCookies(mergedStreamCookie, setCk);
+          if (currentCookie) {
+            cookie = syncRotatedDriveCookie('uc', cookie, directRes);
+            currentCookie = cookie;
+          }
+        }
+
+        const directJson = (await directRes.json().catch(() => ({}))) as {
+          status?: number;
+          code?: number;
+          data?: Array<{ download_url?: string }>;
+          message?: string;
+        };
+        if (
+          isUpstreamAuthFailure(
+            directRes.status,
+            directJson.code,
+            directJson.status,
+            directJson.message
+          )
+        ) {
+          return {
+            stream: null,
+            authFailed: true,
+            code: directJson.code,
+            message: directJson.message,
+          };
+        }
+
+        lastCode = directJson.code;
+        lastMessage = directJson.message;
+        const downloadUrl = directJson.data?.[0]?.download_url || '';
+        if (!downloadUrl) {
+          continue;
+        }
+
+        const compactedCk = compactCloudCookieForUrl(mergedStreamCookie);
+        const liveness = await probeRawStreamPlayable(downloadUrl, {
+          ua: variant.ua,
+          referer: UC_DRIVE_REFERER,
+          cookie: compactedCk,
+        });
+        if (liveness === 'ok') {
+          return {
+            stream: {
+              streamUrl: buildProxiedUrl(downloadUrl, {
+                ua: variant.ua,
+                referer: UC_DRIVE_REFERER,
+                cookie: compactedCk,
+                isMediaStream: true,
+                isCloudNetdisk: true,
+              }),
+              rawUrl: downloadUrl,
+              format: /\.mkv$/i.test(fileName) ? 'mkv' : 'mp4',
+              resolutionLabel: '原画',
+            },
+            authFailed: false,
+          };
+        }
+        if (liveness === 'auth_rejected') {
+          sawAuthRejected = true;
         }
       }
-
-      const directJson = (await directRes.json().catch(() => ({}))) as {
-        status?: number;
-        code?: number;
-        data?: Array<{ download_url?: string }>;
-        message?: string;
-      };
-      if (
-        isUpstreamAuthFailure(
-          directRes.status,
-          directJson.code,
-          directJson.status,
-          directJson.message
-        )
-      ) {
-        return {
-          stream: null,
-          authFailed: true,
-          code: directJson.code,
-          message: directJson.message,
-        };
-      }
-
-      const downloadUrl = directJson.data?.[0]?.download_url || '';
-      if (!downloadUrl) {
-        return {
-          stream: null,
-          authFailed: false,
-          code: directJson.code,
-          message: directJson.message,
-        };
-      }
-
-      const compactedCk = compactCloudCookieForUrl(mergedStreamCookie);
-      const liveness = await probeRawStreamPlayable(downloadUrl, {
-        ua: UC_PC_UA,
-        referer: UC_DRIVE_REFERER,
-        cookie: compactedCk,
-      });
-      if (liveness === 'ok') {
-        return {
-          stream: {
-            streamUrl: buildProxiedUrl(downloadUrl, {
-              ua: UC_PC_UA,
-              referer: UC_DRIVE_REFERER,
-              cookie: compactedCk,
-              isMediaStream: true,
-              isCloudNetdisk: true,
-            }),
-            rawUrl: downloadUrl,
-            format: /\.mkv$/i.test(fileName) ? 'mkv' : 'mp4',
-            resolutionLabel: '原画',
-          },
-          authFailed: false,
-        };
-      }
-      return { stream: null, authFailed: liveness === 'auth_rejected' };
+      return { stream: null, authFailed: sawAuthRejected, code: lastCode, message: lastMessage };
     };
 
     const tryUcRawDownload = async (): Promise<CloudResolvedStream | null> => {
