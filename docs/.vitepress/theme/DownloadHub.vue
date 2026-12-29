@@ -78,7 +78,7 @@ const cards: PlatformCard[] = [
         href: QUARK_SHARE_URL,
       },
     ],
-    note: '支持 macOS 12 及以上版本，支持原生 HDR 与网盘 4K 满速播放',
+    note: '支持 macOS 12 及以上版本，支持原生 HDR、加密离线缓存与网盘 4K 满速播放',
   },
   {
     id: 'windows',
@@ -101,12 +101,12 @@ const cards: PlatformCard[] = [
         href: QUARK_SHARE_URL,
       },
     ],
-    note: '内置 libmpv 播放核心，支持多端同步与自动更新',
+    note: '内置 libmpv 播放核心，支持加密离线缓存、多端同步与自动更新',
   },
   {
     id: 'android',
     name: 'Android 手机 / 平板',
-    tagline: '原生触屏版 · 支持弹幕、手势与追更提醒',
+    tagline: '原生触屏版 · 支持离线缓存、弹幕、手势与追更提醒',
     version: `v${androidVer}`,
     recommendedFor: 'android',
     buttons: [

@@ -10,24 +10,24 @@ export const APP_ORIGIN = 'https://auvtv.bbroot.com';
 export const SITE_NAME = '地道影视 · AUV 使用指南';
 export const BRAND_NAME = '地道影视 · AUV';
 export const DEFAULT_DESCRIPTION =
-  '地道影视 · AUV 官方使用指南与全平台客户端下载中心：打开即看的免费 TVBox 网页版、Android 手机/电视版 APK 与 Mac/Windows/Linux 桌面客户端，支持 6 位数字多端接力同步、自动源测速、一键追更提醒与网盘 4K 播放。';
+  '地道影视 · AUV 官方使用指南与全平台客户端下载中心：打开即看的免费 TVBox 网页版、Android 手机/电视版 APK 与 Mac/Windows/Linux 桌面客户端，支持全端加密离线缓存（含弹幕断网看）、原生弹幕、多音轨外挂字幕、个人网盘 6 位匹配码多端同步、一键追更提醒与五大网盘 4K 原画满速播放。';
 export const OG_IMAGE_URL = `${DOCS_ORIGIN}/og-card.png`;
 export const OG_IMAGE_ALT = '地道影视 · AUV 使用指南与全平台 TVBox 客户端下载中心';
 
 export const PAGE_KEYWORDS: Record<string, string> = {
-  '/': 'TVBox,TVBox网页版,TVBox电脑版,TVBox电视版,TVBox手机版,地道影视,AUV影视,多端接力同步,电视直播,网盘4K播放,Mac TVBox,Windows TVBox,Android TV',
+  '/': 'TVBox,TVBox网页版,TVBox电脑版,TVBox电视版,TVBox手机版,地道影视,AUV影视,离线缓存视频,原生弹幕,多音轨外挂字幕,个人网盘多端同步,电视直播,网盘4K播放,Mac TVBox,Windows TVBox,Android TV',
   '/guide/getting-started':
-    'TVBox网页版怎么用,TVBox点播源配置,电视直播源M3U,6位接力码同步,自动源测速,追更提醒,地道影视新手教程,TVBox手机电视观看',
+    'TVBox网页版怎么用,TVBox点播源配置,电视直播源M3U,加密离线缓存,原生弹幕开关,多音轨外挂字幕,个人网盘6位匹配码同步,追更提醒,地道影视新手教程,TVBox手机电视观看',
   '/guide/web-vs-desktop':
-    'TVBox网页版和客户端区别,TVBox电脑版,TVBox安卓手机版,TVBox电视版APK,夸克网盘4K播放,百度网盘4K播放,阿里云盘4K播放,多端接力同步',
+    'TVBox网页版和客户端区别,TVBox电脑版,TVBox安卓手机版,TVBox电视版APK,离线缓存断网看,夸克网盘4K播放,百度网盘4K播放,阿里云盘4K播放,个人网盘多端同步',
   '/download':
-    'TVBox下载,TVBox安卓手机APK,TVBox电视版64位32位APK,老电视盒子APK,TVBox电脑版下载,TVBox Mac Apple Silicon,TVBox Windows下载,TVBox Linux下载',
+    'TVBox下载,TVBox安卓手机APK,TVBox电视版64位32位APK,老电视盒子APK,安卓来源不明安装放行,TVBox电脑版下载,TVBox Mac Apple Silicon,TVBox Windows下载,TVBox Linux下载',
   '/guide/comparison':
-    'TVBox网页版对比,TVBox vs OK影视,TVBox vs 影视仓,多端同步影视播放器,免费影视播放器评测,地道影视AUV评测',
+    'TVBox网页版对比,TVBox vs OK影视,TVBox vs 影视仓,多端同步影视播放器,离线缓存影视播放器,免费影视播放器评测,地道影视AUV评测',
   '/guide/faq':
-    'TVBox常见问题,地道影视FAQ,6位数字多端同步,安卓电视老盒子32位APK,自动过滤失效源,追更通知提醒,Mac首次打开安全提示,Windows已保护你的电脑,地道影视备用域名',
+    'TVBox常见问题,地道影视FAQ,加密离线缓存不污染相册,原生弹幕错集解决,多音轨外挂字幕,HDR开关,个人网盘多端同步,安卓电视老盒子32位APK,华为小米OPPO安装放行,Mac首次打开安全提示,Windows已保护你的电脑,地道影视备用域名',
   '/guide/changelog':
-    '地道影视更新日志,AUV版本记录,安卓手机版与Android TV版,6位数字接力同步,自动测速过滤死源,一键追更提醒,毛玻璃视觉升级',
+    '地道影视更新日志,AUV版本记录,全端加密离线缓存,原生弹幕手势,多音轨外挂字幕,HDR重构,安卓手机版与Android TV版,个人网盘多端同步,按端独立发版',
 };
 
 const PRODUCT_INTENT_PATHS = new Set<string>([
@@ -235,13 +235,13 @@ function buildJsonLdGraph(
       image: OG_IMAGE_URL,
       screenshot: OG_IMAGE_URL,
       description:
-        '地道影视 · AUV 是一款兼容 TVBox 点播源与 M3U/TXT 电视直播源的免费全平台纯空壳播放器，提供免安装在线网页版、原生 Android 手机/平板与 Android TV（64位/32位）客户端及 Mac/Windows/Linux 桌面客户端，支持免注册 6 位数字多端接力同步、自动源测速与失效源过滤、一键追更提醒及网盘 4K 流畅播放。',
+        '地道影视 · AUV 是一款兼容 TVBox 点播源与 M3U/TXT 电视直播源的免费全平台纯空壳播放器，提供免安装在线网页版、原生 Android 手机/平板与 Android TV（64位/32位）客户端及 Mac/Windows/Linux 桌面客户端，支持全端加密离线缓存（含弹幕断网看）、原生弹幕、多音轨外挂字幕、个人网盘 6 位匹配码多端同步、一键追更提醒及五大网盘 4K 满速播放。',
       featureList: [
         '打开浏览器即可使用的免费 TVBox 网页版，同时提供 Android 手机/平板、Android TV（64位新款电视与32位老盒子）及 Windows / macOS / Linux 原生客户端',
-        '免注册 6 位纯数字多端接力同步：输满 6 位数字即自动加密同步点播源、直播源、观看进度与追更记录',
-        '自动源测速与失效源过滤：自动识别并隐藏失效源，播放前优选最快线路，卡顿自动切换备用源',
-        '一键追更提醒：自动剔除预告片与花絮，更新出新正片集数即提醒，安卓手机 Wi-Fi 下支持系统通知栏提醒',
-        '原生客户端免登录网站账号，支持夸克、UC、百度、阿里、123 云盘 4K 流畅播放，纯空壳无广告',
+        '全端加密离线缓存（Android 手机/电视 & 桌面端）：播放器一键缓存剧集与弹幕，应用私有加密不污染系统相册，无网直播并支持跳转详情页',
+        '跨平台原生弹幕（精准匹配集数防错集、全局一键开关）、多音轨切换与外置字幕挂载，支持移动端滑动手势与独立 HDR 开关',
+        '个人网盘多端同步（零账号、零第三方同步服务器）：数据存于用户自有网盘 /地道影视同步/，输 6 位数字匹配码自动同步观看历史、追更与订阅源',
+        '原生客户端免登录网站账号，在「设置 → 网盘账号」扫码绑定夸克、UC、百度、阿里、123 云盘自适应高并发满速播放 4K 原画并自动清理临时缓存',
       ],
       offers: {
         '@type': 'Offer',

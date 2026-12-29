@@ -15,7 +15,7 @@ export default defineConfig({
   lang: 'zh-CN',
   title: '地道影视 · AUV 使用指南',
   description:
-    '地道影视 · AUV 官方使用指南与全平台客户端下载中心：免费 TVBox 网页版、Android 手机/电视版 APK、Mac/Windows/Linux 桌面客户端，支持 6 位数字多端接力同步、自动源测速、追更提醒与网盘 4K 播放。',
+    '地道影视 · AUV 官方使用指南与全平台客户端下载中心：免费 TVBox 网页版、Android 手机/电视版 APK、Mac/Windows/Linux 桌面客户端，支持全端加密离线缓存（含弹幕断网看）、原生弹幕、多音轨外挂字幕、个人网盘 6 位匹配码多端同步、追更提醒与五大网盘 4K 满速播放。',
   appearance: 'dark',
   lastUpdated: true,
   cleanUrls: true,

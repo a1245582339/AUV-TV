@@ -1,7 +1,7 @@
 {
   "name": "地道影视 · AUV 使用指南",
   "short_name": "AUV 文档",
-  "description": "地道影视 AUV 官方使用指南、新手教程、多端接力同步、播放器对比评测、常见问题与全平台客户端下载",
+  "description": "地道影视 AUV 官方使用指南、新手教程、加密离线缓存、个人网盘多端同步、播放器对比评测、常见问题与全平台客户端下载",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

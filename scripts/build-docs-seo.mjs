@@ -21,7 +21,7 @@ const DOC_ROUTES = [
     distMd: 'index.md',
     title: '地道影视 · AUV 使用指南（首页）',
     summary:
-      '产品总览、核心功能速览、纯空壳播放器定位说明、网页版与桌面客户端选型、主用与备用网址及文档导航。',
+      '全平台产品总览、加密离线缓存、弹幕音轨字幕、个人网盘多端同步、全端设备选型、主用与备用网址及文档导航。',
     priority: '1.0',
     changefreq: 'weekly',
     includeOgImage: true,
@@ -30,9 +30,9 @@ const DOC_ROUTES = [
     route: '/guide/getting-started',
     src: 'docs/guide/getting-started.md',
     distMd: 'guide/getting-started.md',
-    title: 'TVBox 网页版新手 3 步上手教程',
+    title: '全平台新手 3 步上手教程',
     summary:
-      '3 分钟学会打开地道影视 · AUV 网页版、分别导入 TVBox 点播源与 M3U/TXT 电视直播源、搜片换源与手机电脑播放操作。',
+      '3 分钟学会导入点播源与直播源、分类与联想搜索、弹幕/多音轨/外挂字幕、全端加密离线缓存、设置页连接五大网盘看 4K 及 6 位匹配码多端同步。',
     priority: '0.9',
     changefreq: 'weekly',
     includeOgImage: false,
@@ -41,9 +41,9 @@ const DOC_ROUTES = [
     route: '/download',
     src: 'docs/download.md',
     distMd: 'download.md',
-    title: '下载与安装桌面客户端（Mac / Windows / Linux）',
+    title: '全平台客户端下载（Android 手机/电视 · Mac · Windows · Linux）',
     summary:
-      '10 秒选对 Windows 10/11、Mac（Apple Silicon M1–M4 / Intel）与 Linux 桌面安装包，含系统安全拦截一步解决方法。',
+      '按设备卡片一键前往夸克网盘（免提取码）下载 Android 手机 APK、Android TV 64/32 位 APK、Mac（M1–M4 / Intel）、Windows 与 Linux 客户端，附各品牌安卓放行步骤。',
     priority: '0.9',
     changefreq: 'weekly',
     includeOgImage: false,
@@ -52,9 +52,9 @@ const DOC_ROUTES = [
     route: '/guide/web-vs-desktop',
     src: 'docs/guide/web-vs-desktop.md',
     distMd: 'guide/web-vs-desktop.md',
-    title: 'TVBox 网页版和桌面客户端有什么区别',
+    title: '网页版与各端客户端怎么选',
     summary:
-      '在线网页版与 Mac/Windows/Linux 桌面客户端对比，说明网盘 4K 播放体验差异、自动更新与本地隐私保存机制。',
+      '一表对比在线网页版、Mac/Windows/Linux 桌面端、Android 手机/平板与 Android 电视/盒子版在离线缓存、弹幕字幕、网盘 4K 与多端同步上的差异。',
     priority: '0.8',
     changefreq: 'monthly',
     includeOgImage: false,
@@ -63,7 +63,7 @@ const DOC_ROUTES = [
     route: '/guide/comparison',
     src: 'docs/guide/comparison.md',
     distMd: 'guide/comparison.md',
-    title: 'TVBox 网页版与主流播放器对比评测',
+    title: '与主流播放器对比评测',
     summary:
       '客观对比地道影视 · AUV、原版 TVBox、OK影视、影视仓与普通网页影视站，附不同场景的选型建议。',
     priority: '0.8',
@@ -76,7 +76,7 @@ const DOC_ROUTES = [
     distMd: 'guide/faq.md',
     title: '常见问题解答（FAQ）',
     summary:
-      '14 个高频问题解答：与 TVBox 关系、Mac/Windows 安装、旧源失效排查、网盘 4K、隐私保护与备用域名切换。',
+      '21 个高频问题解答：加密离线缓存、弹幕防错集、多音轨外挂字幕、HDR 开关、网盘自动清缓存、个人网盘多端同步、安卓各品牌放行、老盒子选包与备用域名切换。',
     priority: '0.9',
     changefreq: 'weekly',
     includeOgImage: false,
@@ -87,19 +87,27 @@ const DOC_ROUTES = [
     distMd: 'guide/changelog.md',
     title: '更新日志',
     summary:
-      '地道影视 · AUV 网页版与桌面客户端的近期版本更新记录，含更名地道影视、黑金主题、自动更新与直播优化。',
+      '地道影视 · AUV 按端独立发版与持续迭代记录，含多线路与 403/伪装 HLS 修复、全端加密离线缓存、网盘起播提速与清盘、HDR 重构、多音轨外挂字幕及原生弹幕。',
     priority: '0.7',
     changefreq: 'weekly',
     includeOgImage: false,
   },
 ];
 
+function readVersionsSnapshot() {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'versions.json'), 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
 function readPackageVersion() {
   try {
     const pkg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf8'));
-    return typeof pkg.version === 'string' && pkg.version.trim() ? pkg.version.trim() : '1.2.0';
+    return typeof pkg.version === 'string' && pkg.version.trim() ? pkg.version.trim() : '1.5.31';
   } catch {
-    return '1.2.0';
+    return '1.5.31';
   }
 }
 
@@ -261,24 +269,30 @@ function buildSitemapXml(routeRecords) {
 }
 
 function buildLlmsTxt(version, latestDate) {
+  const vers = readVersionsSnapshot();
+  const verLine = vers
+    ? `Web v${vers.web} · Android v${vers.android?.version || version} · Desktop v${vers.macos?.version || version}`
+    : `v${version}`;
   const pageLines = DOC_ROUTES.map(
     (item) => `- [${item.title}](${DOCS_ORIGIN}/${item.distMd}): ${item.summary}`,
   );
 
   return `# 地道影视 · AUV 使用指南
 
-> 地道影视 · AUV 是一款兼容 TVBox 点播源与 M3U/TXT 电视直播源的免费跨平台纯空壳影视播放器，提供免安装在线网页版（${APP_ORIGIN}）与 Windows / macOS / Linux 桌面客户端。本工具不内置、不托管、不分发任何视频片源或电视直播链接。
+> 地道影视 · AUV 是一款兼容 TVBox 点播源与 M3U/TXT 电视直播源的免费全平台纯空壳影视播放器，提供免安装在线网页版（${APP_ORIGIN}）、原生 Android 手机/平板与 Android 电视/盒子（64位/32位）客户端以及 Windows / macOS / Linux 桌面客户端。本工具不内置、不托管、不分发任何视频片源或电视直播链接。
 
 ## Key Facts
 
-- **产品名称**：地道影视 · AUV（桌面端应用名称：地道影视）
-- **当前版本**：v${version}（最近更新：${latestDate}）
+- **产品名称**：地道影视 · AUV（应用名称：地道影视）
+- **当前版本**：${verLine}（按端独立发版，最近更新：${latestDate}）
 - **定位说明（Entity Disambiguation）**：纯空壳实时订阅播放器工具，兼容 TVBox 点播源与 M3U/TXT 直播源；不是影视资源站，不提供任何第三方片源或直播地址。
 - **支持平台**：
-  - 在线网页版：手机、平板、Mac、Windows、Linux 任意现代浏览器打开即看
+  - 在线网页版：手机、平板（含 iPhone / iPad）、Mac、Windows、Linux 任意现代浏览器打开即看
+  - Android 手机/平板端：64 位原生触屏 APK（手势播控、加密离线缓存、HDR 开关、Wi-Fi 追更通知）
+  - Android 电视/盒子端：64 位新款电视 APK 与 32 位老盒子通用 APK（遥控器交互、大屏离线缓存、6 位匹配码免打字同步）
   - 桌面客户端：Windows 10/11（64 位 .exe / .msi）、macOS（Apple Silicon M1–M4 与 Intel .dmg）、Linux（.AppImage / .deb）
-- **网盘 4K 播放**：桌面客户端免登录网站账号，支持扫码绑定夸克网盘、UC 网盘、百度网盘、阿里云盘、123 云盘及哔哩哔哩流畅播放 4K 超清影片。
-- **费用与隐私**：完全免费、无开屏广告与贴片弹窗；点播源、直播源与观看记录全部保存在用户本地设备，不上传云端。
+- **核心亮点**：全端加密离线缓存（含弹幕断网看、不污染相册、支持跳回详情页）、精准匹配集数的原生弹幕、多音轨与外挂字幕、基于个人网盘 \`/地道影视同步/\` 的 6 位匹配码多端同步（零第三方服务器）、五大网盘（夸克 / UC / 百度 / 阿里 / 123）及 B 站 4K 原画满速播放与自动清临时缓存。
+- **费用与隐私**：完全免费、无开屏广告与贴片弹窗；默认纯本地保存，开启多端同步时仅写入用户自有个人网盘，不经第三方同步服务器。
 - **主用与备用网址**：
   - 主用网页版：${APP_ORIGIN}
   - 备用网址 1：https://auvbox.bbroot.com
@@ -287,7 +301,8 @@ function buildLlmsTxt(version, latestDate) {
 - **官方文档与下载**：
   - 使用指南首页：${DOCS_ORIGIN}/
   - 客户端下载指南：${DOCS_ORIGIN}/download
-  - 最新发布页：https://github.com/a1245582339/AUV-TV/releases/latest
+  - 夸克网盘国内高速下载（永久链接・免提取码）：https://pan.quark.cn/s/bb4fcb8535cc
+  - GitHub 开源与全部发布页：https://github.com/a1245582339/AUV-TV/releases
 
 ## Documentation Pages (Markdown)
 

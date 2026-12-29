@@ -532,9 +532,9 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
                 <div className="tv-docs-step-card">
                   <span className="tv-docs-step-num">03</span>
                   <div className="tv-docs-step-body">
-                    <strong>网盘 4K 流畅播放（推荐桌面客户端）</strong>
+                    <strong>网盘 4K 满速与离线缓存（客户端专享）</strong>
                     <p>
-                      安装 Mac / Windows / Linux 桌面客户端后，在「网盘」扫码绑定夸克、UC、百度、阿里或 123 云盘，即可本地直连看 4K 原画。
+                      安装 Mac / Windows / Linux 或安卓客户端后，在「设置 → 网盘账号」扫码绑定五大网盘直连看 4K 原画，并支持播放页加密离线缓存断网观看。
                     </p>
                   </div>
                 </div>
@@ -542,9 +542,9 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
                 <div className="tv-docs-step-card">
                   <span className="tv-docs-step-num">04</span>
                   <div className="tv-docs-step-body">
-                    <strong>配置仅存本地</strong>
+                    <strong>本地保存与个人网盘多端同步</strong>
                     <p>
-                      订阅地址、观看记录与偏好默认保存在当前设备本地。
+                      订阅与记录默认仅存本地；需要手机/电脑/电视同步时，在「设置 → 我的设备」用 6 位匹配码经个人网盘同步。
                     </p>
                   </div>
                 </div>
