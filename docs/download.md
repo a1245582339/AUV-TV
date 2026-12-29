@@ -13,11 +13,11 @@ description: 地道影视 · AUV 官方全平台客户端下载页：选择你�
 
 <!-- SEO & version bump index (hidden visually on interactive page, preserved for build-docs-seo shadow markdown & bump-version.mjs):
 - 夸克网盘（永久链接・免提取码）：https://pan.quark.cn/s/bb4fcb8535cc
-- https://auvtv.bbroot.com/api/release/download/android-v1.5.28/AUV-v1.5.28-Android-Phone-Tablet-arm64.apk
-- https://auvtv.bbroot.com/api/release/download/android-v1.5.28/AUV-v1.5.28-AndroidTV-64bit-arm64.apk
-- https://auvtv.bbroot.com/api/release/download/android-v1.5.28/AUV-v1.5.28-AndroidTV-32bit-armv7.apk
-- https://auvtv.bbroot.com/api/release/download/desktop-v1.5.27/AUV-v1.5.27-macOS-AppleSilicon-M1-M4.dmg
-- https://auvtv.bbroot.com/api/release/download/desktop-v1.5.27/AUV-v1.5.27-macOS-Intel.dmg
-- https://auvtv.bbroot.com/api/release/download/desktop-v1.5.27/AUV-v1.5.27-Windows-64bit-Setup.exe
-- https://auvtv.bbroot.com/api/release/download/desktop-v1.5.27/AUV-v1.5.27-Linux-64bit.AppImage
+- https://auvtv.bbroot.com/api/release/download/android-v1.5.29/AUV-v1.5.29-Android-Phone-Tablet-arm64.apk
+- https://auvtv.bbroot.com/api/release/download/android-v1.5.29/AUV-v1.5.29-AndroidTV-64bit-arm64.apk
+- https://auvtv.bbroot.com/api/release/download/android-v1.5.29/AUV-v1.5.29-AndroidTV-32bit-armv7.apk
+- https://auvtv.bbroot.com/api/release/download/desktop-v1.5.28/AUV-v1.5.28-macOS-AppleSilicon-M1-M4.dmg
+- https://auvtv.bbroot.com/api/release/download/desktop-v1.5.28/AUV-v1.5.28-macOS-Intel.dmg
+- https://auvtv.bbroot.com/api/release/download/desktop-v1.5.28/AUV-v1.5.28-Windows-64bit-Setup.exe
+- https://auvtv.bbroot.com/api/release/download/desktop-v1.5.28/AUV-v1.5.28-Linux-64bit.AppImage
 -->

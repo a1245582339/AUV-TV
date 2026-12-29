@@ -80,6 +80,7 @@ interface CloudSettingsViewProps {
   onOpenAppDataDir?: () => void | Promise<void>;
   onOpenExternalUrl?: (url: string) => void | Promise<void>;
   onPlayOfflineEpisode?: (entry: OfflineCacheEntry) => void;
+  onOpenOfflineSeriesDetail?: (entry: OfflineCacheEntry) => void;
 }
 
 function formatBytes(bytes: number): string {
@@ -112,6 +113,7 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
   onOpenAppDataDir,
   onOpenExternalUrl,
   onPlayOfflineEpisode,
+  onOpenOfflineSeriesDetail,
 }) => {
   const [creds, setCreds] = useState<CloudDriveCredentials>(getCloudCredentials);
   const [settings, setSettings] = useState<PlayerSettings>(getPlayerSettings);
@@ -1205,7 +1207,10 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
 
       {(webAccess.isDesktopClient || desktopOfflineCacheManager.isAvailable()) &&
         onPlayOfflineEpisode && (
-          <OfflineCacheManagerSection onPlayOfflineEpisode={onPlayOfflineEpisode} />
+          <OfflineCacheManagerSection
+            onPlayOfflineEpisode={onPlayOfflineEpisode}
+            onOpenSeriesDetail={onOpenOfflineSeriesDetail}
+          />
         )}
 
       <div className="tv-settings-card tv-settings-section-gap">

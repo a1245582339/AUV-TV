@@ -5,6 +5,7 @@ import {
   BellRing,
   ChevronLeft,
   Download,
+  ExternalLink,
   FastForward,
   Gauge,
   ListVideo,
@@ -224,6 +225,7 @@ interface DualCorePlayerProps {
   onOpenQrLogin?: (provider: CloudProviderKey) => void;
   onOpenAppDownloadGate?: (contextLabel?: string) => void;
   onOpenOfflineCacheManager?: () => void;
+  onOpenOfflineDetail?: (entryId: string) => void;
   onClose: () => void;
   onProgressSaved?: () => void;
 }
@@ -313,6 +315,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
   onOpenQrLogin,
   onOpenAppDownloadGate,
   onOpenOfflineCacheManager,
+  onOpenOfflineDetail,
   onClose,
   onProgressSaved,
 }) => {
@@ -2740,6 +2743,21 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
               )}
             </div>
             <div className="tv-osd-top-right">
+              {isOfflineMode && onOpenOfflineDetail && (
+                <button
+                  type="button"
+                  className="tv-pill-btn tv-player-ctrl-btn"
+                  data-testid="player-offline-detail-btn"
+                  onClick={() => {
+                    const targetId = currentEpisode?.url || offlineEntryId;
+                    if (targetId) onOpenOfflineDetail(targetId);
+                  }}
+                  title="查看视频详情页（看全集 / 缓存更多 / 追更）"
+                >
+                  <ExternalLink size={14} />
+                  <span>详情</span>
+                </button>
+              )}
               {!isOfflineMode && (
                 <button
                   type="button"

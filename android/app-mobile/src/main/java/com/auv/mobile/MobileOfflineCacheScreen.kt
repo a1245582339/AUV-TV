@@ -29,6 +29,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.automirrored.rounded.SpeakerNotes
 import androidx.compose.material.icons.rounded.CheckBox
 import androidx.compose.material.icons.rounded.CheckBoxOutlineBlank
@@ -646,6 +647,10 @@ fun MobileOfflineCacheScreen(
                             editMode = editMode,
                             selectedIds = selectedIdsSet,
                             onToggleExpand = { expandedSeries[group.seriesKey] = !isExpanded },
+                            onOpenDetail = {
+                                val rep = group.completedEpisodes.firstOrNull() ?: group.activeEpisodes.firstOrNull()
+                                if (rep != null) vm.openOfflineSeriesDetail(rep)
+                            },
                             onPlayEpisode = { ep -> vm.openOfflineCachedEpisode(ep) },
                             onToggleSelectEpisode = { id ->
                                 selectedDeleteIds[id] = !(selectedDeleteIds[id] == true)
@@ -884,6 +889,7 @@ private fun MobileCachedSeriesCard(
     editMode: Boolean,
     selectedIds: Set<String>,
     onToggleExpand: () -> Unit,
+    onOpenDetail: () -> Unit,
     onPlayEpisode: (OfflineCacheEntry) -> Unit,
     onToggleSelectEpisode: (String) -> Unit,
     onDeleteEpisode: (String) -> Unit,
@@ -969,6 +975,29 @@ private fun MobileCachedSeriesCard(
                 )
             }
             if (!editMode) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .frostedGlass(RoundedCornerShape(999.dp))
+                        .clickable(onClick = onOpenDetail)
+                        .padding(horizontal = 9.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        Icons.AutoMirrored.Rounded.OpenInNew,
+                        contentDescription = "剧集详情",
+                        tint = CinemaTheme.AccentCyan,
+                        modifier = Modifier.size(13.dp),
+                    )
+                    Spacer(Modifier.width(3.dp))
+                    Text(
+                        "详情",
+                        color = CinemaTheme.TextPrimary,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+                Spacer(Modifier.width(2.dp))
                 IconButton(onClick = onDeleteSeries, modifier = Modifier.size(34.dp)) {
                     Icon(Icons.Rounded.DeleteOutline, "删除整剧缓存", tint = CinemaTheme.TextMuted, modifier = Modifier.size(19.dp))
                 }

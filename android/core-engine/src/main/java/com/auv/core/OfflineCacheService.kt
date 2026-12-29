@@ -112,6 +112,10 @@ object OfflineCacheController {
         activePlayerEpisodeUrlRef.set(episodeUrl?.takeIf { it.isNotBlank() })
     }
 
+    fun hasActiveDownloads(): Boolean {
+        return workerJobRef.get()?.isActive == true || _entries.value.any { it.isActive }
+    }
+
     fun setWifiOnly(enabled: Boolean) {
         _wifiOnly.value = enabled
         appContextRef.get()

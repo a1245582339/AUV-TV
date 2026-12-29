@@ -33,6 +33,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.DownloadForOffline
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material3.CircularProgressIndicator
@@ -172,6 +173,7 @@ fun TvPlayerScreen(
     }
     val pState by player.state.collectAsState()
     var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
+    var isAppForeground by remember { mutableStateOf(true) }
     val lifecycleOwner = LocalLifecycleOwner.current
 
     val currentLine = activeDetail.playLines.getOrNull(lineIndex)
@@ -229,9 +231,9 @@ fun TvPlayerScreen(
         danmakuComments = session?.comments.orEmpty()
     }
 
-    LaunchedEffect(danmakuEnabled, danmakuSession) {
+    LaunchedEffect(danmakuEnabled, danmakuSession, isAppForeground) {
         val session = danmakuSession ?: return@LaunchedEffect
-        if (!danmakuEnabled) return@LaunchedEffect
+        if (!danmakuEnabled || !isAppForeground) return@LaunchedEffect
         while (true) {
             val pos = player.exoPlayer.currentPosition.coerceAtLeast(0L)
             val updated = session.ensureWindowLoaded(pos)
@@ -301,6 +303,7 @@ fun TvPlayerScreen(
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_STOP -> {
+                    isAppForeground = false
                     val st = player.state.value
                     if (isOfflineMode) {
                         val eid = latestOfflineEntryId
@@ -308,12 +311,13 @@ fun TvPlayerScreen(
                             vm.updateOfflineWatchProgress(eid, st.positionMs, st.durationMs)
                         }
                     } else if (latestDetail.playLines.isNotEmpty() && st.positionMs > 2_000L && latestPendingResumeMs == 0L) {
-                        vm.recordPlaybackProgress(latestDetail, latestLineIndex, latestEpisodeIndex, st.positionMs, st.durationMs, triggerSync = true)
+                        vm.recordPlaybackProgress(latestDetail, latestLineIndex, latestEpisodeIndex, st.positionMs, st.durationMs, triggerSync = false)
                     }
                     player.onAppBackgrounded(inPictureInPicture = false)
                     playerViewRef?.onPause()
                 }
                 Lifecycle.Event.ON_START -> {
+                    isAppForeground = true
                     playerViewRef?.onResume()
                     player.onAppForegrounded()
                 }
@@ -435,7 +439,8 @@ fun TvPlayerScreen(
     }
 
     // 1s progress poll & throughput telemetry (strictly honors user-selected line; NEVER auto-switches lines)
-    LaunchedEffect(isOfflineMode, activeOfflineEntry?.entryId, activeDetail.playLines.size, lineIndex, episodeIndex) {
+    LaunchedEffect(isAppForeground, isOfflineMode, activeOfflineEntry?.entryId, activeDetail.playLines.size, lineIndex, episodeIndex) {
+        if (!isAppForeground) return@LaunchedEffect
         while (true) {
             delay(1000)
             player.pollProgress()
@@ -1053,6 +1058,42 @@ fun TvPlayerScreen(
                         }
                         TvPlayerDrawer.SETTINGS -> {
                             LazyColumn(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                                if (isOfflineMode && activeOfflineEntry != null) {
+                                    item {
+                                        TvFocusCard(
+                                            onClick = {
+                                                drawer = TvPlayerDrawer.NONE
+                                                vm.openOfflineSeriesDetail(activeOfflineEntry)
+                                            },
+                                            cornerRadius = 12.dp,
+                                            scaleOnFocus = 1.03f,
+                                            modifier = Modifier.fillMaxWidth(),
+                                        ) { focused ->
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth().padding(14.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                            ) {
+                                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                                    Icon(
+                                                        Icons.AutoMirrored.Rounded.OpenInNew,
+                                                        null,
+                                                        tint = TvCinema.AccentCyan,
+                                                        modifier = Modifier.size(18.dp),
+                                                    )
+                                                    Spacer(Modifier.width(8.dp))
+                                                    Text(
+                                                        "查看剧集详情",
+                                                        color = if (focused) TvCinema.AccentCyan else TvCinema.TextPrimary,
+                                                        fontSize = 15.sp,
+                                                        fontWeight = FontWeight.Medium,
+                                                    )
+                                                }
+                                                Text("全集/追更", color = TvCinema.TextMuted, fontSize = 13.sp)
+                                            }
+                                        }
+                                    }
+                                }
                                 if (!isOfflineMode) {
                                     item {
                                         Text("剧集追更", color = TvCinema.TextMuted, fontSize = 13.sp, fontWeight = FontWeight.Medium)

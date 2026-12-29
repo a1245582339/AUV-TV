@@ -23,6 +23,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.CheckBox
 import androidx.compose.material.icons.rounded.CheckBoxOutlineBlank
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -577,21 +578,44 @@ fun TvOfflineCacheStage(
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f),
                                 )
-                                TvFocusCard(
-                                    onClick = { pendingDeleteIds = grp.completedEpisodes.map { it.entryId }.toSet() },
-                                    cornerRadius = 10.dp,
-                                ) { focused ->
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        Icon(Icons.Rounded.DeleteOutline, null, tint = TvCinema.Danger, modifier = Modifier.size(16.dp))
-                                        Spacer(Modifier.width(4.dp))
-                                        Text(
-                                            "删除整剧",
-                                            color = if (focused) TvCinema.TextPrimary else TvCinema.Danger,
-                                            fontSize = 13.sp,
-                                        )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    TvFocusCard(
+                                        onClick = {
+                                            val rep = grp.completedEpisodes.firstOrNull() ?: grp.activeEpisodes.firstOrNull()
+                                            if (rep != null) vm.openOfflineSeriesDetail(rep)
+                                        },
+                                        cornerRadius = 10.dp,
+                                    ) { focused ->
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Icon(Icons.AutoMirrored.Rounded.OpenInNew, null, tint = TvCinema.AccentCyan, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text(
+                                                "剧集详情",
+                                                color = if (focused) TvCinema.AccentCyan else TvCinema.TextPrimary,
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Medium,
+                                            )
+                                        }
+                                    }
+                                    TvFocusCard(
+                                        onClick = { pendingDeleteIds = grp.completedEpisodes.map { it.entryId }.toSet() },
+                                        cornerRadius = 10.dp,
+                                    ) { focused ->
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Icon(Icons.Rounded.DeleteOutline, null, tint = TvCinema.Danger, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text(
+                                                "删除整剧",
+                                                color = if (focused) TvCinema.TextPrimary else TvCinema.Danger,
+                                                fontSize = 13.sp,
+                                            )
+                                        }
                                     }
                                 }
                             }

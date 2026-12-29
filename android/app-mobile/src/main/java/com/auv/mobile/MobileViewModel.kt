@@ -2112,6 +2112,33 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         OfflineCacheController.updateOfflineWatchProgress(entryId, positionMs, durationMs)
     }
 
+    fun openOfflineSeriesDetail(entry: OfflineCacheEntry) {
+        val siteKey = entry.siteKey.trim()
+        val vodId = entry.vodId.trim()
+        if (siteKey.isNotBlank() && vodId.startsWith("ndshare::")) {
+            val rest = vodId.removePrefix("ndshare::")
+            val colonIdx = rest.indexOf(':')
+            if (colonIdx > 0 && colonIdx + 1 < rest.length) {
+                val provider = rest.substring(0, colonIdx)
+                val shareUrl = rest.substring(colonIdx + 1)
+                openAggregatePanShare(provider, shareUrl, entry.vodName, siteKey, entry.siteName)
+                return
+            }
+        }
+        val siteAvailable = siteKey.isNotBlank() && findSiteByKey(siteKey) != null
+        if (siteAvailable && vodId.isNotBlank() && !vodId.startsWith("offline::")) {
+            pushOverlay(MobileOverlayRoute.Detail(siteKey, vodId, entry.vodName))
+            loadDetail(siteKey, vodId, fallbackPic = entry.vodPic)
+            return
+        }
+        val cleanTitle = MediaTitleNormalizer.normalizeTitle(entry.vodName).ifBlank { entry.vodName }
+        if (cleanTitle.isNotBlank()) {
+            searchOtherSitesFromPlayer(cleanTitle)
+        } else {
+            showToast("暂无关联的剧集详情")
+        }
+    }
+
     fun openOfflineCachedEpisode(entry: OfflineCacheEntry) {
         if (entry.status != OfflineCacheStatus.COMPLETED) {
             showToast("该集尚未缓存完成")
@@ -2615,6 +2642,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun onAppForegrounded() {
+        repo.setAppInBackground(false)
         viewModelScope.launch {
             runCatching { repo.syncPullAndMergeIfDue(force = false) }
                 .getOrNull()
@@ -2624,9 +2652,10 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun onAppBackgrounded() {
+        repo.setAppInBackground(true)
         syncPushDebounceJob?.cancel()
         viewModelScope.launch {
-            repo.syncPushQuietly()
+            repo.syncPushQuietly(suppressTransientErrors = true)
             refreshSyncFlows()
         }
     }

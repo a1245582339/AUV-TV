@@ -60,6 +60,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.automirrored.rounded.SpeakerNotes
 import androidx.compose.material.icons.automirrored.rounded.ViewList
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
@@ -266,6 +267,7 @@ fun MobilePlayerScreen(
     }
     val playbackState by player.state.collectAsState()
     var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
+    var isAppForeground by remember { mutableStateOf(true) }
     val lifecycleOwner = LocalLifecycleOwner.current
     val configuration = LocalConfiguration.current
     val displaySupportsHdr = remember(activity) {
@@ -404,9 +406,9 @@ fun MobilePlayerScreen(
         danmakuComments = session?.comments.orEmpty()
     }
 
-    LaunchedEffect(danmakuEnabled, danmakuSession) {
+    LaunchedEffect(danmakuEnabled, danmakuSession, isAppForeground) {
         val session = danmakuSession ?: return@LaunchedEffect
-        if (!danmakuEnabled) return@LaunchedEffect
+        if (!danmakuEnabled || !isAppForeground) return@LaunchedEffect
         while (true) {
             val pos = player.exoPlayer.currentPosition.coerceAtLeast(0L)
             val updated = session.ensureWindowLoaded(pos)
@@ -478,6 +480,7 @@ fun MobilePlayerScreen(
                 Lifecycle.Event.ON_STOP -> {
                     val inPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
                         activity?.isInPictureInPictureMode == true
+                    if (!inPip) isAppForeground = false
                     val st = player.state.value
                     if (isOfflineMode) {
                         val eid = latestOfflineEntryId
@@ -485,7 +488,8 @@ fun MobilePlayerScreen(
                             vm.updateOfflineWatchProgress(eid, st.positionMs, st.durationMs)
                         }
                     } else if (latestDetail.playLines.isNotEmpty() && st.positionMs > 2_000L && latestPendingResumeMs == 0L) {
-                        vm.recordPlaybackProgress(latestDetail, latestLineIndex, latestEpisodeIndex, st.positionMs, st.durationMs, triggerSync = true)
+                        // Persist locally immediately; MainActivity ON_STOP -> vm.onAppBackgrounded() performs the single quiet sync push
+                        vm.recordPlaybackProgress(latestDetail, latestLineIndex, latestEpisodeIndex, st.positionMs, st.durationMs, triggerSync = false)
                     }
                     player.onAppBackgrounded(inPictureInPicture = inPip)
                     if (!inPip) {
@@ -493,6 +497,7 @@ fun MobilePlayerScreen(
                     }
                 }
                 Lifecycle.Event.ON_START -> {
+                    isAppForeground = true
                     playerViewRef?.onResume()
                     player.onAppForegrounded()
                 }
@@ -654,7 +659,8 @@ fun MobilePlayerScreen(
     }
 
     // Progress polling & throughput telemetry (strictly honors user-selected line; NEVER auto-switches lines)
-    LaunchedEffect(isOfflineMode, activeOfflineEntry?.entryId, activeDetail.playLines.size, lineIndex, episodeIndex) {
+    LaunchedEffect(isAppForeground, isOfflineMode, activeOfflineEntry?.entryId, activeDetail.playLines.size, lineIndex, episodeIndex) {
+        if (!isAppForeground) return@LaunchedEffect
         while (true) {
             delay(1000)
             player.pollProgress()
@@ -1247,6 +1253,28 @@ fun MobilePlayerScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(2.dp),
                             ) {
+                                if (isFullscreen && isOfflineMode && activeOfflineEntry != null) {
+                                    Row(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .frostedGlass(RoundedCornerShape(999.dp))
+                                            .clickable {
+                                                isFullscreen = false
+                                                vm.openOfflineSeriesDetail(activeOfflineEntry)
+                                            }
+                                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Icon(
+                                            Icons.AutoMirrored.Rounded.OpenInNew,
+                                            contentDescription = "视频详情",
+                                            tint = CinemaTheme.AccentCyan,
+                                            modifier = Modifier.size(14.dp),
+                                        )
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("详情", color = CinemaTheme.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
                                 if (isFullscreen && !isOfflineMode) {
                                     if ((currentLine?.episodes?.size ?: 0) > 0) {
                                         IconButton(
@@ -1594,6 +1622,31 @@ fun MobilePlayerScreen(
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                 }
+                            }
+                        }
+                        if (isOfflineMode && activeOfflineEntry != null) {
+                            Spacer(Modifier.width(8.dp))
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .frostedGlass(RoundedCornerShape(999.dp))
+                                    .clickable { vm.openOfflineSeriesDetail(activeOfflineEntry) }
+                                    .padding(horizontal = 11.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    Icons.AutoMirrored.Rounded.OpenInNew,
+                                    contentDescription = "剧集详情",
+                                    tint = CinemaTheme.AccentCyan,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    "查看详情",
+                                    color = CinemaTheme.TextPrimary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
                             }
                         }
                         if (!isOfflineMode) {
@@ -2050,6 +2103,29 @@ fun MobilePlayerScreen(
                                             localSubtitlePicker.launch(arrayOf("*/*"))
                                         }
                                     }
+                                }
+                            }
+
+                            if (isOfflineMode && activeOfflineEntry != null) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .frostedGlass(RoundedCornerShape(12.dp))
+                                        .clickable {
+                                            activeSheet = PlayerSheet.NONE
+                                            isFullscreen = false
+                                            vm.openOfflineSeriesDetail(activeOfflineEntry)
+                                        }
+                                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(Icons.AutoMirrored.Rounded.OpenInNew, null, tint = CinemaTheme.AccentCyan, modifier = Modifier.size(17.dp))
+                                        Spacer(Modifier.width(8.dp))
+                                        Text("查看视频详情页", color = CinemaTheme.TextPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                                    }
+                                    Text("看全集 / 追更", color = CinemaTheme.TextMuted, fontSize = 12.sp)
                                 }
                             }
 

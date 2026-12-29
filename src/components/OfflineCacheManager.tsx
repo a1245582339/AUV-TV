@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronUp,
   Download,
+  ExternalLink,
   Film,
   FolderOpen,
   HardDrive,
@@ -289,6 +290,7 @@ export const OfflineCachePickerModal: React.FC<OfflineCachePickerModalProps> = (
 
 interface OfflineCacheManagerSectionProps {
   onPlayOfflineEpisode: (entry: OfflineCacheEntry) => void;
+  onOpenSeriesDetail?: (entry: OfflineCacheEntry) => void;
 }
 
 /**
@@ -298,6 +300,7 @@ interface OfflineCacheManagerSectionProps {
  */
 export const OfflineCacheManagerSection: React.FC<OfflineCacheManagerSectionProps> = ({
   onPlayOfflineEpisode,
+  onOpenSeriesDetail,
 }) => {
   const { entries, stats } = useDesktopOfflineCache();
   const [editMode, setEditMode] = useState(false);
@@ -557,6 +560,22 @@ export const OfflineCacheManagerSection: React.FC<OfflineCacheManagerSectionProp
                           className="tv-row-btns"
                           onClick={(e) => e.stopPropagation()}
                         >
+                          {!editMode && onOpenSeriesDetail && (
+                            <button
+                              type="button"
+                              className="tv-pill-btn is-subtle tv-icon-label-btn"
+                              data-testid={`offline-series-detail-btn-${group.seriesKey}`}
+                              title="跳转到视频详情页"
+                              onClick={() => {
+                                const rep =
+                                  group.completedEpisodes[0] || group.activeEpisodes[0];
+                                if (rep) onOpenSeriesDetail(rep);
+                              }}
+                            >
+                              <ExternalLink size={13} aria-hidden="true" />
+                              <span>详情</span>
+                            </button>
+                          )}
                           {!editMode && (
                             <button
                               type="button"

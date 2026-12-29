@@ -172,4 +172,30 @@ class AuvOfflineVaultTest {
         assertTrue(plan.rewrittenPlaylist.contains("auvcache://hls_99/seg/1"))
         assertFalse(plan.rewrittenPlaylist.contains("https://"))
     }
+
+    @Test
+    fun `spider toast runnable filter blocks noisy toasts and background UI runnables while keeping latches`() {
+        val errorToastRunnable = object : Runnable {
+            @Suppress("unused")
+            val msg: String = "请求异常"
+            override fun run() {}
+        }
+        assertTrue(AndroidDexSpiderHost.shouldSuppressSpiderRunnable(errorToastRunnable, appInBackground = false))
+        assertTrue(AndroidDexSpiderHost.shouldSuppressSpiderRunnable(errorToastRunnable, appInBackground = true))
+
+        val arbitraryStringToastRunnable = object : Runnable {
+            @Suppress("unused")
+            val text: CharSequence = "任意三方提示"
+            override fun run() {}
+        }
+        assertTrue(AndroidDexSpiderHost.shouldSuppressSpiderRunnable(arbitraryStringToastRunnable, appInBackground = false))
+
+        val latchRunnable = object : Runnable {
+            @Suppress("unused")
+            val latch = java.util.concurrent.CountDownLatch(1)
+            override fun run() {}
+        }
+        assertFalse(AndroidDexSpiderHost.shouldSuppressSpiderRunnable(latchRunnable, appInBackground = false))
+        assertFalse(AndroidDexSpiderHost.shouldSuppressSpiderRunnable(latchRunnable, appInBackground = true))
+    }
 }

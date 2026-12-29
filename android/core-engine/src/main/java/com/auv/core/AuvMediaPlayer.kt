@@ -679,8 +679,10 @@ class AuvMediaPlayer(
     }
 
     /**
-     * Cleanly pauses playback when the host Activity moves to background (unless in PiP),
-     * preventing audio leak and avoiding MediaCodec Surface-loss errors on resume.
+     * Cleanly pauses/stops playback when the host Activity moves to background (unless in PiP),
+     * preventing audio leak, halting background ExoPlayer/proxy segment retries (which otherwise
+     * trigger third-party spider network errors when the OS freezes background sockets), and
+     * avoiding MediaCodec Surface-loss errors on resume.
      */
     fun onAppBackgrounded(inPictureInPicture: Boolean = false) {
         if (inPictureInPicture) return
@@ -689,8 +691,14 @@ class AuvMediaPlayer(
             lastKnownPositionMs = curPos
         }
         wasPlayingBeforeBackground = exoPlayer.playWhenReady || exoPlayer.isPlaying
+        val isOfflineVault = lastOpenUrl?.startsWith("auvcache://") == true
         if (exoPlayer.isPlaying || exoPlayer.playWhenReady) {
             exoPlayer.pause()
+        }
+        if (!isOfflineVault && lastOpenUrl != null && exoPlayer.playbackState != Player.STATE_IDLE) {
+            // Tear down active network sockets & stop DefaultLoadControl background buffering/retries;
+            // onAppForegrounded() seamlessly re-prepares right at lastKnownPositionMs.
+            exoPlayer.stop()
         }
         refreshState()
     }

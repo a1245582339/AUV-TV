@@ -68,6 +68,13 @@ class AuvRepository(
 
     @Volatile
     private var activePairingCode: String? = null
+    @Volatile
+    private var appInBackground: Boolean = false
+
+    fun setAppInBackground(inBackground: Boolean) {
+        appInBackground = inBackground
+        spiderHost.setAppInBackground(inBackground)
+    }
 
     private val _syncFailureEvents = MutableSharedFlow<SyncFailureNotice>(extraBufferCapacity = 8)
     val syncFailureEvents: SharedFlow<SyncFailureNotice> = _syncFailureEvents.asSharedFlow()
@@ -1425,7 +1432,7 @@ class AuvRepository(
             }
         }
 
-    suspend fun syncPushQuietly(): Boolean = withContext(Dispatchers.IO) {
+    suspend fun syncPushQuietly(suppressTransientErrors: Boolean = false): Boolean = withContext(Dispatchers.IO) {
         val status = getSyncStatus()
         if (!status.isLinked) return@withContext false
         runCatching {
@@ -1434,7 +1441,12 @@ class AuvRepository(
         }.onFailure {
             if (it !is CancellationException) {
                 store.syncDirty = true
-                reportSyncFailure(it, status.syncDriveProvider, force = false)
+                val classified = NetdiskSyncErrorFormatter.classify(it, status.syncDriveProvider)
+                val skipToast = (suppressTransientErrors || appInBackground) &&
+                    classified.kind == NetdiskSyncErrorKind.UNAVAILABLE
+                if (!skipToast) {
+                    reportSyncFailure(it, status.syncDriveProvider, force = false)
+                }
             }
         }.getOrDefault(false)
     }

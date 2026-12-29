@@ -299,6 +299,37 @@ export const App: React.FC = () => {
       startSec: entry.lastPositionMs > 2000 ? entry.lastPositionMs / 1000 : 0,
     });
   }, []);
+
+  const handleOpenOfflineSeriesDetail = useCallback(
+    (entry: OfflineCacheEntry) => {
+      setOfflinePlayback(null);
+      const siteKey = (entry.siteKey || '').trim();
+      const vodId = (entry.vodId || '').trim();
+      const siteExists =
+        Boolean(siteKey) &&
+        (vodId.startsWith('ndshare::') ||
+          Boolean(subscription?.sites.some((s) => s.key === siteKey)));
+      if (siteExists && vodId && !vodId.startsWith('offline::')) {
+        navigate(
+          {
+            view: 'detail',
+            siteKey,
+            vodId,
+            titleHint: entry.vodName,
+            picHint: entry.vodPic || undefined,
+          },
+          { fromTab: 'settings' }
+        );
+        return;
+      }
+      const kw = cleanTitleForAggregateSearch(entry.vodName || '').trim() || entry.vodName.trim();
+      if (kw) {
+        addSearchKeyword(kw);
+        navigate({ view: 'search', searchQuery: kw }, { fromTab: 'search', searchOriginTab: 'settings' });
+      }
+    },
+    [navigate, subscription]
+  );
   const [appGateContext, setAppGateContext] = useState<{ open: boolean; label?: string }>({
     open: false,
   });
@@ -2433,6 +2464,7 @@ export const App: React.FC = () => {
             onOpenAppDataDir={() => void updater.openAppDataDir()}
             onOpenExternalUrl={(url) => void updater.openExternalUrl(url)}
             onPlayOfflineEpisode={handleOpenOfflineEpisode}
+            onOpenOfflineSeriesDetail={handleOpenOfflineSeriesDetail}
           />
         )}
 
@@ -2672,6 +2704,15 @@ export const App: React.FC = () => {
           initialPositionSec={offlinePlayback.startSec}
           offlineEntryId={offlinePlayback.entryId}
           subscription={null}
+          onOpenOfflineDetail={(targetEntryId) => {
+            const snap = desktopOfflineCacheManager.getSnapshot();
+            const entry =
+              snap.entries.find((e) => e.entryId === targetEntryId) ||
+              snap.entries.find((e) => e.entryId === offlinePlayback.entryId);
+            if (entry) {
+              handleOpenOfflineSeriesDetail(entry);
+            }
+          }}
           onClose={() => {
             setOfflinePlayback(null);
             void desktopOfflineCacheManager.refresh();

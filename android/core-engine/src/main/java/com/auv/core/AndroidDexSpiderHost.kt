@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.http.SslError
 import android.os.Handler
 import android.os.Looper
+import android.os.Message
 import android.util.Log
 import android.webkit.CookieManager
 import android.webkit.SslErrorHandler
@@ -66,6 +67,12 @@ class AndroidDexSpiderHost(private val appContext: Context) : NativeSpiderCallba
     private var localProxyPort: Int = -1
     @Volatile
     private var proxyServerSocket: ServerSocket? = null
+    @Volatile
+    private var appInBackground: Boolean = false
+
+    fun setAppInBackground(inBackground: Boolean) {
+        appInBackground = inBackground
+    }
 
     override fun isAvailable(): Boolean = true
 
@@ -559,6 +566,7 @@ class AndroidDexSpiderHost(private val appContext: Context) : NativeSpiderCallba
                 }
                 initMethod?.invoke(null, appContext)
                 suppressEmbeddedSpiderDanmuDaemon(initClass)
+                installSpiderToastGuards(initClass)
             }.onFailure {
                 Log.w(TAG, "Spider Init.init failed: ${it.cause?.message ?: it.message}")
             }
@@ -635,6 +643,93 @@ class AndroidDexSpiderHost(private val appContext: Context) : NativeSpiderCallba
         }
     }
 
+    /**
+     * Replaces `android.os.Handler` fields on third-party spider `Init` singletons (both outer
+     * DEX and inner encrypted `Init.loader()` DEX) with [SpiderToastFilteringHandler] so noisy
+     * obfuscated spider toasts (e.g. `"请求异常"` or `"弹幕服务启动失败"` posted from background
+     * spider retry threads) are logged instead of spamming Android system Toast popups.
+     */
+    private fun installSpiderToastGuards(outerInitClass: Class<*>) {
+        val candidates = LinkedHashSet<Class<*>>()
+        candidates.add(outerInitClass)
+        runCatching {
+            val innerLoader = outerInitClass.methods
+                .firstOrNull { it.name == "loader" && it.parameterTypes.isEmpty() }
+                ?.invoke(null) as? ClassLoader
+            innerLoader?.let { cl ->
+                runCatching { cl.loadClass("com.github.catvod.spider.Init") }
+                    .getOrNull()
+                    ?.let { candidates.add(it) }
+            }
+        }
+        val mainLooper = runCatching { Looper.getMainLooper() }.getOrNull() ?: return
+        var wrappedCount = 0
+        for (initCls in candidates) {
+            runCatching {
+                val instance = resolveInitSingleton(initCls)
+                val allFields = buildList {
+                    addAll(initCls.declaredFields)
+                    initCls.superclass?.declaredFields?.let { addAll(it) }
+                }
+                for (field in allFields) {
+                    if (!Handler::class.java.isAssignableFrom(field.type)) continue
+                    val isStatic = Modifier.isStatic(field.modifiers)
+                    if (!isStatic && instance == null) continue
+                    field.isAccessible = true
+                    val target = if (isStatic) null else instance
+                    val current = field.get(target) as? Handler
+                    if (current is SpiderToastFilteringHandler) continue
+                    val looper = current?.looper ?: mainLooper
+                    field.set(target, SpiderToastFilteringHandler(looper) { appInBackground })
+                    wrappedCount += 1
+                }
+            }
+        }
+        if (wrappedCount > 0) {
+            Log.i(TAG, "Installed SpiderToastFilteringHandler on $wrappedCount spider Init handler(s)")
+        }
+    }
+
+    private fun resolveInitSingleton(initCls: Class<*>): Any? {
+        runCatching {
+            val getMethod = initCls.methods.firstOrNull {
+                it.name == "get" && Modifier.isStatic(it.modifiers) && it.parameterTypes.isEmpty()
+            }
+            if (getMethod != null) return getMethod.invoke(null)
+        }
+        runCatching {
+            val loaderHolder = initCls.classLoader?.loadClass("${initCls.name}\$Loader")
+            loaderHolder?.declaredFields?.firstOrNull {
+                Modifier.isStatic(it.modifiers) && initCls.isAssignableFrom(it.type)
+            }?.let { f ->
+                f.isAccessible = true
+                return f.get(null)
+            }
+        }
+        runCatching {
+            initCls.declaredFields.firstOrNull {
+                Modifier.isStatic(it.modifiers) && initCls.isAssignableFrom(it.type)
+            }?.let { f ->
+                f.isAccessible = true
+                return f.get(null)
+            }
+        }
+        return null
+    }
+
+    private class SpiderToastFilteringHandler(
+        looper: Looper,
+        private val isAppInBackground: () -> Boolean,
+    ) : Handler(looper) {
+        override fun sendMessageAtTime(msg: Message, uptimeMillis: Long): Boolean {
+            val callback = msg.callback
+            if (callback != null && shouldSuppressSpiderRunnable(callback, isAppInBackground())) {
+                return true
+            }
+            return super.sendMessageAtTime(msg, uptimeMillis)
+        }
+    }
+
     private fun handleProxyClient(socket: Socket) {
         socket.use { sock ->
             sock.soTimeout = 20_000
@@ -666,6 +761,16 @@ class AndroidDexSpiderHost(private val appContext: Context) : NativeSpiderCallba
             if (path.startsWith("/proxy")) {
                 if (params["do"] == "ck") {
                     writeSimpleResponse(output, 200, "text/plain; charset=utf-8", "ok".toByteArray(), method == "HEAD")
+                    return
+                }
+                if (appInBackground && !OfflineCacheController.hasActiveDownloads()) {
+                    writeSimpleResponse(
+                        output,
+                        503,
+                        "text/plain; charset=utf-8",
+                        "App in background".toByteArray(),
+                        method == "HEAD",
+                    )
                     return
                 }
                 for ((hk, hv) in reqHeaders) {
@@ -937,6 +1042,72 @@ class AndroidDexSpiderHost(private val appContext: Context) : NativeSpiderCallba
         private const val TAG = "AuvDexSpider"
         private const val PROXY_PORT_START = 9978
         private const val PROXY_PORT_END = 9999
+        private val SPIDER_TOAST_TEXT_PATTERNS = listOf(
+            "请求异常",
+            "请求失败",
+            "网络异常",
+            "弹幕",
+            "加载失败",
+            "超时",
+            "未登录",
+            "Cookie",
+            "失效",
+            "错误",
+        )
+
+        internal fun shouldSuppressSpiderRunnable(runnable: Runnable, appInBackground: Boolean): Boolean {
+            val cls = runnable.javaClass
+            val name = cls.name
+            val pkgAndTop = name.substringBefore('$')
+            if (pkgAndTop.endsWith(".Notify") || pkgAndTop.contains(".Notify") || pkgAndTop.endsWith(".Toast")) {
+                runCatching { Log.d(TAG, "[suppressed spider toast runnable] $name") }
+                return true
+            }
+            var hasStringField = false
+            var hasSyncOrUiField = false
+            var matchedToastText: String? = null
+            var nonPrimitiveFieldCount = 0
+            for (field in cls.declaredFields) {
+                if (Modifier.isStatic(field.modifiers)) continue
+                val fType = field.type
+                if (fType.isPrimitive) continue
+                nonPrimitiveFieldCount += 1
+                val fTypeName = fType.name
+                if (fTypeName.contains("Latch", ignoreCase = true) ||
+                    fTypeName.contains("Future", ignoreCase = true) ||
+                    fTypeName.contains("WebView", ignoreCase = true) ||
+                    fTypeName.contains("AtomicReference", ignoreCase = true) ||
+                    fTypeName.contains("Callback", ignoreCase = true)
+                ) {
+                    hasSyncOrUiField = true
+                    continue
+                }
+                if (CharSequence::class.java.isAssignableFrom(fType)) {
+                    hasStringField = true
+                    val text = runCatching {
+                        field.isAccessible = true
+                        (field.get(runnable) as? CharSequence)?.toString()
+                    }.getOrNull().orEmpty()
+                    if (text.isNotEmpty() && SPIDER_TOAST_TEXT_PATTERNS.any { text.contains(it, ignoreCase = true) }) {
+                        matchedToastText = text
+                    }
+                }
+            }
+            if (matchedToastText != null) {
+                runCatching { Log.d(TAG, "[suppressed spider toast] $matchedToastText ($name)") }
+                return true
+            }
+            // Classic `Init.post(() -> Toast.makeText(context(), msg, ...).show())` captures ONLY a CharSequence
+            if (hasStringField && !hasSyncOrUiField && nonPrimitiveFieldCount == 1) {
+                runCatching { Log.d(TAG, "[suppressed spider string-only post] $name") }
+                return true
+            }
+            if (appInBackground && !hasSyncOrUiField) {
+                runCatching { Log.d(TAG, "[suppressed background spider UI runnable] $name") }
+                return true
+            }
+            return false
+        }
 
         private val VIDEO_URL_REGEX = Regex(
             """(?i)(\.(m3u8|mp4|mkv|flv|mpd|webm|mov)(\?|#|&|$)|/hls/|playlist\.m3u8|index\.m3u8|mime=video)""",
@@ -989,6 +1160,7 @@ class AndroidDexSpiderHost(private val appContext: Context) : NativeSpiderCallba
             416 -> "Range Not Satisfiable"
             500 -> "Internal Server Error"
             502 -> "Bad Gateway"
+            503 -> "Service Unavailable"
             else -> "Status"
         }
     }
