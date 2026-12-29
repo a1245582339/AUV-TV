@@ -233,10 +233,10 @@ class AuvMediaPlayer(
 
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                if (isTvLowMem) 12_000 else 20_000,
-                if (isTvLowMem) 45_000 else 90_000,
-                1_500,
-                3_000,
+                if (isTvLowMem) TV_MIN_BUFFER_MS else MOBILE_MIN_BUFFER_MS,
+                if (isTvLowMem) TV_MAX_BUFFER_MS else MOBILE_MAX_BUFFER_MS,
+                BUFFER_FOR_PLAYBACK_MS,
+                BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS,
             )
             .setBackBuffer(if (isTvLowMem) 5_000 else 15_000, true)
             .build()
@@ -882,6 +882,16 @@ class AuvMediaPlayer(
     companion object {
         private const val TAG = "AuvMediaPlayer"
         internal const val EXTERNAL_SUB_ID_PREFIX = "auv-ext-sub:"
+
+        // Fast-start buffer policy: begin rendering frame 1 as soon as 500ms of media is queued
+        // (cutting initial 4K HDR netdisk bytes needed before exiting "缓冲中" by 3x) while keeping
+        // deep 20s–90s background lookahead fed continuously by local Rust `auv-proxy`.
+        internal const val MOBILE_MIN_BUFFER_MS = 20_000
+        internal const val MOBILE_MAX_BUFFER_MS = 90_000
+        internal const val TV_MIN_BUFFER_MS = 12_000
+        internal const val TV_MAX_BUFFER_MS = 45_000
+        internal const val BUFFER_FOR_PLAYBACK_MS = 500
+        internal const val BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS = 1_200
 
         fun isDolbyVisionFormat(format: Format?): Boolean {
             if (format == null) return false

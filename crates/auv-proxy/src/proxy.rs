@@ -311,9 +311,16 @@ fn looks_like_m3u8_prefix(bytes: &[u8]) -> bool {
     s.len() >= 7 && s[..7].eq_ignore_ascii_case(b"#EXTM3U")
 }
 
-const RANGE_PROBE_BYTES: u64 = 64 * 1024; // 64 KiB instant cold probe
+const RANGE_PROBE_BYTES: u64 = 64 * 1024; // 64 KiB cold probe for non-cloud fast CDNs
+const RANGE_CLOUD_PROBE_BYTES: u64 = 16 * 1024; // 16 KiB fast cold probe for throttled cloud netdisks (4x lower TTFB while still capturing full MKV EBML+SeekHead+Tracks / MP4 ftyp)
 const RANGE_SMALL_DIRECT_MAX_BYTES: u64 = 1024 * 1024; // <= 1 MiB probes on normal CDNs bypass fanout (EOF moov)
-const RANGE_CLOUD_SMALL_DIRECT_MAX_BYTES: u64 = 256 * 1024; // Cloud netdisks accelerate any range > 256 KiB
+const RANGE_CLOUD_SMALL_DIRECT_MAX_BYTES: u64 = 16 * 1024; // Accelerate ANY cloud range > 16 KiB (including 60-256 KiB MKV Cues / MP4 moov / .ass subtitles!)
+const CLOUD_COLD_PROBE_HEDGE_MS: u64 = 1100; // Race a fresh socket if cold cloud probe stalls > 1.1s
+const CLOUD_SPEEDUP_PROBE_HEDGE_MS: u64 = 1400; // Give fast dl-c-* speedup nodes 1.4s before hedging so normal responses hit 1 socket
+const STARTUP_HEDGE_STEPS: u64 = 16; // Aggressive head-of-line hedging on the first 16 chunks before frame 1 renders
+const STARTUP_HEDGE_IDLE_TRIGGER_MS: u64 = 850; // Hedge stalled startup head chunk after 850ms idle (vs 2.2s steady)
+const STARTUP_HEDGE_LAG_DELAY_MS: u64 = 1000; // Hedge lagging startup head chunk after 1.0s when ahead chunks already finished
+const CLOUD_HLS_SEG_READ_IDLE_MS: u64 = 4500; // Rotate stalled cloud HLS segment socket after 4.5s idle instead of waiting 15s
 const RANGE_CHUNK_SIZE: u64 = 512 * 1024; // 512 KiB standard chunk size for non-cloud hosts
 const RANGE_CHANNEL_CAPACITY_STD: usize = 6; // Tight backpressure pipe on normal hosts
 const RANGE_CHANNEL_CAPACITY_CLOUD: usize = 192; // Deep downstream pipe (16-64 KiB frames) for ExoPlayer/mpv
@@ -696,6 +703,9 @@ impl CloudAimdState {
                 56
             } else if cur < 64 {
                 24
+            } else if per_worker == 0 {
+                // Slow uncalibrated fleet still below fast-skip: step faster to saturate link
+                48
             } else {
                 32
             };
@@ -1328,7 +1338,7 @@ fn resolve_cloud_worker_plan(
         match cfg.profile {
             ProxyProfile::TvLowMem => (6, 8, 10, 12, "cloud-speedup-adaptive-12x"),
             ProxyProfile::Desktop | ProxyProfile::Mobile => {
-                (8, 12, 16, 24, "cloud-speedup-adaptive-24x")
+                (12, 16, 20, 24, "cloud-speedup-adaptive-24x")
             }
         }
     } else {
@@ -1549,29 +1559,45 @@ async fn read_response_metered(
     res: reqwest::Response,
     meter: Arc<ThroughputMeter>,
 ) -> Result<Bytes, String> {
+    read_response_metered_with_idle_timeout(res, meter, None).await
+}
+
+async fn read_response_metered_with_idle_timeout(
+    res: reqwest::Response,
+    meter: Arc<ThroughputMeter>,
+    idle_timeout: Option<Duration>,
+) -> Result<Bytes, String> {
     let _worker_guard = ActiveWorkerGuard::new(meter.clone());
     let mut stream = res.bytes_stream();
     let mut buf = Vec::new();
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(chunk) => {
+    loop {
+        let next_item = match idle_timeout {
+            Some(dur) => match tokio::time::timeout(dur, stream.next()).await {
+                Ok(item) => item,
+                Err(_) => return Err("Upstream read stalled".to_string()),
+            },
+            None => stream.next().await,
+        };
+        match next_item {
+            Some(Ok(chunk)) => {
                 if !chunk.is_empty() {
                     meter.record(chunk.len());
                     buf.extend_from_slice(&chunk);
                 }
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 return Err(e.to_string());
             }
+            None => break,
         }
     }
     Ok(Bytes::from(buf))
 }
 
 /// Computes the exact byte range `(start, end)` for step `step_idx` on a cloud stream starting at
-/// `cur_offset`. Targets ~4-6s per HTTP Range request to slash CDN QPS / TTFB overhead by 2x-16x
-/// while keeping first-frame latency tiny (`32 KiB` for steps 0..4, `64 KiB` for steps 4..12)
-/// and tapering down near EOF so the final few megabytes drain smoothly without a slow-tail stall.
+/// `cur_offset`. Uses a progressive fast-start ladder so initial buffering (`Cues`/`moov` + first
+/// 2–3 MiB before frame 1 renders) NEVER hits a multi-second head-of-line chunk stall, then ramps
+/// smoothly into steady ~4-6s chunks once per-socket bandwidth is calibrated.
 #[cfg(test)]
 fn next_cloud_range_span(
     cur_offset: u64,
@@ -1583,6 +1609,7 @@ fn next_cloud_range_span(
     next_cloud_range_span_for_mode(
         cur_offset,
         step_idx,
+        0,
         req_end,
         steady_chunk_size,
         per_worker_bps,
@@ -1593,34 +1620,51 @@ fn next_cloud_range_span(
 fn next_cloud_range_span_for_mode(
     cur_offset: u64,
     step_idx: u64,
+    req_start: u64,
     req_end: u64,
     steady_chunk_size: u64,
     per_worker_bps: u64,
     is_speedup: bool,
 ) -> (u64, u64) {
+    let total_stream_len = req_end.saturating_sub(req_start).saturating_add(1);
     let remaining = req_end.saturating_sub(cur_offset).saturating_add(1);
-    let mut span = if is_speedup {
+    // Small cloud metadata/subtitle ranges (<= 512 KiB, e.g. MKV EOF Cues or external .ass/.srt)
+    // split into 16 KiB parallel slices so even 15-20 KiB/s sockets complete them in < 1s.
+    let mut span = if total_stream_len <= 512 * 1024 {
+        (16 * 1024).min(steady_chunk_size)
+    } else if is_speedup {
         if step_idx < 4 {
-            (64 * 1024).min(steady_chunk_size)
-        } else if step_idx < 8 {
+            (32 * 1024).min(steady_chunk_size)
+        } else if step_idx < 12 {
+            (128 * 1024).min(steady_chunk_size)
+        } else if step_idx < 20 {
             (256 * 1024).min(steady_chunk_size)
-        } else if per_worker_bps > 0 && per_worker_bps < 160 * 1024 {
+        } else if per_worker_bps >= 384 * 1024 {
+            // Verified fast `dl-c-*` speedup sockets (>= 384 KiB/s each) jump to full 1-2 MiB chunks
+            steady_chunk_size
+        } else if per_worker_bps > 0 {
             let adaptive = if per_worker_bps < 24 * 1024 {
                 96 * 1024
             } else if per_worker_bps < 64 * 1024 {
                 192 * 1024
+            } else if per_worker_bps < 160 * 1024 {
+                256 * 1024
             } else {
                 512 * 1024
             };
             adaptive.min(steady_chunk_size)
         } else {
-            // Fast `dl-c-*` speedup sockets (~1-3 MB/s each) jump directly to full 1-2 MiB chunks
-            // instead of stalling on 64-128 KiB chunks waiting for >= 100ms EWMA samples.
-            steady_chunk_size
+            // Uncalibrated speedup socket: stay at 256 KiB instead of jumping blindly to 1-2 MiB
+            // (eliminates 5-10s head-of-line startup stalls on non-VIP dl-c-* accounts).
+            (256 * 1024).min(steady_chunk_size)
         }
     } else if step_idx < 4 {
-        32 * 1024
+        (16 * 1024).min(steady_chunk_size)
     } else if step_idx < 12 {
+        (32 * 1024).min(steady_chunk_size)
+    } else if step_idx < 40 {
+        // Steps 0..40 cover 2.11 MiB with max 64 KiB chunk (completes first 2 MiB in ~3.2s even
+        // on 20 KiB/s non-VIP sockets without hitting a 96/128 KiB head-of-line startup stall).
         (64 * 1024).min(steady_chunk_size)
     } else if per_worker_bps > 0 {
         let adaptive = if per_worker_bps < 24 * 1024 {
@@ -1635,10 +1679,8 @@ fn next_cloud_range_span_for_mode(
             steady_chunk_size
         };
         adaptive.min(steady_chunk_size)
-    } else if step_idx < 24 {
-        (64 * 1024).min(steady_chunk_size)
     } else {
-        (128 * 1024).min(steady_chunk_size)
+        (96 * 1024).min(steady_chunk_size)
     };
     // Tail-splitting near EOF on slow sockets prevents one late chunk from delaying stream finish.
     if remaining <= 4 * 1024 * 1024 && per_worker_bps > 0 && per_worker_bps < 64 * 1024 {
@@ -2077,7 +2119,12 @@ async fn fetch_hls_seg_tauri(
                     .unwrap_or("video/mp2t")
                     .to_string();
 
-                match read_response_metered(res, state.meter.clone()).await {
+                let seg_idle = if plan.is_cloud && attempt < 3 {
+                    Some(Duration::from_millis(CLOUD_HLS_SEG_READ_IDLE_MS))
+                } else {
+                    None
+                };
+                match read_response_metered_with_idle_timeout(res, state.meter.clone(), seg_idle).await {
                     Ok(full) => {
                         let out_bytes = if plan.strip_ts {
                             let (sliced, did_strip) = strip_disguised_ts_header(&full);
@@ -2194,6 +2241,142 @@ fn spawn_hls_lookahead_tauri(state: Arc<ProxyState>, plan_id: String, cursor: us
     }
 }
 
+struct ColdProbePayload {
+    status: u16,
+    headers: HeaderMap,
+    final_url: String,
+    body: Bytes,
+}
+
+async fn run_single_cold_probe(
+    client: reqwest::Client,
+    target_url: String,
+    range_val: String,
+    ctx: BinaryReqContext,
+    force_close: bool,
+    meter: Arc<ThroughputMeter>,
+) -> Result<ColdProbePayload, String> {
+    let (res, final_url) = send_binary_following_redirects(
+        &client,
+        &target_url,
+        Some(&range_val),
+        &ctx,
+        force_close,
+    )
+    .await?;
+    let status = res.status().as_u16();
+    let headers = res.headers().clone();
+    if matches!(status, 401 | 403 | 404 | 410 | 412 | 451) || status != 206 {
+        return Ok(ColdProbePayload {
+            status,
+            headers,
+            final_url,
+            body: Bytes::new(),
+        });
+    }
+    let is_m3u8 = headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_ascii_lowercase().contains("mpegurl"))
+        .unwrap_or(false);
+    if is_m3u8 {
+        return Ok(ColdProbePayload {
+            status,
+            headers,
+            final_url,
+            body: Bytes::new(),
+        });
+    }
+    let body = read_response_metered(res, meter).await?;
+    Ok(ColdProbePayload {
+        status,
+        headers,
+        final_url,
+        body,
+    })
+}
+
+/// Fetches the cold metadata probe (`bytes=0-{probe_bytes-1}`). On cloud netdisks, races a
+/// hedged backup request on `fresh_client` (next rotated IPv4 edge IP) if the primary socket
+/// stalls past `hedge_ms`, eliminating 5-15s cold edge-node startup hangs without adding extra
+/// requests when the primary responds promptly.
+async fn fetch_cold_meta_probe_tauri(
+    state: &Arc<ProxyState>,
+    target_url: &str,
+    range_val: &str,
+    ctx: &BinaryReqContext,
+    is_cloud_hint: bool,
+    is_speedup_hint: bool,
+) -> Option<ColdProbePayload> {
+    let primary = run_single_cold_probe(
+        state.media_pool_client.clone(),
+        target_url.to_string(),
+        range_val.to_string(),
+        ctx.clone(),
+        false,
+        state.meter.clone(),
+    );
+
+    if !is_cloud_hint {
+        if let Ok(ok) = primary.await {
+            return Some(ok);
+        }
+        return run_single_cold_probe(
+            state.fresh_client.clone(),
+            target_url.to_string(),
+            range_val.to_string(),
+            ctx.clone(),
+            true,
+            state.meter.clone(),
+        )
+        .await
+        .ok();
+    }
+
+    let hedge_ms = if is_speedup_hint {
+        CLOUD_SPEEDUP_PROBE_HEDGE_MS
+    } else {
+        CLOUD_COLD_PROBE_HEDGE_MS
+    };
+    tokio::pin!(primary);
+    match tokio::time::timeout(Duration::from_millis(hedge_ms), &mut primary).await {
+        Ok(Ok(ok)) => return Some(ok),
+        Ok(Err(_)) => {
+            return run_single_cold_probe(
+                state.fresh_client.clone(),
+                target_url.to_string(),
+                range_val.to_string(),
+                ctx.clone(),
+                true,
+                state.meter.clone(),
+            )
+            .await
+            .ok();
+        }
+        Err(_) => {}
+    }
+
+    let backup = run_single_cold_probe(
+        state.fresh_client.clone(),
+        target_url.to_string(),
+        range_val.to_string(),
+        ctx.clone(),
+        true,
+        state.meter.clone(),
+    );
+    tokio::pin!(backup);
+    tokio::select! {
+        res = &mut primary => match res {
+            Ok(ok) => Some(ok),
+            Err(_) => backup.await.ok(),
+        },
+        res = &mut backup => match res {
+            Ok(ok) => Some(ok),
+            Err(_) => primary.await.ok(),
+        },
+    }
+}
+
 async fn serve_direct_small_range_tauri(
     state: Arc<ProxyState>,
     stream_key: &str,
@@ -2214,15 +2397,54 @@ async fn serve_direct_small_range_tauri(
         } else {
             orig_url
         };
-        if let Ok((res, resolved)) = send_binary_following_redirects(
-            &state.media_pool_client,
-            target,
-            Some(&range_val),
-            ctx,
-            false,
-        )
-        .await
-        {
+        let fetched = if attempt == 0 && ctx.is_cloud {
+            let primary = send_binary_following_redirects(
+                &state.media_pool_client,
+                target,
+                Some(&range_val),
+                ctx,
+                false,
+            );
+            tokio::pin!(primary);
+            match tokio::time::timeout(
+                Duration::from_millis(CLOUD_COLD_PROBE_HEDGE_MS),
+                &mut primary,
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => {
+                    let backup = send_binary_following_redirects(
+                        &state.fresh_client,
+                        orig_url,
+                        Some(&range_val),
+                        ctx,
+                        true,
+                    );
+                    tokio::pin!(backup);
+                    tokio::select! {
+                        r = &mut primary => match r {
+                            Ok(v) => Ok(v),
+                            Err(_) => backup.await,
+                        },
+                        r = &mut backup => match r {
+                            Ok(v) => Ok(v),
+                            Err(_) => primary.await,
+                        },
+                    }
+                }
+            }
+        } else {
+            send_binary_following_redirects(
+                &state.media_pool_client,
+                target,
+                Some(&range_val),
+                ctx,
+                false,
+            )
+            .await
+        };
+        if let Ok((res, resolved)) = fetched {
             let code = res.status().as_u16();
             if matches!(code, 401 | 403 | 404 | 410 | 412) {
                 if attempt == 0 && meta.final_url != orig_url {
@@ -2325,48 +2547,43 @@ async fn try_parallel_media_range_tauri(
     });
 
     if cached_meta.is_none() {
-        let range_val = format!("bytes=0-{}", RANGE_PROBE_BYTES - 1);
-        let mut probe_res_opt = None;
-        for probe_try in 0..2 {
-            let use_fresh = probe_try > 0;
-            let client = if use_fresh {
-                &state.fresh_client
-            } else {
-                &state.media_pool_client
-            };
-            if let Ok((res, resolved_url)) = send_binary_following_redirects(
-                client,
-                normalized_target,
-                Some(&range_val),
-                &ctx,
-                use_fresh,
-            )
-            .await
-            {
-                probe_res_opt = Some((res, resolved_url));
-                break;
-            }
-        }
+        let is_cloud_hint = is_cloud_netdisk_stream(normalized_target, normalized_target, &ctx);
+        let is_speedup_hint = is_cloud_hint
+            && is_quark_speedup_stream(normalized_target, normalized_target, &ctx);
+        let probe_bytes = if is_cloud_hint {
+            RANGE_CLOUD_PROBE_BYTES
+        } else {
+            RANGE_PROBE_BYTES
+        };
+        let range_val = format!("bytes=0-{}", probe_bytes - 1);
+        let probe_payload = fetch_cold_meta_probe_tauri(
+            &state,
+            normalized_target,
+            &range_val,
+            &ctx,
+            is_cloud_hint,
+            is_speedup_hint,
+        )
+        .await?;
 
-        let (probe_res, final_url) = probe_res_opt?;
-        let code = probe_res.status().as_u16();
+        let code = probe_payload.status;
         if matches!(code, 401 | 403 | 404 | 410 | 412 | 451) {
             let st = StatusCode::from_u16(code).unwrap_or(StatusCode::FORBIDDEN);
             return Some((st, cors_headers()).into_response());
         }
-        let upstream_ct = probe_res
-            .headers()
+        let upstream_ct = probe_payload
+            .headers
             .get("content-type")
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
-        let content_disp = probe_res
-            .headers()
+        let content_disp = probe_payload
+            .headers
             .get("content-disposition")
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
         let total_opt = if code == 206 {
-            probe_res
-                .headers()
+            probe_payload
+                .headers
                 .get("content-range")
                 .and_then(|v| v.to_str().ok())
                 .and_then(parse_content_range_total)
@@ -2384,25 +2601,25 @@ async fn try_parallel_media_range_tauri(
         {
             return None;
         }
-        let probe_buf = read_response_metered(probe_res, state.meter.clone()).await.ok()?;
+        let probe_buf = probe_payload.body;
         if probe_buf.is_empty() || probe_buf.starts_with(b"#EXTM3U") {
             return None;
         }
         let inferred_ct = infer_media_content_type(
             upstream_ct.as_deref(),
             normalized_target,
-            &final_url,
+            &probe_payload.final_url,
             content_disp.as_deref(),
             &probe_buf,
         );
-        let expected_probe = std::cmp::min(total_size, RANGE_PROBE_BYTES) as usize;
+        let expected_probe = std::cmp::min(total_size, probe_bytes) as usize;
         let probe_head = if probe_buf.len() > expected_probe {
             probe_buf.slice(0..expected_probe)
         } else {
             probe_buf
         };
         let meta = StreamMeta {
-            final_url,
+            final_url: probe_payload.final_url,
             total_size,
             content_type: inferred_ct,
             probe_head,
@@ -2564,10 +2781,10 @@ async fn try_parallel_media_range_tauri(
 
         let compute_target_workers = |delivered: usize, active_in_flight: usize| -> usize {
             if let Some(ref a) = aimd {
-                if delivered >= 1 || a.elapsed_ms() >= 450 {
+                if delivered >= 1 || a.elapsed_ms() >= 180 {
                     a.set_target_at_least(ramp_workers);
                 }
-                if delivered >= 3 || a.elapsed_ms() >= 950 {
+                if delivered >= 2 || a.elapsed_ms() >= 420 {
                     a.set_target_at_least(base_workers);
                     a.maybe_probe_up(active_in_flight);
                 }
@@ -2613,6 +2830,7 @@ async fn try_parallel_media_range_tauri(
                         next_cloud_range_span_for_mode(
                             next_offset,
                             step,
+                            stream_start,
                             req_end,
                             chunk_size,
                             per_w,
@@ -2722,8 +2940,20 @@ async fn try_parallel_media_range_tauri(
                 if is_cloud && !hedge_spawned && !primary_aborted {
                     let rem = expected_chunk_bytes.saturating_sub(delivered_pos);
                     if rem >= HEDGE_MIN_REMAINING_BYTES {
+                        let is_startup_step = current_step < STARTUP_HEDGE_STEPS;
+                        let idle_trigger_ms = if is_startup_step {
+                            STARTUP_HEDGE_IDLE_TRIGGER_MS
+                        } else {
+                            HEDGE_IDLE_TRIGGER_MS
+                        };
+                        let lag_delay_ms = if is_startup_step {
+                            STARTUP_HEDGE_LAG_DELAY_MS
+                                .min(cfg.cloud_hedge_delay.as_millis() as u64)
+                        } else {
+                            cfg.cloud_hedge_delay.as_millis() as u64
+                        };
                         let idle_stall = last_delivery_at.elapsed()
-                            >= Duration::from_millis(HEDGE_IDLE_TRIGGER_MS);
+                            >= Duration::from_millis(idle_trigger_ms);
                         let cursor_ms = cursor_started.elapsed().as_millis() as u64;
                         let peer_bps = aimd
                             .as_ref()
@@ -2734,12 +2964,12 @@ async fn try_parallel_media_range_tauri(
                             .values()
                             .filter(|t| t.done_flag.load(Ordering::Acquire))
                             .count();
-                        let cursor_bps = if cursor_ms >= 1000 {
+                        let cursor_bps = if cursor_ms >= 850 {
                             delivered_pos.saturating_mul(1000) / cursor_ms.max(1)
                         } else {
                             u64::MAX
                         };
-                        let lag_stall = cursor_ms >= cfg.cloud_hedge_delay.as_millis() as u64
+                        let lag_stall = cursor_ms >= lag_delay_ms
                             && ahead_done >= 2
                             && peer_bps > 0
                             && cursor_bps < (peer_bps * 50) / 100;
@@ -4700,8 +4930,9 @@ mod tests {
                         );
                     }
 
-                    // Truncate the 2nd chunk (offset 65536 + 256 KiB = 327680) halfway through on its first fetch!
-                    if start == RANGE_PROBE_BYTES + 256 * 1024
+                    // Truncate an early media chunk halfway through on its first fetch!
+                    if start >= RANGE_CLOUD_PROBE_BYTES + 64 * 1024
+                        && len >= 32 * 1024
                         && !trunc_c.swap(true, Ordering::SeqCst)
                     {
                         let half = (len / 2) as usize;
@@ -5603,9 +5834,10 @@ mod tests {
         // - Single socket would take ~1,092 seconds for 16 MiB!
         // - Legacy 48-worker proxy maxed out at 48 * 15 KiB/s = 720 KiB/s (~717 KB/s in user screenshot)
         //   AND falsely killed sockets every 2.2s due to the 16 KiB/s floor clamp!
-        // - New 256-worker adaptive engine with 32->64 KiB chunks & 2 KiB/s dead floor must scale
-        //   all the way to > 2.4 MiB/s average (> 3.5 MiB/s steady-state) with 0 slow restarts!
-        let total_size = 20 * 1024 * 1024usize;
+        // - New 256-worker adaptive engine with fast-start 16->32->64->96 KiB chunks & 2 KiB/s dead
+        //   floor must scale all the way to > 2.4 MiB/s average (> 3.2 MiB/s steady-state) with 0
+        //   slow restarts! Use 24 MiB so all 256 workers overlap in steady-state before EOF.
+        let total_size = 24 * 1024 * 1024usize;
         let payload = Arc::new(make_fake_mp4_payload(total_size));
         let max_concurrent = Arc::new(AtomicUsize::new(0));
         let cur_concurrent = Arc::new(AtomicUsize::new(0));
@@ -6004,30 +6236,40 @@ mod tests {
     #[test]
     fn test_adaptive_cloud_range_span_cuts_qps_and_splits_eof_tail() {
         let big_end = 500 * 1024 * 1024u64 - 1;
-        // Cold start steps 0..4 stay 32 KiB for instant first frame
+        // Progressive fast-start ladder eliminates head-of-line startup stalls:
+        // steps 0..4 -> 16 KiB, steps 4..12 -> 32 KiB, steps 12..40 -> 64 KiB (covers first 2.11 MiB!)
         let (s0, e0) = next_cloud_range_span(0, 0, big_end, 1024 * 1024, 15 * 1024);
-        assert_eq!(e0 - s0 + 1, 32 * 1024);
-        // Steps 4..12 ramp to 64 KiB
+        assert_eq!(e0 - s0 + 1, 16 * 1024);
         let (s4, e4) = next_cloud_range_span(0, 4, big_end, 1024 * 1024, 15 * 1024);
-        assert_eq!(e4 - s4 + 1, 64 * 1024);
-        // Steady 15 KiB/s uses 96 KiB (cuts QPS vs 64 KiB), 100 KiB/s uses 512 KiB, 250 KiB/s uses 1 MiB
-        let (s12, e12) = next_cloud_range_span(0, 12, big_end, 2 * 1024 * 1024, 15 * 1024);
-        assert_eq!(e12 - s12 + 1, 96 * 1024);
-        let (sm, em) = next_cloud_range_span(0, 12, big_end, 2 * 1024 * 1024, 100 * 1024);
+        assert_eq!(e4 - s4 + 1, 32 * 1024);
+        let (s12, e12) = next_cloud_range_span(0, 12, big_end, 1024 * 1024, 0);
+        assert_eq!(e12 - s12 + 1, 64 * 1024);
+        // Small EOF metadata/subtitle range (<= 512 KiB) splits into 16 KiB slices for < 1s completion
+        let cues_start = big_end - 180 * 1024 + 1;
+        let (sc, ec) =
+            next_cloud_range_span_for_mode(cues_start, 10, cues_start, big_end, 1024 * 1024, 0, false);
+        assert_eq!(ec - sc + 1, 16 * 1024);
+        // Steady (step >= 40): 15 KiB/s uses 96 KiB, 100 KiB/s uses 512 KiB, 250 KiB/s uses 1 MiB
+        let (s40, e40) = next_cloud_range_span(0, 40, big_end, 2 * 1024 * 1024, 15 * 1024);
+        assert_eq!(e40 - s40 + 1, 96 * 1024);
+        let (sm, em) = next_cloud_range_span(0, 40, big_end, 2 * 1024 * 1024, 100 * 1024);
         assert_eq!(em - sm + 1, 512 * 1024);
-        let (sf, ef) = next_cloud_range_span(0, 12, big_end, 2 * 1024 * 1024, 250 * 1024);
+        let (sf, ef) = next_cloud_range_span(0, 40, big_end, 2 * 1024 * 1024, 250 * 1024);
         assert_eq!(ef - sf + 1, 1024 * 1024);
+        // Uncalibrated steady step stays at 96 KiB (not 128 KiB)
+        let (su, eu) = next_cloud_range_span(0, 40, big_end, 2 * 1024 * 1024, 0);
+        assert_eq!(eu - su + 1, 96 * 1024);
         // Near EOF tail (<= 4 MiB left) on slow socket tapers down to 64 KiB so EOF never lingers
         let near_eof = big_end - 2 * 1024 * 1024;
-        let (st, et) = next_cloud_range_span(near_eof, 20, big_end, 2 * 1024 * 1024, 15 * 1024);
+        let (st, et) = next_cloud_range_span(near_eof, 64, big_end, 2 * 1024 * 1024, 15 * 1024);
         assert_eq!(et - st + 1, 64 * 1024);
     }
 
     #[tokio::test]
     async fn test_hol_tail_hedge_clears_stalled_small_chunk_remainder() {
-        // Verify that when the very first chunk stalls after delivering half of a 32 KiB chunk
-        // (leaving 16 KiB < legacy 32 KiB threshold!), the 4 KiB hedge threshold immediately
-        // spawns a backup socket and finishes cleanly without stalling for 4.5s+!
+        // Verify that when the very first startup chunk stalls after delivering half of a 16 KiB
+        // chunk (leaving 8 KiB >= 4 KiB threshold), the fast startup hedge (850ms) immediately
+        // spawns a backup socket and finishes cleanly without stalling for 4.5s-12s!
         let total_size = 512 * 1024usize;
         let payload = Arc::new(make_fake_mp4_payload(total_size));
         let first_chunk_hits = Arc::new(AtomicUsize::new(0));
@@ -6061,15 +6303,15 @@ mod tests {
                                 .unwrap(),
                         );
                     }
-                    // Stall the very first request for step 0 (`start == RANGE_PROBE_BYTES`)
-                    // after delivering 16 KiB (leaving 16 KiB remaining).
-                    if start == RANGE_PROBE_BYTES && hits.fetch_add(1, Ordering::SeqCst) == 0 {
-                        let first_half = Bytes::copy_from_slice(
-                            &data[start as usize..(start as usize + 16 * 1024)],
-                        );
-                        let rest = Bytes::copy_from_slice(
-                            &data[(start as usize + 16 * 1024)..=end as usize],
-                        );
+                    // Stall the very first request for step 0 (`start == RANGE_CLOUD_PROBE_BYTES`)
+                    // after delivering 8 KiB (leaving 8 KiB remaining).
+                    if start == RANGE_CLOUD_PROBE_BYTES && hits.fetch_add(1, Ordering::SeqCst) == 0
+                    {
+                        let half = std::cmp::min(8 * 1024usize, len as usize / 2);
+                        let first_half =
+                            Bytes::copy_from_slice(&data[start as usize..(start as usize + half)]);
+                        let rest =
+                            Bytes::copy_from_slice(&data[(start as usize + half)..=end as usize]);
                         let st = stream::unfold(
                             (Some(first_half), Some(rest)),
                             |(a, b)| async move {
@@ -6130,8 +6372,8 @@ mod tests {
         let elapsed = t0.elapsed();
         assert_eq!(got.as_ref(), payload.as_slice());
         assert!(
-            elapsed < Duration::from_secs(4),
-            "Expected 4 KiB tail hedge to recover in < 4s (not 4.5s-12s stall), took {:?}",
+            elapsed < Duration::from_millis(2500),
+            "Expected fast startup 850ms tail hedge to recover in < 2.5s (not 4.5s-12s stall), took {:?}",
             elapsed
         );
     }
@@ -6175,9 +6417,9 @@ mod tests {
         ));
 
         let desktop_sp = resolve_cloud_worker_plan(ProxyProfile::Desktop.config(), true);
-        assert_eq!(desktop_sp, (8, 12, 16, 24, "cloud-speedup-adaptive-24x"));
+        assert_eq!(desktop_sp, (12, 16, 20, 24, "cloud-speedup-adaptive-24x"));
         let mobile_sp = resolve_cloud_worker_plan(ProxyProfile::Mobile.config(), true);
-        assert_eq!(mobile_sp, (8, 12, 16, 24, "cloud-speedup-adaptive-24x"));
+        assert_eq!(mobile_sp, (12, 16, 20, 24, "cloud-speedup-adaptive-24x"));
         let tv_sp = resolve_cloud_worker_plan(ProxyProfile::TvLowMem.config(), true);
         assert_eq!(tv_sp, (6, 8, 10, 12, "cloud-speedup-adaptive-12x"));
 
@@ -6186,13 +6428,279 @@ mod tests {
         let mobile_legacy = resolve_cloud_worker_plan(ProxyProfile::Mobile.config(), false);
         assert_eq!(mobile_legacy.3, 256);
 
-        // Speedup `dl-c-*` nodes jump directly to 1-2 MiB steady chunks at step 8 without waiting for >= 100ms EWMA
+        // Speedup `dl-c-*` uses fast-start 32K -> 128K -> 256K chunks before jumping to 1-2 MiB
+        // ONLY after measuring >= 384 KiB/s per socket (no blind 1-2 MiB HoL stall on step 8!)
         let big_end = 500 * 1024 * 1024u64 - 1;
         let (sp0, ep0) =
-            next_cloud_range_span_for_mode(0, 0, big_end, 2 * 1024 * 1024, 0, true);
-        assert_eq!(ep0 - sp0 + 1, 64 * 1024);
+            next_cloud_range_span_for_mode(0, 0, 0, big_end, 2 * 1024 * 1024, 0, true);
+        assert_eq!(ep0 - sp0 + 1, 32 * 1024);
         let (sp8, ep8) =
-            next_cloud_range_span_for_mode(0, 8, big_end, 2 * 1024 * 1024, 0, true);
-        assert_eq!(ep8 - sp8 + 1, 2 * 1024 * 1024);
+            next_cloud_range_span_for_mode(0, 8, 0, big_end, 2 * 1024 * 1024, 0, true);
+        assert_eq!(ep8 - sp8 + 1, 128 * 1024);
+        let (sp20_uncal, ep20_uncal) =
+            next_cloud_range_span_for_mode(0, 20, 0, big_end, 2 * 1024 * 1024, 0, true);
+        assert_eq!(ep20_uncal - sp20_uncal + 1, 256 * 1024);
+        let (sp20_fast, ep20_fast) =
+            next_cloud_range_span_for_mode(0, 20, 0, big_end, 2 * 1024 * 1024, 600 * 1024, true);
+        assert_eq!(ep20_fast - sp20_fast + 1, 2 * 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn test_cloud_mkv_cues_eof_and_first_2mib_startup_is_fast() {
+        // Simulates exact Android ExoPlayer MKV startup on a throttled 20 KiB/s/socket netdisk
+        // (INCLUDING throttling the cold probe!):
+        //   1) Request 1: bytes=0- -> cold 16 KiB probe + read EBML/SeekHead, then close
+        //   2) Request 2: bytes=(EOF - 180 KiB)- -> MKV Cues seek table at EOF
+        //   3) Request 3: bytes=6400- -> read first 2.0 MiB (ExoPlayer 500ms 4K HDR startup buffer)
+        // Legacy proxy took ~18-20s (3.2s 64K probe + 9.0s single-socket Cues + 6.4s step-24 HoL).
+        let total_size = 8 * 1024 * 1024usize;
+        let mut payload = vec![0x42u8; total_size];
+        payload[0..4].copy_from_slice(&[0x1A, 0x45, 0xDF, 0xA3]);
+        for (i, b) in payload.iter_mut().enumerate().skip(4) {
+            *b = ((i * 31 + 17) & 0xFF) as u8;
+        }
+        let payload = Arc::new(payload);
+        let p_clone = payload.clone();
+
+        let app = Router::new().route(
+            "/cloud-4k.mkv",
+            any(move |headers: HeaderMap| {
+                let data = p_clone.clone();
+                async move {
+                    let range_str = headers
+                        .get("range")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let Some((status, start, end)) =
+                        parse_client_range(Some(range_str), data.len() as u64)
+                    else {
+                        return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+                    };
+                    let len = end - start + 1;
+                    let mut out_h = HeaderMap::new();
+                    out_h.insert(
+                        "content-type",
+                        HeaderValue::from_static("application/octet-stream"),
+                    );
+                    out_h.insert("accept-ranges", HeaderValue::from_static("bytes"));
+                    out_h.insert("content-length", HeaderValue::from_str(&len.to_string()).unwrap());
+                    if status == StatusCode::PARTIAL_CONTENT {
+                        out_h.insert(
+                            "content-range",
+                            HeaderValue::from_str(&format!("bytes {}-{}/{}", start, end, data.len()))
+                                .unwrap(),
+                        );
+                    }
+                    // EVERY socket (including cold probe and EOF Cues!) throttled to 20 KiB/s (2 KiB / 100ms)
+                    let slice = Bytes::copy_from_slice(&data[start as usize..=end as usize]);
+                    let body_stream = stream::unfold((slice, 0usize), |(buf, off)| async move {
+                        if off >= buf.len() {
+                            return None;
+                        }
+                        let step = std::cmp::min(2048, buf.len() - off);
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        let piece = buf.slice(off..off + step);
+                        Some((Ok::<Bytes, std::io::Error>(piece), (buf, off + step)))
+                    });
+                    (status, out_h, Body::from_stream(body_stream)).into_response()
+                }
+            }),
+        );
+
+        let up_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let up_port = up_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(up_listener, app).await;
+        });
+
+        let (proxy_app, _state) = create_proxy_router_with_profile(ProxyProfile::Mobile).unwrap();
+        let proxy_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(proxy_listener, proxy_app).await;
+        });
+
+        let target = format!("http://127.0.0.1:{}/cloud-4k.mkv", up_port);
+        let proxy_url = build_proxied_url(
+            proxy_port,
+            &target,
+            &ProxyUrlOptions {
+                referer: Some("https://pan.quark.cn/".to_string()),
+                is_media_stream: true,
+                is_cloud_netdisk: true,
+                ..Default::default()
+            },
+        );
+        let client = reqwest::Client::new();
+        let t0 = Instant::now();
+
+        // 1) Request 1: bytes=0-, read 16 KiB EBML/SeekHead and drop (seeking to EOF Cues)
+        let res1 = client
+            .get(&proxy_url)
+            .header("Range", "bytes=0-")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res1.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            res1.headers().get("content-type").unwrap().to_str().unwrap(),
+            "video/x-matroska"
+        );
+        let mut s1 = res1.bytes_stream();
+        let mut head = Vec::new();
+        while head.len() < 16 * 1024 {
+            let chunk = s1.next().await.unwrap().unwrap();
+            head.extend_from_slice(&chunk);
+        }
+        assert_eq!(&head[..16 * 1024], &payload[..16 * 1024]);
+        drop(s1);
+        let t_head = t0.elapsed();
+
+        // 2) Request 2: 180 KiB MKV Cues at EOF (was 9.0s single-socket; now parallelized!)
+        let cues_start = total_size - 180 * 1024;
+        let res2 = client
+            .get(&proxy_url)
+            .header("Range", format!("bytes={}-", cues_start))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res2.status(), StatusCode::PARTIAL_CONTENT);
+        let cues = res2.bytes().await.unwrap();
+        assert_eq!(cues.as_ref(), &payload[cues_start..]);
+        let t_cues = t0.elapsed();
+
+        // 3) Request 3: Cluster 0 at byte 6400 -> read first 2.0 MiB to start rendering frame 1
+        let cluster_start = 6400usize;
+        let target_startup_bytes = 2 * 1024 * 1024usize;
+        let res3 = client
+            .get(&proxy_url)
+            .header("Range", format!("bytes={}-", cluster_start))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res3.status(), StatusCode::PARTIAL_CONTENT);
+        let mut s3 = res3.bytes_stream();
+        let mut startup_buf = Vec::with_capacity(target_startup_bytes);
+        while startup_buf.len() < target_startup_bytes {
+            let chunk = s3.next().await.unwrap().unwrap();
+            let need = target_startup_bytes - startup_buf.len();
+            startup_buf.extend_from_slice(&chunk[..std::cmp::min(need, chunk.len())]);
+        }
+        drop(s3);
+        let t_total = t0.elapsed();
+
+        assert_eq!(
+            startup_buf.as_slice(),
+            &payload[cluster_start..cluster_start + target_startup_bytes]
+        );
+        eprintln!(
+            "[bench-mkv-startup] 20 KiB/s socket: head16K={:?}, +eofCues180K={:?}, +first2MiB={:?}",
+            t_head, t_cues, t_total
+        );
+        assert!(
+            t_cues - t_head < Duration::from_secs(3),
+            "180 KiB EOF Cues must accelerate in parallel (< 3s, not 9s single-socket), took {:?}",
+            t_cues - t_head
+        );
+        assert!(
+            t_total < Duration::from_secs(8),
+            "Full MKV cold probe + 180K Cues + first 2 MiB on 20 KiB/s socket must finish < 8s (legacy was ~19s), took {:?}",
+            t_total
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cloud_cold_probe_hedges_stalled_edge_node() {
+        // First cold-probe socket hits a dead/stalled CDN edge node (hangs 12s).
+        // Hedged cold probe must race a fresh socket after 1.1s and return in < 3s!
+        let total_size = 512 * 1024usize;
+        let payload = Arc::new(make_fake_mp4_payload(total_size));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let p_clone = payload.clone();
+        let h_clone = hits.clone();
+
+        let app = Router::new().route(
+            "/stalled-edge.mp4",
+            any(move |headers: HeaderMap| {
+                let data = p_clone.clone();
+                let hits = h_clone.clone();
+                async move {
+                    let range_str = headers
+                        .get("range")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let Some((status, start, end)) =
+                        parse_client_range(Some(range_str), data.len() as u64)
+                    else {
+                        return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+                    };
+                    if start == 0 && hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                        tokio::time::sleep(Duration::from_secs(12)).await;
+                    }
+                    let len = end - start + 1;
+                    let mut out_h = HeaderMap::new();
+                    out_h.insert("content-type", HeaderValue::from_static("video/mp4"));
+                    out_h.insert("accept-ranges", HeaderValue::from_static("bytes"));
+                    out_h.insert("content-length", HeaderValue::from_str(&len.to_string()).unwrap());
+                    if status == StatusCode::PARTIAL_CONTENT {
+                        out_h.insert(
+                            "content-range",
+                            HeaderValue::from_str(&format!("bytes {}-{}/{}", start, end, data.len()))
+                                .unwrap(),
+                        );
+                    }
+                    let slice = Bytes::copy_from_slice(&data[start as usize..=end as usize]);
+                    (status, out_h, slice).into_response()
+                }
+            }),
+        );
+
+        let up_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let up_port = up_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(up_listener, app).await;
+        });
+
+        let (proxy_app, _state) = create_proxy_router_with_profile(ProxyProfile::Mobile).unwrap();
+        let proxy_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(proxy_listener, proxy_app).await;
+        });
+
+        let target = format!("http://127.0.0.1:{}/stalled-edge.mp4", up_port);
+        let proxy_url = build_proxied_url(
+            proxy_port,
+            &target,
+            &ProxyUrlOptions {
+                is_media_stream: true,
+                is_cloud_netdisk: true,
+                ..Default::default()
+            },
+        );
+        let t0 = Instant::now();
+        let res = reqwest::Client::new()
+            .get(&proxy_url)
+            .header("Range", "bytes=0-1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
+        let got = res.bytes().await.unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!(got.as_ref(), &payload[0..2]);
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "Hedged cloud cold probe must recover from stalled edge node in < 3s (not 12s), took {:?}",
+            elapsed
+        );
     }
 }

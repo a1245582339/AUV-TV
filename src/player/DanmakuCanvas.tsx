@@ -99,8 +99,10 @@ export const DanmakuCanvas: React.FC<DanmakuCanvasProps> = ({
     const updateDimensions = () => {
       const rect = canvas.getBoundingClientRect();
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const w = Math.max(1, Math.round(rect.width));
-      const h = Math.max(1, Math.round(rect.height));
+      // Prefer clientWidth/clientHeight so 90deg CSS rotated mobile landscape fullscreen keeps
+      // true pre-transform canvas coordinates instead of swapped axis-aligned bounding dims.
+      const w = Math.max(1, Math.round(canvas.clientWidth || rect.width));
+      const h = Math.max(1, Math.round(canvas.clientHeight || rect.height));
       cachedW = w;
       cachedH = h;
       cachedDpr = dpr;
@@ -120,7 +122,9 @@ export const DanmakuCanvas: React.FC<DanmakuCanvasProps> = ({
     }
     const onWindowResize = () => updateDimensions();
     window.addEventListener('resize', onWindowResize);
+    window.addEventListener('orientationchange', onWindowResize);
     document.addEventListener('fullscreenchange', onWindowResize);
+    document.addEventListener('webkitfullscreenchange', onWindowResize);
 
     const findFreeScrollLane = (
       spawnMs: number,
@@ -404,7 +408,9 @@ export const DanmakuCanvas: React.FC<DanmakuCanvasProps> = ({
       window.cancelAnimationFrame(rafId);
       resizeObserver?.disconnect();
       window.removeEventListener('resize', onWindowResize);
+      window.removeEventListener('orientationchange', onWindowResize);
       document.removeEventListener('fullscreenchange', onWindowResize);
+      document.removeEventListener('webkitfullscreenchange', onWindowResize);
       spriteCache.clear();
       ctx.clearRect(0, 0, canvas.width, canvas.height);
     };

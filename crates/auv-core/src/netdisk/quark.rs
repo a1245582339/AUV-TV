@@ -853,6 +853,9 @@ async fn acquire_quark_dl_token(
         if let Some(cached) = rt.get_quark_dl_grant(cookie, now_secs) {
             return Some(cached);
         }
+        if rt.is_quark_dl_grant_in_cooldown(cookie, now_secs) {
+            return None;
+        }
     } else {
         rt.clear_quark_dl_grant();
     }
@@ -890,7 +893,7 @@ async fn acquire_quark_dl_token(
         req.referer = Some(QUARK_REFERER.to_string());
         req.cookie = Some(cookie.clone());
         req.capture_cookies = true;
-        req.timeout_ms = Some(4_500);
+        req.timeout_ms = Some(2_500);
         if let Ok(res) = rt.transport.send(req).await {
             *cookie = rt.sync_rotated_cookie(CloudProvider::Quark, cookie, &res.set_cookies);
             let val: Value = res.json().unwrap_or(Value::Null);
@@ -934,19 +937,24 @@ async fn acquire_quark_dl_token(
     send_req.referer = Some(QUARK_REFERER.to_string());
     send_req.cookie = Some(cookie.clone());
     send_req.capture_cookies = true;
-    send_req.timeout_ms = Some(4_500);
+    send_req.timeout_ms = Some(2_500);
     let Ok(send_res) = rt.transport.send(send_req).await else {
+        rt.mark_quark_dl_grant_failed(cookie, now_secs.saturating_add(300));
         return None;
     };
     *cookie = rt.sync_rotated_cookie(CloudProvider::Quark, cookie, &send_res.set_cookies);
     let send_val: Value = send_res.json().unwrap_or(Value::Null);
-    let msg_id = parse_json_id_str(send_val.pointer("/data/msg_list/0/store_msg_id"))
+    let Some(msg_id) = parse_json_id_str(send_val.pointer("/data/msg_list/0/store_msg_id"))
         .or_else(|| parse_json_id_str(send_val.pointer("/data/msg_list/0/msg_id")))
         .or_else(|| parse_json_id_str(send_val.pointer("/data/list/0/store_msg_id")))
         .or_else(|| parse_json_id_str(send_val.pointer("/data/list/0/msg_id")))
         .or_else(|| parse_json_id_str(send_val.pointer("/data/0/store_msg_id")))
         .or_else(|| parse_json_id_str(send_val.pointer("/data/store_msg_id")))
-        .or_else(|| parse_json_id_str(send_val.pointer("/data/msg_id")))?;
+        .or_else(|| parse_json_id_str(send_val.pointer("/data/msg_id")))
+    else {
+        rt.mark_quark_dl_grant_failed(cookie, now_secs.saturating_add(300));
+        return None;
+    };
 
     let mut tok_req = HttpRequest::post_json(
         format!(
@@ -965,7 +973,7 @@ async fn acquire_quark_dl_token(
     tok_req.referer = Some(QUARK_REFERER.to_string());
     tok_req.cookie = Some(cookie.clone());
     tok_req.capture_cookies = true;
-    tok_req.timeout_ms = Some(4_500);
+    tok_req.timeout_ms = Some(2_500);
     if let Ok(tok_res) = rt.transport.send(tok_req).await {
         *cookie = rt.sync_rotated_cookie(CloudProvider::Quark, cookie, &tok_res.set_cookies);
         let tok_val: Value = tok_res.json().unwrap_or(Value::Null);
@@ -974,6 +982,7 @@ async fn acquire_quark_dl_token(
             return Some(token);
         }
     }
+    rt.mark_quark_dl_grant_failed(cookie, now_secs.saturating_add(300));
     None
 }
 
@@ -1146,7 +1155,7 @@ pub async fn resolve_owned_file_playback(
                     probe_req
                         .extra_headers
                         .insert("Range".to_string(), "bytes=0-1023".to_string());
-                    probe_req.timeout_ms = Some(6_000);
+                    probe_req.timeout_ms = Some(3_000);
                     if let Ok((p_res, _)) = rt.transport.send_partial(probe_req, 1024).await {
                         if matches!(p_res.status, 401 | 403) {
                             if !did_force_reflush {
@@ -1844,7 +1853,7 @@ async fn resolve_quark_share_subtitles(
         req.referer = Some(QUARK_REFERER.to_string());
         req.cookie = Some(cookie.clone());
         req.capture_cookies = true;
-        req.timeout_ms = Some(4_500);
+        req.timeout_ms = Some(2_500);
         if let Ok(res) = rt.transport.send(req).await {
             *cookie = rt.sync_rotated_cookie(CloudProvider::Quark, cookie, &res.set_cookies);
             let val: Value = res.json().unwrap_or(Value::Null);

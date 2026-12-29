@@ -234,4 +234,14 @@ class PlayerHdrWindowPolicyTest {
         assertFalse(PlayerHdrWindowPolicy.requiresOplusFullscreenHdrAnchor("Google", "google"))
         assertFalse(PlayerHdrWindowPolicy.requiresOplusFullscreenHdrAnchor("samsung", "samsung"))
     }
+
+    @Test
+    fun fastStartLoadControlBufferThresholdsRespectMedia3Invariants() {
+        assertEquals(500, AuvMediaPlayer.BUFFER_FOR_PLAYBACK_MS)
+        assertEquals(1_200, AuvMediaPlayer.BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS)
+        assertTrue(AuvMediaPlayer.MOBILE_MIN_BUFFER_MS >= AuvMediaPlayer.BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS)
+        assertTrue(AuvMediaPlayer.TV_MIN_BUFFER_MS >= AuvMediaPlayer.BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS)
+        assertTrue(AuvMediaPlayer.MOBILE_MAX_BUFFER_MS >= AuvMediaPlayer.MOBILE_MIN_BUFFER_MS)
+        assertTrue(AuvMediaPlayer.TV_MAX_BUFFER_MS >= AuvMediaPlayer.TV_MIN_BUFFER_MS)
+    }
 }

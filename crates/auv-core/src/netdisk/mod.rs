@@ -125,6 +125,9 @@ pub struct NetdiskRuntime {
     pub share_subtitles_cache: Mutex<HashMap<String, (usize, Vec<ShareSubtitleEntry>)>>,
     /// Cached Quark fast-transfer download token `(account_key, token, expires_at_unix_secs)`
     pub quark_dl_grant: Mutex<Option<(String, String, u64)>>,
+    /// Short negative cooldown `(account_key, retry_after_unix_secs)` so failed social speedup
+    /// token lookups don't stall every subsequent episode start for seconds.
+    pub quark_dl_neg_until: Mutex<Option<(String, u64)>>,
 }
 
 impl NetdiskRuntime {
@@ -149,6 +152,7 @@ impl NetdiskRuntime {
             recently_deleted_temp_ids: Mutex::new(HashMap::new()),
             share_subtitles_cache: Mutex::new(HashMap::new()),
             quark_dl_grant: Mutex::new(None),
+            quark_dl_neg_until: Mutex::new(None),
         }
     }
 
@@ -189,11 +193,40 @@ impl NetdiskRuntime {
         if let Ok(mut guard) = self.quark_dl_grant.lock() {
             *guard = Some((acct, token, expires_at_secs));
         }
+        if let Ok(mut neg) = self.quark_dl_neg_until.lock() {
+            *neg = None;
+        }
     }
 
     pub fn clear_quark_dl_grant(&self) {
         if let Ok(mut guard) = self.quark_dl_grant.lock() {
             *guard = None;
+        }
+        if let Ok(mut neg) = self.quark_dl_neg_until.lock() {
+            *neg = None;
+        }
+    }
+
+    pub fn is_quark_dl_grant_in_cooldown(&self, cookie: &str, now_secs: u64) -> bool {
+        let acct = Self::quark_dl_account_key(cookie);
+        if acct.is_empty() {
+            return false;
+        }
+        self.quark_dl_neg_until
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .map(|(cached_acct, until)| cached_acct == acct && now_secs < until)
+            .unwrap_or(false)
+    }
+
+    pub fn mark_quark_dl_grant_failed(&self, cookie: &str, until_secs: u64) {
+        let acct = Self::quark_dl_account_key(cookie);
+        if acct.is_empty() {
+            return;
+        }
+        if let Ok(mut neg) = self.quark_dl_neg_until.lock() {
+            *neg = Some((acct, until_secs));
         }
     }
 

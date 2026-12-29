@@ -76,6 +76,21 @@ import { isMobilePlaybackDevice } from '../utils/deviceEnv';
 import { countRealEpisodesFromEpisodes } from '../utils/mediaTitle';
 import { DanmakuCanvas } from './DanmakuCanvas';
 import {
+  canUseVideoWebkitFullscreen,
+  enterWebFullscreen,
+  exitWebFullscreen,
+  isDocumentFullscreen,
+  isNativeFullscreenActive,
+  isPortraitViewportNow,
+  isVideoNativeFullscreen,
+  shouldUseRotatedLandscape,
+  syncDocumentFullscreenClass,
+  tryUnlockOrientation,
+  type FullscreenCapableDocument,
+  type FullscreenCapableElement,
+  type FullscreenCapableVideo,
+} from './fullscreenController';
+import {
   classifySlideGesture,
   computeSeekTargetSec,
   computeVerticalFraction,
@@ -362,6 +377,11 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
   const [isPlaying, setIsPlaying] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [pseudoFullscreen, setPseudoFullscreen] = useState(false);
+  const [isNativeVideoFs, setIsNativeVideoFs] = useState(false);
+  const [isPortraitViewport, setIsPortraitViewport] = useState<boolean>(() =>
+    isPortraitViewportNow()
+  );
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [resolutionBadge, setResolutionBadge] = useState('');
@@ -385,6 +405,15 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
   const [ratioIdx, setRatioIdx] = useState(0);
   const [osdVisible, setOsdVisible] = useState(true);
   const [isMobilePlayback, setIsMobilePlayback] = useState<boolean>(() => isMobilePlaybackDevice());
+  const effectiveFullscreen = isFullscreen || pseudoFullscreen;
+  const isRotatedLandscape = shouldUseRotatedLandscape({
+    effectiveFullscreen,
+    isMobile: isMobilePlayback,
+    isPortraitViewport,
+    isNativeVideoFullscreen: isNativeVideoFs,
+  });
+  const isRotatedLandscapeRef = useRef(isRotatedLandscape);
+  isRotatedLandscapeRef.current = isRotatedLandscape;
   const mobileTapTimerRef = useRef<number | null>(null);
   const lastMobileTapAtRef = useRef<number>(0);
   const [stageBrightness, setStageBrightness] = useState<number>(1);
@@ -407,28 +436,74 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
   }>({ posMs: 0, sampledAtMs: 0, speed: 1, playing: false });
 
   useEffect(() => {
-    const onResize = () => setIsMobilePlayback(isMobilePlaybackDevice());
-    const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    const syncViewport = () => {
+      setIsMobilePlayback(isMobilePlaybackDevice());
+      setIsPortraitViewport(isPortraitViewportNow());
+    };
+    const onFsChange = () => {
+      const doc = document as FullscreenCapableDocument;
+      const vid = videoRef.current as FullscreenCapableVideo | null;
+      const videoNative = isVideoNativeFullscreen(vid);
+      const docFs = isDocumentFullscreen(doc);
+      setIsNativeVideoFs(videoNative);
+      const active = docFs || videoNative;
+      setIsFullscreen(active);
+      if (!active) {
+        setPseudoFullscreen(false);
+        tryUnlockOrientation();
+      }
+      setIsPortraitViewport(isPortraitViewportNow());
+    };
+    const onVideoBeginFs = () => {
+      setIsNativeVideoFs(true);
+      setIsFullscreen(true);
+      setPseudoFullscreen(false);
+    };
+    const onVideoEndFs = () => {
+      setIsNativeVideoFs(false);
+      const docFs = isDocumentFullscreen(document as FullscreenCapableDocument);
+      setIsFullscreen(docFs);
+      if (!docFs) {
+        setPseudoFullscreen(false);
+        tryUnlockOrientation();
+      }
+      setIsPortraitViewport(isPortraitViewportNow());
+    };
     const onVisChange = () => {
       if (!document.hidden) {
         webPrefetchPoolRef.current?.resume();
       }
     };
-    window.addEventListener('resize', onResize);
+    const vidEl = videoRef.current;
+    window.addEventListener('resize', syncViewport);
+    window.addEventListener('orientationchange', syncViewport);
     document.addEventListener('fullscreenchange', onFsChange);
+    document.addEventListener('webkitfullscreenchange', onFsChange);
     document.addEventListener('visibilitychange', onVisChange);
+    vidEl?.addEventListener('webkitbeginfullscreen', onVideoBeginFs as EventListener);
+    vidEl?.addEventListener('webkitendfullscreen', onVideoEndFs as EventListener);
     if (isTauriRuntime()) {
       void getDesktopWindowFullscreen().then((fs) => setIsFullscreen(fs));
     }
     return () => {
-      window.removeEventListener('resize', onResize);
+      window.removeEventListener('resize', syncViewport);
+      window.removeEventListener('orientationchange', syncViewport);
       document.removeEventListener('fullscreenchange', onFsChange);
+      document.removeEventListener('webkitfullscreenchange', onFsChange);
       document.removeEventListener('visibilitychange', onVisChange);
+      vidEl?.removeEventListener('webkitbeginfullscreen', onVideoBeginFs as EventListener);
+      vidEl?.removeEventListener('webkitendfullscreen', onVideoEndFs as EventListener);
+      syncDocumentFullscreenClass(false);
+      tryUnlockOrientation();
       if (mobileTapTimerRef.current) {
         window.clearTimeout(mobileTapTimerRef.current);
       }
     };
   }, []);
+
+  useEffect(() => {
+    syncDocumentFullscreenClass(effectiveFullscreen);
+  }, [effectiveFullscreen]);
 
   useEffect(() => {
     const onPageExit = () => {
@@ -1565,17 +1640,34 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
 
   const toggleFullscreen = () => {
     if (isTauriRuntime() && activeCore === 'native-mpv') {
-      const target = !isFullscreen;
+      const target = !effectiveFullscreen;
       void setDesktopWindowFullscreen(target).then((actual) => setIsFullscreen(actual));
       return;
     }
-    const el = stageRef.current;
-    if (!el) return;
-    if (document.fullscreenElement) {
-      void document.exitFullscreen().catch(() => {});
-    } else {
-      void el.requestFullscreen?.().catch(() => {});
+    const el = stageRef.current as FullscreenCapableElement | null;
+    const vid = videoRef.current as FullscreenCapableVideo | null;
+    const doc = document as FullscreenCapableDocument;
+    if (isNativeFullscreenActive(doc, vid) || pseudoFullscreen) {
+      void exitWebFullscreen({
+        videoEl: vid,
+        doc,
+        onExitPseudo: () => setPseudoFullscreen(false),
+      });
+      return;
     }
+    // On iPhone Safari/WebKit where div.requestFullscreen is absent, video.webkitEnterFullscreen()
+    // is the only API that hides browser top/bottom bars. Use it when <video> is active; otherwise
+    // enter full-viewport rotated CSS fullscreen immediately.
+    const canUseVideoNative =
+      activeCore === 'hls-native' && canUseVideoWebkitFullscreen(vid);
+    void enterWebFullscreen({
+      stageEl: el,
+      videoEl: vid,
+      isMobile: isMobilePlayback,
+      canUseVideoNative,
+      doc,
+      onEnterPseudo: () => setPseudoFullscreen(true),
+    });
   };
 
   const handleStageDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -1868,9 +1960,12 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
       if (shouldIgnoreStageDoubleClick(e.target)) return;
       const touch = e.touches[0];
       const rect = stageEl.getBoundingClientRect();
-      const relX = touch.clientX - rect.left;
-      const relY = touch.clientY - rect.top;
-      if (isInEdgeExclusionZone(relX, relY, rect.width, rect.height, 24)) return;
+      const rotated = isRotatedLandscapeRef.current;
+      const relX = rotated ? touch.clientY - rect.top : touch.clientX - rect.left;
+      const relY = rotated ? rect.right - touch.clientX : touch.clientY - rect.top;
+      const logicalW = rotated ? rect.height : rect.width;
+      const logicalH = rotated ? rect.width : rect.height;
+      if (isInEdgeExclusionZone(relX, relY, logicalW, logicalH, 24)) return;
 
       activeTouchId = touch.identifier;
       startX = touch.clientX;
@@ -1913,12 +2008,16 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
       const touch = findTouch(e.touches, activeTouchId);
       if (!touch) return;
 
-      const totalDx = touch.clientX - startX;
-      const totalDy = touch.clientY - startY;
+      const rotated = isRotatedLandscapeRef.current;
+      const logicalW = rotated ? stageRect.height : stageRect.width;
+      const logicalH = rotated ? stageRect.width : stageRect.height;
+      const startLocalX = rotated ? startY - stageRect.top : startX - stageRect.left;
+      const totalDx = rotated ? touch.clientY - startY : touch.clientX - startX;
+      const totalDy = rotated ? -(touch.clientX - startX) : touch.clientY - startY;
       if (mode === 'none') {
         const detected = classifySlideGesture(
-          startX - stageRect.left,
-          stageRect.width,
+          startLocalX,
+          logicalW,
           totalDx,
           totalDy,
           14
@@ -1933,7 +2032,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
       if (e.cancelable) e.preventDefault();
 
       if (mode === 'seek') {
-        const res = computeSeekTargetSec(startPlaybackSec, totalDurSec, totalDx, stageRect.width);
+        const res = computeSeekTargetSec(startPlaybackSec, totalDurSec, totalDx, logicalW);
         committedSeekSec = res.targetSec;
         const frac = totalDurSec > 0 ? Math.min(1, Math.max(0, res.targetSec / totalDurSec)) : 0;
         setSlideGestureHud({
@@ -1944,7 +2043,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
           durationSec: totalDurSec,
         });
       } else if (mode === 'brightness') {
-        const nextBright = computeVerticalFraction(startBrightFrac, totalDy, stageRect.height, 0.25, 1);
+        const nextBright = computeVerticalFraction(startBrightFrac, totalDy, logicalH, 0.25, 1);
         setStageBrightness(nextBright);
         const displayFrac = (nextBright - 0.25) / 0.75;
         setSlideGestureHud({
@@ -1955,7 +2054,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
           durationSec: 0,
         });
       } else if (mode === 'volume') {
-        const nextVol = computeVerticalFraction(startVolFrac, totalDy, stageRect.height, 0, 1);
+        const nextVol = computeVerticalFraction(startVolFrac, totalDy, logicalH, 0, 1);
         if (activeCore === 'native-mpv') {
           const pct = Math.round(nextVol * 100);
           mpvVolumeRef.current = pct;
@@ -2043,7 +2142,14 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
     }
     if (activeCore === 'native-mpv' && isFullscreen && isTauriRuntime()) {
       void setDesktopWindowFullscreen(false);
+    } else if (effectiveFullscreen) {
+      void exitWebFullscreen({
+        videoEl: videoRef.current as FullscreenCapableVideo | null,
+        doc: document as FullscreenCapableDocument,
+        onExitPseudo: () => setPseudoFullscreen(false),
+      });
     }
+    syncDocumentFullscreenClass(false);
     cleanupEnginesAndFlushBuffer();
     void releaseActiveNetdiskTempForPlayback();
     onClose();
@@ -2064,9 +2170,11 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
   return (
     <div
       ref={stageRef}
-      className="tv-player-stage ph-no-capture"
+      className={`tv-player-stage ph-no-capture ${effectiveFullscreen ? 'is-fullscreen' : ''} ${isRotatedLandscape ? 'is-rotated-landscape' : ''}`}
       data-ph-no-capture="true"
       data-testid="tv-player-stage"
+      data-fullscreen={effectiveFullscreen ? 'true' : 'false'}
+      data-rotated-landscape={isRotatedLandscape ? 'true' : 'false'}
       data-active-line={currentLine?.name || ''}
       data-active-stream-url={rawPlayUrl}
       data-input-mode={isMobilePlayback ? 'mobile' : 'pc'}
@@ -2674,7 +2782,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
                   {danmakuEnabled ? <MessageSquareText size={15} /> : <MessageSquareOff size={15} />}
                   <span>弹幕</span>
                 </button>
-                {currentLine && currentLine.episodes.length > 1 && (!isMobilePlayback || isFullscreen) && (
+                {currentLine && currentLine.episodes.length > 1 && (!isMobilePlayback || effectiveFullscreen) && (
                   <button
                     type="button"
                     className={`tv-pill-btn tv-player-ctrl-btn ${activeSubPanel === 'episodes' ? 'is-active' : ''}`}
@@ -2689,7 +2797,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
                     <span className="tv-hide-xs">选集</span>
                   </button>
                 )}
-                {(!isMobilePlayback || isFullscreen) && (
+                {(!isMobilePlayback || effectiveFullscreen) && (
                   <button
                     type="button"
                     data-testid="player-lines-drawer-btn"
@@ -2702,7 +2810,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
                     <span>{activeLineCleanName || '线路'}</span>
                   </button>
                 )}
-                {(!isMobilePlayback || isFullscreen) && (
+                {(!isMobilePlayback || effectiveFullscreen) && (
                   <button
                     type="button"
                     className="tv-pill-btn tv-player-ctrl-btn"
@@ -2745,10 +2853,10 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
                   className="tv-pill-btn tv-player-ctrl-btn tv-icon-only-btn"
                   data-testid="player-fullscreen-btn"
                   onClick={toggleFullscreen}
-                  aria-label={isFullscreen ? '退出全屏' : '全屏'}
-                  title={isFullscreen ? '退出全屏' : '全屏'}
+                  aria-label={effectiveFullscreen ? '退出全屏' : '全屏'}
+                  title={effectiveFullscreen ? '退出全屏' : '全屏'}
                 >
-                  {isFullscreen ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
+                  {effectiveFullscreen ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
                 </button>
               </div>
             </div>
@@ -2804,7 +2912,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
                     ))}
                   </div>
                 )}
-                {isMobilePlayback && !isFullscreen && (
+                {isMobilePlayback && !effectiveFullscreen && (
                   <div className="tv-osd-drawer-row">
                     <span className="tv-osd-drawer-label">倍速</span>
                     {SPEED_OPTIONS.map((spd, idx) => (
@@ -2826,7 +2934,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
                     ))}
                   </div>
                 )}
-                {isMobilePlayback && !isFullscreen && (
+                {isMobilePlayback && !effectiveFullscreen && (
                   <div className="tv-osd-drawer-row">
                     {currentLine && currentLine.episodes.length > 1 && (
                       <button

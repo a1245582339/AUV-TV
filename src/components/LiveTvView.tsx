@@ -26,6 +26,20 @@ import {
 import { getLastLiveChannel, setLastLiveChannel } from '../storage/localStore';
 import { buildProxiedUrl, proxyFetch, toAbsoluteProxyUrl } from '../transport/proxyClient';
 import type { LiveChannel, LiveGroup, TvBoxLiveSource } from '../types/tvbox';
+import {
+  enterWebFullscreen,
+  exitWebFullscreen,
+  isDocumentFullscreen,
+  isNativeFullscreenActive,
+  isPortraitViewportNow,
+  isVideoNativeFullscreen,
+  shouldUseRotatedLandscape,
+  syncDocumentFullscreenClass,
+  tryUnlockOrientation,
+  type FullscreenCapableDocument,
+  type FullscreenCapableElement,
+  type FullscreenCapableVideo,
+} from '../player/fullscreenController';
 import { isMobilePlaybackDevice } from '../utils/deviceEnv';
 
 interface LiveTvViewProps {
@@ -295,6 +309,10 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
   const [isMuted, setIsMuted] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [pseudoFullscreen, setPseudoFullscreen] = useState(false);
+  const [isNativeVideoFs, setIsNativeVideoFs] = useState(false);
+  const [isPortraitViewport, setIsPortraitViewport] = useState<boolean>(() =>
+    isPortraitViewportNow()
+  );
   const [ratioIdx, setRatioIdx] = useState(0);
   const [resolutionBadge, setResolutionBadge] = useState('');
 
@@ -314,33 +332,60 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
   }, [activeGroup, currentChannel]);
 
   useEffect(() => {
-    const syncDeviceMode = () => setIsMobilePlayback(isMobilePlaybackDevice());
+    const syncDeviceMode = () => {
+      setIsMobilePlayback(isMobilePlaybackDevice());
+      setIsPortraitViewport(isPortraitViewportNow());
+    };
     window.addEventListener('resize', syncDeviceMode);
-    return () => window.removeEventListener('resize', syncDeviceMode);
+    window.addEventListener('orientationchange', syncDeviceMode);
+    return () => {
+      window.removeEventListener('resize', syncDeviceMode);
+      window.removeEventListener('orientationchange', syncDeviceMode);
+    };
   }, []);
 
   useEffect(() => {
     const handleFsChange = () => {
-      const fsEl =
-        document.fullscreenElement ||
-        (document as Document & { webkitFullscreenElement?: Element | null })
-          .webkitFullscreenElement;
-      const active = Boolean(fsEl);
+      const doc = document as FullscreenCapableDocument;
+      const vid = videoRef.current as FullscreenCapableVideo | null;
+      const videoNative = isVideoNativeFullscreen(vid);
+      const docFs = isDocumentFullscreen(doc);
+      setIsNativeVideoFs(videoNative);
+      const active = docFs || videoNative;
       setIsFullscreen(active);
       if (!active) {
         setPseudoFullscreen(false);
-        try {
-          (screen.orientation as ScreenOrientation & { unlock?: () => void })?.unlock?.();
-        } catch {
-          // ignore
-        }
+        tryUnlockOrientation();
       }
+      setIsPortraitViewport(isPortraitViewportNow());
     };
+    const onVideoBeginFs = () => {
+      setIsNativeVideoFs(true);
+      setIsFullscreen(true);
+      setPseudoFullscreen(false);
+    };
+    const onVideoEndFs = () => {
+      setIsNativeVideoFs(false);
+      const docFs = isDocumentFullscreen(document as FullscreenCapableDocument);
+      setIsFullscreen(docFs);
+      if (!docFs) {
+        setPseudoFullscreen(false);
+        tryUnlockOrientation();
+      }
+      setIsPortraitViewport(isPortraitViewportNow());
+    };
+    const vidEl = videoRef.current;
     document.addEventListener('fullscreenchange', handleFsChange);
     document.addEventListener('webkitfullscreenchange', handleFsChange);
+    vidEl?.addEventListener('webkitbeginfullscreen', onVideoBeginFs as EventListener);
+    vidEl?.addEventListener('webkitendfullscreen', onVideoEndFs as EventListener);
     return () => {
       document.removeEventListener('fullscreenchange', handleFsChange);
       document.removeEventListener('webkitfullscreenchange', handleFsChange);
+      vidEl?.removeEventListener('webkitbeginfullscreen', onVideoBeginFs as EventListener);
+      vidEl?.removeEventListener('webkitendfullscreen', onVideoEndFs as EventListener);
+      syncDocumentFullscreenClass(false);
+      tryUnlockOrientation();
     };
   }, []);
 
@@ -447,91 +492,40 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
   }, []);
 
   const toggleFullscreen = useCallback(() => {
-    const el = stageRef.current as
-      | (HTMLElement & { webkitRequestFullscreen?: () => Promise<void> | void })
-      | null;
-    const videoEl = videoRef.current as
-      | (HTMLVideoElement & { webkitEnterFullscreen?: () => void; webkitExitFullscreen?: () => void })
-      | null;
-    const doc = document as Document & {
-      webkitFullscreenElement?: Element | null;
-      webkitExitFullscreen?: () => Promise<void> | void;
-    };
+    const el = stageRef.current as FullscreenCapableElement | null;
+    const videoEl = videoRef.current as FullscreenCapableVideo | null;
+    const doc = document as FullscreenCapableDocument;
 
-    const currentlyNativeFs = Boolean(doc.fullscreenElement || doc.webkitFullscreenElement);
-    if (currentlyNativeFs) {
-      if (doc.exitFullscreen) {
-        void doc.exitFullscreen().catch(() => {});
-      } else if (doc.webkitExitFullscreen) {
-        void doc.webkitExitFullscreen();
-      }
-      setPseudoFullscreen(false);
+    if (isNativeFullscreenActive(doc, videoEl) || pseudoFullscreen) {
+      void exitWebFullscreen({
+        videoEl,
+        doc,
+        onExitPseudo: () => setPseudoFullscreen(false),
+      });
       return;
     }
 
-    if (pseudoFullscreen) {
-      setPseudoFullscreen(false);
-      try {
-        (screen.orientation as ScreenOrientation & { unlock?: () => void })?.unlock?.();
-      } catch {
-        // ignore
-      }
-      return;
-    }
-
-    const tryLockLandscape = () => {
-      try {
-        const ori = screen.orientation as ScreenOrientation & {
-          lock?: (orientation: string) => Promise<void>;
-        };
-        if (isMobilePlayback && typeof ori?.lock === 'function') {
-          void ori.lock('landscape').catch(() => {});
-        }
-      } catch {
-        // ignore unsupported lock
-      }
-    };
-
-    if (el?.requestFullscreen) {
-      void el
-        .requestFullscreen()
-        .then(tryLockLandscape)
-        .catch(() => {
-          if (typeof videoEl?.webkitEnterFullscreen === 'function') {
-            videoEl.webkitEnterFullscreen();
-          } else {
-            setPseudoFullscreen(true);
-            tryLockLandscape();
-          }
-        });
-      return;
-    }
-
-    if (typeof el?.webkitRequestFullscreen === 'function') {
-      try {
-        el.webkitRequestFullscreen();
-        tryLockLandscape();
-        return;
-      } catch {
-        // fall through
-      }
-    }
-
-    if (typeof videoEl?.webkitEnterFullscreen === 'function') {
-      try {
-        videoEl.webkitEnterFullscreen();
-        return;
-      } catch {
-        // fall through
-      }
-    }
-
-    // Universal full-viewport fallback (works in any mobile WebView/browser)
-    setPseudoFullscreen(true);
-    tryLockLandscape();
+    void enterWebFullscreen({
+      stageEl: el,
+      videoEl,
+      isMobile: isMobilePlayback,
+      canUseVideoNative: true,
+      doc,
+      onEnterPseudo: () => setPseudoFullscreen(true),
+    });
   }, [isMobilePlayback, pseudoFullscreen]);
 
   const effectiveFullscreen = isFullscreen || pseudoFullscreen;
+  const isRotatedLandscape = shouldUseRotatedLandscape({
+    effectiveFullscreen,
+    isMobile: isMobilePlayback,
+    isPortraitViewport,
+    isNativeVideoFullscreen: isNativeVideoFs,
+  });
+
+  useEffect(() => {
+    syncDocumentFullscreenClass(effectiveFullscreen);
+  }, [effectiveFullscreen]);
 
   const stepChannel = useCallback(
     (delta: number) => {
@@ -905,10 +899,11 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
   return (
     <section
       ref={stageRef}
-      className={`tv-live-stage ${effectiveFullscreen ? 'is-fullscreen' : ''} ${showOverlayDrawer ? 'has-overlay-drawer' : ''}`}
+      className={`tv-live-stage ${effectiveFullscreen ? 'is-fullscreen' : ''} ${isRotatedLandscape ? 'is-rotated-landscape' : ''} ${showOverlayDrawer ? 'has-overlay-drawer' : ''}`}
       data-testid="live-tv-view"
       data-input-mode={isMobilePlayback ? 'mobile' : 'pc'}
       data-fullscreen={effectiveFullscreen ? 'true' : 'false'}
+      data-rotated-landscape={isRotatedLandscape ? 'true' : 'false'}
     >
       <div
         className="tv-live-video-wrap ph-no-capture"
