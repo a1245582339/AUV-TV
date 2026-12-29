@@ -5,6 +5,7 @@ import android.net.Uri
 import android.util.Log
 import androidx.annotation.OptIn
 import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
@@ -118,6 +119,7 @@ data class PlaybackUiState(
     val speed: Float = 1.0f,
     val videoWidth: Int = 0,
     val videoHeight: Int = 0,
+    val isHdrVideo: Boolean = false,
     val errorMessage: String? = null,
     val openToken: Long = 0L,
     val errorOpenToken: Long = -1L,
@@ -223,9 +225,11 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
                 if (videoSize.width > 0 && videoSize.height > 0) {
                     hasReachedReady = true
                 }
+                val hdrNow = _state.value.isHdrVideo || isHdrFormat(exoPlayer.videoFormat)
                 _state.value = _state.value.copy(
                     videoWidth = videoSize.width,
                     videoHeight = videoSize.height,
+                    isHdrVideo = hdrNow,
                 )
             }
 
@@ -543,7 +547,7 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
             .clearOverridesOfType(C.TRACK_TYPE_TEXT)
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
             .build()
-        _state.value = _state.value.copy(videoWidth = 0, videoHeight = 0)
+        _state.value = _state.value.copy(videoWidth = 0, videoHeight = 0, isHdrVideo = false)
         if (isLocalProxyEndpoint(url)) {
             applyProxyHeaders(headers)
         } else {
@@ -686,12 +690,14 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
         if (!lastIsLive && pos > 0L) {
             lastKnownPositionMs = pos
         }
+        val hdrNow = _state.value.isHdrVideo || isHdrFormat(exoPlayer.videoFormat)
         _state.value = _state.value.copy(
             isPlaying = exoPlayer.isPlaying,
             isBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING,
             positionMs = pos,
             durationMs = dur,
             bufferedMs = exoPlayer.bufferedPosition.coerceAtLeast(0L),
+            isHdrVideo = hdrNow,
         )
     }
 
@@ -738,16 +744,47 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
                 if (type == C.TRACK_TYPE_AUDIO) audio.add(opt) else subs.add(opt)
             }
         }
+        val hdrTrackDetected = hasSelectedHdrVideoTrack(tracks) || isHdrFormat(exoPlayer.videoFormat)
         _state.value = _state.value.copy(
             audioTracks = audio,
             subtitleTracks = subs,
             subtitlesDisabled = subsDisabled,
+            isHdrVideo = hdrTrackDetected,
         )
     }
 
     companion object {
         private const val TAG = "AuvMediaPlayer"
         internal const val EXTERNAL_SUB_ID_PREFIX = "auv-ext-sub:"
+
+        fun isHdrFormat(format: Format?): Boolean {
+            if (format == null) return false
+            val transfer = format.colorInfo?.colorTransfer ?: Format.NO_VALUE
+            if (transfer == C.COLOR_TRANSFER_ST2084 || transfer == C.COLOR_TRANSFER_HLG) {
+                return true
+            }
+            val mime = format.sampleMimeType?.lowercase().orEmpty()
+            if (mime == MimeTypes.VIDEO_DOLBY_VISION) {
+                return true
+            }
+            val codecs = format.codecs?.lowercase().orEmpty()
+            if (codecs.startsWith("dvhe") || codecs.startsWith("dvh1") || codecs.startsWith("dav1")) {
+                return true
+            }
+            return false
+        }
+
+        internal fun hasSelectedHdrVideoTrack(tracks: Tracks): Boolean {
+            for (group in tracks.groups) {
+                if (group.type != C.TRACK_TYPE_VIDEO) continue
+                for (i in 0 until group.length) {
+                    if (group.isTrackSelected(i) && isHdrFormat(group.getTrackFormat(i))) {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
 
         internal fun resolveSubtitleMimeType(format: String?, url: String, name: String): String {
             val fmt = format?.trim()?.lowercase().orEmpty()

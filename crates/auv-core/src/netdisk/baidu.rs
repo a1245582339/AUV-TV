@@ -1076,13 +1076,14 @@ async fn try_baidu_raw_download(
     let ck = compact_cookie_for_url(cookie);
     let mut candidate_urls: Vec<String> = Vec::new();
 
-    // 1) `/api/filemetas?dlink=1&web=5` (matching web/openlist PC flow) with web=1 fallback
+    // 1) `/api/filemetas?dlink=1&web=5&origin=dlna` (matching OpenList PC/DLNA flow) with web=1 fallback
     for web_mode in ["5", "1"] {
         let mut u = Url::parse("https://pan.baidu.com/api/filemetas").unwrap();
         {
             let mut q = u.query_pairs_mut();
             q.append_pair("dlink", "1")
                 .append_pair("web", web_mode)
+                .append_pair("origin", "dlna")
                 .append_pair("target", &format!(r#"["{}"]"#, saved_path));
             if web_mode == "1" {
                 q.append_pair("channel", "chunlei")
@@ -1115,7 +1116,39 @@ async fn try_baidu_raw_download(
         }
     }
 
-    // 2) Direct PCS download endpoint fallback (`d.pcs.baidu.com/rest/2.0/pcs/file?method=download`)
+    // 2) `/api/mediainfo?type=VideoURL&nom3u8=1&dlink=1&media=1&origin=dlna` (OpenList DLNA video link path)
+    if let Ok(mut media_u) = Url::parse("https://pan.baidu.com/api/mediainfo") {
+        media_u
+            .query_pairs_mut()
+            .append_pair("type", "VideoURL")
+            .append_pair("nom3u8", "1")
+            .append_pair("dlink", "1")
+            .append_pair("media", "1")
+            .append_pair("origin", "dlna")
+            .append_pair("path", saved_path);
+        let mut req = HttpRequest::get(media_u.to_string());
+        req.ua = Some("pan.baidu.com".to_string());
+        req.referer = Some(BAIDU_DISK_REFERER.to_string());
+        req.cookie = Some(cookie.to_string());
+        req.timeout_ms = Some(6_000);
+        if let Ok(res) = rt.transport.send(req).await {
+            let val: Value = res.json().unwrap_or(Value::Null);
+            if let Some(dl) = val
+                .pointer("/info/dlink")
+                .or_else(|| val.pointer("/info/0/dlink"))
+                .or_else(|| val.get("dlink"))
+                .or_else(|| val.get("url"))
+                .and_then(|v| v.as_str())
+                .filter(|s| s.starts_with("http"))
+            {
+                if !candidate_urls.iter().any(|existing| existing == dl) {
+                    candidate_urls.push(dl.to_string());
+                }
+            }
+        }
+    }
+
+    // 3) Direct PCS download endpoint fallback (`d.pcs.baidu.com/rest/2.0/pcs/file?method=download`)
     let mut pcs_u = Url::parse("https://d.pcs.baidu.com/rest/2.0/pcs/file").unwrap();
     pcs_u
         .query_pairs_mut()

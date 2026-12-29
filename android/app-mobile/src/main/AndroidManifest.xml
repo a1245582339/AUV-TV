@@ -13,7 +13,7 @@
 
         <activity
             android:name=".MainActivity"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|colorMode"
             android:exported="true"
             android:launchMode="singleTop"
             android:supportsPictureInPicture="true"

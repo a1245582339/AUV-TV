@@ -3435,7 +3435,7 @@ export async function resolveQuarkOwnedFilePlayback(
       const dlRes = await proxyFetch(dlUrl.toString(), {
         method: 'POST',
         ua,
-        origin: QUARK_ORIGIN,
+        origin: base === QUARK_DOWNLOAD_BASE ? undefined : QUARK_ORIGIN,
         referer: QUARK_REFERER,
         cookie,
         captureCookies: true,
@@ -5366,9 +5366,13 @@ async function resolveBaiduOwnedPathPlayback(
 
   const tryBaiduRawDownload = async (): Promise<CloudResolvedStream | null> => {
     const diskReferer = `${baiduOrigin}/disk/main`;
+    const candidateUrls: string[] = [];
+
+    // 1) `/api/filemetas?dlink=1&web=5&origin=dlna` (matches OpenList PC/DLNA flow)
     const metaUrl = new URL('/api/filemetas', BAIDU_PAN_REF_URL);
     metaUrl.searchParams.set('dlink', '1');
     metaUrl.searchParams.set('web', '5');
+    metaUrl.searchParams.set('origin', 'dlna');
     metaUrl.searchParams.set('target', JSON.stringify([savedPath]));
 
     const metaRes = await proxyFetch(metaUrl.toString(), {
@@ -5385,29 +5389,63 @@ async function resolveBaiduOwnedPathPlayback(
     }
     const dlink = metaJson.info?.[0]?.dlink;
     if (dlink) {
-      const compactedCk = compactCloudCookieForUrl(cookie);
-      // Never pass a mismatched `/s/` share Referer to Baidu PCS dlink; try P2SP 3.0.10.22 and pan.baidu.com UAs first.
-      const dlinkProfiles: Array<{ ua: string; referer?: string }> = [
-        { ua: 'netdisk;P2SP;3.0.10.22' },
-        { ua: 'pan.baidu.com' },
-        { ua: 'netdisk;P2SP;3.0.0.8;netdisk;11.12.3;PC;PC-Windows', referer: diskReferer },
-      ];
+      candidateUrls.push(dlink);
+    }
+
+    // 2) `/api/mediainfo?type=VideoURL&nom3u8=1&dlink=1&media=1&origin=dlna` (OpenList DLNA video link path)
+    try {
+      const mediaInfoUrl = new URL('/api/mediainfo', BAIDU_PAN_REF_URL);
+      mediaInfoUrl.searchParams.set('type', 'VideoURL');
+      mediaInfoUrl.searchParams.set('nom3u8', '1');
+      mediaInfoUrl.searchParams.set('dlink', '1');
+      mediaInfoUrl.searchParams.set('media', '1');
+      mediaInfoUrl.searchParams.set('origin', 'dlna');
+      mediaInfoUrl.searchParams.set('path', savedPath);
+      const miRes = await proxyFetch(mediaInfoUrl.toString(), {
+        ua: 'pan.baidu.com',
+        referer: diskReferer,
+        cookie,
+      });
+      const miJson = (await miRes.json().catch(() => ({}))) as {
+        dlink?: string;
+        url?: string;
+        info?: { dlink?: string } | Array<{ dlink?: string }>;
+      };
+      const miDlink =
+        (Array.isArray(miJson.info) ? miJson.info[0]?.dlink : miJson.info?.dlink) ||
+        miJson.dlink ||
+        miJson.url;
+      if (miDlink && /^https?:\/\//i.test(miDlink) && !candidateUrls.includes(miDlink)) {
+        candidateUrls.push(miDlink);
+      }
+    } catch {
+      // Optional fast-path fallback; ignore transient errors
+    }
+
+    const compactedCk = compactCloudCookieForUrl(cookie);
+    // Never pass a mismatched `/s/` share Referer to Baidu PCS dlink; try P2SP 3.0.10.22 and pan.baidu.com UAs first.
+    const dlinkProfiles: Array<{ ua: string; referer?: string }> = [
+      { ua: 'netdisk;P2SP;3.0.10.22' },
+      { ua: 'pan.baidu.com' },
+      { ua: 'netdisk;P2SP;3.0.0.8;netdisk;11.12.3;PC;PC-Windows', referer: diskReferer },
+    ];
+    for (const rawCandidate of candidateUrls) {
       for (const profile of dlinkProfiles) {
-        const liveness = await probeRawStreamPlayable(dlink, {
+        const liveness = await probeRawStreamPlayable(rawCandidate, {
           ua: profile.ua,
           referer: profile.referer,
           cookie: compactedCk,
         });
         if (liveness === 'ok') {
           return {
-            streamUrl: buildProxiedUrl(dlink, {
+            streamUrl: buildProxiedUrl(rawCandidate, {
               ua: profile.ua,
               referer: profile.referer,
               cookie: compactedCk,
               isMediaStream: true,
               isCloudNetdisk: true,
             }),
-            rawUrl: dlink,
+            rawUrl: rawCandidate,
             format: /\.mkv$/i.test(fileName) ? 'mkv' : 'mp4',
             resolutionLabel: '原画',
           };

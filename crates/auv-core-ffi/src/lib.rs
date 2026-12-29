@@ -166,8 +166,11 @@ impl AuvNativeCore {
         spider_callback: Box<dyn NativeSpiderCallback>,
         store_callback: Box<dyn NativeSecretStoreCallback>,
     ) -> Result<Arc<Self>, NativeCoreError> {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(4, 8))
+            .unwrap_or(6);
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
+            .worker_threads(threads)
             .enable_all()
             .build()
             .map_err(|e| NativeCoreError::Failure {

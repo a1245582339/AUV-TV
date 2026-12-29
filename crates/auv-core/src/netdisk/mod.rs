@@ -868,8 +868,9 @@ pub fn compact_cookie_for_url(raw: &str) -> String {
         let trimmed = part.trim();
         if let Some((k, v)) = trimmed.split_once('=') {
             let key = k.trim();
+            let lower = key.to_ascii_lowercase();
             if matches!(
-                key,
+                lower.as_str(),
                 "__pus"
                     | "__puus"
                     | "__kp"
@@ -877,18 +878,21 @@ pub fn compact_cookie_for_url(raw: &str) -> String {
                     | "__ktd"
                     | "__uid"
                     | "__pugs"
-                    | "_UP_A4A_11_"
-                    | "_UP_D_"
-                    | "_UP_F7E_8D_"
-                    | "Video-Auth"
-                    | "Ctoken"
-                    | "BDUSS"
-                    | "BDUSS_BFESS"
-                    | "STOKEN"
-                    | "BDCLND"
-                    | "PANPSC"
-                    | "BAIDUID"
-                    | "BAIDUID_BFESS"
+                    | "_up_a4a_11_"
+                    | "_up_d_"
+                    | "_up_f7e_8d_"
+                    | "video-auth"
+                    | "ctoken"
+                    | "kps"
+                    | "sign"
+                    | "vcode"
+                    | "bduss"
+                    | "bduss_bfess"
+                    | "stoken"
+                    | "bdclnd"
+                    | "panpsc"
+                    | "baiduid"
+                    | "baiduid_bfess"
             ) && !v.trim().is_empty()
             {
                 keep.push(format!("{}={}", key, v.trim()));

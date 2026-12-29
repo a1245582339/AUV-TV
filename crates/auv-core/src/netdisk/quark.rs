@@ -776,7 +776,10 @@ pub async fn resolve_owned_file_playback(
                 json!({ "fids": [fid] }).to_string(),
             );
             req.ua = Some(ua.to_string());
-            req.origin = Some(QUARK_ORIGIN.to_string());
+            // Omit browser Origin header on native PC download host `drive.quark.cn` (aligns with QuarkLite / OpenList)
+            if base != QUARK_DOWNLOAD_BASE {
+                req.origin = Some(QUARK_ORIGIN.to_string());
+            }
             req.referer = Some(QUARK_REFERER.to_string());
             req.cookie = Some(cookie.clone());
             req.capture_cookies = true;

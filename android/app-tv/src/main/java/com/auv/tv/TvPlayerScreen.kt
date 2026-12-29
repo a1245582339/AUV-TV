@@ -1,6 +1,8 @@
 package com.auv.tv
 
+import android.app.Activity
 import android.graphics.Bitmap
+import android.view.SurfaceView
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
@@ -55,7 +57,6 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -85,6 +86,7 @@ import com.auv.core.DanmakuSmoothClock
 import com.auv.core.DanmakuStageEngine
 import com.auv.core.MediaTitleNormalizer
 import com.auv.core.NetdiskProviderResolver
+import com.auv.core.PlayerHdrWindowPolicy
 import com.auv.core.VodDetail
 import com.auv.core.WatchHistoryItem
 import kotlinx.coroutines.delay
@@ -107,6 +109,7 @@ fun TvPlayerScreen(
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
+    val activity = context as? Activity
     val resolve by vm.resolveState.collectAsState()
     val liveDetail by vm.currentDetail.collectAsState()
     val lineProbes by vm.lineProbes.collectAsState()
@@ -296,6 +299,15 @@ fun TvPlayerScreen(
         }
     }
 
+    LaunchedEffect(pState.isHdrVideo, playerViewRef) {
+        val win = activity?.window ?: return@LaunchedEffect
+        PlayerHdrWindowPolicy.applyWindowHdrPolicy(
+            window = win,
+            surfaceView = playerViewRef?.videoSurfaceView as? SurfaceView,
+            isHdrVideo = pState.isHdrVideo,
+        )
+    }
+
     DisposableEffect(Unit) {
         onDispose {
             val st = player.state.value
@@ -307,6 +319,7 @@ fun TvPlayerScreen(
             val leavingEpUrl = latestDetail.playLines.getOrNull(latestLineIndex)?.episodes?.getOrNull(latestEpisodeIndex)?.url
             vm.onPlayerExited(leavingEpUrl)
             player.release()
+            activity?.window?.let { PlayerHdrWindowPolicy.restoreDefaultWindowPolicy(it) }
         }
     }
 
@@ -405,6 +418,7 @@ fun TvPlayerScreen(
                 PlayerView(ctx).apply {
                     useController = false
                     keepScreenOn = true
+                    PlayerHdrWindowPolicy.configureComposePlayerView(this)
                     layoutParams = FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT,
@@ -437,7 +451,7 @@ fun TvPlayerScreen(
             modifier = Modifier.fillMaxSize(),
         )
 
-        if (danmakuEnabled) {
+        if (danmakuEnabled && danmakuComments.isNotEmpty()) {
             TvDanmakuOverlay(
                 comments = danmakuComments,
                 player = player,
@@ -1133,6 +1147,10 @@ private fun TvDanmakuOverlay(
         stageEngine.reset()
         smoothClock.reset(player.exoPlayer.currentPosition.coerceAtLeast(0L))
         while (true) {
+            if (!player.exoPlayer.isPlaying) {
+                delay(120)
+                continue
+            }
             withFrameNanos { frameNs ->
                 val exoPos = player.exoPlayer.currentPosition.coerceAtLeast(0L)
                 val playing = player.exoPlayer.isPlaying
@@ -1148,7 +1166,7 @@ private fun TvDanmakuOverlay(
         }
     }
 
-    Canvas(modifier = modifier.graphicsLayer().clipToBounds()) {
+    Canvas(modifier = modifier.clipToBounds()) {
         if (frameTick == -1L) return@Canvas
         val activeComments = latestComments
         if (activeComments.isEmpty()) return@Canvas

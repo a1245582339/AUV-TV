@@ -64,16 +64,16 @@ impl ProxyProfile {
                 std_initial_workers: 2,
                 std_ramp_workers: 6,
                 std_parallel_workers: 12,
-                cloud_chunk_size: 2 * 1024 * 1024, // Up to 2 MiB on fast VIP sockets (adapts down to 32-64 KiB when harshly throttled)
-                cloud_initial_workers: 32,
-                cloud_ramp_workers: 64,
-                cloud_parallel_workers: 128,
+                cloud_chunk_size: 2 * 1024 * 1024, // Up to 2 MiB on fast VIP sockets (adapts to 96 KiB–2 MiB targeting ~4-6s/chunk)
+                cloud_initial_workers: 24,
+                cloud_ramp_workers: 48,
+                cloud_parallel_workers: 96,
                 cloud_max_workers: 256,
-                cloud_extra_lookahead: 48,
-                cloud_hedge_delay: Duration::from_millis(2800),
+                cloud_extra_lookahead: 256,
+                cloud_hedge_delay: Duration::from_millis(2400),
                 default_hedge_delay: Duration::from_millis(4500),
-                max_range_cache_chunks: 512,
-                max_range_cache_bytes: 160 * 1024 * 1024,
+                max_range_cache_chunks: 1024,
+                max_range_cache_bytes: 192 * 1024 * 1024,
                 hls_prefetch_concurrency: 48,
                 hls_lookahead_std: 8,
                 hls_lookahead_cloud: 48,
@@ -87,16 +87,16 @@ impl ProxyProfile {
                 std_initial_workers: 2,
                 std_ramp_workers: 4,
                 std_parallel_workers: 8,
-                cloud_chunk_size: 1024 * 1024, // Up to 1 MiB on fast VIP sockets (adapts down to 32-64 KiB when harshly throttled)
-                cloud_initial_workers: 32,
-                cloud_ramp_workers: 64,
-                cloud_parallel_workers: 128,
+                cloud_chunk_size: 1024 * 1024, // Up to 1 MiB on fast VIP sockets (adapts to 96 KiB–1 MiB targeting ~4-6s/chunk)
+                cloud_initial_workers: 24,
+                cloud_ramp_workers: 48,
+                cloud_parallel_workers: 96,
                 cloud_max_workers: 256,
-                cloud_extra_lookahead: 40,
-                cloud_hedge_delay: Duration::from_millis(2800),
+                cloud_extra_lookahead: 192,
+                cloud_hedge_delay: Duration::from_millis(2400),
                 default_hedge_delay: Duration::from_millis(4500),
-                max_range_cache_chunks: 384,
-                max_range_cache_bytes: 72 * 1024 * 1024,
+                max_range_cache_chunks: 768,
+                max_range_cache_bytes: 96 * 1024 * 1024,
                 hls_prefetch_concurrency: 36,
                 hls_lookahead_std: 6,
                 hls_lookahead_cloud: 36,
@@ -110,16 +110,16 @@ impl ProxyProfile {
                 std_initial_workers: 2,
                 std_ramp_workers: 3,
                 std_parallel_workers: 6,
-                cloud_chunk_size: 512 * 1024, // Up to 512 KiB chunks for low-RAM TV boxes (adapts to 64 KiB -> ~8 MiB RAM at 128x)
-                cloud_initial_workers: 16,
-                cloud_ramp_workers: 32,
-                cloud_parallel_workers: 64,
+                cloud_chunk_size: 512 * 1024, // Up to 512 KiB chunks for low-RAM TV boxes
+                cloud_initial_workers: 12,
+                cloud_ramp_workers: 24,
+                cloud_parallel_workers: 48,
                 cloud_max_workers: 128,
-                cloud_extra_lookahead: 24,
-                cloud_hedge_delay: Duration::from_millis(3200),
+                cloud_extra_lookahead: 96,
+                cloud_hedge_delay: Duration::from_millis(2800),
                 default_hedge_delay: Duration::from_millis(4500),
-                max_range_cache_chunks: 192,
-                max_range_cache_bytes: 32 * 1024 * 1024,
+                max_range_cache_chunks: 384,
+                max_range_cache_bytes: 36 * 1024 * 1024,
                 hls_prefetch_concurrency: 20,
                 hls_lookahead_std: 4,
                 hls_lookahead_cloud: 20,
@@ -321,9 +321,10 @@ const CLOUD_FRAME_COALESCE_BYTES: usize = 16 * 1024; // Coalesce tiny reads into
 const CLOUD_FRAME_MAX_DELAY_MS: u64 = 180;
 const STALL_IDLE_RESTART_FAST_MS: u64 = 2600; // Rotate a stalled fast socket after 2.6s with 0 bytes
 const STALL_IDLE_RESTART_SLOW_MS: u64 = 4500; // Give harshly throttled 15 KiB/s sockets up to 4.5s on jittery 5G links
-const HEDGE_IDLE_TRIGGER_MS: u64 = 2500; // Race a hedged socket if head-of-line cursor sees 0 bytes for 2.5s
+const HEDGE_IDLE_TRIGGER_MS: u64 = 2200; // Race a hedged socket if head-of-line cursor sees 0 bytes for 2.2s
+const HEDGE_MIN_REMAINING_BYTES: u64 = 4 * 1024; // Hedge even small stalled chunk tails so HoL never freezes the lookahead pool
 const SLOW_SOCKET_GRACE_FAST_MS: u64 = 2200; // Wait 2.2s on fast fleets before rotating crawling outlier sockets
-const SLOW_SOCKET_GRACE_SLOW_MS: u64 = 3500; // Wait 3.5s on harshly throttled fleets (< 40 KiB/s/socket)
+const SLOW_SOCKET_GRACE_SLOW_MS: u64 = 3500; // Wait 3.5s on harshly throttled or uncalibrated fleets (< 40 KiB/s/socket)
 const SLOW_SOCKET_DEAD_FLOOR_BPS: u64 = 2 * 1024; // Truly dead socket floor (2 KiB/s); NEVER falsely kill healthy 15 KiB/s Quark sockets!
 const SLOW_SOCKET_UNCALIBRATED_FLOOR_BPS: u64 = 3 * 1024; // Floor before any fleet peer baseline exists
 const SLOW_SOCKET_MAX_FLOOR_BPS: u64 = 192 * 1024; // Cap peer-relative floor so fast fleets rotate crawling outliers cleanly
@@ -331,9 +332,13 @@ const SLOW_SOCKET_FLEET_FRACTION: f64 = 0.35; // Rotate individual outlier socke
 const MAX_SLOW_SOCKET_RESTARTS: usize = 4; // Avoid infinite restart loops when server throttles every socket equally
 const AIMD_PER_WORKER_FAST_SKIP_BPS: u64 = 512 * 1024; // Stop ramping when per-socket speed >= 512 KiB/s and aggregate >= 16 MiB/s (fast VIP)
 const AIMD_TOTAL_FAST_SKIP_BPS: u64 = 16 * 1024 * 1024;
-const AIMD_STEP_UP_INTERVAL_MS: u64 = 450; // Fast multiplicative slow-start: 32 -> 256 in ~1.2s when harshly throttled
-const AIMD_SATURATION_CHECK_MS: u64 = 1200;
-const AIMD_BACKOFF_COOLDOWN_MS: u64 = 6_000;
+const AIMD_STEP_UP_INTERVAL_MS: u64 = 450; // Response-gated slow-start: scales 24 -> 256 smoothly when per-socket throttled
+const AIMD_POST_429_STEP_UP_INTERVAL_MS: u64 = 2500; // TCP Reno additive probe (+4) after 429 cooldown
+const AIMD_SATURATION_CHECK_MS: u64 = 2600; // Long enough for newly spawned TLS sockets to finish handshake & register in 1s meter
+const AIMD_SATURATION_STRIKES: usize = 3; // Require 3 consecutive non-growing checkpoints before locking concurrency
+const AIMD_BACKOFF_COOLDOWN_MS: u64 = 8_000;
+const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
+const DNS_CACHE_MAX_ENTRIES: usize = 256;
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const UPSTREAM_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(15); // Per-read idle timeout (NEVER total body timeout!)
 const STREAM_META_TTL: Duration = Duration::from_secs(300);
@@ -459,6 +464,9 @@ impl CloudAimdState {
         global_meter
             .last_target_workers
             .store(clamped_init, Ordering::Relaxed);
+        global_meter
+            .plateau_locked
+            .store(false, Ordering::Relaxed);
         Self {
             min_workers,
             max_workers,
@@ -543,13 +551,18 @@ impl CloudAimdState {
     }
 
     fn set_target_at_least(&self, floor_val: usize) {
-        let desired = floor_val.clamp(self.min_workers, self.max_workers);
-        // Never ramp above reduced ceiling while cooling down from a recent 429
-        let last_429 = self.last_429_ms.load(Ordering::Relaxed);
-        if last_429 > 0 && self.elapsed_ms().saturating_sub(last_429) < AIMD_BACKOFF_COOLDOWN_MS {
+        // TCP Reno ceiling rule: once ANY 429/503 rate-limit occurred on this stream, NEVER
+        // allow static ramp floors to slam target_workers back up and cause a periodic 429 storm.
+        // Post-429 recovery is handled strictly via gentle additive probing in `maybe_probe_up`.
+        if self.http_429_count.load(Ordering::Relaxed) > 0 {
             return;
         }
-        // Respect fast-VIP early stop so fast 1+ MiB/s sockets don't open 128 unneeded connections
+        // Respect saturation plateau lock (ISP full or server-side account-level aggregate cap)
+        if self.plateau_strikes.load(Ordering::Relaxed) >= AIMD_SATURATION_STRIKES {
+            return;
+        }
+        let desired = floor_val.clamp(self.min_workers, self.max_workers);
+        // Respect fast-VIP early stop so fast 1+ MiB/s sockets don't open unneeded connections
         let per_worker = self.per_worker_bps();
         let total_bps = self.global_meter.current_bps();
         if per_worker >= AIMD_PER_WORKER_FAST_SKIP_BPS && total_bps >= AIMD_TOTAL_FAST_SKIP_BPS {
@@ -581,14 +594,18 @@ impl CloudAimdState {
             .http_429_count
             .fetch_add(1, Ordering::Relaxed);
         let prev_429 = self.last_429_ms.swap(now, Ordering::Relaxed);
-        // Avoid multiplicative collapse when multiple workers hit 429 in the same 500ms wave
-        if prev_429 > 0 && now.saturating_sub(prev_429) < 500 {
+        // Avoid multiplicative collapse when multiple workers hit 429 in the same 600ms wave
+        if prev_429 > 0 && now.saturating_sub(prev_429) < 600 {
             return;
         }
         let cur = self.target_workers.load(Ordering::Relaxed);
-        let reduced = ((cur * 3) / 4).max(self.min_workers);
+        let reduced = ((cur * 7) / 10).max(self.min_workers);
         self.target_workers.store(reduced, Ordering::Relaxed);
         self.plateau_strikes.store(0, Ordering::Relaxed);
+        self.last_sat_check_ms.store(0, Ordering::Relaxed);
+        self.global_meter
+            .plateau_locked
+            .store(false, Ordering::Relaxed);
         self.global_meter
             .last_target_workers
             .store(reduced, Ordering::Relaxed);
@@ -600,12 +617,24 @@ impl CloudAimdState {
             return;
         }
         let now = self.elapsed_ms();
+        let seen_429 = self.http_429_count.load(Ordering::Relaxed) > 0;
         let last_429 = self.last_429_ms.load(Ordering::Relaxed);
         if last_429 > 0 && now.saturating_sub(last_429) < AIMD_BACKOFF_COOLDOWN_MS {
             return;
         }
+        let step_interval = if seen_429 {
+            AIMD_POST_429_STEP_UP_INTERVAL_MS
+        } else {
+            AIMD_STEP_UP_INTERVAL_MS
+        };
         let prev_up = self.last_step_up_ms.load(Ordering::Relaxed);
-        if now.saturating_sub(prev_up) < AIMD_STEP_UP_INTERVAL_MS {
+        if now.saturating_sub(prev_up) < step_interval {
+            return;
+        }
+        // Response-gated scaling: only raise target_workers once existing slots are substantially
+        // active in flight, preventing runaway target inflation while handshakes are still queued.
+        let min_busy = if cur <= 32 { cur / 2 } else { (cur * 3) / 4 };
+        if active_in_flight < min_busy.max(1) {
             return;
         }
         let per_worker = self.per_worker_bps();
@@ -617,11 +646,11 @@ impl CloudAimdState {
         {
             return;
         }
-        // Bandwidth-saturation plateau guard once we are already at >= 128 sockets:
-        // If actual throughput stopped growing across two consecutive saturation intervals while
-        // the fleet is busy (ISP bandwidth saturated or hard per-IP aggregate ceiling), stop
-        // opening redundant sockets.
-        if cur >= 128 && active_in_flight >= (cur * 4) / 5 && total_bps > 0 {
+        // Bandwidth-saturation plateau guard once we have a meaningful fleet (>= 48 sockets):
+        // Waits 2.6s per checkpoint (long enough for newly spawned TLS sockets to warm up) and
+        // locks concurrency after 3 consecutive non-growing checkpoints (ISP pipe full OR
+        // server-side account-level aggregate bandwidth cap, avoiding pointless socket churn).
+        if cur >= 48 && active_in_flight >= (cur * 4) / 5 && total_bps > 0 {
             let prev_sat_ms = self.last_sat_check_ms.load(Ordering::Relaxed);
             if prev_sat_ms == 0 {
                 self.last_sat_check_ms.store(now, Ordering::Relaxed);
@@ -637,15 +666,21 @@ impl CloudAimdState {
                     let gained_6pct = total_bps >= (prev_bps.saturating_mul(106)) / 100;
                     if gained_6pct {
                         self.plateau_strikes.store(0, Ordering::Relaxed);
+                        self.global_meter
+                            .plateau_locked
+                            .store(false, Ordering::Relaxed);
                     } else {
                         let strikes = self.plateau_strikes.fetch_add(1, Ordering::Relaxed) + 1;
-                        if strikes >= 2 {
+                        if strikes >= AIMD_SATURATION_STRIKES {
+                            self.global_meter
+                                .plateau_locked
+                                .store(true, Ordering::Relaxed);
                             return;
                         }
                     }
                 }
             }
-            if self.plateau_strikes.load(Ordering::Relaxed) >= 2 {
+            if self.plateau_strikes.load(Ordering::Relaxed) >= AIMD_SATURATION_STRIKES {
                 return;
             }
         }
@@ -654,14 +689,15 @@ impl CloudAimdState {
             .compare_exchange(prev_up, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
         {
-            let step = if last_429 > 0 {
-                16
-            } else if per_worker > 0 && per_worker < 64 * 1024 {
-                64
+            let step = if seen_429 {
+                // Gentle TCP Reno additive increase after 429 cooldown
+                4
+            } else if per_worker > 0 && per_worker < 48 * 1024 {
+                56
             } else if cur < 64 {
-                32
+                24
             } else {
-                48
+                32
             };
             let next = (cur + step).min(self.max_workers);
             self.target_workers.store(next, Ordering::Relaxed);
@@ -680,6 +716,7 @@ struct ThroughputMeter {
     http_429_count: AtomicU64,
     slow_restarts: AtomicU64,
     last_target_workers: AtomicUsize,
+    plateau_locked: std::sync::atomic::AtomicBool,
     last_accel_mode: Mutex<&'static str>,
 }
 
@@ -693,6 +730,7 @@ impl ThroughputMeter {
             http_429_count: AtomicU64::new(0),
             slow_restarts: AtomicU64::new(0),
             last_target_workers: AtomicUsize::new(0),
+            plateau_locked: std::sync::atomic::AtomicBool::new(false),
             last_accel_mode: Mutex::new("idle"),
         }
     }
@@ -1212,12 +1250,16 @@ fn is_throttled_cloud_text(val: &str) -> bool {
     let lower = val.to_ascii_lowercase();
     lower.contains("quark.cn")
         || lower.contains("quark.com")
+        || lower.contains("quarks.cn")
+        || lower.contains("pds-")
         || lower.contains("uc.cn")
         || lower.contains("uczzd.cn")
         || lower.contains("ucweb.com")
         || lower.contains("baidupcs.com")
         || lower.contains("pcs.baidu.com")
         || lower.contains("pan.baidu.com")
+        || lower.contains("gds.baidu.com")
+        || lower.contains("bdydns.com")
         || lower.contains("bcebos.com")
         || lower.contains("alipan.com")
         || lower.contains("aliyundrive.com")
@@ -1234,6 +1276,12 @@ fn is_throttled_cloud_text(val: &str) -> bool {
         || lower.contains("123592.com")
         || lower.contains("123957.com")
         || lower.contains("cjjd19.com")
+        || lower.contains("189.cn")
+        || lower.contains("ctyunxs.cn")
+        || lower.contains("21cn.com")
+        || lower.contains("mcloud.139.com")
+        || lower.contains("yun.139.com")
+        || lower.contains("mypikpak.com")
         || lower.contains("aliyuncs.com")
 }
 
@@ -1481,10 +1529,9 @@ async fn read_response_metered(
 }
 
 /// Computes the exact byte range `(start, end)` for step `step_idx` on a cloud stream starting at
-/// `cur_offset`. Adapts chunk span dynamically to measured per-socket throughput so each chunk
-/// completes in ~2.5–4s regardless of whether the CDN throttles each socket to 15 KiB/s non-VIP
-/// (32 KiB cold start -> 64 KiB steady, keeping 256-worker RAM <= 16 MiB and HoL smooth!) or serves
-/// 2+ MiB/s VIP speeds (1–2 MiB chunks).
+/// `cur_offset`. Targets ~4-6s per HTTP Range request to slash CDN QPS / TTFB overhead by 2x-16x
+/// while keeping first-frame latency tiny (`32 KiB` for steps 0..4, `64 KiB` for steps 4..12)
+/// and tapering down near EOF so the final few megabytes drain smoothly without a slow-tail stall.
 fn next_cloud_range_span(
     cur_offset: u64,
     step_idx: u64,
@@ -1492,28 +1539,33 @@ fn next_cloud_range_span(
     steady_chunk_size: u64,
     per_worker_bps: u64,
 ) -> (u64, u64) {
-    let span = if step_idx < 12 {
+    let remaining = req_end.saturating_sub(cur_offset).saturating_add(1);
+    let mut span = if step_idx < 4 {
         32 * 1024
+    } else if step_idx < 12 {
+        (64 * 1024).min(steady_chunk_size)
     } else if per_worker_bps > 0 {
-        let adaptive = if per_worker_bps < 32 * 1024 {
-            64 * 1024
-        } else if per_worker_bps < 80 * 1024 {
-            128 * 1024
-        } else if per_worker_bps < 200 * 1024 {
-            256 * 1024
-        } else if per_worker_bps < 512 * 1024 {
+        let adaptive = if per_worker_bps < 24 * 1024 {
+            96 * 1024
+        } else if per_worker_bps < 64 * 1024 {
+            192 * 1024
+        } else if per_worker_bps < 160 * 1024 {
             512 * 1024
-        } else if per_worker_bps < 1024 * 1024 {
+        } else if per_worker_bps < 384 * 1024 {
             1024 * 1024
         } else {
             steady_chunk_size
         };
         adaptive.min(steady_chunk_size)
-    } else if step_idx < 48 {
+    } else if step_idx < 24 {
         (64 * 1024).min(steady_chunk_size)
     } else {
         (128 * 1024).min(steady_chunk_size)
     };
+    // Tail-splitting near EOF on slow sockets prevents one late chunk from delaying stream finish.
+    if remaining <= 4 * 1024 * 1024 && per_worker_bps > 0 && per_worker_bps < 64 * 1024 {
+        span = span.min(64 * 1024);
+    }
     let end = std::cmp::min(req_end, cur_offset.saturating_add(span - 1));
     (cur_offset, end)
 }
@@ -1644,7 +1696,9 @@ async fn stream_range_chunk_tauri(
                             .as_ref()
                             .map(|a| a.per_worker_bps())
                             .unwrap_or_else(|| state.meter.per_worker_bps());
-                        let stall_ms = if stream_per_w > 0 && stream_per_w < 40 * 1024 {
+                        let is_slow_or_uncalibrated =
+                            stream_per_w == 0 || stream_per_w < 40 * 1024;
+                        let stall_ms = if is_slow_or_uncalibrated {
                             STALL_IDLE_RESTART_SLOW_MS
                         } else {
                             STALL_IDLE_RESTART_FAST_MS
@@ -1739,7 +1793,7 @@ async fn stream_range_chunk_tauri(
                                         }
                                     }
                                 }
-                                let grace_ms = if stream_per_w > 0 && stream_per_w < 40 * 1024 {
+                                let grace_ms = if is_slow_or_uncalibrated {
                                     SLOW_SOCKET_GRACE_SLOW_MS
                                 } else {
                                     SLOW_SOCKET_GRACE_FAST_MS
@@ -2436,10 +2490,10 @@ async fn try_parallel_media_range_tauri(
 
         let compute_target_workers = |delivered: usize, active_in_flight: usize| -> usize {
             if let Some(ref a) = aimd {
-                if delivered >= 1 || a.elapsed_ms() >= 350 {
+                if delivered >= 1 || a.elapsed_ms() >= 450 {
                     a.set_target_at_least(ramp_workers);
                 }
-                if delivered >= 3 || a.elapsed_ms() >= 750 {
+                if delivered >= 3 || a.elapsed_ms() >= 950 {
                     a.set_target_at_least(base_workers);
                     a.maybe_probe_up(active_in_flight);
                 }
@@ -2586,7 +2640,7 @@ async fn try_parallel_media_range_tauri(
                 // genuinely stalls (0 bytes) or crawls well below peer per-socket EWMA speed.
                 if is_cloud && !hedge_spawned && !primary_aborted {
                     let rem = expected_chunk_bytes.saturating_sub(delivered_pos);
-                    if rem >= 32 * 1024 {
+                    if rem >= HEDGE_MIN_REMAINING_BYTES {
                         let idle_stall = last_delivery_at.elapsed()
                             >= Duration::from_millis(HEDGE_IDLE_TRIGGER_MS);
                         let cursor_ms = cursor_started.elapsed().as_millis() as u64;
@@ -2845,12 +2899,14 @@ async fn proxy_handler(
         let mut h = base_cors;
         h.insert("content-type", HeaderValue::from_static("application/json"));
         let payload = format!(
-            r#"{{"bps":{},"activeWorkers":{},"targetWorkers":{},"http429Count":{},"slowRestarts":{},"accelMode":"{}"}}"#,
+            r#"{{"bps":{},"activeWorkers":{},"targetWorkers":{},"perWorkerBps":{},"http429Count":{},"slowRestarts":{},"plateauLocked":{},"accelMode":"{}"}}"#,
             state.meter.current_bps(),
             state.meter.active_workers.load(Ordering::Relaxed),
             state.meter.last_target_workers.load(Ordering::Relaxed),
+            state.meter.per_worker_bps(),
             state.meter.http_429_count.load(Ordering::Relaxed),
             state.meter.slow_restarts.load(Ordering::Relaxed),
+            state.meter.plateau_locked.load(Ordering::Relaxed),
             state.meter.accel_mode()
         );
         return (StatusCode::OK, h, payload).into_response();
@@ -3620,6 +3676,7 @@ async fn proxy_handler(
 #[derive(Debug, Default)]
 pub struct Ipv4FirstDnsResolver {
     rr: AtomicUsize,
+    cache: Arc<Mutex<HashMap<String, (Vec<SocketAddr>, Instant)>>>,
 }
 
 pub fn sort_addrs_ipv4_first(mut addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
@@ -3634,16 +3691,55 @@ fn rotate_ipv4_prefix(addrs: &mut [SocketAddr], offset: usize) {
     }
 }
 
+impl Ipv4FirstDnsResolver {
+    fn get_cached_sorted(&self, host: &str) -> Option<Vec<SocketAddr>> {
+        let mut guard = self.cache.lock().ok()?;
+        if let Some((addrs, ts)) = guard.get(host) {
+            if ts.elapsed() <= DNS_CACHE_TTL && !addrs.is_empty() {
+                return Some(addrs.clone());
+            }
+        }
+        guard.remove(host);
+        None
+    }
+
+    fn put_cached_into(
+        cache: &Mutex<HashMap<String, (Vec<SocketAddr>, Instant)>>,
+        host: String,
+        addrs: Vec<SocketAddr>,
+    ) {
+        if addrs.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() >= DNS_CACHE_MAX_ENTRIES {
+                guard.retain(|_, (_, ts)| ts.elapsed() <= DNS_CACHE_TTL);
+                if guard.len() >= DNS_CACHE_MAX_ENTRIES {
+                    guard.clear();
+                }
+            }
+            guard.insert(host, (addrs, Instant::now()));
+        }
+    }
+}
+
 impl Resolve for Ipv4FirstDnsResolver {
     fn resolve(&self, name: Name) -> Resolving {
-        let host = name.as_str().to_string();
+        let host = name.as_str().to_ascii_lowercase();
         let shift = self.rr.fetch_add(1, Ordering::Relaxed);
+        if let Some(mut cached) = self.get_cached_sorted(&host) {
+            rotate_ipv4_prefix(&mut cached, shift);
+            let iter: Addrs = Box::new(cached.into_iter());
+            return Box::pin(async move { Ok(iter) });
+        }
+        let cache = self.cache.clone();
         Box::pin(async move {
             let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
                 .await
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
                 .collect();
             let mut sorted = sort_addrs_ipv4_first(addrs);
+            Self::put_cached_into(&cache, host, sorted.clone());
             rotate_ipv4_prefix(&mut sorted, shift);
             let iter: Addrs = Box::new(sorted.into_iter());
             Ok(iter)
@@ -4706,17 +4802,17 @@ mod tests {
 
     #[test]
     fn test_proxy_profiles_and_url_builder() {
-        assert_eq!(ProxyProfile::Desktop.config().cloud_initial_workers, 32);
-        assert_eq!(ProxyProfile::Desktop.config().cloud_ramp_workers, 64);
-        assert_eq!(ProxyProfile::Desktop.config().cloud_parallel_workers, 128);
+        assert_eq!(ProxyProfile::Desktop.config().cloud_initial_workers, 24);
+        assert_eq!(ProxyProfile::Desktop.config().cloud_ramp_workers, 48);
+        assert_eq!(ProxyProfile::Desktop.config().cloud_parallel_workers, 96);
         assert_eq!(ProxyProfile::Desktop.config().cloud_max_workers, 256);
         assert_eq!(ProxyProfile::Desktop.config().cloud_chunk_size, 2 * 1024 * 1024);
-        assert_eq!(ProxyProfile::Mobile.config().cloud_initial_workers, 32);
-        assert_eq!(ProxyProfile::Mobile.config().cloud_ramp_workers, 64);
-        assert_eq!(ProxyProfile::Mobile.config().cloud_parallel_workers, 128);
+        assert_eq!(ProxyProfile::Mobile.config().cloud_initial_workers, 24);
+        assert_eq!(ProxyProfile::Mobile.config().cloud_ramp_workers, 48);
+        assert_eq!(ProxyProfile::Mobile.config().cloud_parallel_workers, 96);
         assert_eq!(ProxyProfile::Mobile.config().cloud_max_workers, 256);
-        assert_eq!(ProxyProfile::TvLowMem.config().cloud_initial_workers, 16);
-        assert_eq!(ProxyProfile::TvLowMem.config().cloud_parallel_workers, 64);
+        assert_eq!(ProxyProfile::TvLowMem.config().cloud_initial_workers, 12);
+        assert_eq!(ProxyProfile::TvLowMem.config().cloud_parallel_workers, 48);
         assert_eq!(ProxyProfile::TvLowMem.config().cloud_max_workers, 128);
         assert!(
             ProxyProfile::TvLowMem.config().max_range_cache_bytes
@@ -5768,6 +5864,194 @@ mod tests {
             mib_s >= 2.2,
             "Expected average >= 2.2 MiB/s across 20 MiB including cold start, got {:.2} MiB/s",
             mib_s
+        );
+    }
+
+    #[test]
+    fn test_dns_cache_caches_and_rotates_ipv4_round_robin() {
+        let resolver = Ipv4FirstDnsResolver::default();
+        let a1: SocketAddr = "1.1.1.1:0".parse().unwrap();
+        let a2: SocketAddr = "2.2.2.2:0".parse().unwrap();
+        let a3: SocketAddr = "3.3.3.3:0".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::1]:0".parse().unwrap();
+        let sorted = sort_addrs_ipv4_first(vec![v6, a1, a2, a3]);
+        assert_eq!(sorted[0], a1);
+        assert_eq!(sorted[3], v6);
+        Ipv4FirstDnsResolver::put_cached_into(
+            &resolver.cache,
+            "dl-pc.quark.cn".to_string(),
+            sorted,
+        );
+
+        let mut hit1 = resolver.get_cached_sorted("dl-pc.quark.cn").unwrap();
+        rotate_ipv4_prefix(&mut hit1, 0);
+        assert_eq!(hit1[0], a1);
+        assert_eq!(hit1[3], v6);
+
+        let mut hit2 = resolver.get_cached_sorted("dl-pc.quark.cn").unwrap();
+        rotate_ipv4_prefix(&mut hit2, 1);
+        assert_eq!(hit2[0], a2);
+        assert_eq!(hit2[3], v6);
+
+        let mut hit3 = resolver.get_cached_sorted("dl-pc.quark.cn").unwrap();
+        rotate_ipv4_prefix(&mut hit3, 2);
+        assert_eq!(hit3[0], a3);
+        assert_eq!(hit3[3], v6);
+    }
+
+    #[test]
+    fn test_aimd_429_respects_ceiling_and_never_slams_back() {
+        let meter = Arc::new(ThroughputMeter::new());
+        let aimd = CloudAimdState::new(24, 8, 256, meter);
+        aimd.set_target_at_least(96);
+        assert_eq!(aimd.current_target(), 96);
+
+        // Simulate upstream HTTP 429 rate-limit -> backs off 30% to 67
+        aimd.on_rate_limited();
+        let reduced = aimd.current_target();
+        assert!(reduced < 96 && reduced >= 60, "expected ~67, got {}", reduced);
+
+        // Even if static ramp floors try to slam target back to 96/128, seen_429 lock blocks it!
+        aimd.set_target_at_least(96);
+        assert_eq!(
+            aimd.current_target(),
+            reduced,
+            "set_target_at_least must NEVER slam back up after a 429!"
+        );
+    }
+
+    #[test]
+    fn test_adaptive_cloud_range_span_cuts_qps_and_splits_eof_tail() {
+        let big_end = 500 * 1024 * 1024u64 - 1;
+        // Cold start steps 0..4 stay 32 KiB for instant first frame
+        let (s0, e0) = next_cloud_range_span(0, 0, big_end, 1024 * 1024, 15 * 1024);
+        assert_eq!(e0 - s0 + 1, 32 * 1024);
+        // Steps 4..12 ramp to 64 KiB
+        let (s4, e4) = next_cloud_range_span(0, 4, big_end, 1024 * 1024, 15 * 1024);
+        assert_eq!(e4 - s4 + 1, 64 * 1024);
+        // Steady 15 KiB/s uses 96 KiB (cuts QPS vs 64 KiB), 100 KiB/s uses 512 KiB, 250 KiB/s uses 1 MiB
+        let (s12, e12) = next_cloud_range_span(0, 12, big_end, 2 * 1024 * 1024, 15 * 1024);
+        assert_eq!(e12 - s12 + 1, 96 * 1024);
+        let (sm, em) = next_cloud_range_span(0, 12, big_end, 2 * 1024 * 1024, 100 * 1024);
+        assert_eq!(em - sm + 1, 512 * 1024);
+        let (sf, ef) = next_cloud_range_span(0, 12, big_end, 2 * 1024 * 1024, 250 * 1024);
+        assert_eq!(ef - sf + 1, 1024 * 1024);
+        // Near EOF tail (<= 4 MiB left) on slow socket tapers down to 64 KiB so EOF never lingers
+        let near_eof = big_end - 2 * 1024 * 1024;
+        let (st, et) = next_cloud_range_span(near_eof, 20, big_end, 2 * 1024 * 1024, 15 * 1024);
+        assert_eq!(et - st + 1, 64 * 1024);
+    }
+
+    #[tokio::test]
+    async fn test_hol_tail_hedge_clears_stalled_small_chunk_remainder() {
+        // Verify that when the very first chunk stalls after delivering half of a 32 KiB chunk
+        // (leaving 16 KiB < legacy 32 KiB threshold!), the 4 KiB hedge threshold immediately
+        // spawns a backup socket and finishes cleanly without stalling for 4.5s+!
+        let total_size = 512 * 1024usize;
+        let payload = Arc::new(make_fake_mp4_payload(total_size));
+        let first_chunk_hits = Arc::new(AtomicUsize::new(0));
+        let p_clone = payload.clone();
+        let hits_clone = first_chunk_hits.clone();
+
+        let app = Router::new().route(
+            "/stall-tail.mp4",
+            any(move |headers: HeaderMap| {
+                let data = p_clone.clone();
+                let hits = hits_clone.clone();
+                async move {
+                    let range_str = headers
+                        .get("range")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let Some((status, start, end)) =
+                        parse_client_range(Some(range_str), data.len() as u64)
+                    else {
+                        return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+                    };
+                    let len = end - start + 1;
+                    let mut out_h = HeaderMap::new();
+                    out_h.insert("content-type", HeaderValue::from_static("video/mp4"));
+                    out_h.insert("accept-ranges", HeaderValue::from_static("bytes"));
+                    out_h.insert("content-length", HeaderValue::from_str(&len.to_string()).unwrap());
+                    if status == StatusCode::PARTIAL_CONTENT {
+                        out_h.insert(
+                            "content-range",
+                            HeaderValue::from_str(&format!("bytes {}-{}/{}", start, end, data.len()))
+                                .unwrap(),
+                        );
+                    }
+                    // Stall the very first request for step 0 (`start == RANGE_PROBE_BYTES`)
+                    // after delivering 16 KiB (leaving 16 KiB remaining).
+                    if start == RANGE_PROBE_BYTES && hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                        let first_half = Bytes::copy_from_slice(
+                            &data[start as usize..(start as usize + 16 * 1024)],
+                        );
+                        let rest = Bytes::copy_from_slice(
+                            &data[(start as usize + 16 * 1024)..=end as usize],
+                        );
+                        let st = stream::unfold(
+                            (Some(first_half), Some(rest)),
+                            |(a, b)| async move {
+                                if let Some(first) = a {
+                                    return Some((Ok::<Bytes, std::io::Error>(first), (None, b)));
+                                }
+                                if let Some(second) = b {
+                                    tokio::time::sleep(Duration::from_secs(12)).await;
+                                    return Some((Ok::<Bytes, std::io::Error>(second), (None, None)));
+                                }
+                                None
+                            },
+                        );
+                        return (status, out_h, Body::from_stream(st)).into_response();
+                    }
+                    let slice = Bytes::copy_from_slice(&data[start as usize..=end as usize]);
+                    (status, out_h, slice).into_response()
+                }
+            }),
+        );
+
+        let up_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let up_port = up_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(up_listener, app).await;
+        });
+
+        let (proxy_app, _state) = create_proxy_router_with_profile(ProxyProfile::Mobile).unwrap();
+        let proxy_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(proxy_listener, proxy_app).await;
+        });
+
+        let target = format!("http://127.0.0.1:{}/stall-tail.mp4", up_port);
+        let proxy_url = build_proxied_url(
+            proxy_port,
+            &target,
+            &ProxyUrlOptions {
+                is_media_stream: true,
+                is_cloud_netdisk: true,
+                ..Default::default()
+            },
+        );
+        let t0 = Instant::now();
+        let res = reqwest::Client::new()
+            .get(&proxy_url)
+            .header("Range", "bytes=0-")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
+        let got = res.bytes().await.unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!(got.as_ref(), payload.as_slice());
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "Expected 4 KiB tail hedge to recover in < 4s (not 4.5s-12s stall), took {:?}",
+            elapsed
         );
     }
 }

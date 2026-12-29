@@ -10,6 +10,7 @@ import android.media.AudioManager
 import android.os.Build
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.view.SurfaceView
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
@@ -110,12 +111,12 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
@@ -145,6 +146,7 @@ import com.auv.core.ExternalSubtitle
 import com.auv.core.MediaTitleNormalizer
 import com.auv.core.NetdiskProviderResolver
 import com.auv.core.PlayerGestureMath
+import com.auv.core.PlayerHdrWindowPolicy
 import com.auv.core.PlayerSlideGestureMode
 import com.auv.core.StreamProbeResult
 import com.auv.core.VodDetail
@@ -247,6 +249,7 @@ fun MobilePlayerScreen(
     val playbackState by player.state.collectAsState()
     var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
     val lifecycleOwner = LocalLifecycleOwner.current
+    val configuration = LocalConfiguration.current
 
     val localSubtitlePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -424,6 +427,11 @@ fun MobilePlayerScreen(
 
     LaunchedEffect(isFullscreen) {
         if (activity != null) {
+            PlayerHdrWindowPolicy.applyWindowHdrPolicy(
+                window = activity.window,
+                surfaceView = playerViewRef?.videoSurfaceView as? SurfaceView,
+                isHdrVideo = playbackState.isHdrVideo,
+            )
             activity.requestedOrientation = if (isFullscreen) {
                 ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             } else {
@@ -436,6 +444,29 @@ fun MobilePlayerScreen(
             } else {
                 controller.show(WindowInsetsCompat.Type.systemBars())
             }
+        }
+    }
+
+    // Maintain hardware HDR color mode & headroom across portrait <-> landscape transitions.
+    // Re-asserts once after orientation animation settles so OEM SurfaceFlinger / HWC (e.g. ColorOS)
+    // does not drop rotated fullscreen SurfaceView back to 8-bit SDR composition.
+    LaunchedEffect(playbackState.isHdrVideo, isFullscreen, configuration.orientation, playerViewRef) {
+        val win = activity?.window ?: return@LaunchedEffect
+        val sv = playerViewRef?.videoSurfaceView as? SurfaceView
+        PlayerHdrWindowPolicy.applyWindowHdrPolicy(
+            window = win,
+            surfaceView = sv,
+            isHdrVideo = playbackState.isHdrVideo,
+        )
+        if (playbackState.isHdrVideo) {
+            delay(360)
+            val settledSv = playerViewRef?.videoSurfaceView as? SurfaceView
+            PlayerHdrWindowPolicy.applyWindowHdrPolicy(
+                window = win,
+                surfaceView = settledSv,
+                isHdrVideo = true,
+            )
+            settledSv?.requestLayout()
         }
     }
 
@@ -457,6 +488,7 @@ fun MobilePlayerScreen(
                     lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
                     activity.window.attributes = lp
                 }
+                PlayerHdrWindowPolicy.restoreDefaultWindowPolicy(activity.window)
                 val controller = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
                 controller.show(WindowInsetsCompat.Type.systemBars())
             }
@@ -519,7 +551,13 @@ fun MobilePlayerScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .cinemaAmbientCanvas(),
+            .then(
+                if (isFullscreen) {
+                    Modifier.background(Color.Black)
+                } else {
+                    Modifier.cinemaAmbientCanvas()
+                },
+            ),
     ) {
         if (!isFullscreen && activeDetail.vodPic.isNotBlank()) {
             AsyncImage(
@@ -736,6 +774,7 @@ fun MobilePlayerScreen(
                         PlayerView(ctx).apply {
                             useController = false
                             keepScreenOn = true
+                            PlayerHdrWindowPolicy.configureComposePlayerView(this)
                             layoutParams = FrameLayout.LayoutParams(
                                 ViewGroup.LayoutParams.MATCH_PARENT,
                                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -768,7 +807,9 @@ fun MobilePlayerScreen(
                     modifier = Modifier.fillMaxSize(),
                 )
 
-                if (danmakuEnabled) {
+                // Only mount danmaku Canvas when comments exist so 4K HDR videos with no danmaku
+                // never keep a 120fps fullscreen SDR Compose overlay above the rotated SurfaceView.
+                if (danmakuEnabled && danmakuComments.isNotEmpty()) {
                     MobileDanmakuOverlay(
                         comments = danmakuComments,
                         player = player,
@@ -1788,6 +1829,10 @@ private fun MobileDanmakuOverlay(
         stageEngine.reset()
         smoothClock.reset(player.exoPlayer.currentPosition.coerceAtLeast(0L))
         while (true) {
+            if (!player.exoPlayer.isPlaying) {
+                delay(120)
+                continue
+            }
             withFrameNanos { frameNs ->
                 val exoPos = player.exoPlayer.currentPosition.coerceAtLeast(0L)
                 val playing = player.exoPlayer.isPlaying
@@ -1803,7 +1848,7 @@ private fun MobileDanmakuOverlay(
         }
     }
 
-    Canvas(modifier = modifier.graphicsLayer().clipToBounds()) {
+    Canvas(modifier = modifier.clipToBounds()) {
         // Read frameTick strictly inside draw phase -> 0 Compose recompositions per frame
         if (frameTick == -1L) return@Canvas
         val activeComments = latestComments
