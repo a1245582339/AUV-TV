@@ -1,7 +1,11 @@
 package com.auv.core
 
 import android.content.Context
+import android.media.MediaFormat
 import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import androidx.annotation.OptIn
 import androidx.media3.common.C
@@ -21,6 +25,7 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -120,6 +125,8 @@ data class PlaybackUiState(
     val videoWidth: Int = 0,
     val videoHeight: Int = 0,
     val isHdrVideo: Boolean = false,
+    val hdrEnabled: Boolean = true,
+    val hdrFormatLabel: String? = null,
     val errorMessage: String? = null,
     val openToken: Long = 0L,
     val errorOpenToken: Long = -1L,
@@ -134,15 +141,28 @@ data class PlaybackUiState(
  * and custom headers (UA/Referer/Cookie) automatically.
  */
 @OptIn(UnstableApi::class)
-class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
+class AuvMediaPlayer(
+    context: Context,
+    isTvLowMem: Boolean = false,
+    initialHdrEnabled: Boolean = true,
+) {
     private val httpClient = AuvHttpClients.createMediaClient()
     private val dataSourceFactory = OkHttpDataSource.Factory(httpClient)
         .setUserAgent("okhttp/3.15")
         .setDefaultRequestProperties(mapOf("Accept" to "*/*"))
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+    @Volatile
+    private var hdrEnabledFlag: Boolean = initialHdrEnabled
+    @Volatile
+    private var detectedHdrSource: Boolean = false
+    @Volatile
+    private var released: Boolean = false
+    private var videoRebindInFlight: Boolean = false
+
     val exoPlayer: ExoPlayer
 
-    private val _state = MutableStateFlow(PlaybackUiState())
+    private val _state = MutableStateFlow(PlaybackUiState(hdrEnabled = initialHdrEnabled))
     val state: StateFlow<PlaybackUiState> = _state.asStateFlow()
 
     private var lastOpenUrl: String? = null
@@ -168,7 +188,55 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
 
     init {
 
-        val renderersFactory = DefaultRenderersFactory(context.applicationContext)
+        val renderersFactory = object : DefaultRenderersFactory(context.applicationContext) {
+            override fun getCodecAdapterFactory(): MediaCodecAdapter.Factory {
+                val delegate = super.getCodecAdapterFactory()
+                return MediaCodecAdapter.Factory { configuration ->
+                    val format = configuration.format
+                    val isVideoCodec = configuration.codecInfo.mimeType.startsWith("video/")
+                    val containerHdr = isHdrFormat(format)
+                    val mayBeUntaggedHdr = isVideoCodec &&
+                        (containerHdr || detectedHdrSource || isPotentialUntaggedHdrFormat(format))
+                    val wantsSdr = isVideoCodec && PlayerHdrWindowPolicy.shouldRequestDecoderSdrToneMapping(
+                        hdrEnabled = hdrEnabledFlag,
+                        sdkInt = Build.VERSION.SDK_INT,
+                        isHdrSource = mayBeUntaggedHdr,
+                    )
+                    if (containerHdr) {
+                        reportDetectedHdrOnMain(resolveHdrFormatLabel(format, null))
+                    }
+                    val adapter = if (wantsSdr && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        val mf = configuration.mediaFormat
+                        mf.setInteger(
+                            MediaFormat.KEY_COLOR_TRANSFER_REQUEST,
+                            MediaFormat.COLOR_TRANSFER_SDR_VIDEO,
+                        )
+                        try {
+                            delegate.createAdapter(configuration)
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Codec rejected KEY_COLOR_TRANSFER_REQUEST, falling back", e)
+                            mf.removeKey(MediaFormat.KEY_COLOR_TRANSFER_REQUEST)
+                            delegate.createAdapter(configuration)
+                        }
+                    } else {
+                        delegate.createAdapter(configuration)
+                    }
+                    if (!isVideoCodec) {
+                        adapter
+                    } else {
+                        object : MediaCodecAdapter by adapter {
+                            override fun getOutputFormat(): MediaFormat {
+                                val out = adapter.getOutputFormat()
+                                if (isHdrMediaFormat(out)) {
+                                    reportDetectedHdrOnMain(resolveHdrFormatLabel(format, out))
+                                }
+                                return out
+                            }
+                        }
+                    }
+                }
+            }
+        }
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
             .setEnableDecoderFallback(true)
 
@@ -225,11 +293,14 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
                 if (videoSize.width > 0 && videoSize.height > 0) {
                     hasReachedReady = true
                 }
-                val hdrNow = _state.value.isHdrVideo || isHdrFormat(exoPlayer.videoFormat)
+                val fmt = exoPlayer.videoFormat
+                val hdrNow = _state.value.isHdrVideo || detectedHdrSource || isHdrFormat(fmt)
+                if (hdrNow) detectedHdrSource = true
                 _state.value = _state.value.copy(
                     videoWidth = videoSize.width,
                     videoHeight = videoSize.height,
                     isHdrVideo = hdrNow,
+                    hdrFormatLabel = _state.value.hdrFormatLabel ?: if (hdrNow) resolveHdrFormatLabel(fmt, null) else null,
                 )
             }
 
@@ -542,12 +613,20 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
         lastKnownPositionMs = startPositionMs.coerceAtLeast(0L)
         wasPlayingBeforeBackground = false
         // Reset per-media track overrides so previous episode's audio/subtitle override doesn't stick.
+        videoRebindInFlight = false
+        detectedHdrSource = false
         exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters.buildUpon()
             .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
             .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false)
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
             .build()
-        _state.value = _state.value.copy(videoWidth = 0, videoHeight = 0, isHdrVideo = false)
+        _state.value = _state.value.copy(
+            videoWidth = 0,
+            videoHeight = 0,
+            isHdrVideo = false,
+            hdrFormatLabel = null,
+        )
         if (isLocalProxyEndpoint(url)) {
             applyProxyHeaders(headers)
         } else {
@@ -628,6 +707,77 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
         _state.value = _state.value.copy(speed = speed)
     }
 
+    private fun reportDetectedHdrOnMain(label: String?) {
+        detectedHdrSource = true
+        mainHandler.post {
+            if (released) return@post
+            val cur = _state.value
+            val nextLabel = label?.takeIf { it.isNotBlank() } ?: cur.hdrFormatLabel ?: "HDR"
+            if (!cur.isHdrVideo || cur.hdrFormatLabel != nextLabel) {
+                _state.value = cur.copy(
+                    isHdrVideo = true,
+                    hdrFormatLabel = nextLabel,
+                )
+            }
+        }
+    }
+
+    /**
+     * Toggles HDR hardware passthrough ON vs hardware SDR tone-mapping OFF (`KEY_COLOR_TRANSFER_REQUEST`
+     * on API 31+ paired with SurfaceView headroom `1.0f` on API 35+). Seamlessly reconfigures the
+     * video MediaCodec without dropping audio or re-fetching the network stream.
+     */
+    fun setHdrEnabled(enabled: Boolean) {
+        val changed = hdrEnabledFlag != enabled
+        hdrEnabledFlag = enabled
+        _state.value = _state.value.copy(hdrEnabled = enabled)
+        if (changed && _state.value.isHdrVideo && lastOpenUrl != null) {
+            restartVideoDecoderSeamlessly(allowStopFallback = true)
+        }
+    }
+
+    /**
+     * Forces a fresh MediaCodec.configure() handshake onto a newly rebuilt landscape/portrait
+     * SurfaceView without stopping audio or resetting network buffers, ensuring OEM SurfaceFlinger
+     * & HWC re-allocate a true 10-bit HDR video plane after screen rotation.
+     */
+    fun rebindVideoDecoderForSurface() {
+        if (released || !_state.value.isHdrVideo || !hdrEnabledFlag) return
+        restartVideoDecoderSeamlessly(allowStopFallback = false)
+    }
+
+    private fun restartVideoDecoderSeamlessly(allowStopFallback: Boolean) {
+        if (released) return
+        if (exoPlayer.playbackState == Player.STATE_READY &&
+            exoPlayer.isCurrentMediaItemSeekable &&
+            exoPlayer.currentTracks.isTypeSelected(C.TRACK_TYPE_AUDIO)
+        ) {
+            if (videoRebindInFlight) return
+            videoRebindInFlight = true
+            exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters.buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)
+                .build()
+            // Runs after the playback thread has released/reset the old video MediaCodec instance.
+            exoPlayer.createMessage { _, _ ->
+                videoRebindInFlight = false
+                if (!released) {
+                    exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters.buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false)
+                        .build()
+                }
+            }.setLooper(exoPlayer.applicationLooper).send()
+        } else if (allowStopFallback && lastOpenUrl != null) {
+            val resumePos = if (lastIsLive) 0L else exoPlayer.currentPosition.coerceAtLeast(lastKnownPositionMs)
+            val wasPlaying = exoPlayer.playWhenReady || exoPlayer.isPlaying
+            exoPlayer.stop()
+            if (resumePos > 2_000L && !lastIsLive) {
+                exoPlayer.seekTo(resumePos)
+            }
+            exoPlayer.prepare()
+            exoPlayer.playWhenReady = wasPlaying
+        }
+    }
+
     fun selectTrack(trackType: Int, option: TrackOption) {
         val groups = exoPlayer.currentTracks.groups
         val group = groups.getOrNull(option.groupIndex) ?: return
@@ -681,6 +831,7 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
     }
 
     fun release() {
+        released = true
         exoPlayer.release()
     }
 
@@ -690,7 +841,9 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
         if (!lastIsLive && pos > 0L) {
             lastKnownPositionMs = pos
         }
-        val hdrNow = _state.value.isHdrVideo || isHdrFormat(exoPlayer.videoFormat)
+        val fmt = exoPlayer.videoFormat
+        val hdrNow = _state.value.isHdrVideo || detectedHdrSource || isHdrFormat(fmt)
+        if (hdrNow) detectedHdrSource = true
         _state.value = _state.value.copy(
             isPlaying = exoPlayer.isPlaying,
             isBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING,
@@ -698,6 +851,8 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
             durationMs = dur,
             bufferedMs = exoPlayer.bufferedPosition.coerceAtLeast(0L),
             isHdrVideo = hdrNow,
+            hdrEnabled = hdrEnabledFlag,
+            hdrFormatLabel = _state.value.hdrFormatLabel ?: if (hdrNow) resolveHdrFormatLabel(fmt, null) else null,
         )
     }
 
@@ -744,12 +899,18 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
                 if (type == C.TRACK_TYPE_AUDIO) audio.add(opt) else subs.add(opt)
             }
         }
-        val hdrTrackDetected = hasSelectedHdrVideoTrack(tracks) || isHdrFormat(exoPlayer.videoFormat)
+        val fmt = exoPlayer.videoFormat
+        val hdrTrackDetected = _state.value.isHdrVideo ||
+            detectedHdrSource ||
+            hasSelectedHdrVideoTrack(tracks) ||
+            isHdrFormat(fmt)
+        if (hdrTrackDetected) detectedHdrSource = true
         _state.value = _state.value.copy(
             audioTracks = audio,
             subtitleTracks = subs,
             subtitlesDisabled = subsDisabled,
             isHdrVideo = hdrTrackDetected,
+            hdrFormatLabel = _state.value.hdrFormatLabel ?: if (hdrTrackDetected) resolveHdrFormatLabel(fmt, null) else null,
         )
     }
 
@@ -759,8 +920,12 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
 
         fun isHdrFormat(format: Format?): Boolean {
             if (format == null) return false
-            val transfer = format.colorInfo?.colorTransfer ?: Format.NO_VALUE
+            val colorInfo = format.colorInfo
+            val transfer = colorInfo?.colorTransfer ?: Format.NO_VALUE
             if (transfer == C.COLOR_TRANSFER_ST2084 || transfer == C.COLOR_TRANSFER_HLG) {
+                return true
+            }
+            if (colorInfo?.hdrStaticInfo?.isNotEmpty() == true) {
                 return true
             }
             val mime = format.sampleMimeType?.lowercase().orEmpty()
@@ -768,10 +933,82 @@ class AuvMediaPlayer(context: Context, isTvLowMem: Boolean = false) {
                 return true
             }
             val codecs = format.codecs?.lowercase().orEmpty()
-            if (codecs.startsWith("dvhe") || codecs.startsWith("dvh1") || codecs.startsWith("dav1")) {
+            if (codecs.startsWith("dvhe") || codecs.startsWith("dvh1") || codecs.startsWith("dvav") || codecs.startsWith("dav1")) {
                 return true
             }
             return false
+        }
+
+        internal fun isPotentialUntaggedHdrFormat(format: Format?): Boolean {
+            if (format == null) return false
+            val transfer = format.colorInfo?.colorTransfer ?: Format.NO_VALUE
+            if (transfer == C.COLOR_TRANSFER_SDR || transfer == C.COLOR_TRANSFER_SRGB) {
+                return false
+            }
+            val mime = format.sampleMimeType?.lowercase().orEmpty()
+            return mime == MimeTypes.VIDEO_H265 ||
+                mime == MimeTypes.VIDEO_AV1 ||
+                mime == MimeTypes.VIDEO_DOLBY_VISION
+        }
+
+        internal fun isHdrMediaFormat(mediaFormat: MediaFormat?): Boolean {
+            if (mediaFormat == null) return false
+            val transfer = runCatching {
+                if (mediaFormat.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
+                    mediaFormat.getInteger(MediaFormat.KEY_COLOR_TRANSFER)
+                } else {
+                    0
+                }
+            }.getOrDefault(0)
+            if (transfer == MediaFormat.COLOR_TRANSFER_ST2084 ||
+                transfer == MediaFormat.COLOR_TRANSFER_HLG
+            ) {
+                return true
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+                runCatching { mediaFormat.containsKey(MediaFormat.KEY_HDR_STATIC_INFO) }.getOrDefault(false)
+            ) {
+                return true
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                runCatching { mediaFormat.containsKey(MediaFormat.KEY_HDR10_PLUS_INFO) }.getOrDefault(false)
+            ) {
+                return true
+            }
+            return false
+        }
+
+        fun resolveHdrFormatLabel(format: Format?, mediaFormat: MediaFormat? = null): String? {
+            val mime = format?.sampleMimeType?.lowercase().orEmpty()
+            val codecs = format?.codecs?.lowercase().orEmpty()
+            if (mime == MimeTypes.VIDEO_DOLBY_VISION ||
+                codecs.startsWith("dvhe") ||
+                codecs.startsWith("dvh1") ||
+                codecs.startsWith("dvav") ||
+                codecs.startsWith("dav1")
+            ) {
+                return "杜比视界"
+            }
+            val containerTransfer = format?.colorInfo?.colorTransfer ?: Format.NO_VALUE
+            if (containerTransfer == C.COLOR_TRANSFER_HLG) return "HLG"
+            if (containerTransfer == C.COLOR_TRANSFER_ST2084 ||
+                format?.colorInfo?.hdrStaticInfo?.isNotEmpty() == true
+            ) {
+                return "HDR"
+            }
+            if (mediaFormat != null) {
+                val transfer = runCatching {
+                    if (mediaFormat.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
+                        mediaFormat.getInteger(MediaFormat.KEY_COLOR_TRANSFER)
+                    } else {
+                        0
+                    }
+                }.getOrDefault(0)
+                if (transfer == MediaFormat.COLOR_TRANSFER_HLG) return "HLG"
+                if (transfer == MediaFormat.COLOR_TRANSFER_ST2084) return "HDR"
+                if (isHdrMediaFormat(mediaFormat)) return "HDR"
+            }
+            return null
         }
 
         internal fun hasSelectedHdrVideoTrack(tracks: Tracks): Boolean {

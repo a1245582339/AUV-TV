@@ -146,6 +146,22 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         _danmakuEnabled.value = next
     }
 
+    private val _hdrEnabled = MutableStateFlow(repo.store.hdrEnabled)
+    val hdrEnabled: StateFlow<Boolean> = _hdrEnabled.asStateFlow()
+
+    fun toggleHdrEnabled(): Boolean {
+        val next = !_hdrEnabled.value
+        repo.store.hdrEnabled = next
+        _hdrEnabled.value = next
+        return next
+    }
+
+    fun setHdrEnabled(enabled: Boolean) {
+        if (_hdrEnabled.value == enabled) return
+        repo.store.hdrEnabled = enabled
+        _hdrEnabled.value = enabled
+    }
+
     // --- Dedicated "分类" (Category Hub) State ---
     private val _categorySiteKey = MutableStateFlow("")
     val categorySiteKey: StateFlow<String> = _categorySiteKey.asStateFlow()

@@ -5,11 +5,13 @@ import android.app.Activity
 import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.media.AudioManager
 import android.os.Build
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -72,6 +74,8 @@ import androidx.compose.material.icons.rounded.FastRewind
 import androidx.compose.material.icons.rounded.Forward10
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.FullscreenExit
+import androidx.compose.material.icons.rounded.HdrOff
+import androidx.compose.material.icons.rounded.HdrOn
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -93,6 +97,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -186,6 +191,7 @@ fun MobilePlayerScreen(
     val lineProbes by vm.lineProbes.collectAsState()
     val follows by vm.follows.collectAsState()
     val danmakuEnabled by vm.danmakuEnabled.collectAsState()
+    val hdrEnabled by vm.hdrEnabled.collectAsState()
     val notifPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { _ -> }
@@ -245,11 +251,34 @@ fun MobilePlayerScreen(
 
     val failedLines = remember(activeDetail.vodId, episodeIndex) { mutableStateListOf<Int>() }
 
-    val player = remember { AuvMediaPlayer(context, isTvLowMem = false) }
+    val player = remember {
+        AuvMediaPlayer(
+            context = context,
+            isTvLowMem = false,
+            initialHdrEnabled = vm.hdrEnabled.value,
+        )
+    }
     val playbackState by player.state.collectAsState()
     var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
     val lifecycleOwner = LocalLifecycleOwner.current
     val configuration = LocalConfiguration.current
+    var surfaceRebuildEpoch by remember { mutableIntStateOf(0) }
+    var surfaceCreatedOrientation by remember { mutableIntStateOf(configuration.orientation) }
+    var pendingHdrSurfaceRebind by remember { mutableStateOf(false) }
+
+    val applyHdrToggle: (Boolean) -> Unit = { next ->
+        vm.setHdrEnabled(next)
+        player.setHdrEnabled(next)
+        activity?.window?.let { win ->
+            PlayerHdrWindowPolicy.applyWindowHdrPolicy(
+                window = win,
+                surfaceView = playerViewRef?.videoSurfaceView as? SurfaceView,
+                isHdrVideo = player.state.value.isHdrVideo,
+                hdrEnabled = next,
+            )
+        }
+        gestureHint = if (next) "已开启 HDR" else "已关闭 HDR"
+    }
 
     val localSubtitlePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -427,10 +456,16 @@ fun MobilePlayerScreen(
 
     LaunchedEffect(isFullscreen) {
         if (activity != null) {
+            if (isFullscreen) {
+                // Hide translucent Compose controls immediately when entering fullscreen so OEM
+                // HWC (ColorOS / HyperOS) enters pure single-layer HDR video scanout cleanly.
+                controlsVisible = false
+            }
             PlayerHdrWindowPolicy.applyWindowHdrPolicy(
                 window = activity.window,
                 surfaceView = playerViewRef?.videoSurfaceView as? SurfaceView,
                 isHdrVideo = playbackState.isHdrVideo,
+                hdrEnabled = hdrEnabled,
             )
             activity.requestedOrientation = if (isFullscreen) {
                 ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
@@ -447,26 +482,43 @@ fun MobilePlayerScreen(
         }
     }
 
-    // Maintain hardware HDR color mode & headroom across portrait <-> landscape transitions.
-    // Re-asserts once after orientation animation settles so OEM SurfaceFlinger / HWC (e.g. ColorOS)
-    // does not drop rotated fullscreen SurfaceView back to 8-bit SDR composition.
-    LaunchedEffect(playbackState.isHdrVideo, isFullscreen, configuration.orientation, playerViewRef) {
+    // Keep Window in SDR default mode and drive HDR headroom strictly on the SurfaceView.
+    // Rebuilds PlayerView/SurfaceView once after orientation settles whenever an HDR video's
+    // SurfaceView was created in the opposite orientation, forcing a fresh orientation-native
+    // SurfaceControl + MediaCodec HDR dataspace/metadata handshake on Android 14/15 & ColorOS.
+    LaunchedEffect(playbackState.isHdrVideo, hdrEnabled, playerViewRef) {
         val win = activity?.window ?: return@LaunchedEffect
         val sv = playerViewRef?.videoSurfaceView as? SurfaceView
         PlayerHdrWindowPolicy.applyWindowHdrPolicy(
             window = win,
             surfaceView = sv,
             isHdrVideo = playbackState.isHdrVideo,
+            hdrEnabled = hdrEnabled,
         )
-        if (playbackState.isHdrVideo) {
-            delay(360)
-            val settledSv = playerViewRef?.videoSurfaceView as? SurfaceView
-            PlayerHdrWindowPolicy.applyWindowHdrPolicy(
-                window = win,
-                surfaceView = settledSv,
-                isHdrVideo = true,
+    }
+
+    LaunchedEffect(configuration.orientation, playbackState.isHdrVideo, hdrEnabled) {
+        val settledOrientation = configuration.orientation
+        if (!PlayerHdrWindowPolicy.shouldRebuildSurfaceAfterOrientationChange(
+                isHdrVideo = playbackState.isHdrVideo,
+                surfaceCreatedOrientation = surfaceCreatedOrientation,
+                settledOrientation = settledOrientation,
             )
-            settledSv?.requestLayout()
+        ) {
+            return@LaunchedEffect
+        }
+        // Wait for the system rotation transition animation to complete before allocating the new
+        // orientation-native SurfaceControl so SurfaceFlinger never caches mid-rotation state.
+        delay(240)
+        if (PlayerHdrWindowPolicy.shouldRebuildSurfaceAfterOrientationChange(
+                isHdrVideo = player.state.value.isHdrVideo,
+                surfaceCreatedOrientation = surfaceCreatedOrientation,
+                settledOrientation = settledOrientation,
+            )
+        ) {
+            pendingHdrSurfaceRebind = player.state.value.hdrEnabled
+            surfaceCreatedOrientation = settledOrientation
+            surfaceRebuildEpoch += 1
         }
     }
 
@@ -769,43 +821,91 @@ fun MobilePlayerScreen(
                         )
                     },
             ) {
-                AndroidView(
-                    factory = { ctx ->
-                        PlayerView(ctx).apply {
-                            useController = false
-                            keepScreenOn = true
-                            PlayerHdrWindowPolicy.configureComposePlayerView(this)
-                            layoutParams = FrameLayout.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                            )
-                            this.player = player.exoPlayer
-                            this.resizeMode = resizeMode
-                            subtitleView?.apply {
-                                setApplyEmbeddedStyles(true)
-                                setApplyEmbeddedFontSizes(false)
-                                setFractionalTextSize(0.056f)
-                                setBottomPaddingFraction(0.07f)
-                                setStyle(
-                                    CaptionStyleCompat(
-                                        android.graphics.Color.WHITE,
-                                        android.graphics.Color.TRANSPARENT,
-                                        android.graphics.Color.TRANSPARENT,
-                                        CaptionStyleCompat.EDGE_TYPE_OUTLINE,
-                                        android.graphics.Color.argb(220, 0, 0, 0),
-                                        null,
-                                    ),
+                key(surfaceRebuildEpoch) {
+                    val activeSurfaceEpoch = surfaceRebuildEpoch
+                    AndroidView(
+                        factory = { ctx ->
+                            surfaceCreatedOrientation = ctx.resources.configuration.orientation
+                            PlayerView(ctx).apply {
+                                useController = false
+                                keepScreenOn = true
+                                PlayerHdrWindowPolicy.configureComposePlayerView(this)
+                                layoutParams = FrameLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
                                 )
-                            }
-                        }.also { playerViewRef = it }
-                    },
-                    update = { pv ->
-                        if (pv.player !== player.exoPlayer) pv.player = player.exoPlayer
-                        pv.resizeMode = resizeMode
-                        playerViewRef = pv
-                    },
-                    modifier = Modifier.fillMaxSize(),
-                )
+                                (videoSurfaceView as? SurfaceView)?.let { sv ->
+                                    sv.holder.addCallback(
+                                        object : SurfaceHolder.Callback {
+                                            override fun surfaceCreated(holder: SurfaceHolder) {
+                                                val st = player.state.value
+                                                activity?.window?.let { win ->
+                                                    PlayerHdrWindowPolicy.applyWindowHdrPolicy(
+                                                        window = win,
+                                                        surfaceView = sv,
+                                                        isHdrVideo = st.isHdrVideo,
+                                                        hdrEnabled = st.hdrEnabled,
+                                                    )
+                                                }
+                                                if (activeSurfaceEpoch > 0 && pendingHdrSurfaceRebind && st.isHdrVideo && st.hdrEnabled) {
+                                                    pendingHdrSurfaceRebind = false
+                                                    sv.postDelayed({ player.rebindVideoDecoderForSurface() }, 60L)
+                                                }
+                                            }
+
+                                            override fun surfaceChanged(
+                                                holder: SurfaceHolder,
+                                                format: Int,
+                                                width: Int,
+                                                height: Int,
+                                            ) {
+                                                val st = player.state.value
+                                                activity?.window?.let { win ->
+                                                    PlayerHdrWindowPolicy.applyWindowHdrPolicy(
+                                                        window = win,
+                                                        surfaceView = sv,
+                                                        isHdrVideo = st.isHdrVideo,
+                                                        hdrEnabled = st.hdrEnabled,
+                                                    )
+                                                }
+                                            }
+
+                                            override fun surfaceDestroyed(holder: SurfaceHolder) {}
+                                        },
+                                    )
+                                }
+                                this.player = player.exoPlayer
+                                this.resizeMode = resizeMode
+                                subtitleView?.apply {
+                                    setApplyEmbeddedStyles(true)
+                                    setApplyEmbeddedFontSizes(false)
+                                    setFractionalTextSize(0.056f)
+                                    setBottomPaddingFraction(0.07f)
+                                    setStyle(
+                                        CaptionStyleCompat(
+                                            android.graphics.Color.WHITE,
+                                            android.graphics.Color.TRANSPARENT,
+                                            android.graphics.Color.TRANSPARENT,
+                                            CaptionStyleCompat.EDGE_TYPE_OUTLINE,
+                                            android.graphics.Color.argb(220, 0, 0, 0),
+                                            null,
+                                        ),
+                                    )
+                                }
+                            }.also { playerViewRef = it }
+                        },
+                        update = { pv ->
+                            if (pv.player !== player.exoPlayer) pv.player = player.exoPlayer
+                            pv.resizeMode = resizeMode
+                            playerViewRef = pv
+                        },
+                        onRelease = { pv ->
+                            pv.player = null
+                            if (playerViewRef === pv) playerViewRef = null
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
 
                 // Only mount danmaku Canvas when comments exist so 4K HDR videos with no danmaku
                 // never keep a 120fps fullscreen SDR Compose overlay above the rotated SurfaceView.
@@ -1019,6 +1119,29 @@ fun MobilePlayerScreen(
                                             Text(lbl, color = CinemaTheme.WarmBadgeText, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                                         }
                                     }
+                                    if (playbackState.isHdrVideo) {
+                                        val hdrBadgeText = playbackState.hdrFormatLabel ?: "HDR"
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(5.dp))
+                                                .background(
+                                                    if (hdrEnabled) CinemaTheme.AccentCyanSoft else Color(0x331B263B),
+                                                )
+                                                .border(
+                                                    0.65.dp,
+                                                    if (hdrEnabled) CinemaTheme.AccentCyanBorder else CinemaTheme.GlassBorder,
+                                                    RoundedCornerShape(5.dp),
+                                                )
+                                                .padding(horizontal = 6.dp, vertical = 1.dp),
+                                        ) {
+                                            Text(
+                                                hdrBadgeText,
+                                                color = if (hdrEnabled) CinemaTheme.AccentCyan else CinemaTheme.TextMuted,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold,
+                                            )
+                                        }
+                                    }
                                     if (throughputText.isNotEmpty()) {
                                         Text(throughputText, color = CinemaTheme.AccentCyan, fontSize = 11.sp)
                                     }
@@ -1212,6 +1335,18 @@ fun MobilePlayerScreen(
                                         ) {
                                             vm.toggleDanmakuEnabled()
                                         }
+                                        if (playbackState.isHdrVideo) {
+                                            Spacer(Modifier.width(4.dp))
+                                            CompactPlayerAction(
+                                                if (hdrEnabled) Icons.Rounded.HdrOn else Icons.Rounded.HdrOff,
+                                                "HDR",
+                                                highlighted = hdrEnabled,
+                                                muted = !hdrEnabled,
+                                                bordered = true,
+                                            ) {
+                                                applyHdrToggle(!hdrEnabled)
+                                            }
+                                        }
                                     }
                                 }
                                 Row(
@@ -1219,6 +1354,17 @@ fun MobilePlayerScreen(
                                     horizontalArrangement = Arrangement.spacedBy(if (isFullscreen) 6.dp else 4.dp),
                                 ) {
                                     if (!isFullscreen) {
+                                        if (playbackState.isHdrVideo) {
+                                            CompactPlayerAction(
+                                                if (hdrEnabled) Icons.Rounded.HdrOn else Icons.Rounded.HdrOff,
+                                                "HDR",
+                                                highlighted = hdrEnabled,
+                                                muted = !hdrEnabled,
+                                                bordered = true,
+                                            ) {
+                                                applyHdrToggle(!hdrEnabled)
+                                            }
+                                        }
                                         CompactPlayerAction(
                                             if (danmakuEnabled) Icons.AutoMirrored.Rounded.SpeakerNotes else Icons.Rounded.SpeakerNotesOff,
                                             "弹幕",
@@ -1649,6 +1795,29 @@ fun MobilePlayerScreen(
                                     ).forEach { (mode, lbl) ->
                                         CinemaFilterPill(lbl, resizeMode == mode) {
                                             resizeMode = mode
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (playbackState.isHdrVideo) {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(
+                                            if (hdrEnabled) Icons.Rounded.HdrOn else Icons.Rounded.HdrOff,
+                                            null,
+                                            tint = CinemaTheme.AccentCyan,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("HDR", color = CinemaTheme.TextSecondary, fontSize = 13.sp)
+                                    }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        CinemaFilterPill("开启", hdrEnabled) {
+                                            if (!hdrEnabled) applyHdrToggle(true)
+                                        }
+                                        CinemaFilterPill("关闭", !hdrEnabled) {
+                                            if (hdrEnabled) applyHdrToggle(false)
                                         }
                                     }
                                 }

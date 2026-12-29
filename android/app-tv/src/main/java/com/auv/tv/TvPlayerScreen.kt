@@ -115,6 +115,7 @@ fun TvPlayerScreen(
     val lineProbes by vm.lineProbes.collectAsState()
     val follows by vm.follows.collectAsState()
     val danmakuEnabled by vm.danmakuEnabled.collectAsState()
+    val hdrEnabled by vm.hdrEnabled.collectAsState()
 
     val activeDetail = remember(liveDetail, detail) {
         liveDetail?.takeIf {
@@ -152,7 +153,13 @@ fun TvPlayerScreen(
 
     val failedLines = remember(activeDetail.vodId, episodeIndex) { mutableStateListOf<Int>() }
 
-    val player = remember { AuvMediaPlayer(context, isTvLowMem = true) }
+    val player = remember {
+        AuvMediaPlayer(
+            context = context,
+            isTvLowMem = true,
+            initialHdrEnabled = vm.hdrEnabled.value,
+        )
+    }
     val pState by player.state.collectAsState()
     var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -299,12 +306,13 @@ fun TvPlayerScreen(
         }
     }
 
-    LaunchedEffect(pState.isHdrVideo, playerViewRef) {
+    LaunchedEffect(pState.isHdrVideo, hdrEnabled, playerViewRef) {
         val win = activity?.window ?: return@LaunchedEffect
         PlayerHdrWindowPolicy.applyWindowHdrPolicy(
             window = win,
             surfaceView = playerViewRef?.videoSurfaceView as? SurfaceView,
             isHdrVideo = pState.isHdrVideo,
+            hdrEnabled = hdrEnabled,
         )
     }
 
@@ -652,6 +660,26 @@ fun TvPlayerScreen(
                                         )
                                     }
                                 }
+                                if (pState.isHdrVideo) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(if (hdrEnabled) TvCinema.AccentCyanSoft else Color(0x331B263B))
+                                            .border(
+                                                0.8.dp,
+                                                if (hdrEnabled) TvCinema.AccentCyanBorder else TvCinema.GlassBorder,
+                                                RoundedCornerShape(6.dp),
+                                            )
+                                            .padding(horizontal = 8.dp, vertical = 2.dp),
+                                    ) {
+                                        Text(
+                                            pState.hdrFormatLabel ?: "HDR",
+                                            color = if (hdrEnabled) TvCinema.AccentCyan else TvCinema.TextMuted,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                        )
+                                    }
+                                }
                                 if (throughputText.isNotEmpty()) {
                                     Text(
                                         throughputText,
@@ -944,6 +972,43 @@ fun TvPlayerScreen(
                                                     fontWeight = if (sel || focused) FontWeight.Bold else FontWeight.Medium,
                                                     modifier = Modifier.padding(horizontal = 22.dp, vertical = 8.dp),
                                                 )
+                                            }
+                                        }
+                                    }
+                                }
+                                if (pState.isHdrVideo) {
+                                    item {
+                                        Text("HDR", color = TvCinema.TextMuted, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                                        Spacer(Modifier.height(8.dp))
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            listOf(true to "开", false to "关").forEach { (enabledOpt, label) ->
+                                                val sel = hdrEnabled == enabledOpt
+                                                TvFocusCard(
+                                                    onClick = {
+                                                        if (hdrEnabled != enabledOpt) {
+                                                            vm.setHdrEnabled(enabledOpt)
+                                                            player.setHdrEnabled(enabledOpt)
+                                                            activity?.window?.let { win ->
+                                                                PlayerHdrWindowPolicy.applyWindowHdrPolicy(
+                                                                    window = win,
+                                                                    surfaceView = playerViewRef?.videoSurfaceView as? SurfaceView,
+                                                                    isHdrVideo = pState.isHdrVideo,
+                                                                    hdrEnabled = enabledOpt,
+                                                                )
+                                                            }
+                                                        }
+                                                    },
+                                                    selected = sel,
+                                                    cornerRadius = 999.dp,
+                                                ) { focused ->
+                                                    Text(
+                                                        label,
+                                                        color = if (sel || focused) TvCinema.AccentCyan else TvCinema.TextPrimary,
+                                                        fontSize = 14.sp,
+                                                        fontWeight = if (sel || focused) FontWeight.Bold else FontWeight.Medium,
+                                                        modifier = Modifier.padding(horizontal = 22.dp, vertical = 8.dp),
+                                                    )
+                                                }
                                             }
                                         }
                                     }

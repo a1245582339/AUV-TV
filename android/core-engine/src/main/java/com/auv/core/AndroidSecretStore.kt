@@ -85,6 +85,10 @@ class AndroidSecretStore(context: Context) : NativeSecretStoreCallback {
         get() = prefs.getBoolean(KEY_DANMAKU_ENABLED, true)
         set(value) = prefs.edit().putBoolean(KEY_DANMAKU_ENABLED, value).apply()
 
+    var hdrEnabled: Boolean
+        get() = prefs.getBoolean(KEY_HDR_ENABLED, true)
+        set(value) = prefs.edit().putBoolean(KEY_HDR_ENABLED, value).apply()
+
     // --- Personal Netdisk Multi-Device Sync Metadata ---
 
     @Synchronized
@@ -414,6 +418,7 @@ class AndroidSecretStore(context: Context) : NativeSecretStoreCallback {
         private const val KEY_SKIPPED_VERSION = "auv_skipped_update_version"
         private const val KEY_LAST_UPDATE_CHECK_AT = "auv_last_update_check_at_ms"
         private const val KEY_DANMAKU_ENABLED = "auv_danmaku_enabled"
+        private const val KEY_HDR_ENABLED = "auv_hdr_enabled"
         private const val KEY_CACHED_SUB = "auv_cached_subscription_v1"
         private const val KEY_WATCH_HISTORY = "auv_watch_history_v1"
         private const val KEY_FOLLOW_SERIES = "auv_follow_series_v1"
