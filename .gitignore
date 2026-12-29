@@ -40,3 +40,5 @@ playwright-report/
 
 # Unrelated sub-directory in local workspace
 miniprogram/
+
+android/.kotlin/
