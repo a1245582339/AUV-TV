@@ -24,6 +24,8 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -33,6 +35,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -166,9 +169,12 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -202,6 +208,7 @@ import com.auv.core.ApkUpdater
 import com.auv.core.AuvAnalytics
 import com.auv.core.AuvMediaPlayer
 import com.auv.core.CategoryCatalog
+import com.auv.core.CoverflowMath
 import com.auv.core.FollowedSeriesItem
 import com.auv.core.LoggedInSyncDrive
 import com.auv.core.NetdiskProviderResolver
@@ -2517,7 +2524,7 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
 
     val allItems = if (activeCat == null) payload.recommend else catItems
     val heroSlides = remember(activeCat, allItems) {
-        if (activeCat == null) allItems.take(5) else emptyList()
+        if (activeCat == null) allItems.take(7) else emptyList()
     }
     val gridItems = if (heroSlides.isNotEmpty() && allItems.size > heroSlides.size + 3) {
         allItems.drop(heroSlides.size)
@@ -2527,28 +2534,46 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
         allItems
     }
 
-    val pagerState = rememberPagerState(
-        initialPage = vm.homeHeroPageIndex.coerceIn(0, (heroSlides.size - 1).coerceAtLeast(0)),
-        pageCount = { heroSlides.size.coerceAtLeast(1) },
-    )
-    val isHeroDragged by pagerState.interactionSource.collectIsDraggedAsState()
-    val heroScope = rememberCoroutineScope()
+    var activeSlideIdx by remember { mutableIntStateOf(vm.homeHeroPageIndex) }
+    var interactionPaused by remember { mutableStateOf(false) }
+    var interactionPauseNonce by remember { mutableIntStateOf(0) }
+    var entranceActive by remember { mutableStateOf(true) }
 
-    LaunchedEffect(pagerState.currentPage) {
-        vm.homeHeroPageIndex = pagerState.currentPage
+    val safeSlideIdx = if (heroSlides.isNotEmpty()) ((activeSlideIdx % heroSlides.size) + heroSlides.size) % heroSlides.size else 0
+    val markHeroInteraction: () -> Unit = {
+        entranceActive = false
+        interactionPaused = true
+        interactionPauseNonce += 1
     }
 
-    LaunchedEffect(heroSlides.size, isHeroDragged) {
-        if (heroSlides.size > 1 && !isHeroDragged) {
+    LaunchedEffect(safeSlideIdx) {
+        vm.homeHeroPageIndex = safeSlideIdx
+    }
+
+    LaunchedEffect(heroSlides.isNotEmpty()) {
+        if (heroSlides.isNotEmpty() && entranceActive) {
+            delay(1_200L)
+            entranceActive = false
+        }
+    }
+
+    LaunchedEffect(interactionPauseNonce) {
+        if (interactionPauseNonce > 0) {
+            delay(CoverflowMath.INTERACTION_IDLE_RESUME_MS)
+            interactionPaused = false
+        }
+    }
+
+    LaunchedEffect(heroSlides.size, interactionPaused) {
+        if (heroSlides.size > 1 && !interactionPaused) {
             while (true) {
-                delay(5000L)
-                val next = (pagerState.currentPage + 1) % heroSlides.size
-                pagerState.animateScrollToPage(next)
+                delay(CoverflowMath.AUTO_ROTATE_INTERVAL_MS)
+                activeSlideIdx = (activeSlideIdx + 1) % heroSlides.size
             }
         }
     }
 
-    val currentHeroItem = heroSlides.getOrNull(pagerState.currentPage)
+    val currentHeroItem = heroSlides.getOrNull(safeSlideIdx)
 
     BackHandler(enabled = activeCat != null) {
         vm.selectCategory(null)
@@ -2560,10 +2585,11 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
             targetAmbient = Color(AmbientPalette.fallbackColorInt("${currentHeroItem.vodId}:${currentHeroItem.vodName}"))
         }
     }
-    val ambientColor by animateColorAsState(targetAmbient, tween(550), label = "mobileAmbient")
+    val ambientColor by animateColorAsState(targetAmbient, tween(650), label = "mobileAmbient")
 
     val cfg = LocalConfiguration.current
     val columns = if (cfg.screenWidthDp >= 720) 5 else if (cfg.screenWidthDp >= 540) 4 else 3
+    val fiveCardCoverflow = cfg.screenWidthDp >= 680
     val context = LocalContext.current
 
     val homeListState = vm.getHomeListState(activeSiteKey, activeCat)
@@ -2587,183 +2613,105 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
             verticalArrangement = Arrangement.spacedBy(16.dp),
             modifier = Modifier.fillMaxSize(),
         ) {
-            // FULL-BLEED CINEMA AMBIENT HERO CAROUSEL
+            // FRAMELESS 3D CURVED COVERFLOW POSTER STAGE
             item(key = "cinema_hero") {
+                val stageHeight = when {
+                    heroSlides.isEmpty() -> 112.dp
+                    fiveCardCoverflow -> 458.dp
+                    else -> 422.dp
+                }
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(if (heroSlides.isNotEmpty()) 434.dp else 112.dp),
+                        .height(stageHeight),
                 ) {
+                    // Flicker-free pre-mounted blurred ambient backdrop layers
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .background(
                                 Brush.verticalGradient(
-                                    0f to ambientColor.copy(alpha = 0.72f),
-                                    0.65f to ambientColor.copy(alpha = 0.26f),
+                                    0f to ambientColor.copy(alpha = 0.62f),
+                                    0.62f to ambientColor.copy(alpha = 0.22f),
                                     1f to CinemaTheme.BgCanvas,
                                 ),
-                            )
-                            .cinemaAmbientGlowOverlay(),
-                    )
-
-                    if (heroSlides.isNotEmpty()) {
-                        HorizontalPager(
-                            state = pagerState,
-                            modifier = Modifier.fillMaxSize(),
-                        ) { pageIdx ->
-                            val slide = heroSlides[pageIdx]
-                            val slideUrl = vm.repo.buildPosterProxyUrl(slide.vodPic)
-                            val slideFallbackKind = remember(slide.siteKey, slide.vodId, slide.siteName, slide.vodRemarks, sub) {
-                                PosterFallbackResolver.resolveForVod(slide, vm.findSiteByKey(slide.siteKey))
+                            ),
+                    ) {
+                        if (heroSlides.isNotEmpty()) {
+                            heroSlides.forEachIndexed { idx, slide ->
+                                val slideUrl = vm.repo.buildPosterProxyUrl(slide.vodPic)
+                                val layerAlpha by animateFloatAsState(
+                                    targetValue = if (idx == safeSlideIdx) 0.46f else 0f,
+                                    animationSpec = tween(650, easing = MobileCoverflowEase),
+                                    label = "cfAmbient_$idx",
+                                )
+                                if (slideUrl.isNotBlank()) {
+                                    AsyncImage(
+                                        model = ImageRequest.Builder(context)
+                                            .data(slideUrl)
+                                            .crossfade(false)
+                                            .allowHardware(false)
+                                            .build(),
+                                        contentDescription = null,
+                                        contentScale = ContentScale.Crop,
+                                        onSuccess = { res ->
+                                            if (idx == safeSlideIdx) {
+                                                val bmp = runCatching { res.result.drawable.toBitmap(64, 64) }.getOrNull()
+                                                if (bmp != null) {
+                                                    targetAmbient = Color(AmbientPalette.extractAmbientColorInt(bmp, slide.vodId))
+                                                }
+                                            }
+                                        },
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .then(
+                                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Modifier.blur(42.dp)
+                                                else Modifier,
+                                            )
+                                            .alpha(layerAlpha),
+                                    )
+                                }
                             }
-                            val score = extractPosterScore(slide.vodScore, slide.vodRemarks)
-
                             Box(
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .clickable { vm.openVodItem(slide) },
-                            ) {
-                                CinemaPosterImage(
-                                    posterUrl = slideUrl,
-                                    contentDescription = slide.vodName,
-                                    fallbackKind = slideFallbackKind,
-                                    contentScale = ContentScale.Crop,
-                                    allowHardware = false,
-                                    onSuccessBitmap = { bmp ->
-                                        if (pageIdx == pagerState.currentPage) {
-                                            targetAmbient = Color(AmbientPalette.extractAmbientColorInt(bmp, slide.vodId))
-                                        }
-                                    },
-                                    modifier = Modifier.fillMaxSize(),
-                                )
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .background(
-                                            Brush.verticalGradient(
-                                                0f to Color(0x880B0F19),
-                                                0.32f to ambientColor.copy(alpha = 0.22f),
-                                                0.68f to Color(0xD90B0F19),
-                                                1f to CinemaTheme.BgCanvas,
-                                            ),
-                                        )
-                                        .cinemaAmbientGlowOverlay(),
-                                )
-
-                                Column(
-                                    modifier = Modifier
-                                        .align(Alignment.BottomStart)
-                                        .fillMaxWidth()
-                                        .padding(start = 18.dp, end = 18.dp, top = 16.dp, bottom = 36.dp),
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(999.dp))
-                                                .background(Color(0x990B0F19))
-                                                .background(CinemaTheme.WarmBadgeBg)
-                                                .border(0.75.dp, CinemaTheme.WarmBadgeBorder, RoundedCornerShape(999.dp))
-                                                .padding(horizontal = 10.dp, vertical = 3.dp),
-                                        ) {
-                                            Text(
-                                                text = if (sub == null) "今日精选" else "$activeSiteName · 精选",
-                                                color = CinemaTheme.WarmBadgeText,
-                                                fontSize = 11.5.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                letterSpacing = 0.5.sp,
-                                            )
-                                        }
-                                        if (score != null) {
-                                            Row(
-                                                modifier = Modifier
-                                                    .clip(RoundedCornerShape(999.dp))
-                                                    .background(Color(0x990B0F19))
-                                                    .background(CinemaTheme.WarmBadgeBg)
-                                                    .border(0.75.dp, CinemaTheme.WarmBadgeBorder, RoundedCornerShape(999.dp))
-                                                    .padding(horizontal = 8.dp, vertical = 3.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                            ) {
-                                                Icon(Icons.Rounded.Star, null, tint = CinemaTheme.WarmBadgeText, modifier = Modifier.size(11.dp))
-                                                Spacer(Modifier.width(3.dp))
-                                                Text(
-                                                    text = score,
-                                                    color = CinemaTheme.WarmBadgeText,
-                                                    fontSize = 11.5.sp,
-                                                    fontWeight = FontWeight.Bold,
-                                                )
-                                            }
-                                        }
-                                    }
-                                    Spacer(Modifier.height(7.dp))
-                                    Text(
-                                        text = slide.vodName,
-                                        color = CinemaTheme.TextPrimary,
-                                        fontSize = 27.sp,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        lineHeight = 32.sp,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    slide.vodRemarks?.takeIf { it.isNotBlank() }?.let { rem ->
-                                        Spacer(Modifier.height(4.dp))
-                                        Text(rem, color = CinemaTheme.TextSecondary, fontSize = 12.5.sp, maxLines = 1)
-                                    }
-                                    Spacer(Modifier.height(14.dp))
-                                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                        WhitePrimaryPill(
-                                            label = if (sub != null) "立即观看" else "全网检索",
-                                            icon = Icons.Rounded.PlayArrow,
-                                            onClick = { vm.openVodItem(slide) },
-                                        )
-                                        FrostedGlassPill(
-                                            label = if (sub == null) "配置订阅源" else "切换片源",
-                                            onClick = { if (sub == null) vm.selectTab(MobileTab.SETTINGS) else showSiteSheet = true },
-                                        )
-                                    }
-                                }
-                            }
+                                    .background(
+                                        Brush.verticalGradient(
+                                            0f to Color(0x440B0F19),
+                                            0.46f to Color(0x1F0B0F19),
+                                            0.90f to Color(0xE80B0F19),
+                                            1f to CinemaTheme.BgCanvas,
+                                        ),
+                                    ),
+                            )
                         }
+                    }
 
-                        // Carousel Pill Indicators
-                        if (heroSlides.size > 1) {
-                            Row(
-                                modifier = Modifier
-                                    .align(Alignment.BottomCenter)
-                                    .padding(bottom = 10.dp)
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .background(Color(0x7A0B0F19))
-                                    .border(0.6.dp, Color(0x2894E2FF), RoundedCornerShape(999.dp))
-                                    .padding(horizontal = 10.dp, vertical = 5.dp),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                repeat(heroSlides.size) { idx ->
-                                    val active = idx == pagerState.currentPage
-                                    val dotWidth by animateDpAsState(
-                                        targetValue = if (active) 20.dp else 6.dp,
-                                        animationSpec = tween(220),
-                                        label = "heroDotW",
-                                    )
-                                    Box(
-                                        modifier = Modifier
-                                            .height(6.dp)
-                                            .width(dotWidth)
-                                            .clip(RoundedCornerShape(999.dp))
-                                            .then(
-                                                if (active) Modifier.background(CinemaTheme.ProgressGradientBrush)
-                                                else Modifier.background(Color(0x59F4F7FC)),
-                                            )
-                                            .clickable {
-                                                heroScope.launch { pagerState.animateScrollToPage(idx) }
-                                            },
-                                    )
-                                }
-                            }
-                        }
+                    if (heroSlides.isNotEmpty()) {
+                        MobileCoverflowDeck(
+                            slides = heroSlides,
+                            activeIndex = safeSlideIdx,
+                            fiveCardMode = fiveCardCoverflow,
+                            entranceActive = entranceActive,
+                            vm = vm,
+                            sub = sub,
+                            onStep = { delta ->
+                                markHeroInteraction()
+                                activeSlideIdx = (safeSlideIdx + delta + heroSlides.size) % heroSlides.size
+                            },
+                            onSelectCenter = { slide ->
+                                markHeroInteraction()
+                                vm.openVodItem(slide)
+                            },
+                            onSelectIndex = { idx ->
+                                markHeroInteraction()
+                                activeSlideIdx = idx
+                            },
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .statusBarsPadding()
+                                .padding(top = 56.dp, bottom = 10.dp),
+                        )
                     }
 
                     // Floating Frosted Top Navigation Bar
@@ -3024,6 +2972,226 @@ private fun MobileHomeScreen(vm: MobileViewModel) {
                     }
                 }
                 Spacer(Modifier.height(16.dp))
+            }
+        }
+    }
+}
+
+private val MobileCoverflowEase = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
+
+@Composable
+private fun MobileCoverflowDeck(
+    slides: List<VodItem>,
+    activeIndex: Int,
+    fiveCardMode: Boolean,
+    entranceActive: Boolean,
+    vm: MobileViewModel,
+    sub: com.auv.core.TvBoxSubscription?,
+    onStep: (Int) -> Unit,
+    onSelectCenter: (VodItem) -> Unit,
+    onSelectIndex: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val density = LocalDensity.current
+    val cardW = if (fiveCardMode) 224.dp else 204.dp
+    val cardH = if (fiveCardMode) 336.dp else 306.dp
+    val cardHPx = with(density) { cardH.toPx() }
+    val spreadX1Dp = if (fiveCardMode) 182f else 136f
+    val spreadX2Dp = if (fiveCardMode) 322f else 248f
+    val swipeThresholdPx = with(density) { 36.dp.toPx() }
+    val latestOnStep by androidx.compose.runtime.rememberUpdatedState(onStep)
+
+    Box(
+        modifier = modifier
+            .pointerInput(slides.size) {
+                if (slides.size <= 1) return@pointerInput
+                var accumX = 0f
+                var stepped = false
+                detectHorizontalDragGestures(
+                    onDragStart = {
+                        accumX = 0f
+                        stepped = false
+                    },
+                    onHorizontalDrag = { change, dragAmount ->
+                        change.consume()
+                        accumX += dragAmount
+                        if (!stepped && kotlin.math.abs(accumX) >= swipeThresholdPx) {
+                            stepped = true
+                            latestOnStep(if (accumX < 0f) 1 else -1)
+                        }
+                    },
+                )
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        slides.forEachIndexed { idx, slide ->
+            val offset = CoverflowMath.circularOffset(idx, activeIndex, slides.size)
+            val pose = CoverflowMath.resolveSlotPose(
+                offset = offset,
+                fiveCardMode = fiveCardMode,
+                spreadX1Dp = spreadX1Dp,
+                spreadX2Dp = spreadX2Dp,
+            )
+            val txDp by animateFloatAsState(pose.translationXDp, tween(500, easing = MobileCoverflowEase), label = "mCfTx_$idx")
+            val tyDp by animateFloatAsState(pose.translationYDp, tween(500, easing = MobileCoverflowEase), label = "mCfTy_$idx")
+            val scale by animateFloatAsState(pose.scale, tween(500, easing = MobileCoverflowEase), label = "mCfScale_$idx")
+            val rotY by animateFloatAsState(pose.rotationYDeg, tween(500, easing = MobileCoverflowEase), label = "mCfRy_$idx")
+            val cardAlpha by animateFloatAsState(pose.alpha, tween(440), label = "mCfAlpha_$idx")
+            val dimAlpha by animateFloatAsState(pose.dimOverlayAlpha, tween(440), label = "mCfDim_$idx")
+            val captionAlpha by animateFloatAsState(if (offset == 0) 1f else 0f, tween(340), label = "mCfCap_$idx")
+
+            val initialPose = remember(idx, fiveCardMode) {
+                CoverflowMath.resolveSlotPose(
+                    offset = CoverflowMath.circularOffset(idx, activeIndex, slides.size),
+                    fiveCardMode = fiveCardMode,
+                    spreadX1Dp = spreadX1Dp,
+                    spreadX2Dp = spreadX2Dp,
+                )
+            }
+            val entranceProgress = remember(idx) { Animatable(if (entranceActive && initialPose.visible) 0f else 1f) }
+            LaunchedEffect(entranceActive) {
+                if (!entranceActive) {
+                    entranceProgress.snapTo(1f)
+                } else if (initialPose.visible && entranceProgress.value < 1f) {
+                    entranceProgress.animateTo(
+                        targetValue = 1f,
+                        animationSpec = tween(
+                            durationMillis = CoverflowMath.ENTRANCE_DURATION_MS,
+                            delayMillis = initialPose.entryDelayMs,
+                            easing = MobileCoverflowEase,
+                        ),
+                    )
+                }
+            }
+
+            if (CoverflowMath.isRenderableOffset(offset, fiveCardMode) || cardAlpha > 0.01f) {
+                val frame = CoverflowMath.evaluateEntranceFrame(
+                    baseTxPx = with(density) { txDp.dp.toPx() },
+                    baseTyPx = with(density) { tyDp.dp.toPx() },
+                    baseScale = scale,
+                    baseRotationYDeg = rotY,
+                    baseHingeRollDeg = initialPose.hingeRollDeg,
+                    baseAlpha = cardAlpha,
+                    cardHeightPx = cardHPx,
+                    easedProgress = entranceProgress.value,
+                )
+                val slideUrl = vm.repo.buildPosterProxyUrl(slide.vodPic)
+                val slideFallbackKind = remember(slide.siteKey, slide.vodId, slide.siteName, slide.vodRemarks, sub) {
+                    PosterFallbackResolver.resolveForVod(slide, vm.findSiteByKey(slide.siteKey))
+                }
+                val score = extractPosterScore(slide.vodScore, slide.vodRemarks)
+                val cleanRemark = CoverflowMath.cleanCaptionRemark(slide.vodRemarks, score)
+                val cardShape = RoundedCornerShape(18.dp)
+                val isCenter = offset == 0
+
+                Box(
+                    modifier = Modifier
+                        .zIndex(pose.zIndex)
+                        .width(cardW)
+                        .height(cardH)
+                        .graphicsLayer {
+                            translationX = frame.translationXPx
+                            translationY = frame.translationYPx
+                            scaleX = frame.scale
+                            scaleY = frame.scale
+                            rotationX = frame.rotationXDeg
+                            rotationY = frame.rotationYDeg
+                            rotationZ = frame.rotationZDeg
+                            alpha = frame.alpha
+                            cameraDistance = 16f * density.density
+                        }
+                        .shadow(if (isCenter) 26.dp else 12.dp, cardShape)
+                        .clip(cardShape)
+                        .background(Color(0xFF12192A))
+                        .clickable(
+                            enabled = pose.visible,
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                        ) {
+                            if (isCenter) onSelectCenter(slide) else onSelectIndex(idx)
+                        },
+                ) {
+                    CinemaPosterImage(
+                        posterUrl = slideUrl,
+                        contentDescription = slide.vodName,
+                        fallbackKind = slideFallbackKind,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    if (dimAlpha > 0.01f) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color.Black.copy(alpha = dimAlpha)),
+                        )
+                    }
+                    if (captionAlpha > 0.01f) {
+                        Column(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth()
+                                .alpha(captionAlpha)
+                                .background(
+                                    Brush.verticalGradient(
+                                        0f to Color.Transparent,
+                                        0.38f to Color(0x8C060A12),
+                                        0.86f to Color(0xEB060A12),
+                                        1f to Color(0xF8060A12),
+                                    ),
+                                )
+                                .padding(start = 14.dp, end = 14.dp, top = 46.dp, bottom = 14.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Text(
+                                text = slide.vodName,
+                                color = Color.White,
+                                fontSize = 17.5.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                lineHeight = 22.sp,
+                                textAlign = TextAlign.Center,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (score != null || cleanRemark.isNotBlank()) {
+                                Spacer(Modifier.height(4.dp))
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    if (score != null) {
+                                        Text(
+                                            text = "★ $score",
+                                            color = Color(0xFFFFB56B),
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                        )
+                                    }
+                                    if (score != null && cleanRemark.isNotBlank()) {
+                                        Text("·", color = Color(0x7AE2E8F0), fontSize = 12.sp)
+                                    }
+                                    if (cleanRemark.isNotBlank()) {
+                                        Text(
+                                            text = cleanRemark,
+                                            color = Color(0xD6E2E8F0),
+                                            fontSize = 12.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .matchParentSize()
+                            .border(
+                                width = 1.dp,
+                                color = if (isCenter) Color(0x4894E2FF) else Color(0x24FFFFFF),
+                                shape = cardShape,
+                            ),
+                    )
+                }
             }
         }
     }

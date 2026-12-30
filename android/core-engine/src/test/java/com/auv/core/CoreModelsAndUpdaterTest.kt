@@ -1303,4 +1303,76 @@ class CoreModelsAndUpdaterTest {
         assertEquals("90秒", VodSkipPolicy.formatBadgeLabel(90))
         assertEquals("关闭", VodSkipPolicy.formatBadgeLabel(0))
     }
+
+    @Test
+    fun coverflowMathProvidesSymmetricCurvedSlotsAndElevatedPerCardAngledFoldDown() {
+        // Circular wraparound across 7 slides
+        assertEquals(0, CoverflowMath.circularOffset(0, 0, 7))
+        assertEquals(1, CoverflowMath.circularOffset(1, 0, 7))
+        assertEquals(-1, CoverflowMath.circularOffset(6, 0, 7))
+        assertEquals(-2, CoverflowMath.circularOffset(5, 0, 7))
+        assertEquals(2, CoverflowMath.circularOffset(2, 0, 7))
+
+        val center = CoverflowMath.resolveSlotPose(0, fiveCardMode = true, spreadX1Dp = 168f, spreadX2Dp = 302f)
+        val left1 = CoverflowMath.resolveSlotPose(-1, fiveCardMode = true, spreadX1Dp = 168f, spreadX2Dp = 302f)
+        val right1 = CoverflowMath.resolveSlotPose(1, fiveCardMode = true, spreadX1Dp = 168f, spreadX2Dp = 302f)
+        val left2 = CoverflowMath.resolveSlotPose(-2, fiveCardMode = true, spreadX1Dp = 168f, spreadX2Dp = 302f)
+        val right2 = CoverflowMath.resolveSlotPose(2, fiveCardMode = true, spreadX1Dp = 168f, spreadX2Dp = 302f)
+
+        // Distinct per-card hinge angles aligned symmetrically with curved slots
+        assertEquals(0f, center.hingeRollDeg)
+        assertEquals(-left1.hingeRollDeg, right1.hingeRollDeg)
+        assertEquals(-left2.hingeRollDeg, right2.hingeRollDeg)
+        assertTrue(left2.hingeRollDeg > left1.hingeRollDeg && left1.hingeRollDeg > 0f)
+        assertEquals(-left1.rotationYDeg, right1.rotationYDeg)
+        assertEquals(-left2.rotationYDeg, right2.rotationYDeg)
+
+        // Mid-flight entrance frame: positive face-up pitch, elevated negative Y swing, distinct angled axes
+        val midCenter = CoverflowMath.evaluateEntranceFrame(
+            baseTxPx = 0f,
+            baseTyPx = 0f,
+            baseScale = center.scale,
+            baseRotationYDeg = center.rotationYDeg,
+            baseHingeRollDeg = center.hingeRollDeg,
+            baseAlpha = center.alpha,
+            cardHeightPx = 372f,
+            easedProgress = 0.4f,
+        )
+        val midLeft2 = CoverflowMath.evaluateEntranceFrame(
+            baseTxPx = -302f,
+            baseTyPx = 24f,
+            baseScale = left2.scale,
+            baseRotationYDeg = left2.rotationYDeg,
+            baseHingeRollDeg = left2.hingeRollDeg,
+            baseAlpha = left2.alpha,
+            cardHeightPx = 372f,
+            easedProgress = 0.4f,
+        )
+        assertTrue(midCenter.rotationXDeg > 30f) // Face-up positive pitch
+        assertTrue(midCenter.translationYPx < -100f) // Elevated overhead swing
+        assertEquals(0f, midCenter.rotationZDeg)
+        assertTrue(midLeft2.rotationZDeg > 5f) // Outer left card tilts around steeper angled axis
+        assertTrue(midLeft2.translationXPx < -302f) // Sweeps inward from upper-left arc
+
+        // Settled frame collapses identically to resting pose (zero jump/bounce)
+        val settled = CoverflowMath.evaluateEntranceFrame(
+            baseTxPx = -302f,
+            baseTyPx = 24f,
+            baseScale = left2.scale,
+            baseRotationYDeg = left2.rotationYDeg,
+            baseHingeRollDeg = left2.hingeRollDeg,
+            baseAlpha = left2.alpha,
+            cardHeightPx = 372f,
+            easedProgress = 1f,
+        )
+        assertEquals(-302f, settled.translationXPx)
+        assertEquals(24f, settled.translationYPx)
+        assertEquals(left2.scale, settled.scale)
+        assertEquals(0f, settled.rotationXDeg)
+        assertEquals(left2.rotationYDeg, settled.rotationYDeg)
+        assertEquals(0f, settled.rotationZDeg)
+        assertEquals(left2.alpha, settled.alpha)
+
+        assertEquals("新片", CoverflowMath.cleanCaptionRemark("豆瓣 8.9 · 新片", "8.9"))
+    }
 }
