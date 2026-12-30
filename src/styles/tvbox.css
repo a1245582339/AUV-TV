@@ -440,6 +440,7 @@ a:focus-visible {
   width: 54px;
   height: 54px;
   border-radius: 15px;
+  overflow: hidden;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -447,6 +448,18 @@ a:focus-visible {
   border: 1px solid rgba(148, 226, 255, 0.32);
   box-shadow: 0 8px 20px rgba(4, 8, 18, 0.42);
   color: #ffffff;
+}
+
+.tv-poster-fallback-medallion.is-brand-img {
+  background: #ffffff;
+  border-color: rgba(255, 255, 255, 0.24);
+}
+
+.tv-fallback-brand-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
 }
 
 .tv-poster-placeholder.is-compact .tv-poster-fallback-medallion {
@@ -9528,90 +9541,42 @@ body,
   min-width: 0;
 }
 
-/* Authentic Brand-Colored Netdisk Badges */
+/* Authentic Official Brand Netdisk Badges */
 .tv-netdisk-brand-icon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
+  overflow: hidden;
   border-radius: 9px;
-  color: #ffffff;
-  font-weight: 900;
-  line-height: 1;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25);
+  background: #ffffff;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.22);
 }
 
 .tv-netdisk-brand-icon.is-sm {
   width: 20px;
   height: 20px;
-  border-radius: 6px;
+  border-radius: 5px;
 }
 
 .tv-netdisk-brand-icon.is-md {
   width: 34px;
   height: 34px;
-  border-radius: 10px;
+  border-radius: 9px;
 }
 
 .tv-netdisk-brand-icon.is-lg {
   width: 40px;
   height: 40px;
-  border-radius: 12px;
+  border-radius: 11px;
 }
 
-.tv-netdisk-brand-icon.is-quark {
-  background: linear-gradient(135deg, #2563eb 0%, #6d28d9 100%);
-  border: 1px solid rgba(147, 197, 253, 0.5);
-}
-
-.tv-netdisk-brand-icon.is-uc {
-  background: linear-gradient(135deg, #ff6a00 0%, #ff9500 100%);
-  border: 1px solid rgba(253, 186, 116, 0.55);
-}
-
-.tv-netdisk-brand-icon.is-baidu {
-  background: linear-gradient(135deg, #1d4ed8 0%, #0284c7 100%);
-  border: 1px solid rgba(125, 211, 252, 0.5);
-}
-
-.tv-netdisk-brand-icon.is-ali {
-  background: linear-gradient(135deg, #446df6 0%, #06b6d4 100%);
-  border: 1px solid rgba(103, 232, 249, 0.5);
-}
-
-.tv-netdisk-brand-icon.is-pan123 {
-  background: linear-gradient(135deg, #1677ff 0%, #38bdf8 100%);
-  border: 1px solid rgba(125, 211, 252, 0.5);
-}
-
-.tv-netdisk-brand-icon.is-bili {
-  background: linear-gradient(135deg, #fb7299 0%, #ec4899 100%);
-  border: 1px solid rgba(251, 182, 206, 0.55);
-}
-
-.tv-netdisk-brand-svg {
-  width: 70%;
-  height: 70%;
+.tv-netdisk-brand-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
   display: block;
-}
-
-.tv-netdisk-brand-mono {
-  font-size: 13px;
-  letter-spacing: -0.04em;
-  font-weight: 900;
-  color: #ffffff;
-}
-
-.tv-netdisk-brand-icon.is-sm .tv-netdisk-brand-mono {
-  font-size: 8.5px;
-}
-
-.tv-netdisk-brand-icon.is-sm .tv-netdisk-brand-mono.is-123 {
-  font-size: 7.5px;
-}
-
-.tv-netdisk-brand-icon.is-md .tv-netdisk-brand-mono.is-123 {
-  font-size: 11px;
 }
 
 /* In-App Official Docs WebView Modal (Privacy Policy / About Us) */

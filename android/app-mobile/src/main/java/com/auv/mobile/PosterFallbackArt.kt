@@ -2,6 +2,7 @@ package com.auv.mobile
 
 import android.graphics.Bitmap
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -37,6 +38,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -158,16 +160,35 @@ fun CinemaPosterFallbackCanvas(
             verticalArrangement = Arrangement.Center,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
         ) {
-            val badgeShape = RoundedCornerShape((medallionSize.value * 0.28f).dp)
+            val badgeShape = RoundedCornerShape((medallionSize.value * 0.26f).dp)
+            val brandLogoRes = remember(kind) { AuvOfficialLinks.netdiskLogoDrawableRes(kind) }
             Box(
                 modifier = Modifier
                     .size(medallionSize)
                     .clip(badgeShape)
-                    .background(palette.medallionBrush)
-                    .border(0.9.dp, palette.medallionBorder, badgeShape),
+                    .then(
+                        if (brandLogoRes != null) {
+                            Modifier
+                                .background(Color.White)
+                                .border(0.85.dp, Color(0x3DFFFFFF), badgeShape)
+                        } else {
+                            Modifier
+                                .background(palette.medallionBrush)
+                                .border(0.9.dp, palette.medallionBorder, badgeShape)
+                        },
+                    ),
                 contentAlignment = Alignment.Center,
             ) {
-                MobileFallbackEmblem(kind = kind, size = medallionSize * 0.68f)
+                if (brandLogoRes != null) {
+                    Image(
+                        painter = painterResource(id = brandLogoRes),
+                        contentDescription = kind.label,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else {
+                    MobileFallbackEmblem(kind = kind, size = medallionSize * 0.68f)
+                }
             }
             if (!isTiny) {
                 Spacer(Modifier.height(if (isCompact) 6.dp else 9.dp))
@@ -294,135 +315,29 @@ private fun MobileFallbackEmblem(kind: PosterFallbackKind, size: Dp) {
         PosterFallbackKind.AUV_APP -> {
             AuvBrandMark(size = size)
         }
-        PosterFallbackKind.QUARK -> {
-            // Quark distinctive orbital ring + luminous core + tail
-            Canvas(modifier = Modifier.size(size)) {
-                val w = this.size.width
-                val h = this.size.height
-                val stroke = w * 0.13f
-                drawCircle(
-                    color = Color.White,
-                    radius = w * 0.30f,
-                    center = Offset(w * 0.48f, h * 0.48f),
-                    style = Stroke(width = stroke),
+        else -> {
+            val logoRes = remember(kind) { AuvOfficialLinks.netdiskLogoDrawableRes(kind) }
+            if (logoRes != null) {
+                Image(
+                    painter = painterResource(id = logoRes),
+                    contentDescription = kind.label,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.size(size),
                 )
-                rotate(degrees = -28f, pivot = Offset(w * 0.50f, h * 0.50f)) {
-                    drawOval(
-                        color = Color(0xCC67E8F9),
-                        topLeft = Offset(w * 0.06f, h * 0.33f),
-                        size = Size(w * 0.88f, h * 0.34f),
-                        style = Stroke(width = stroke * 0.72f),
-                    )
-                }
-                drawLine(
-                    color = Color.White,
-                    start = Offset(w * 0.62f, h * 0.62f),
-                    end = Offset(w * 0.84f, h * 0.84f),
-                    strokeWidth = stroke,
-                    cap = StrokeCap.Round,
+            } else {
+                Icon(
+                    imageVector = Icons.Rounded.Cloud,
+                    contentDescription = kind.label,
+                    tint = Color.White,
+                    modifier = Modifier.size(size * 0.92f),
                 )
             }
-        }
-        PosterFallbackKind.UC -> {
-            Text(
-                text = "UC",
-                color = Color.White,
-                fontSize = (size.value * 0.54f).sp,
-                fontWeight = FontWeight.Black,
-                letterSpacing = (-0.5).sp,
-            )
-        }
-        PosterFallbackKind.BAIDU -> {
-            // Baidu cloud silhouette with red accent dot
-            Canvas(modifier = Modifier.size(size)) {
-                val w = this.size.width
-                val h = this.size.height
-                val stroke = w * 0.11f
-                drawCircle(
-                    color = Color.White,
-                    radius = w * 0.24f,
-                    center = Offset(w * 0.36f, h * 0.56f),
-                    style = Stroke(width = stroke),
-                )
-                drawCircle(
-                    color = Color.White,
-                    radius = w * 0.20f,
-                    center = Offset(w * 0.66f, h * 0.56f),
-                    style = Stroke(width = stroke),
-                )
-                drawCircle(
-                    color = Color(0xFFFF4D4F),
-                    radius = w * 0.13f,
-                    center = Offset(w * 0.52f, h * 0.34f),
-                )
-            }
-        }
-        PosterFallbackKind.ALI -> {
-            // Aliyun Drive clean rounded cloud-arc emblem
-            Canvas(modifier = Modifier.size(size)) {
-                val w = this.size.width
-                val h = this.size.height
-                val stroke = w * 0.12f
-                drawRoundRect(
-                    color = Color.White,
-                    topLeft = Offset(w * 0.12f, h * 0.36f),
-                    size = Size(w * 0.76f, h * 0.42f),
-                    cornerRadius = CornerRadius(h * 0.21f, h * 0.21f),
-                    style = Stroke(width = stroke),
-                )
-                drawArc(
-                    color = Color.White,
-                    startAngle = 195f,
-                    sweepAngle = 150f,
-                    useCenter = false,
-                    topLeft = Offset(w * 0.26f, h * 0.16f),
-                    size = Size(w * 0.48f, h * 0.46f),
-                    style = Stroke(width = stroke, cap = StrokeCap.Round),
-                )
-            }
-        }
-        PosterFallbackKind.PAN123 -> {
-            Text(
-                text = "123",
-                color = Color.White,
-                fontSize = (size.value * 0.44f).sp,
-                fontWeight = FontWeight.Black,
-                letterSpacing = (-0.6).sp,
-            )
-        }
-        PosterFallbackKind.XUNLEI -> {
-            // Lightning bolt mark
-            Canvas(modifier = Modifier.size(size)) {
-                val w = this.size.width
-                val h = this.size.height
-                val bolt = Path().apply {
-                    moveTo(w * 0.58f, h * 0.10f)
-                    lineTo(w * 0.22f, h * 0.54f)
-                    lineTo(w * 0.48f, h * 0.54f)
-                    lineTo(w * 0.38f, h * 0.90f)
-                    lineTo(w * 0.78f, h * 0.44f)
-                    lineTo(w * 0.52f, h * 0.44f)
-                    close()
-                }
-                drawPath(bolt, color = Color.White)
-            }
-        }
-        PosterFallbackKind.TIANYI,
-        PosterFallbackKind.YIDONG,
-        PosterFallbackKind.GENERIC_NETDISK,
-        -> {
-            Icon(
-                imageVector = Icons.Rounded.Cloud,
-                contentDescription = kind.label,
-                tint = Color.White,
-                modifier = Modifier.size(size * 0.92f),
-            )
         }
     }
 }
 
 /**
- * Compact authentic brand-colored icon badge for each netdisk provider (Quark, UC, Baidu, Ali, 123).
+ * Official bundled brand logo badge for each netdisk provider (Quark, UC, Baidu, Ali, 123).
  * Used in Settings account rows and multi-device sync drive pickers.
  */
 @Composable
@@ -431,18 +346,21 @@ fun MobileNetdiskBrandBadge(
     size: Dp = 36.dp,
     modifier: Modifier = Modifier,
 ) {
-    val kind = remember(provider) { AuvOfficialLinks.toFallbackKind(provider) }
-    val palette = remember(kind) { mobileFallbackPalette(kind) }
-    val cornerRadius = (size.value * 0.28f).dp
-    val shape = RoundedCornerShape(cornerRadius)
+    val logoRes = remember(provider) { AuvOfficialLinks.netdiskLogoDrawableRes(provider) }
+    val shape = RoundedCornerShape((size.value * 0.25f).dp)
     Box(
         modifier = modifier
             .size(size)
             .clip(shape)
-            .background(palette.medallionBrush)
-            .border(0.85.dp, palette.medallionBorder, shape),
+            .background(Color.White)
+            .border(0.6.dp, Color(0x2EFFFFFF), shape),
         contentAlignment = Alignment.Center,
     ) {
-        MobileFallbackEmblem(kind = kind, size = size * 0.68f)
+        Image(
+            painter = painterResource(id = logoRes),
+            contentDescription = provider.displayName,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize(),
+        )
     }
 }

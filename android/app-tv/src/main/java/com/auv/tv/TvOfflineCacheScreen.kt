@@ -360,7 +360,7 @@ fun TvOfflineCacheStage(
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Icon(Icons.Rounded.Storage, null, tint = TvCinema.AccentCyan, modifier = Modifier.size(15.dp))
                         Text(
-                            "已缓存 ${OfflineCacheFormatting.formatBytes(vaultUsedBytes)} · 剩余可用 ${OfflineCacheFormatting.formatBytes(deviceAvailBytes)} · 仅本应用可播",
+                            "已缓存 ${OfflineCacheFormatting.formatBytes(vaultUsedBytes)} · 剩余可用 ${OfflineCacheFormatting.formatBytes(deviceAvailBytes)}",
                             color = TvCinema.TextMuted,
                             fontSize = 13.sp,
                         )
@@ -418,10 +418,10 @@ fun TvOfflineCacheStage(
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Icon(Icons.Rounded.FolderOff, null, tint = TvCinema.TextMuted, modifier = Modifier.size(56.dp))
                     Spacer(Modifier.height(14.dp))
-                    Text("还没有离线缓存视频", color = TvCinema.TextPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                    Text("暂无离线缓存", color = TvCinema.TextPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold)
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        "播放时按遥控器上键打开「播放设置 → 缓存剧集」，即可离线保存到本机，无网也能随时看。",
+                        "播放时按遥控器上键选择「缓存剧集」即可离线观看",
                         color = TvCinema.TextMuted,
                         fontSize = 14.sp,
                     )

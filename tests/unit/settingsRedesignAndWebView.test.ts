@@ -87,11 +87,23 @@ describe('Settings Reorganization, Brand Netdisk Icons & In-App Legal/About WebV
     const cloudCard = container.querySelector('[data-testid="settings-cloud-accounts-card"]') as HTMLElement;
     expect(cloudCard.querySelector('[data-testid="multi-device-sync-card-settings"]')).not.toBeNull();
 
-    // All 5 netdisks display their distinct brand icon badges (in both account cards & sync options)
+    // All 5 netdisks display their real bundled official brand PNG logos (<img>, never hand-drawn SVGs)
     for (const provider of ['quark', 'uc', 'baidu', 'ali', 'pan123']) {
       const icons = cloudCard.querySelectorAll(`[data-testid="netdisk-brand-icon-${provider}"]`);
       expect(icons.length).toBeGreaterThanOrEqual(2);
+      icons.forEach((el) => {
+        const img = el.querySelector('img');
+        expect(img).not.toBeNull();
+        expect(img?.getAttribute('src')).toBeTruthy();
+        expect(el.querySelector('svg')).toBeNull();
+      });
     }
+
+    // Auto-update row must NOT contain manual-style frequency description copy
+    const autoUpdateRow = container.querySelector('[data-testid="settings-auto-update-row"]') as HTMLElement | null;
+    expect(autoUpdateRow?.textContent || '').not.toContain('每 2 天');
+    expect(container.textContent || '').not.toContain('加密分片仅本应用可播');
+    expect(container.textContent || '').not.toContain('仅本应用可播');
 
     // Clicking 访问官网 invokes the system default browser opener with DOCS_SITE_URL
     const officialBtn = container.querySelector('[data-testid="desktop-docs-btn"]') as HTMLButtonElement;

@@ -5065,10 +5065,7 @@ private fun MobileSettingsScreen(
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                     SettingsIconBadge(Icons.Rounded.Autorenew)
                     Spacer(Modifier.width(12.dp))
-                    Column {
-                        Text("自动检查更新", color = CinemaTheme.TextPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
-                        Text("每 2 天自动检查是否有新版本", color = CinemaTheme.TextMuted, fontSize = 11.5.sp)
-                    }
+                    Text("自动检查更新", color = CinemaTheme.TextPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
                 }
                 Switch(
                     checked = autoUpdate,

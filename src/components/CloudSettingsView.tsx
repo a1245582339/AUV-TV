@@ -1026,11 +1026,6 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
               </span>
               <div className="tv-setting-info">
                 <strong>播放模式</strong>
-                <span>
-                  {webAccess.isDesktopClient
-                    ? '自动模式优先使用内置 libmpv + libplacebo 真 HDR 引擎；兼容模式回退 WebView'
-                    : '根据视频格式自动匹配最佳播放方式'}
-                </span>
               </div>
             </div>
             <div className="tv-row-btns">
@@ -1060,7 +1055,6 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
               </span>
               <div className="tv-setting-info">
                 <strong>自动跳过片头</strong>
-                <span>播放剧集时自动跳过指定时长</span>
               </div>
             </div>
             <div className="tv-row-btns">
@@ -1084,7 +1078,6 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
               </span>
               <div className="tv-setting-info">
                 <strong>自动跳过片尾</strong>
-                <span>临近片尾时自动切换下一集</span>
               </div>
             </div>
             <div className="tv-row-btns">
@@ -1108,7 +1101,6 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
               </span>
               <div className="tv-setting-info">
                 <strong>广告过滤</strong>
-                <span>自动过滤视频流中的插播片段</span>
               </div>
             </div>
             <button
@@ -1128,7 +1120,6 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
                 </span>
                 <div className="tv-setting-info">
                   <strong>HDR / 杜比视界直出</strong>
-                  <span>开启后通过 libmpv + libplacebo 在 HDR / XDR 屏点亮真 HDR，关闭则强制映射为 SDR</span>
                 </div>
               </div>
               <button
@@ -1148,7 +1139,6 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
                 </span>
                 <div className="tv-setting-info">
                   <strong>杜比视界色彩修正</strong>
-                  <span>改善非 HDR 屏幕播放杜比视界片源时的偏色</span>
                 </div>
               </div>
               <button
@@ -1240,8 +1230,7 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
                   <FolderOpen size={16} aria-hidden="true" />
                 </span>
                 <div className="tv-setting-info">
-                  <strong>本地应用数据目录</strong>
-                  <span>打开本机配置与日志所在文件夹</span>
+                  <strong>本地数据目录</strong>
                 </div>
               </div>
               <button
@@ -1251,7 +1240,7 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
                 onClick={() => void onOpenAppDataDir?.()}
               >
                 <FolderOpen size={13} aria-hidden="true" />
-                <span>打开数据目录</span>
+                <span>打开目录</span>
               </button>
             </div>
           )}
@@ -1333,7 +1322,6 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
                   </span>
                   <div className="tv-setting-info">
                     <strong>自动检查更新</strong>
-                    <span>每 2 天自动检查是否有新版本</span>
                   </div>
                 </div>
                 <button
@@ -1362,7 +1350,7 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
               </span>
               <div className="tv-setting-info">
                 <strong>访问官网</strong>
-                <span>使用指南、常见问题与全平台下载 · docs.auvtv.ccwu.cc</span>
+                <span>docs.auvtv.ccwu.cc</span>
               </div>
             </div>
             <button
@@ -1388,7 +1376,6 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
               </span>
               <div className="tv-setting-info">
                 <strong>隐私协议</strong>
-                <span>了解本地存储、个人网盘同步与隐私保护细则</span>
               </div>
             </div>
             <button
@@ -1415,7 +1402,6 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
               </span>
               <div className="tv-setting-info">
                 <strong>关于我们</strong>
-                <span>了解地道影视 · AUV 产品理念、技术特性与开源声明</span>
               </div>
             </div>
             <button

@@ -534,7 +534,7 @@ fun MobileOfflineCacheScreen(
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        "手机剩余空间 ${OfflineCacheFormatting.formatBytes(deviceAvailBytes)} · 加密保存仅本应用可播",
+                        "手机剩余空间 ${OfflineCacheFormatting.formatBytes(deviceAvailBytes)}",
                         color = CinemaTheme.TextMuted,
                         fontSize = 11.sp,
                     )
@@ -561,14 +561,14 @@ fun MobileOfflineCacheScreen(
                     )
                     Spacer(Modifier.height(14.dp))
                     Text(
-                        "还没有离线缓存视频",
+                        "暂无离线缓存",
                         color = CinemaTheme.TextPrimary,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.SemiBold,
                     )
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        "在播放页点击「缓存」按钮选择剧集即可加密保存到本机，无网时也能随时观看并开启弹幕。",
+                        "在播放页点击「缓存」即可离线观看",
                         color = CinemaTheme.TextMuted,
                         fontSize = 12.5.sp,
                         lineHeight = 19.sp,

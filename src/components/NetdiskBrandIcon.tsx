@@ -1,4 +1,10 @@
 import React from 'react';
+import aliLogo from '../assets/netdisk/ali.png';
+import baiduLogo from '../assets/netdisk/baidu.png';
+import biliLogo from '../assets/netdisk/bili.png';
+import pan123Logo from '../assets/netdisk/pan123.png';
+import quarkLogo from '../assets/netdisk/quark.png';
+import ucLogo from '../assets/netdisk/uc.png';
 import type { CloudProviderKey } from '../types/tvbox';
 
 interface NetdiskBrandIconProps {
@@ -7,94 +13,38 @@ interface NetdiskBrandIconProps {
   className?: string;
 }
 
-const BRAND_LABEL: Record<CloudProviderKey, string> = {
-  quark: '夸克网盘',
-  uc: 'UC 网盘',
-  baidu: '百度网盘',
-  ali: '阿里云盘',
-  pan123: '123 云盘',
-  bili: '哔哩哔哩',
+const BRAND_META: Record<CloudProviderKey, { label: string; src: string }> = {
+  quark: { label: '夸克网盘', src: quarkLogo },
+  uc: { label: 'UC 网盘', src: ucLogo },
+  baidu: { label: '百度网盘', src: baiduLogo },
+  ali: { label: '阿里云盘', src: aliLogo },
+  pan123: { label: '123 云盘', src: pan123Logo },
+  bili: { label: '哔哩哔哩', src: biliLogo },
 };
 
 /**
- * Authentic brand-colored emblem badge for each supported cloud drive.
- * Used across Settings account cards, netdisk file browser tabs, and multi-device sync pickers.
+ * Official brand logo badge for each supported cloud drive.
+ * Uses bundled authentic brand PNG assets (zero hand-drawn approximations or external hotlinks).
  */
 export const NetdiskBrandIcon: React.FC<NetdiskBrandIconProps> = ({
   provider,
   size = 'md',
   className = '',
 }) => {
+  const meta = BRAND_META[provider];
   return (
     <span
       className={`tv-netdisk-brand-icon is-${provider} is-${size}${className ? ` ${className}` : ''}`}
       data-testid={`netdisk-brand-icon-${provider}`}
-      aria-label={BRAND_LABEL[provider]}
-      title={BRAND_LABEL[provider]}
+      aria-label={meta.label}
+      title={meta.label}
     >
-      {provider === 'quark' && (
-        <svg viewBox="0 0 64 64" className="tv-netdisk-brand-svg" aria-hidden="true">
-          <circle cx="30" cy="30" r="16" fill="none" stroke="#FFFFFF" strokeWidth="6.2" />
-          <ellipse
-            cx="32"
-            cy="32"
-            rx="25"
-            ry="9.5"
-            transform="rotate(-26 32 32)"
-            fill="none"
-            stroke="#67E8F9"
-            strokeWidth="4.2"
-          />
-          <line
-            x1="39.5"
-            y1="39.5"
-            x2="51.5"
-            y2="51.5"
-            stroke="#FFFFFF"
-            strokeWidth="6.2"
-            strokeLinecap="round"
-          />
-        </svg>
-      )}
-      {provider === 'uc' && <span className="tv-netdisk-brand-mono">UC</span>}
-      {provider === 'baidu' && (
-        <svg viewBox="0 0 64 64" className="tv-netdisk-brand-svg" aria-hidden="true">
-          <circle cx="23" cy="37" r="13.5" fill="none" stroke="#FFFFFF" strokeWidth="5.8" />
-          <circle cx="43" cy="37" r="11.5" fill="none" stroke="#FFFFFF" strokeWidth="5.8" />
-          <circle cx="33" cy="21" r="7.5" fill="#FF4D4F" />
-        </svg>
-      )}
-      {provider === 'ali' && (
-        <svg viewBox="0 0 64 64" className="tv-netdisk-brand-svg" aria-hidden="true">
-          <rect
-            x="9"
-            y="25"
-            width="46"
-            height="24"
-            rx="12"
-            fill="none"
-            stroke="#FFFFFF"
-            strokeWidth="5.8"
-          />
-          <path
-            d="M19 26 C21 13, 43 13, 45 26"
-            fill="none"
-            stroke="#FFFFFF"
-            strokeWidth="5.8"
-            strokeLinecap="round"
-          />
-        </svg>
-      )}
-      {provider === 'pan123' && <span className="tv-netdisk-brand-mono is-123">123</span>}
-      {provider === 'bili' && (
-        <svg viewBox="0 0 64 64" className="tv-netdisk-brand-svg" aria-hidden="true">
-          <line x1="20" y1="12" x2="28" y2="21" stroke="#FFFFFF" strokeWidth="5.2" strokeLinecap="round" />
-          <line x1="44" y1="12" x2="36" y2="21" stroke="#FFFFFF" strokeWidth="5.2" strokeLinecap="round" />
-          <rect x="10" y="21" width="44" height="30" rx="8" fill="none" stroke="#FFFFFF" strokeWidth="5.4" />
-          <circle cx="24" cy="36" r="3.4" fill="#FFFFFF" />
-          <circle cx="40" cy="36" r="3.4" fill="#FFFFFF" />
-        </svg>
-      )}
+      <img
+        src={meta.src}
+        alt={meta.label}
+        className="tv-netdisk-brand-img"
+        draggable={false}
+      />
     </span>
   );
 };

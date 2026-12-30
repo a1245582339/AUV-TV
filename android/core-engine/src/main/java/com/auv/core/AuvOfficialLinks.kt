@@ -40,4 +40,24 @@ object AuvOfficialLinks {
         SyncDriveProvider.ALI -> PosterFallbackKind.ALI
         SyncDriveProvider.PAN123 -> PosterFallbackKind.PAN123
     }
+
+    /**
+     * Returns the bundled official brand logo drawable resource ID for each netdisk.
+     */
+    fun netdiskLogoDrawableRes(kind: PosterFallbackKind): Int? = when (kind) {
+        PosterFallbackKind.QUARK -> R.drawable.ic_netdisk_quark
+        PosterFallbackKind.UC -> R.drawable.ic_netdisk_uc
+        PosterFallbackKind.BAIDU -> R.drawable.ic_netdisk_baidu
+        PosterFallbackKind.ALI -> R.drawable.ic_netdisk_ali
+        PosterFallbackKind.PAN123 -> R.drawable.ic_netdisk_pan123
+        PosterFallbackKind.XUNLEI -> R.drawable.ic_netdisk_xunlei
+        PosterFallbackKind.TIANYI -> R.drawable.ic_netdisk_tianyi
+        PosterFallbackKind.YIDONG -> R.drawable.ic_netdisk_yidong
+        PosterFallbackKind.GENERIC_NETDISK,
+        PosterFallbackKind.AUV_APP,
+        -> null
+    }
+
+    fun netdiskLogoDrawableRes(provider: SyncDriveProvider): Int =
+        netdiskLogoDrawableRes(toFallbackKind(provider)) ?: R.drawable.ic_netdisk_quark
 }

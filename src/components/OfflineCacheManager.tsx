@@ -383,7 +383,6 @@ export const OfflineCacheManagerSection: React.FC<OfflineCacheManagerSectionProp
               {stats.deviceAvailableBytes > 0
                 ? ` · 磁盘可用 ${formatOfflineBytes(stats.deviceAvailableBytes)}`
                 : ''}
-              {' · 加密分片仅本应用可播'}
             </span>
           </p>
         </div>
@@ -422,8 +421,8 @@ export const OfflineCacheManagerSection: React.FC<OfflineCacheManagerSectionProp
       {entries.length === 0 ? (
         <div className="tv-offline-cache-empty" data-testid="offline-cache-empty">
           <FolderOpen size={28} aria-hidden="true" />
-          <strong>还没有离线缓存视频</strong>
-          <span>在播放器中点击「缓存」按钮选择剧集即可加密保存到本机，断网也能直接看。</span>
+          <strong>暂无离线缓存</strong>
+          <span>在播放页点击「缓存」即可离线观看</span>
         </div>
       ) : (
         <div className="tv-offline-cache-body">

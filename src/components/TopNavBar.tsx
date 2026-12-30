@@ -536,7 +536,7 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
                   <div className="tv-docs-step-body">
                     <strong>网盘 4K 满速与离线缓存（客户端专享）</strong>
                     <p>
-                      安装 Mac / Windows / Linux 或安卓客户端后，在「设置 → 网盘账号」扫码绑定五大网盘直连看 4K 原画，并支持播放页加密离线缓存断网观看。
+                      安装 Mac / Windows / Linux 或安卓客户端后，在「设置 → 网盘与多端同步」扫码绑定五大网盘直连看 4K 原画，并支持离线缓存观看。
                     </p>
                   </div>
                 </div>
