@@ -114,8 +114,10 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
   const [activeSlideIdx, setActiveSlideIdx] = useState(0);
   const [hoverPaused, setHoverPaused] = useState(false);
   const [interactionPaused, setInteractionPaused] = useState(false);
+  const [entrancePlaying, setEntrancePlaying] = useState(true);
   const [failedRelayIds, setFailedRelayIds] = useState<Record<string, boolean>>({});
   const [failedSlideKeys, setFailedSlideKeys] = useState<Record<string, boolean>>({});
+  const hasStartedEntranceRef = useRef(false);
   const heroStageRef = useRef<HTMLDivElement | null>(null);
   const coverflowDeckRef = useRef<HTMLDivElement | null>(null);
   const wheelAccumRef = useRef(0);
@@ -231,6 +233,15 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
   );
 
   const showHero = activeCategoryId === '__recommend__' && !isAggPan && heroItem !== null;
+
+  useEffect(() => {
+    if (!showHero || hasStartedEntranceRef.current) return;
+    hasStartedEntranceRef.current = true;
+    const doneTimer = window.setTimeout(() => {
+      setEntrancePlaying(false);
+    }, 1250);
+    return () => window.clearTimeout(doneTimer);
+  }, [showHero]);
   const showPersonalShelves =
     activeCategoryId === '__recommend__' &&
     (relayHistoryList.length > 0 || followedList.length > 0);
@@ -288,11 +299,12 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
       {showHero && heroItem && (
         <div
           ref={heroStageRef}
-          className="tv-coverflow-stage"
+          className={`tv-coverflow-stage ${entrancePlaying ? 'is-entering' : ''}`}
           data-testid="cinema-hero-billboard"
           data-slide-index={safeSlideIdx}
           data-slide-count={heroSlides.length}
           data-auto-paused={isAutoPaused ? 'true' : 'false'}
+          data-entering={entrancePlaying ? 'true' : 'false'}
           tabIndex={0}
           onFocusCapture={() => setHoverPaused(true)}
           onBlurCapture={() => setHoverPaused(false)}
@@ -405,6 +417,25 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
                     .trim()
                 : rawRem;
 
+              const entryDelayMs =
+                offset === 0
+                  ? 40
+                  : offset === -1
+                    ? 135
+                    : offset === 1
+                      ? 175
+                      : offset === -2
+                        ? 265
+                        : offset === 2
+                          ? 310
+                          : 0;
+              const entryTiltDeg =
+                offset === 0
+                  ? '0deg'
+                  : offset < 0
+                    ? `${offset * 3.5}deg`
+                    : `${offset * 3.5}deg`;
+
               return (
                 <button
                   key={`cf-card-${slideKey}`}
@@ -419,6 +450,10 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
                   }
                   aria-current={offset === 0 ? 'true' : undefined}
                   tabIndex={absOffset <= 2 ? 0 : -1}
+                  style={{
+                    ['--cf-entry-delay' as string]: `${entryDelayMs}ms`,
+                    ['--cf-entry-tilt' as string]: entryTiltDeg,
+                  }}
                   onClick={() => {
                     if (suppressCardClickRef.current) {
                       suppressCardClickRef.current = false;
@@ -432,42 +467,45 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
                     }
                   }}
                 >
-                  {showImg ? (
-                    <img
-                      src={slidePic}
-                      alt={slide.vod_name}
-                      draggable={false}
-                      referrerPolicy="no-referrer"
-                      onError={() =>
-                        setFailedSlideKeys((prev) => ({ ...prev, [slideKey]: true }))
-                      }
-                    />
-                  ) : (
-                    <PosterFallbackArtwork
-                      siteKey={slide.siteKey}
-                      siteName={slide.siteName || site?.name}
-                      siteCapability={site?.capability}
-                      siteApi={site?.api}
-                      vodId={slide.vod_id}
-                      vodName={slide.vod_name}
-                      vodRemarks={slide.vod_remarks}
-                    />
-                  )}
-                  <div className="tv-coverflow-card-caption" aria-hidden={offset !== 0}>
-                    <div className="tv-coverflow-card-title">{slide.vod_name}</div>
-                    {(slide.vod_score || cleanRemark) && (
-                      <div className="tv-coverflow-card-sub">
-                        {slide.vod_score && (
-                          <span className="tv-coverflow-card-score">★ {slide.vod_score}</span>
-                        )}
-                        {slide.vod_score && cleanRemark && (
-                          <span className="tv-coverflow-card-dot" aria-hidden="true">·</span>
-                        )}
-                        {cleanRemark && (
-                          <span className="tv-coverflow-card-remark">{cleanRemark}</span>
-                        )}
-                      </div>
+                  <div className="tv-coverflow-card-shell">
+                    {showImg ? (
+                      <img
+                        src={slidePic}
+                        alt={slide.vod_name}
+                        draggable={false}
+                        referrerPolicy="no-referrer"
+                        onError={() =>
+                          setFailedSlideKeys((prev) => ({ ...prev, [slideKey]: true }))
+                        }
+                      />
+                    ) : (
+                      <PosterFallbackArtwork
+                        siteKey={slide.siteKey}
+                        siteName={slide.siteName || site?.name}
+                        siteCapability={site?.capability}
+                        siteApi={site?.api}
+                        vodId={slide.vod_id}
+                        vodName={slide.vod_name}
+                        vodRemarks={slide.vod_remarks}
+                      />
                     )}
+                    <div className="tv-coverflow-card-sheen" aria-hidden="true" />
+                    <div className="tv-coverflow-card-caption" aria-hidden={offset !== 0}>
+                      <div className="tv-coverflow-card-title">{slide.vod_name}</div>
+                      {(slide.vod_score || cleanRemark) && (
+                        <div className="tv-coverflow-card-sub">
+                          {slide.vod_score && (
+                            <span className="tv-coverflow-card-score">★ {slide.vod_score}</span>
+                          )}
+                          {slide.vod_score && cleanRemark && (
+                            <span className="tv-coverflow-card-dot" aria-hidden="true">·</span>
+                          )}
+                          {cleanRemark && (
+                            <span className="tv-coverflow-card-remark">{cleanRemark}</span>
+                          )}
+                        </div>
+                      )}
+                    </div>
                   </div>
                 </button>
               );
