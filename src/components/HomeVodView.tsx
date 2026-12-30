@@ -144,6 +144,7 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
   }, []);
 
   const markUserInteraction = useCallback(() => {
+    setEntrancePlaying(false);
     setInteractionPaused(true);
     clearInteractionTimer();
     interactionResumeTimerRef.current = window.setTimeout(() => {
@@ -239,7 +240,7 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
     hasStartedEntranceRef.current = true;
     const doneTimer = window.setTimeout(() => {
       setEntrancePlaying(false);
-    }, 1020);
+    }, 1160);
     return () => window.clearTimeout(doneTimer);
   }, [showHero]);
   const showPersonalShelves =

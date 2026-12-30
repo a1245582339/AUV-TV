@@ -6814,6 +6814,14 @@ body,
 }
 
 .tv-coverflow-card {
+  --cf-persp: 1200px;
+  --cf-x: 0px;
+  --cf-y: 0px;
+  --cf-scale: 1;
+  --cf-ry: 0deg;
+  --cf-hinge-rz: 0deg;
+  --cf-pivot: 620px;
+  --cf-opacity: 1;
   position: absolute;
   top: 50%;
   left: 50%;
@@ -6828,6 +6836,8 @@ body,
   background: transparent;
   cursor: pointer;
   outline: none;
+  opacity: var(--cf-opacity);
+  transform: perspective(var(--cf-persp)) translate3d(var(--cf-x), var(--cf-y), 0) scale(var(--cf-scale)) rotateY(var(--cf-ry));
   backface-visibility: hidden;
   will-change: transform, opacity, filter;
   transition:
@@ -6843,7 +6853,6 @@ body,
   border-radius: inherit;
   overflow: hidden;
   background: #12192A;
-  transform-origin: 50% -38%;
   backface-visibility: hidden;
   transition: box-shadow 0.44s ease;
 }
@@ -6863,9 +6872,8 @@ body,
   animation: tvCoverflowAmbientReveal 0.72s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
-.tv-coverflow-stage.is-entering .tv-coverflow-card:not(.is-hidden-left):not(.is-hidden-right) .tv-coverflow-card-shell {
-  will-change: transform, opacity;
-  animation: tvCoverflowFoldDown 0.76s cubic-bezier(0.22, 1, 0.36, 1) var(--cf-entry-delay, 0ms) both;
+.tv-coverflow-stage.is-entering .tv-coverflow-card:not(.is-hidden-left):not(.is-hidden-right) {
+  animation: tvCoverflowFoldDown 0.82s cubic-bezier(0.22, 1, 0.36, 1) var(--cf-entry-delay, 0ms) both;
 }
 
 @keyframes tvCoverflowAmbientReveal {
@@ -6880,20 +6888,36 @@ body,
 @keyframes tvCoverflowFoldDown {
   0% {
     opacity: 0;
-    transform: perspective(1500px) translate3d(0, -64px, -120px) rotateX(68deg);
+    transform:
+      perspective(1700px)
+      translate3d(var(--cf-x), var(--cf-y), -320px)
+      scale(var(--cf-scale))
+      translateY(calc(var(--cf-pivot) * -1))
+      rotateY(var(--cf-ry))
+      rotateZ(var(--cf-hinge-rz))
+      rotateX(62deg)
+      translateY(var(--cf-pivot));
   }
-  22% {
-    opacity: 1;
+  20% {
+    opacity: var(--cf-opacity);
   }
   100% {
-    opacity: 1;
-    transform: perspective(1500px) translate3d(0, 0, 0) rotateX(0deg);
+    opacity: var(--cf-opacity);
+    transform:
+      perspective(var(--cf-persp))
+      translate3d(var(--cf-x), var(--cf-y), 0)
+      scale(var(--cf-scale))
+      translateY(calc(var(--cf-pivot) * -1))
+      rotateY(var(--cf-ry))
+      rotateZ(0deg)
+      rotateX(0deg)
+      translateY(var(--cf-pivot));
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .tv-coverflow-stage.is-entering .tv-coverflow-ambient,
-  .tv-coverflow-stage.is-entering .tv-coverflow-card .tv-coverflow-card-shell {
+  .tv-coverflow-stage.is-entering .tv-coverflow-card {
     animation: none !important;
   }
 }
@@ -6981,8 +7005,12 @@ body,
 
 .tv-coverflow-card.is-center {
   z-index: 5;
-  opacity: 1;
-  transform: perspective(1200px) translate3d(0, 0, 0) scale(1) rotateY(0deg);
+  --cf-x: 0px;
+  --cf-y: 0px;
+  --cf-scale: 1;
+  --cf-ry: 0deg;
+  --cf-hinge-rz: 0deg;
+  --cf-opacity: 1;
   filter: brightness(1) saturate(1.04);
 }
 
@@ -6999,20 +7027,28 @@ body,
 }
 
 .tv-coverflow-card.is-center:hover {
-  transform: perspective(1200px) translate3d(0, -5px, 0) scale(1.028) rotateY(0deg);
+  transform: perspective(var(--cf-persp)) translate3d(0, -5px, 0) scale(1.028) rotateY(0deg);
 }
 
 .tv-coverflow-card.is-left-1 {
   z-index: 4;
-  opacity: 0.92;
-  transform: perspective(1200px) translate3d(-208px, 12px, 0) scale(0.84) rotateY(14deg);
+  --cf-x: -208px;
+  --cf-y: 12px;
+  --cf-scale: 0.84;
+  --cf-ry: 14deg;
+  --cf-hinge-rz: 7deg;
+  --cf-opacity: 0.92;
   filter: brightness(0.76) saturate(0.92);
 }
 
 .tv-coverflow-card.is-right-1 {
   z-index: 4;
-  opacity: 0.92;
-  transform: perspective(1200px) translate3d(208px, 12px, 0) scale(0.84) rotateY(-14deg);
+  --cf-x: 208px;
+  --cf-y: 12px;
+  --cf-scale: 0.84;
+  --cf-ry: -14deg;
+  --cf-hinge-rz: -7deg;
+  --cf-opacity: 0.92;
   filter: brightness(0.76) saturate(0.92);
 }
 
@@ -7023,15 +7059,23 @@ body,
 
 .tv-coverflow-card.is-left-2 {
   z-index: 3;
-  opacity: 0.58;
-  transform: perspective(1200px) translate3d(-372px, 26px, 0) scale(0.69) rotateY(22deg);
+  --cf-x: -372px;
+  --cf-y: 26px;
+  --cf-scale: 0.69;
+  --cf-ry: 22deg;
+  --cf-hinge-rz: 13deg;
+  --cf-opacity: 0.58;
   filter: brightness(0.54) saturate(0.82);
 }
 
 .tv-coverflow-card.is-right-2 {
   z-index: 3;
-  opacity: 0.58;
-  transform: perspective(1200px) translate3d(372px, 26px, 0) scale(0.69) rotateY(-22deg);
+  --cf-x: 372px;
+  --cf-y: 26px;
+  --cf-scale: 0.69;
+  --cf-ry: -22deg;
+  --cf-hinge-rz: -13deg;
+  --cf-opacity: 0.58;
   filter: brightness(0.54) saturate(0.82);
 }
 
@@ -7042,16 +7086,24 @@ body,
 
 .tv-coverflow-card.is-hidden-left {
   z-index: 1;
-  opacity: 0;
+  --cf-x: -450px;
+  --cf-y: 34px;
+  --cf-scale: 0.54;
+  --cf-ry: 26deg;
+  --cf-hinge-rz: 16deg;
+  --cf-opacity: 0;
   pointer-events: none;
-  transform: perspective(1200px) translate3d(-450px, 34px, 0) scale(0.54) rotateY(26deg);
 }
 
 .tv-coverflow-card.is-hidden-right {
   z-index: 1;
-  opacity: 0;
+  --cf-x: 450px;
+  --cf-y: 34px;
+  --cf-scale: 0.54;
+  --cf-ry: -26deg;
+  --cf-hinge-rz: -16deg;
+  --cf-opacity: 0;
   pointer-events: none;
-  transform: perspective(1200px) translate3d(450px, 34px, 0) scale(0.54) rotateY(-26deg);
 }
 
 .tv-coverflow-card.is-left-1:hover,
@@ -7079,22 +7131,28 @@ body,
     height: 350px;
   }
   .tv-coverflow-card {
+    --cf-persp: 1100px;
+    --cf-pivot: 540px;
     width: 214px;
     margin-left: -107px;
     margin-top: -160px;
     border-radius: 18px;
   }
   .tv-coverflow-card.is-left-1 {
-    transform: perspective(1100px) translate3d(-172px, 10px, 0) scale(0.84) rotateY(14deg);
+    --cf-x: -172px;
+    --cf-y: 10px;
   }
   .tv-coverflow-card.is-right-1 {
-    transform: perspective(1100px) translate3d(172px, 10px, 0) scale(0.84) rotateY(-14deg);
+    --cf-x: 172px;
+    --cf-y: 10px;
   }
   .tv-coverflow-card.is-left-2 {
-    transform: perspective(1100px) translate3d(-306px, 22px, 0) scale(0.69) rotateY(22deg);
+    --cf-x: -306px;
+    --cf-y: 22px;
   }
   .tv-coverflow-card.is-right-2 {
-    transform: perspective(1100px) translate3d(306px, 22px, 0) scale(0.69) rotateY(-22deg);
+    --cf-x: 306px;
+    --cf-y: 22px;
   }
 }
 
@@ -7515,6 +7573,8 @@ body,
     height: 344px;
   }
   .tv-coverflow-card {
+    --cf-persp: 960px;
+    --cf-pivot: 480px;
     width: 214px;
     margin-left: -107px;
     margin-top: -160px;
@@ -7527,14 +7587,22 @@ body,
     font-size: 17px;
   }
   .tv-coverflow-card.is-left-1 {
-    transform: perspective(960px) translate3d(-146px, 12px, 0) scale(0.81) rotateY(16deg);
+    --cf-x: -146px;
+    --cf-y: 12px;
+    --cf-scale: 0.81;
+    --cf-ry: 16deg;
+    --cf-hinge-rz: 8deg;
   }
   .tv-coverflow-card.is-right-1 {
-    transform: perspective(960px) translate3d(146px, 12px, 0) scale(0.81) rotateY(-16deg);
+    --cf-x: 146px;
+    --cf-y: 12px;
+    --cf-scale: 0.81;
+    --cf-ry: -16deg;
+    --cf-hinge-rz: -8deg;
   }
   .tv-coverflow-card.is-left-2,
   .tv-coverflow-card.is-right-2 {
-    opacity: 0;
+    --cf-opacity: 0;
     pointer-events: none;
   }
   .tv-cinema-spotlight-row {
