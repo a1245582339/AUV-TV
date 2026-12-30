@@ -6836,7 +6836,7 @@ body,
   border-radius: inherit;
   overflow: hidden;
   background: #12192A;
-  transform-origin: 50% 0%;
+  transform-origin: 50% 45%;
   backface-visibility: hidden;
   transition: box-shadow 0.44s ease;
 }
@@ -6858,7 +6858,7 @@ body,
 
 .tv-coverflow-stage.is-entering .tv-coverflow-card:not(.is-hidden-left):not(.is-hidden-right) .tv-coverflow-card-shell {
   will-change: transform, opacity;
-  animation: tvCoverflowFoldDown 0.68s cubic-bezier(0.22, 1, 0.36, 1) var(--cf-entry-delay, 0ms) both;
+  animation: tvCoverflowFoldDown 0.72s cubic-bezier(0.22, 1, 0.36, 1) var(--cf-entry-delay, 0ms) both;
 }
 
 @keyframes tvCoverflowAmbientReveal {
@@ -6873,14 +6873,14 @@ body,
 @keyframes tvCoverflowFoldDown {
   0% {
     opacity: 0;
-    transform: perspective(1200px) rotateX(-92deg);
+    transform: perspective(1200px) translate3d(0, -165px, 0) rotateX(78deg) scale(0.92);
   }
-  22% {
+  20% {
     opacity: 1;
   }
   100% {
     opacity: 1;
-    transform: perspective(1200px) rotateX(0deg);
+    transform: perspective(1200px) translate3d(0, 0, 0) rotateX(0deg) scale(1);
   }
 }
 
