@@ -49,62 +49,8 @@ const SAMPLE_ITEMS: VodItem[] = [
 ];
 
 describe('Hero Carousel, Settings My Devices Order + Tips Modal, and QR Scanned Checkmark UX', () => {
-  it('rotates HomeVodView top Hero carousel automatically and supports manual next/prev & indicator dots', () => {
+  it('rotates 3D Coverflow automatically, pauses on manual click/wheel until idle timeout, and opens search on center click', () => {
     vi.useFakeTimers();
-
-    act(() => {
-      root!.render(
-        React.createElement(HomeVodView, {
-          site: SAMPLE_SITE,
-          hasSubscription: false,
-          categories: [],
-          activeCategoryId: '__recommend__',
-          items: SAMPLE_ITEMS,
-          loading: false,
-          loadingMore: false,
-          hasMore: false,
-          errorMsg: null,
-          onSelectCategory: vi.fn(),
-          onLoadMore: vi.fn(),
-          onSelectVod: vi.fn(),
-          onOpenConfig: vi.fn(),
-          onOpenLiveConfig: vi.fn(),
-          onOpenCloudConfig: vi.fn(),
-          onOpenQrLogin: vi.fn(),
-        })
-      );
-    });
-
-    const hero = container.querySelector('[data-testid="cinema-hero-billboard"]') as HTMLElement;
-    expect(hero).toBeTruthy();
-    expect(hero.getAttribute('data-slide-index')).toBe('0');
-    expect(hero.getAttribute('data-slide-count')).toBe('4');
-    expect(hero.textContent).toContain('沙丘2');
-
-    // Manual next button advances to slide 1
-    const nextBtn = container.querySelector('[data-testid="hero-carousel-next"]') as HTMLButtonElement;
-    act(() => {
-      nextBtn.click();
-    });
-    expect(hero.getAttribute('data-slide-index')).toBe('1');
-    expect(hero.textContent).toContain('庆余年第二季');
-
-    // Clicking dot 3 jumps directly to slide 3
-    const dot3 = container.querySelector('[data-testid="hero-carousel-dot-3"]') as HTMLButtonElement;
-    act(() => {
-      dot3.click();
-    });
-    expect(hero.getAttribute('data-slide-index')).toBe('3');
-    expect(hero.textContent).toContain('三体');
-
-    // Auto-advance timer wraps around to slide 0 after 5.5s
-    act(() => {
-      vi.advanceTimersByTime(5600);
-    });
-    expect(hero.getAttribute('data-slide-index')).toBe('0');
-  });
-
-  it('supports clicking side covers to focus, clicking center cover to open, and mouse wheel horizontal scrolling', () => {
     const onSelectVod = vi.fn();
 
     act(() => {
@@ -132,11 +78,23 @@ describe('Hero Carousel, Settings My Devices Order + Tips Modal, and QR Scanned 
 
     const hero = container.querySelector('[data-testid="cinema-hero-billboard"]') as HTMLElement;
     const deck = container.querySelector('[data-testid="coverflow-poster-deck"]') as HTMLElement;
-    const card2 = container.querySelector('[data-testid="coverflow-card-2"]') as HTMLButtonElement;
+    expect(hero).toBeTruthy();
     expect(hero.getAttribute('data-slide-index')).toBe('0');
-    expect(card2.getAttribute('data-offset')).toBe('2');
+    expect(hero.getAttribute('data-slide-count')).toBe('4');
 
-    // Clicking a side cover switches it to center without opening playback
+    // Title & score are rendered inside the center cover card itself
+    const card0 = container.querySelector('[data-testid="coverflow-card-0"]') as HTMLButtonElement;
+    expect(card0.textContent).toContain('沙丘2');
+    expect(card0.textContent).toContain('8.9');
+
+    // Auto-rotates cleanly while idle
+    act(() => {
+      vi.advanceTimersByTime(5600);
+    });
+    expect(hero.getAttribute('data-slide-index')).toBe('1');
+
+    // Clicking a side cover focuses it WITHOUT opening search and PAUSES auto-rotate
+    const card2 = container.querySelector('[data-testid="coverflow-card-2"]') as HTMLButtonElement;
     act(() => {
       card2.click();
     });
@@ -144,18 +102,39 @@ describe('Hero Carousel, Settings My Devices Order + Tips Modal, and QR Scanned 
     expect(card2.getAttribute('data-offset')).toBe('0');
     expect(onSelectVod).not.toHaveBeenCalled();
 
-    // Clicking the active center cover opens the video
+    // Auto-rotate must stay paused while within the 12s idle cooldown
     act(() => {
-      card2.click();
+      vi.advanceTimersByTime(8000);
     });
-    expect(onSelectVod).toHaveBeenCalledTimes(1);
-    expect(onSelectVod).toHaveBeenCalledWith(SAMPLE_ITEMS[2]);
+    expect(hero.getAttribute('data-slide-index')).toBe('2');
 
-    // Mouse wheel on the 3D poster deck steps horizontally to the next slide
+    // Mouse wheel advances slide and resets the 12s idle cooldown
     act(() => {
       deck.dispatchEvent(new WheelEvent('wheel', { deltaY: 120, cancelable: true, bubbles: true }));
     });
     expect(hero.getAttribute('data-slide-index')).toBe('3');
+
+    act(() => {
+      vi.advanceTimersByTime(10000);
+    });
+    expect(hero.getAttribute('data-slide-index')).toBe('3');
+
+    // After full 12s idle + 5.5s auto interval, auto-rotate resumes smoothly
+    act(() => {
+      vi.advanceTimersByTime(2200);
+    });
+    act(() => {
+      vi.advanceTimersByTime(5600);
+    });
+    expect(hero.getAttribute('data-slide-index')).toBe('0');
+
+    // Clicking the active center cover triggers search navigation
+    const activeCard0 = container.querySelector('[data-testid="coverflow-card-0"]') as HTMLButtonElement;
+    act(() => {
+      activeCard0.click();
+    });
+    expect(onSelectVod).toHaveBeenCalledTimes(1);
+    expect(onSelectVod).toHaveBeenCalledWith(SAMPLE_ITEMS[0]);
   });
 
   it('places 我的设备 below 数据源配置 in Settings and opens explanation modal on Tips click', () => {

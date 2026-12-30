@@ -1,16 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BellRing,
-  ChevronLeft,
-  ChevronRight,
-  Compass,
   FolderSearch,
   History,
-  Link2,
   Play,
   RefreshCw,
-  Sparkles,
-  Tv,
 } from 'lucide-react';
 import type { WebAccessState } from '../auth/webAccess';
 import { isAggregatePanSite } from '../engine/adapters/netdiskAdapter';
@@ -78,6 +72,9 @@ function pickAmbientRgb(seed: string): string {
   return AMBIENT_STUDIO_PALETTE[Math.abs(hash) % AMBIENT_STUDIO_PALETTE.length];
 }
 
+export const COVERFLOW_AUTO_ROTATE_MS = 5500;
+export const COVERFLOW_INTERACTION_IDLE_MS = 12000;
+
 export function getCircularSlideOffset(index: number, activeIndex: number, total: number): number {
   if (total <= 1) return 0;
   let diff = (index - activeIndex) % total;
@@ -115,13 +112,15 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
 }) => {
   const [panSearchInput, setPanSearchInput] = useState('');
   const [activeSlideIdx, setActiveSlideIdx] = useState(0);
-  const [heroPaused, setHeroPaused] = useState(false);
+  const [hoverPaused, setHoverPaused] = useState(false);
+  const [interactionPaused, setInteractionPaused] = useState(false);
   const [failedRelayIds, setFailedRelayIds] = useState<Record<string, boolean>>({});
   const [failedSlideKeys, setFailedSlideKeys] = useState<Record<string, boolean>>({});
   const heroStageRef = useRef<HTMLDivElement | null>(null);
   const coverflowDeckRef = useRef<HTMLDivElement | null>(null);
   const wheelAccumRef = useRef(0);
   const wheelCooldownUntilRef = useRef(0);
+  const interactionResumeTimerRef = useRef<number | null>(null);
   const dragStartRef = useRef<{ x: number; y: number } | null>(null);
   const suppressCardClickRef = useRef(false);
   const isAggPan = isAggregatePanSite(site);
@@ -135,28 +134,51 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
     ? `${heroSlides[0].siteKey}:${heroSlides[0].vod_id}`
     : '';
 
+  const clearInteractionTimer = useCallback(() => {
+    if (interactionResumeTimerRef.current !== null) {
+      window.clearTimeout(interactionResumeTimerRef.current);
+      interactionResumeTimerRef.current = null;
+    }
+  }, []);
+
+  const markUserInteraction = useCallback(() => {
+    setInteractionPaused(true);
+    clearInteractionTimer();
+    interactionResumeTimerRef.current = window.setTimeout(() => {
+      interactionResumeTimerRef.current = null;
+      setInteractionPaused(false);
+    }, COVERFLOW_INTERACTION_IDLE_MS);
+  }, [clearInteractionTimer]);
+
+  useEffect(() => {
+    return () => clearInteractionTimer();
+  }, [clearInteractionTimer]);
+
   useEffect(() => {
     setActiveSlideIdx(0);
     setFailedSlideKeys({});
   }, [site?.key, activeCategoryId, firstSlideKey]);
 
+  const isAutoPaused = hoverPaused || interactionPaused;
+
   useEffect(() => {
-    if (heroSlides.length <= 1 || heroPaused) return;
+    if (heroSlides.length <= 1 || isAutoPaused) return;
     const timer = window.setInterval(() => {
       setActiveSlideIdx((prev) => (prev + 1) % heroSlides.length);
-    }, 5500);
+    }, COVERFLOW_AUTO_ROTATE_MS);
     return () => window.clearInterval(timer);
-  }, [heroSlides.length, heroPaused]);
+  }, [heroSlides.length, isAutoPaused]);
 
   const safeSlideIdx = heroSlides.length > 0 ? activeSlideIdx % heroSlides.length : 0;
   const heroItem = heroSlides[safeSlideIdx] ?? null;
 
   const stepHeroSlide = useCallback(
-    (delta: number) => {
+    (delta: number, fromUser = false) => {
       if (heroSlides.length <= 1) return;
+      if (fromUser) markUserInteraction();
       setActiveSlideIdx((prev) => (prev + delta + heroSlides.length) % heroSlides.length);
     },
-    [heroSlides.length]
+    [heroSlides.length, markUserInteraction]
   );
 
   // Desktop mouse wheel & trackpad horizontal scroll support (non-passive so preventDefault works cleanly)
@@ -168,6 +190,7 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
     const triggerWheelStep = (delta: number, e: WheelEvent) => {
       if (Math.abs(delta) < 1) return;
       e.preventDefault();
+      markUserInteraction();
       const now = Date.now();
       if (now < wheelCooldownUntilRef.current) return;
       wheelAccumRef.current += delta;
@@ -175,19 +198,17 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
         const dir = wheelAccumRef.current > 0 ? 1 : -1;
         wheelAccumRef.current = 0;
         wheelCooldownUntilRef.current = now + 260;
-        stepHeroSlide(dir);
+        stepHeroSlide(dir, true);
       }
     };
 
     const onDeckWheel = (e: WheelEvent) => {
-      // Hovering directly over the 3D poster deck: both horizontal swipe/wheel and vertical mouse wheel scroll the coverflow horizontally
       const dominant =
         Math.abs(e.deltaX) >= Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
       triggerWheelStep(dominant, e);
     };
 
     const onStageWheel = (e: WheelEvent) => {
-      // Outside the poster deck (margins / bottom bar): only intercept explicit horizontal wheel or Shift+wheel so normal page scrolling stays smooth
       if (deckEl.contains(e.target as Node)) return;
       if (Math.abs(e.deltaX) > Math.abs(e.deltaY) * 1.15 && Math.abs(e.deltaX) > 4) {
         triggerWheelStep(e.deltaX, e);
@@ -202,7 +223,7 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
       deckEl.removeEventListener('wheel', onDeckWheel);
       stageEl.removeEventListener('wheel', onStageWheel);
     };
-  }, [heroSlides.length, stepHeroSlide]);
+  }, [heroSlides.length, markUserInteraction, stepHeroSlide]);
 
   const heroAmbientRgb = useMemo(
     () => pickAmbientRgb(heroItem ? `${heroItem.vod_id}:${heroItem.vod_name}` : 'auv'),
@@ -267,30 +288,29 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
       data-testid="home-vod-view"
       style={{ ['--cinema-ambient-rgb' as string]: heroAmbientRgb }}
     >
-      {/* 3D Curved Coverflow Poster Wall Stage */}
+      {/* Frameless Full-Bleed 3D Curved Coverflow Poster Stage */}
       {showHero && heroItem && (
         <div
           ref={heroStageRef}
-          className="tv-cinema-hero tv-coverflow-stage"
+          className="tv-coverflow-stage"
           data-testid="cinema-hero-billboard"
           data-slide-index={safeSlideIdx}
           data-slide-count={heroSlides.length}
+          data-auto-paused={isAutoPaused ? 'true' : 'false'}
           tabIndex={0}
-          onMouseEnter={() => setHeroPaused(true)}
-          onMouseLeave={() => setHeroPaused(false)}
-          onFocusCapture={() => setHeroPaused(true)}
-          onBlurCapture={() => setHeroPaused(false)}
+          onFocusCapture={() => setHoverPaused(true)}
+          onBlurCapture={() => setHoverPaused(false)}
           onKeyDown={(e) => {
             if (e.key === 'ArrowLeft') {
               e.preventDefault();
-              stepHeroSlide(-1);
+              stepHeroSlide(-1, true);
             } else if (e.key === 'ArrowRight') {
               e.preventDefault();
-              stepHeroSlide(1);
+              stepHeroSlide(1, true);
             }
           }}
         >
-          {/* Ambient Dual-Tone Color Bleed Backdrop */}
+          {/* Frameless Ambient Dual-Tone Color Bleed */}
           <div className="tv-coverflow-ambient" aria-hidden="true">
             {heroPosterSrc && (
               <img
@@ -313,39 +333,18 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
             <div className="tv-coverflow-ambient-wash" />
           </div>
 
-          {heroSlides.length > 1 && (
-            <>
-              <button
-                type="button"
-                className="tv-hero-nav-btn is-prev"
-                data-testid="hero-carousel-prev"
-                aria-label="上一张推荐"
-                onClick={() => stepHeroSlide(-1)}
-              >
-                <ChevronLeft size={18} />
-              </button>
-              <button
-                type="button"
-                className="tv-hero-nav-btn is-next"
-                data-testid="hero-carousel-next"
-                aria-label="下一张推荐"
-                onClick={() => stepHeroSlide(1)}
-              >
-                <ChevronRight size={18} />
-              </button>
-            </>
-          )}
-
           {/* 3D Curved Stacked Poster Deck */}
           <div
             ref={coverflowDeckRef}
             className="tv-coverflow-deck"
             data-testid="coverflow-poster-deck"
+            onMouseEnter={() => setHoverPaused(true)}
+            onMouseLeave={() => setHoverPaused(false)}
             onTouchStart={(e) => {
               const t = e.touches[0];
               if (t) dragStartRef.current = { x: t.clientX, y: t.clientY };
               suppressCardClickRef.current = false;
-              setHeroPaused(true);
+              setHoverPaused(true);
             }}
             onTouchEnd={(e) => {
               const start = dragStartRef.current;
@@ -356,10 +355,10 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
                 const dy = t.clientY - start.y;
                 if (Math.abs(dx) >= 34 && Math.abs(dx) > Math.abs(dy) * 0.9) {
                   suppressCardClickRef.current = true;
-                  stepHeroSlide(dx < 0 ? 1 : -1);
+                  stepHeroSlide(dx < 0 ? 1 : -1, true);
                 }
               }
-              setHeroPaused(false);
+              setHoverPaused(false);
             }}
             onPointerDown={(e) => {
               if (e.pointerType !== 'mouse' || e.button !== 0) return;
@@ -375,7 +374,7 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
                 const dy = e.clientY - start.y;
                 if (Math.abs(dx) >= 38 && Math.abs(dx) > Math.abs(dy)) {
                   suppressCardClickRef.current = true;
-                  stepHeroSlide(dx < 0 ? 1 : -1);
+                  stepHeroSlide(dx < 0 ? 1 : -1, true);
                 }
               }
             }}
@@ -403,6 +402,15 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
               const slideKey = `${slide.siteKey}:${slide.vod_id}:${idx}`;
               const slidePic = slide.vod_pic ? formatPosterUrl(slide.vod_pic) : '';
               const showImg = Boolean(slidePic && !failedSlideKeys[slideKey]);
+              const rawRem = (slide.vod_remarks || '').trim();
+              const cleanRemark = slide.vod_score
+                ? rawRem
+                    .replace(
+                      new RegExp(`^豆瓣\\s*${slide.vod_score.replace('.', '\\.')}\\s*[·•|/\\s]*`),
+                      ''
+                    )
+                    .trim()
+                : rawRem;
 
               return (
                 <button
@@ -413,7 +421,7 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
                   data-offset={offset}
                   aria-label={
                     offset === 0
-                      ? `立即查看 ${slide.vod_name}`
+                      ? `搜索 ${slide.vod_name}`
                       : `切换到 ${slide.vod_name}`
                   }
                   aria-current={offset === 0 ? 'true' : undefined}
@@ -423,6 +431,7 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
                       suppressCardClickRef.current = false;
                       return;
                     }
+                    markUserInteraction();
                     if (offset === 0) {
                       onSelectVod(slide);
                     } else {
@@ -451,111 +460,25 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
                       vodRemarks={slide.vod_remarks}
                     />
                   )}
+                  <div className="tv-coverflow-card-caption" aria-hidden={offset !== 0}>
+                    <div className="tv-coverflow-card-title">{slide.vod_name}</div>
+                    {(slide.vod_score || cleanRemark) && (
+                      <div className="tv-coverflow-card-sub">
+                        {slide.vod_score && (
+                          <span className="tv-coverflow-card-score">★ {slide.vod_score}</span>
+                        )}
+                        {slide.vod_score && cleanRemark && (
+                          <span className="tv-coverflow-card-dot" aria-hidden="true">·</span>
+                        )}
+                        {cleanRemark && (
+                          <span className="tv-coverflow-card-remark">{cleanRemark}</span>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 </button>
               );
             })}
-          </div>
-
-          {/* Practical Compact Focus Bar Below Posters */}
-          <div
-            key={`hero-info-${heroItem.siteKey}-${heroItem.vod_id}`}
-            className="tv-coverflow-focus-bar tv-hero-slide-fade"
-          >
-            <div className="tv-coverflow-heading">
-              <h1 className="tv-coverflow-title">{heroItem.vod_name}</h1>
-              <div className="tv-coverflow-meta-row">
-                <span className="tv-coverflow-meta-chip is-source">
-                  <Sparkles size={11} />
-                  {hasSubscription
-                    ? cleanSiteDisplayName(site.name, { compact: true })
-                    : '豆瓣热播'}
-                </span>
-                {heroItem.vod_score && (
-                  <span className="tv-coverflow-meta-chip is-score">★ {heroItem.vod_score}</span>
-                )}
-                {(() => {
-                  const rawRem = (heroItem.vod_remarks || '').trim();
-                  const cleanRem = heroItem.vod_score
-                    ? rawRem
-                        .replace(new RegExp(`^豆瓣\\s*${heroItem.vod_score.replace('.', '\\.')}\\s*[·•|/\\s]*`), '')
-                        .trim()
-                    : rawRem;
-                  return cleanRem ? (
-                    <span className="tv-coverflow-meta-text">{cleanRem}</span>
-                  ) : null;
-                })()}
-              </div>
-            </div>
-
-            <div
-              className="tv-coverflow-actions"
-              data-testid={!hasSubscription ? 'cold-start-guide-banner' : undefined}
-            >
-              <button
-                type="button"
-                className="tv-cinema-btn-white tv-coverflow-cta"
-                onClick={() => onSelectVod(heroItem)}
-              >
-                <Play size={15} fill="currentColor" />
-                <span>{hasSubscription ? '立即播放' : '全网检索'}</span>
-              </button>
-
-              {!hasSubscription ? (
-                <>
-                  <button
-                    type="button"
-                    className="tv-cinema-btn-glass tv-coverflow-cta"
-                    data-testid="guide-add-vod-btn"
-                    onClick={onOpenConfig}
-                  >
-                    <Link2 size={14} />
-                    <span>配置点播源</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="tv-cinema-btn-glass tv-coverflow-cta"
-                    data-testid="guide-add-live-btn"
-                    onClick={onOpenLiveConfig}
-                  >
-                    <Tv size={14} />
-                    <span>配置直播源</span>
-                  </button>
-                </>
-              ) : (
-                <button
-                  type="button"
-                  className="tv-cinema-btn-glass tv-coverflow-cta"
-                  onClick={() =>
-                    onOpenSourcePicker ? onOpenSourcePicker() : onSelectVod(heroItem)
-                  }
-                >
-                  <Compass size={14} />
-                  <span>切换片源</span>
-                </button>
-              )}
-            </div>
-
-            {heroSlides.length > 1 && (
-              <div className="tv-coverflow-indicators">
-                <div className="tv-hero-dots is-inline" role="tablist" aria-label="推荐轮播指示器">
-                  {heroSlides.map((slide, idx) => (
-                    <button
-                      key={`hero-dot-${slide.siteKey}-${slide.vod_id}-${idx}`}
-                      type="button"
-                      role="tab"
-                      aria-selected={idx === safeSlideIdx}
-                      aria-label={`切换到第 ${idx + 1} 个推荐：${slide.vod_name}`}
-                      data-testid={`hero-carousel-dot-${idx}`}
-                      className={`tv-hero-dot ${idx === safeSlideIdx ? 'is-active' : ''}`}
-                      onClick={() => setActiveSlideIdx(idx)}
-                    />
-                  ))}
-                </div>
-                <span className="tv-coverflow-counter">
-                  {safeSlideIdx + 1} / {heroSlides.length}
-                </span>
-              </div>
-            )}
           </div>
         </div>
       )}
