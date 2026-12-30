@@ -104,6 +104,60 @@ describe('Hero Carousel, Settings My Devices Order + Tips Modal, and QR Scanned 
     expect(hero.getAttribute('data-slide-index')).toBe('0');
   });
 
+  it('supports clicking side covers to focus, clicking center cover to open, and mouse wheel horizontal scrolling', () => {
+    const onSelectVod = vi.fn();
+
+    act(() => {
+      root!.render(
+        React.createElement(HomeVodView, {
+          site: SAMPLE_SITE,
+          hasSubscription: true,
+          categories: [],
+          activeCategoryId: '__recommend__',
+          items: SAMPLE_ITEMS,
+          loading: false,
+          loadingMore: false,
+          hasMore: false,
+          errorMsg: null,
+          onSelectCategory: vi.fn(),
+          onLoadMore: vi.fn(),
+          onSelectVod,
+          onOpenConfig: vi.fn(),
+          onOpenLiveConfig: vi.fn(),
+          onOpenCloudConfig: vi.fn(),
+          onOpenQrLogin: vi.fn(),
+        })
+      );
+    });
+
+    const hero = container.querySelector('[data-testid="cinema-hero-billboard"]') as HTMLElement;
+    const deck = container.querySelector('[data-testid="coverflow-poster-deck"]') as HTMLElement;
+    const card2 = container.querySelector('[data-testid="coverflow-card-2"]') as HTMLButtonElement;
+    expect(hero.getAttribute('data-slide-index')).toBe('0');
+    expect(card2.getAttribute('data-offset')).toBe('2');
+
+    // Clicking a side cover switches it to center without opening playback
+    act(() => {
+      card2.click();
+    });
+    expect(hero.getAttribute('data-slide-index')).toBe('2');
+    expect(card2.getAttribute('data-offset')).toBe('0');
+    expect(onSelectVod).not.toHaveBeenCalled();
+
+    // Clicking the active center cover opens the video
+    act(() => {
+      card2.click();
+    });
+    expect(onSelectVod).toHaveBeenCalledTimes(1);
+    expect(onSelectVod).toHaveBeenCalledWith(SAMPLE_ITEMS[2]);
+
+    // Mouse wheel on the 3D poster deck steps horizontally to the next slide
+    act(() => {
+      deck.dispatchEvent(new WheelEvent('wheel', { deltaY: 120, cancelable: true, bubbles: true }));
+    });
+    expect(hero.getAttribute('data-slide-index')).toBe('3');
+  });
+
   it('places 我的设备 below 数据源配置 in Settings and opens explanation modal on Tips click', () => {
     act(() => {
       root!.render(

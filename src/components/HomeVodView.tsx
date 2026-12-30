@@ -78,6 +78,15 @@ function pickAmbientRgb(seed: string): string {
   return AMBIENT_STUDIO_PALETTE[Math.abs(hash) % AMBIENT_STUDIO_PALETTE.length];
 }
 
+export function getCircularSlideOffset(index: number, activeIndex: number, total: number): number {
+  if (total <= 1) return 0;
+  let diff = (index - activeIndex) % total;
+  if (diff > total / 2) diff -= total;
+  if (diff < -total / 2) diff += total;
+  if (diff === -total / 2) diff = total / 2;
+  return diff;
+}
+
 export const HomeVodView: React.FC<HomeVodViewProps> = ({
   site,
   hasSubscription,
@@ -108,12 +117,17 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
   const [activeSlideIdx, setActiveSlideIdx] = useState(0);
   const [heroPaused, setHeroPaused] = useState(false);
   const [failedRelayIds, setFailedRelayIds] = useState<Record<string, boolean>>({});
-  const [heroArtFailed, setHeroArtFailed] = useState(false);
-  const touchStartXRef = useRef<number | null>(null);
+  const [failedSlideKeys, setFailedSlideKeys] = useState<Record<string, boolean>>({});
+  const heroStageRef = useRef<HTMLDivElement | null>(null);
+  const coverflowDeckRef = useRef<HTMLDivElement | null>(null);
+  const wheelAccumRef = useRef(0);
+  const wheelCooldownUntilRef = useRef(0);
+  const dragStartRef = useRef<{ x: number; y: number } | null>(null);
+  const suppressCardClickRef = useRef(false);
   const isAggPan = isAggregatePanSite(site);
 
   const heroSlides = useMemo(
-    () => (activeCategoryId === '__recommend__' && !isAggPan ? items.slice(0, 6) : []),
+    () => (activeCategoryId === '__recommend__' && !isAggPan ? items.slice(0, 7) : []),
     [activeCategoryId, isAggPan, items]
   );
 
@@ -123,6 +137,7 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
 
   useEffect(() => {
     setActiveSlideIdx(0);
+    setFailedSlideKeys({});
   }, [site?.key, activeCategoryId, firstSlideKey]);
 
   useEffect(() => {
@@ -144,17 +159,61 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
     [heroSlides.length]
   );
 
+  // Desktop mouse wheel & trackpad horizontal scroll support (non-passive so preventDefault works cleanly)
+  useEffect(() => {
+    const deckEl = coverflowDeckRef.current;
+    const stageEl = heroStageRef.current;
+    if (!deckEl || !stageEl || heroSlides.length <= 1) return;
+
+    const triggerWheelStep = (delta: number, e: WheelEvent) => {
+      if (Math.abs(delta) < 1) return;
+      e.preventDefault();
+      const now = Date.now();
+      if (now < wheelCooldownUntilRef.current) return;
+      wheelAccumRef.current += delta;
+      if (Math.abs(wheelAccumRef.current) >= 28) {
+        const dir = wheelAccumRef.current > 0 ? 1 : -1;
+        wheelAccumRef.current = 0;
+        wheelCooldownUntilRef.current = now + 260;
+        stepHeroSlide(dir);
+      }
+    };
+
+    const onDeckWheel = (e: WheelEvent) => {
+      // Hovering directly over the 3D poster deck: both horizontal swipe/wheel and vertical mouse wheel scroll the coverflow horizontally
+      const dominant =
+        Math.abs(e.deltaX) >= Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+      triggerWheelStep(dominant, e);
+    };
+
+    const onStageWheel = (e: WheelEvent) => {
+      // Outside the poster deck (margins / bottom bar): only intercept explicit horizontal wheel or Shift+wheel so normal page scrolling stays smooth
+      if (deckEl.contains(e.target as Node)) return;
+      if (Math.abs(e.deltaX) > Math.abs(e.deltaY) * 1.15 && Math.abs(e.deltaX) > 4) {
+        triggerWheelStep(e.deltaX, e);
+      } else if (e.shiftKey && Math.abs(e.deltaY) > 4) {
+        triggerWheelStep(e.deltaY, e);
+      }
+    };
+
+    deckEl.addEventListener('wheel', onDeckWheel, { passive: false });
+    stageEl.addEventListener('wheel', onStageWheel, { passive: false });
+    return () => {
+      deckEl.removeEventListener('wheel', onDeckWheel);
+      stageEl.removeEventListener('wheel', onStageWheel);
+    };
+  }, [heroSlides.length, stepHeroSlide]);
+
   const heroAmbientRgb = useMemo(
     () => pickAmbientRgb(heroItem ? `${heroItem.vod_id}:${heroItem.vod_name}` : 'auv'),
     [heroItem]
   );
 
   const heroPosterSrc = heroItem?.vod_pic ? formatPosterUrl(heroItem.vod_pic) : '';
-  useEffect(() => {
-    setHeroArtFailed(false);
-  }, [heroPosterSrc]);
+  const flankItem =
+    heroSlides.length > 1 ? heroSlides[(safeSlideIdx + 1) % heroSlides.length] : null;
+  const flankPosterSrc = flankItem?.vod_pic ? formatPosterUrl(flankItem.vod_pic) : '';
   const showHero = activeCategoryId === '__recommend__' && !isAggPan && heroItem !== null;
-  const spotlightItems = heroSlides;
   const showPersonalShelves =
     activeCategoryId === '__recommend__' &&
     (relayHistoryList.length > 0 || followedList.length > 0);
@@ -208,44 +267,51 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
       data-testid="home-vod-view"
       style={{ ['--cinema-ambient-rgb' as string]: heroAmbientRgb }}
     >
-      {/* Dynamic Frosted-Glass Hero Carousel Billboard */}
+      {/* 3D Curved Coverflow Poster Wall Stage */}
       {showHero && heroItem && (
         <div
-          className="tv-cinema-hero"
+          ref={heroStageRef}
+          className="tv-cinema-hero tv-coverflow-stage"
           data-testid="cinema-hero-billboard"
           data-slide-index={safeSlideIdx}
           data-slide-count={heroSlides.length}
+          tabIndex={0}
           onMouseEnter={() => setHeroPaused(true)}
           onMouseLeave={() => setHeroPaused(false)}
           onFocusCapture={() => setHeroPaused(true)}
           onBlurCapture={() => setHeroPaused(false)}
-          onTouchStart={(e) => {
-            touchStartXRef.current = e.touches[0]?.clientX ?? null;
-            setHeroPaused(true);
-          }}
-          onTouchEnd={(e) => {
-            const startX = touchStartXRef.current;
-            touchStartXRef.current = null;
-            const endX = e.changedTouches[0]?.clientX;
-            if (startX !== null && typeof endX === 'number') {
-              const dx = endX - startX;
-              if (Math.abs(dx) >= 40) {
-                stepHeroSlide(dx < 0 ? 1 : -1);
-              }
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowLeft') {
+              e.preventDefault();
+              stepHeroSlide(-1);
+            } else if (e.key === 'ArrowRight') {
+              e.preventDefault();
+              stepHeroSlide(1);
             }
-            setHeroPaused(false);
           }}
         >
-          <div className="tv-cinema-hero-wash" aria-hidden="true" />
-          {heroPosterSrc && (
-            <div
-              key={`hero-bg-${heroItem.siteKey}-${heroItem.vod_id}`}
-              className="tv-cinema-hero-backdrop tv-hero-slide-fade"
-              aria-hidden="true"
-            >
-              <img src={heroPosterSrc} alt="" referrerPolicy="no-referrer" />
-            </div>
-          )}
+          {/* Ambient Dual-Tone Color Bleed Backdrop */}
+          <div className="tv-coverflow-ambient" aria-hidden="true">
+            {heroPosterSrc && (
+              <img
+                key={`cf-bg-main-${heroItem.siteKey}-${heroItem.vod_id}`}
+                src={heroPosterSrc}
+                alt=""
+                className="tv-coverflow-ambient-img is-primary tv-hero-slide-fade"
+                referrerPolicy="no-referrer"
+              />
+            )}
+            {flankPosterSrc && (
+              <img
+                key={`cf-bg-flank-${flankItem?.siteKey}-${flankItem?.vod_id}`}
+                src={flankPosterSrc}
+                alt=""
+                className="tv-coverflow-ambient-img is-flank tv-hero-slide-fade"
+                referrerPolicy="no-referrer"
+              />
+            )}
+            <div className="tv-coverflow-ambient-wash" />
+          </div>
 
           {heroSlides.length > 1 && (
             <>
@@ -270,153 +336,227 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
             </>
           )}
 
+          {/* 3D Curved Stacked Poster Deck */}
           <div
-            key={`hero-inner-${heroItem.siteKey}-${heroItem.vod_id}`}
-            className="tv-cinema-hero-inner tv-hero-slide-fade"
+            ref={coverflowDeckRef}
+            className="tv-coverflow-deck"
+            data-testid="coverflow-poster-deck"
+            onTouchStart={(e) => {
+              const t = e.touches[0];
+              if (t) dragStartRef.current = { x: t.clientX, y: t.clientY };
+              suppressCardClickRef.current = false;
+              setHeroPaused(true);
+            }}
+            onTouchEnd={(e) => {
+              const start = dragStartRef.current;
+              dragStartRef.current = null;
+              const t = e.changedTouches[0];
+              if (start && t) {
+                const dx = t.clientX - start.x;
+                const dy = t.clientY - start.y;
+                if (Math.abs(dx) >= 34 && Math.abs(dx) > Math.abs(dy) * 0.9) {
+                  suppressCardClickRef.current = true;
+                  stepHeroSlide(dx < 0 ? 1 : -1);
+                }
+              }
+              setHeroPaused(false);
+            }}
+            onPointerDown={(e) => {
+              if (e.pointerType !== 'mouse' || e.button !== 0) return;
+              dragStartRef.current = { x: e.clientX, y: e.clientY };
+              suppressCardClickRef.current = false;
+            }}
+            onPointerUp={(e) => {
+              if (e.pointerType !== 'mouse') return;
+              const start = dragStartRef.current;
+              dragStartRef.current = null;
+              if (start) {
+                const dx = e.clientX - start.x;
+                const dy = e.clientY - start.y;
+                if (Math.abs(dx) >= 38 && Math.abs(dx) > Math.abs(dy)) {
+                  suppressCardClickRef.current = true;
+                  stepHeroSlide(dx < 0 ? 1 : -1);
+                }
+              }
+            }}
+            onPointerCancel={() => {
+              dragStartRef.current = null;
+            }}
           >
-            <div className="tv-cinema-hero-copy">
-              <div className="tv-cinema-hero-kicker">
-                <Sparkles size={13} />
-                <span>
-                  {hasSubscription
-                    ? `${cleanSiteDisplayName(site.name, { compact: true })} · 精选推荐`
-                    : '豆瓣热播 · 今日精选'}
-                  {heroItem.vod_score ? `  ·  ★ ${heroItem.vod_score}` : ''}
-                </span>
-              </div>
+            {heroSlides.map((slide, idx) => {
+              const offset = getCircularSlideOffset(idx, safeSlideIdx, heroSlides.length);
+              const absOffset = Math.abs(offset);
+              const slotClass =
+                offset === 0
+                  ? 'is-center'
+                  : offset === -1
+                    ? 'is-left-1'
+                    : offset === 1
+                      ? 'is-right-1'
+                      : offset === -2
+                        ? 'is-left-2'
+                        : offset === 2
+                          ? 'is-right-2'
+                          : offset < 0
+                            ? 'is-hidden-left'
+                            : 'is-hidden-right';
+              const slideKey = `${slide.siteKey}:${slide.vod_id}:${idx}`;
+              const slidePic = slide.vod_pic ? formatPosterUrl(slide.vod_pic) : '';
+              const showImg = Boolean(slidePic && !failedSlideKeys[slideKey]);
 
-              <h1 className="tv-cinema-hero-title">{heroItem.vod_name}</h1>
-
-              {heroItem.vod_remarks && (
-                <p className="tv-cinema-hero-meta">{heroItem.vod_remarks}</p>
-              )}
-
-              <div
-                className="tv-cinema-hero-actions"
-                data-testid={!hasSubscription ? 'cold-start-guide-banner' : undefined}
-              >
+              return (
                 <button
+                  key={`cf-card-${slideKey}`}
                   type="button"
-                  className="tv-cinema-btn-white"
-                  onClick={() => onSelectVod(heroItem)}
-                >
-                  <Play size={16} fill="currentColor" />
-                  <span>{hasSubscription ? '立即播放' : '全网检索'}</span>
-                </button>
-
-                {!hasSubscription ? (
-                  <>
-                    <button
-                      type="button"
-                      className="tv-cinema-btn-glass"
-                      data-testid="guide-add-vod-btn"
-                      onClick={onOpenConfig}
-                    >
-                      <Link2 size={15} />
-                      <span>配置点播源</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="tv-cinema-btn-glass"
-                      data-testid="guide-add-live-btn"
-                      onClick={onOpenLiveConfig}
-                    >
-                      <Tv size={15} />
-                      <span>配置直播源</span>
-                    </button>
-                  </>
-                ) : (
-                  <button
-                    type="button"
-                    className="tv-cinema-btn-glass"
-                    onClick={() =>
-                      onOpenSourcePicker ? onOpenSourcePicker() : onSelectVod(heroItem)
+                  className={`tv-coverflow-card ${slotClass}`}
+                  data-testid={`coverflow-card-${idx}`}
+                  data-offset={offset}
+                  aria-label={
+                    offset === 0
+                      ? `立即查看 ${slide.vod_name}`
+                      : `切换到 ${slide.vod_name}`
+                  }
+                  aria-current={offset === 0 ? 'true' : undefined}
+                  tabIndex={absOffset <= 2 ? 0 : -1}
+                  onClick={() => {
+                    if (suppressCardClickRef.current) {
+                      suppressCardClickRef.current = false;
+                      return;
                     }
-                  >
-                    <Compass size={15} />
-                    <span>切换片源</span>
-                  </button>
-                )}
-              </div>
-            </div>
-
-            <div className="tv-cinema-hero-art" onClick={() => onSelectVod(heroItem)}>
-              {heroPosterSrc && !heroArtFailed ? (
-                <img
-                  src={heroPosterSrc}
-                  alt={heroItem.vod_name}
-                  referrerPolicy="no-referrer"
-                  onError={() => setHeroArtFailed(true)}
-                />
-              ) : (
-                <PosterFallbackArtwork
-                  siteKey={heroItem.siteKey}
-                  siteName={heroItem.siteName || site?.name}
-                  siteCapability={site?.capability}
-                  siteApi={site?.api}
-                  vodId={heroItem.vod_id}
-                  vodName={heroItem.vod_name}
-                  vodRemarks={heroItem.vod_remarks}
-                />
-              )}
-            </div>
+                    if (offset === 0) {
+                      onSelectVod(slide);
+                    } else {
+                      setActiveSlideIdx(idx);
+                    }
+                  }}
+                >
+                  {showImg ? (
+                    <img
+                      src={slidePic}
+                      alt={slide.vod_name}
+                      draggable={false}
+                      referrerPolicy="no-referrer"
+                      onError={() =>
+                        setFailedSlideKeys((prev) => ({ ...prev, [slideKey]: true }))
+                      }
+                    />
+                  ) : (
+                    <PosterFallbackArtwork
+                      siteKey={slide.siteKey}
+                      siteName={slide.siteName || site?.name}
+                      siteCapability={site?.capability}
+                      siteApi={site?.api}
+                      vodId={slide.vod_id}
+                      vodName={slide.vod_name}
+                      vodRemarks={slide.vod_remarks}
+                    />
+                  )}
+                </button>
+              );
+            })}
           </div>
 
-          {heroSlides.length > 1 && (
-            <div className="tv-hero-dots" role="tablist" aria-label="推荐轮播指示器">
-              {heroSlides.map((slide, idx) => (
-                <button
-                  key={`hero-dot-${slide.siteKey}-${slide.vod_id}-${idx}`}
-                  type="button"
-                  role="tab"
-                  aria-selected={idx === safeSlideIdx}
-                  aria-label={`切换到第 ${idx + 1} 个推荐：${slide.vod_name}`}
-                  data-testid={`hero-carousel-dot-${idx}`}
-                  className={`tv-hero-dot ${idx === safeSlideIdx ? 'is-active' : ''}`}
-                  onClick={() => setActiveSlideIdx(idx)}
-                />
-              ))}
+          {/* Practical Compact Focus Bar Below Posters */}
+          <div
+            key={`hero-info-${heroItem.siteKey}-${heroItem.vod_id}`}
+            className="tv-coverflow-focus-bar tv-hero-slide-fade"
+          >
+            <div className="tv-coverflow-heading">
+              <h1 className="tv-coverflow-title">{heroItem.vod_name}</h1>
+              <div className="tv-coverflow-meta-row">
+                <span className="tv-coverflow-meta-chip is-source">
+                  <Sparkles size={11} />
+                  {hasSubscription
+                    ? cleanSiteDisplayName(site.name, { compact: true })
+                    : '豆瓣热播'}
+                </span>
+                {heroItem.vod_score && (
+                  <span className="tv-coverflow-meta-chip is-score">★ {heroItem.vod_score}</span>
+                )}
+                {(() => {
+                  const rawRem = (heroItem.vod_remarks || '').trim();
+                  const cleanRem = heroItem.vod_score
+                    ? rawRem
+                        .replace(new RegExp(`^豆瓣\\s*${heroItem.vod_score.replace('.', '\\.')}\\s*[·•|/\\s]*`), '')
+                        .trim()
+                    : rawRem;
+                  return cleanRem ? (
+                    <span className="tv-coverflow-meta-text">{cleanRem}</span>
+                  ) : null;
+                })()}
+              </div>
             </div>
-          )}
-        </div>
-      )}
 
-      {/* Wide Spotlight Row */}
-      {showHero && spotlightItems.length >= 3 && (
-        <div
-          className="tv-cinema-spotlight-row"
-          aria-label="焦点推荐"
-          onMouseEnter={() => setHeroPaused(true)}
-          onMouseLeave={() => setHeroPaused(false)}
-        >
-          {spotlightItems.map((item, idx) => {
-            const pic = item.vod_pic ? formatPosterUrl(item.vod_pic) : '';
-            const isActive = idx === safeSlideIdx;
-            return (
+            <div
+              className="tv-coverflow-actions"
+              data-testid={!hasSubscription ? 'cold-start-guide-banner' : undefined}
+            >
               <button
-                key={`spot-${item.siteKey}-${item.vod_id}-${idx}`}
                 type="button"
-                className={`tv-cinema-spot-card ${isActive ? 'is-focused-hero' : ''}`}
-                onMouseEnter={() => setActiveSlideIdx(idx)}
-                onFocus={() => setActiveSlideIdx(idx)}
-                onClick={() => onSelectVod(item)}
+                className="tv-cinema-btn-white tv-coverflow-cta"
+                onClick={() => onSelectVod(heroItem)}
               >
-                {pic && (
-                  <img
-                    src={pic}
-                    alt={item.vod_name}
-                    loading="lazy"
-                    referrerPolicy="no-referrer"
-                  />
-                )}
-                <div className="tv-cinema-spot-scrim" />
-                {item.vod_score && (
-                  <span className="tv-cinema-spot-score">★ {item.vod_score}</span>
-                )}
-                <span className="tv-cinema-spot-title">{item.vod_name}</span>
+                <Play size={15} fill="currentColor" />
+                <span>{hasSubscription ? '立即播放' : '全网检索'}</span>
               </button>
-            );
-          })}
+
+              {!hasSubscription ? (
+                <>
+                  <button
+                    type="button"
+                    className="tv-cinema-btn-glass tv-coverflow-cta"
+                    data-testid="guide-add-vod-btn"
+                    onClick={onOpenConfig}
+                  >
+                    <Link2 size={14} />
+                    <span>配置点播源</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="tv-cinema-btn-glass tv-coverflow-cta"
+                    data-testid="guide-add-live-btn"
+                    onClick={onOpenLiveConfig}
+                  >
+                    <Tv size={14} />
+                    <span>配置直播源</span>
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="tv-cinema-btn-glass tv-coverflow-cta"
+                  onClick={() =>
+                    onOpenSourcePicker ? onOpenSourcePicker() : onSelectVod(heroItem)
+                  }
+                >
+                  <Compass size={14} />
+                  <span>切换片源</span>
+                </button>
+              )}
+            </div>
+
+            {heroSlides.length > 1 && (
+              <div className="tv-coverflow-indicators">
+                <div className="tv-hero-dots is-inline" role="tablist" aria-label="推荐轮播指示器">
+                  {heroSlides.map((slide, idx) => (
+                    <button
+                      key={`hero-dot-${slide.siteKey}-${slide.vod_id}-${idx}`}
+                      type="button"
+                      role="tab"
+                      aria-selected={idx === safeSlideIdx}
+                      aria-label={`切换到第 ${idx + 1} 个推荐：${slide.vod_name}`}
+                      data-testid={`hero-carousel-dot-${idx}`}
+                      className={`tv-hero-dot ${idx === safeSlideIdx ? 'is-active' : ''}`}
+                      onClick={() => setActiveSlideIdx(idx)}
+                    />
+                  ))}
+                </div>
+                <span className="tv-coverflow-counter">
+                  {safeSlideIdx + 1} / {heroSlides.length}
+                </span>
+              </div>
+            )}
+          </div>
         </div>
       )}
 
