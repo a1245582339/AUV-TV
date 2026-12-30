@@ -905,6 +905,16 @@ class CoreModelsAndUpdaterTest {
         )
         val deadHumanized = NetdiskSyncErrorFormatter.humanizePlaybackError("分享地址已失效 (41011)")
         assertTrue("Dead share should humanize to 分享链接已失效, got: $deadHumanized", deadHumanized.contains("分享链接已失效"))
+
+        // Official website & in-app docs WebView URLs + Netdisk brand badge mapping
+        assertEquals("https://docs.auvtv.ccwu.cc", AuvOfficialLinks.OFFICIAL_WEBSITE_URL)
+        assertEquals("https://docs.auvtv.ccwu.cc/privacy?embed=1", AuvOfficialLinks.PRIVACY_POLICY_EMBED_URL)
+        assertEquals("https://docs.auvtv.ccwu.cc/about?embed=1", AuvOfficialLinks.ABOUT_US_EMBED_URL)
+        assertEquals(PosterFallbackKind.QUARK, AuvOfficialLinks.toFallbackKind(SyncDriveProvider.QUARK))
+        assertEquals(PosterFallbackKind.UC, AuvOfficialLinks.toFallbackKind(SyncDriveProvider.UC))
+        assertEquals(PosterFallbackKind.BAIDU, AuvOfficialLinks.toFallbackKind(SyncDriveProvider.BAIDU))
+        assertEquals(PosterFallbackKind.ALI, AuvOfficialLinks.toFallbackKind(SyncDriveProvider.ALI))
+        assertEquals(PosterFallbackKind.PAN123, AuvOfficialLinks.toFallbackKind(SyncDriveProvider.PAN123))
     }
 
     @Test

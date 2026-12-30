@@ -4,10 +4,8 @@ import { trackEvent } from '../analytics/posthog';
 import {
   Check,
   ChevronDown,
-  Cloud,
   Copy,
   Globe,
-  HardDrive,
   HelpCircle,
   Link2,
   Monitor,
@@ -15,6 +13,7 @@ import {
   Smartphone,
   Tv,
 } from 'lucide-react';
+import { NetdiskBrandIcon } from './NetdiskBrandIcon';
 import type { WebAccessState } from '../auth/webAccess';
 import { useBackdropClose } from '../hooks/useBackdropClose';
 import { getCloudCredentials } from '../storage/localStore';
@@ -54,6 +53,7 @@ export interface MultiDeviceSyncCardProps {
   onOpenQrLogin?: (provider: CloudProviderKey) => void;
   webAccess?: WebAccessState;
   onSyncCompleted?: () => void;
+  embedded?: boolean;
 }
 
 function formatRelativeSyncTime(ts: number): string {
@@ -117,6 +117,7 @@ export const MultiDeviceSyncCard: React.FC<MultiDeviceSyncCardProps> = ({
   creds: credsProp,
   onOpenQrLogin,
   onSyncCompleted,
+  embedded = false,
 }) => {
   const [localCreds, setLocalCreds] = useState<CloudDriveCredentials>(() =>
     credsProp ?? getCloudCredentials()
@@ -261,10 +262,17 @@ export const MultiDeviceSyncCard: React.FC<MultiDeviceSyncCardProps> = ({
       : '本机';
 
   return (
-    <div className="tv-my-devices-section" data-testid="multi-device-sync-card-settings">
+    <div
+      className={`tv-my-devices-section${embedded ? ' is-embedded' : ''}`}
+      data-testid="multi-device-sync-card-settings"
+    >
       <div className="tv-my-devices-header">
         <div className="tv-my-devices-title-wrap">
-          <h2 className="tv-my-devices-heading">我的设备</h2>
+          {embedded ? (
+            <h3 className="tv-settings-subhead">我的设备 · 多端同步</h3>
+          ) : (
+            <h2 className="tv-my-devices-heading">我的设备</h2>
+          )}
           <button
             type="button"
             className="tv-my-devices-tips-btn"
@@ -291,7 +299,7 @@ export const MultiDeviceSyncCard: React.FC<MultiDeviceSyncCardProps> = ({
               aria-expanded={driveSwitcherOpen}
               onClick={() => setDriveSwitcherOpen((prev) => !prev)}
             >
-              <Cloud size={13} aria-hidden="true" />
+              <NetdiskBrandIcon provider={activeDrive} size="sm" />
               <span>{getSyncDriveLabel(activeDrive)} · 切换</span>
               <ChevronDown size={13} aria-hidden="true" />
             </button>
@@ -323,9 +331,12 @@ export const MultiDeviceSyncCard: React.FC<MultiDeviceSyncCardProps> = ({
                         }
                       }}
                     >
-                      <span className="tv-sync-drive-popover-name">
-                        <strong>{getSyncDriveLabel(provider)}</strong>
-                        {nickname && <small>{nickname}</small>}
+                      <span className="tv-sync-drive-popover-leading">
+                        <NetdiskBrandIcon provider={provider} size="sm" />
+                        <span className="tv-sync-drive-popover-name">
+                          <strong>{getSyncDriveLabel(provider)}</strong>
+                          {nickname && <small>{nickname}</small>}
+                        </span>
                       </span>
                       <span className={`tv-sync-drive-popover-tag ${loggedIn ? 'is-logged' : ''}`}>
                         {isCurrent ? (
@@ -354,7 +365,7 @@ export const MultiDeviceSyncCard: React.FC<MultiDeviceSyncCardProps> = ({
           data-testid="sync-drive-login-guide"
         >
           <p className="tv-sync-onboarding-desc">
-            多端同步数据直接保存在您自己的网盘，请选择一个网盘登录
+            多端同步数据直接保存在您自己的个人网盘中，请选择一个网盘登录
           </p>
           <div className="tv-sync-drive-grid">
             {SYNC_DRIVE_PROVIDERS.map((provider) => (
@@ -366,7 +377,7 @@ export const MultiDeviceSyncCard: React.FC<MultiDeviceSyncCardProps> = ({
                 onClick={() => handleRequestDriveLogin(provider)}
               >
                 <span className="tv-sync-drive-option-left">
-                  <HardDrive size={15} aria-hidden="true" />
+                  <NetdiskBrandIcon provider={provider} size="sm" />
                   <span>{getSyncDriveLabel(provider)}</span>
                 </span>
                 <span className="tv-sync-drive-option-action">去登录</span>
@@ -394,7 +405,7 @@ export const MultiDeviceSyncCard: React.FC<MultiDeviceSyncCardProps> = ({
                   onClick={() => handleSelectDrive(provider)}
                 >
                   <span className="tv-sync-drive-option-left">
-                    <Cloud size={15} aria-hidden="true" />
+                    <NetdiskBrandIcon provider={provider} size="sm" />
                     <span>
                       {getSyncDriveLabel(provider)}
                       {nickname ? ` · ${nickname}` : ''}
@@ -428,7 +439,7 @@ export const MultiDeviceSyncCard: React.FC<MultiDeviceSyncCardProps> = ({
                       onClick={() => handleRequestDriveLogin(provider)}
                     >
                       <span className="tv-sync-drive-option-left">
-                        <HardDrive size={15} aria-hidden="true" />
+                        <NetdiskBrandIcon provider={provider} size="sm" />
                         <span>{getSyncDriveLabel(provider)}</span>
                       </span>
                       <span className="tv-sync-drive-option-action">去登录</span>

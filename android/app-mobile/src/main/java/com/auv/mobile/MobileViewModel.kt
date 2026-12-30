@@ -83,6 +83,7 @@ enum class MobileTab(val label: String) {
 sealed interface MobileOverlayRoute {
     data object None : MobileOverlayRoute
     data object OfflineCache : MobileOverlayRoute
+    data class WebView(val title: String, val url: String, val externalUrl: String = url) : MobileOverlayRoute
     data class Detail(val siteKey: String, val vodId: String, val titleHint: String) : MobileOverlayRoute
     data class AggregatePan(val siteKey: String, val siteName: String, val keyword: String) : MobileOverlayRoute
     data class Player(
@@ -2123,6 +2124,10 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         if (_overlayRoute.value != MobileOverlayRoute.OfflineCache) {
             pushOverlay(MobileOverlayRoute.OfflineCache)
         }
+    }
+
+    fun openWebView(title: String, embedUrl: String, externalUrl: String = embedUrl) {
+        pushOverlay(MobileOverlayRoute.WebView(title = title, url = embedUrl, externalUrl = externalUrl))
     }
 
     fun enqueueOfflineCache(

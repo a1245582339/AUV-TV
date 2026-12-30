@@ -82,6 +82,7 @@ enum class TvTab(val label: String) {
 sealed interface TvOverlay {
     data object None : TvOverlay
     data object OfflineCache : TvOverlay
+    data class WebView(val title: String, val url: String, val externalUrl: String = url) : TvOverlay
     data class Detail(val siteKey: String, val vodId: String, val titleHint: String) : TvOverlay
     data class AggregatePan(val siteKey: String, val siteName: String, val keyword: String) : TvOverlay
     data class Player(
@@ -2076,6 +2077,10 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
         if (_overlay.value != TvOverlay.OfflineCache) {
             pushOverlay(TvOverlay.OfflineCache)
         }
+    }
+
+    fun openWebView(title: String, embedUrl: String, externalUrl: String = embedUrl) {
+        pushOverlay(TvOverlay.WebView(title = title, url = embedUrl, externalUrl = externalUrl))
     }
 
     fun enqueueOfflineCache(

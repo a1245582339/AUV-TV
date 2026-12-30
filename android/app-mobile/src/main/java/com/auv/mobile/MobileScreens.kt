@@ -1,10 +1,20 @@
 package com.auv.mobile
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Color as AndroidColor
 import android.os.Build
 import android.os.SystemClock
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.compose.ui.viewinterop.AndroidView
+import com.auv.core.AuvOfficialLinks
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -71,12 +81,15 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.ArrowDropDown
+import androidx.compose.material.icons.rounded.Autorenew
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.DownloadForOffline
 import androidx.compose.material.icons.rounded.ErrorOutline
@@ -85,6 +98,7 @@ import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Language
@@ -95,8 +109,11 @@ import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.NotificationsNone
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.PrivacyTip
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.RssFeed
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Smartphone
@@ -104,6 +121,7 @@ import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Tv
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -347,6 +365,15 @@ fun MobileRootScreen(vm: MobileViewModel) {
                 MobileOfflineCacheScreen(
                     vm = vm,
                     onBack = { vm.dismissOverlay() },
+                )
+            }
+            is MobileOverlayRoute.WebView -> {
+                MobileWebViewScreen(
+                    title = route.title,
+                    embedUrl = route.url,
+                    externalUrl = route.externalUrl,
+                    onBack = { vm.dismissOverlay() },
+                    onShowToast = { vm.showToast(it) },
                 )
             }
             is MobileOverlayRoute.Player -> {
@@ -1610,13 +1637,8 @@ private fun MobileSyncDrivePickerDialog(
                             .padding(horizontal = 14.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(7.dp)
-                                .clip(CircleShape)
-                                .background(if (logged != null) CinemaTheme.Success else CinemaTheme.TextSubtle),
-                        )
-                        Spacer(Modifier.width(10.dp))
+                        MobileNetdiskBrandBadge(provider = provider, size = 34.dp)
+                        Spacer(Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 provider.displayName,
@@ -4759,6 +4781,7 @@ private fun MobileSettingsScreen(
     onRequestDriveLogin: (SyncDriveProvider) -> Unit,
     onLoginDriveForSync: (SyncDriveProvider) -> Unit,
 ) {
+    val context = LocalContext.current
     val creds by vm.credentials.collectAsState()
     val cacheCount by vm.cacheCount.collectAsState()
     val homeLoading by vm.homeLoading.collectAsState()
@@ -4796,24 +4819,20 @@ private fun MobileSettingsScreen(
             .navigationBarsPadding()
             .verticalScroll(vm.settingsScrollState)
             .padding(horizontal = 16.dp, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(18.dp),
+        verticalArrangement = Arrangement.spacedBy(20.dp),
     ) {
         Text("设置", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 24.sp)
 
-        // 1. SUBSCRIPTION SOURCES
-        SettingsGroupSection(title = "片源配置") {
+        // 1. 片源与追更
+        SettingsGroupSection(title = "片源与追更") {
             Column(modifier = Modifier.padding(16.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    SettingsIconBadge(Icons.Rounded.Link)
-                    Spacer(Modifier.width(10.dp))
+                    SettingsIconBadge(Icons.Rounded.RssFeed, accentCyan = sub != null)
+                    Spacer(Modifier.width(12.dp))
                     Column {
                         Text("点播订阅源", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.5.sp)
                         Text(
-                            if (sub != null) {
-                                "${healthySites.size} 个可用站点"
-                            } else {
-                                "未配置"
-                            },
+                            if (sub != null) "${healthySites.size} 个可用站点" else "未配置（首页展示豆瓣热播）",
                             color = if (sub != null) CinemaTheme.Success else CinemaTheme.TextMuted,
                             fontSize = 11.5.sp,
                         )
@@ -4845,12 +4864,12 @@ private fun MobileSettingsScreen(
 
             Column(modifier = Modifier.padding(16.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    SettingsIconBadge(Icons.Rounded.LiveTv)
-                    Spacer(Modifier.width(10.dp))
+                    SettingsIconBadge(Icons.Rounded.LiveTv, accentCyan = liveSources.isNotEmpty())
+                    Spacer(Modifier.width(12.dp))
                     Column {
                         Text("电视直播源", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.5.sp)
                         Text(
-                            if (liveSources.isNotEmpty()) "${liveSources.size} 条直播路线" else "未配置",
+                            if (liveSources.isNotEmpty()) "${liveSources.size} 条直播路线" else "未单独配置",
                             color = if (liveSources.isNotEmpty()) CinemaTheme.Success else CinemaTheme.TextMuted,
                             fontSize = 11.5.sp,
                         )
@@ -4865,10 +4884,21 @@ private fun MobileSettingsScreen(
                     }
                 }
             }
+
+            HorizontalDivider(thickness = 0.5.dp, color = CinemaTheme.Hairline, modifier = Modifier.padding(horizontal = 16.dp))
+
+            SettingsClickableRow(
+                icon = Icons.Rounded.NotificationsActive,
+                title = "检查追更更新",
+                trailing = "${follows.size} 部在追",
+            ) {
+                vm.checkFollowedSeriesSilently()
+                vm.showToast("正在检查追更更新")
+            }
         }
 
-        // 2. CONNECT NETDISK ACCOUNTS (moved cleanly into Settings)
-        SettingsGroupSection(title = "连接网盘") {
+        // 2. 网盘与多端同步（合并连接网盘 + 我的设备，彻底消除重复网盘列表）
+        SettingsGroupSection(title = "网盘与多端同步") {
             val driveEntries = listOf(
                 Triple(SyncDriveProvider.QUARK, creds.quarkCookie.isNotBlank(), creds.quarkNickname),
                 Triple(SyncDriveProvider.UC, creds.ucCookie.isNotBlank(), creds.ucNickname),
@@ -4890,7 +4920,7 @@ private fun MobileSettingsScreen(
                         .padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    SettingsIconBadge(Icons.Rounded.Cloud, accentCyan = connected)
+                    MobileNetdiskBrandBadge(provider = provider, size = 36.dp)
                     Spacer(Modifier.width(12.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
@@ -4959,35 +4989,85 @@ private fun MobileSettingsScreen(
                     }
                 }
             }
+
+            HorizontalDivider(
+                thickness = 0.8.dp,
+                color = CinemaTheme.GlassBorder,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+            )
+
+            // Embedded「我的设备」multi-device sync right inside「网盘与多端同步」
+            MobileMyDevicesEmbeddedSection(
+                syncStatus = syncStatus,
+                loggedInDrives = loggedInDrives,
+                removingDeviceId = removingDeviceId,
+                onOpenTips = { showSyncTipsModal = true },
+                onOpenDrivePicker = onOpenDrivePicker,
+                onSelectLoggedDrive = { prov -> vm.selectSyncDrive(prov.key) },
+                onShowPairingCode = onOpenShowCodeModal,
+                onOpenLinkDevice = onOpenInputCodeModal,
+                onRequestUnlinkDevice = { dev -> confirmUnlinkDevice = dev },
+            )
         }
 
-        // 3. WECHAT-INPUT-METHOD STYLE「我的设备」SECTION (moved below 片源配置 + Tips button)
-        MobileMyDevicesSection(
-            syncStatus = syncStatus,
-            loggedInDrives = loggedInDrives,
-            removingDeviceId = removingDeviceId,
-            onOpenTips = { showSyncTipsModal = true },
-            onOpenDrivePicker = onOpenDrivePicker,
-            onLoginDriveForSync = onLoginDriveForSync,
-            onSelectLoggedDrive = { prov -> vm.selectSyncDrive(prov.key) },
-            onShowPairingCode = onOpenShowCodeModal,
-            onOpenLinkDevice = onOpenInputCodeModal,
-            onRequestUnlinkDevice = { dev -> confirmUnlinkDevice = dev },
-        )
+        // 3. 存储与记录
+        SettingsGroupSection(title = "存储与记录") {
+            val activeOfflineCount = offlineEntries.count { it.isActive }
+            val completedOfflineCount = offlineEntries.count { it.isCompleted }
+            val offlineTrailing = when {
+                activeOfflineCount > 0 -> "正在缓存 $activeOfflineCount 集"
+                completedOfflineCount > 0 -> "已缓存 $completedOfflineCount 集 · ${com.auv.core.OfflineCacheFormatting.formatBytes(offlineVaultUsedBytes)}"
+                else -> "断网观看"
+            }
+            SettingsClickableRow(
+                icon = Icons.Rounded.DownloadForOffline,
+                title = "离线缓存管理",
+                trailing = offlineTrailing,
+                accentCyan = completedOfflineCount > 0 || activeOfflineCount > 0,
+            ) {
+                vm.openOfflineCacheManager()
+            }
+            HorizontalDivider(thickness = 0.5.dp, color = CinemaTheme.Hairline, modifier = Modifier.padding(horizontal = 16.dp))
+            SettingsClickableRow(
+                icon = Icons.Rounded.History,
+                title = "观看历史",
+                trailing = "${history.size} 条记录",
+            ) {
+                vm.selectTab(MobileTab.HISTORY)
+            }
+            HorizontalDivider(thickness = 0.5.dp, color = CinemaTheme.Hairline, modifier = Modifier.padding(horizontal = 16.dp))
+            SettingsClickableRow(
+                icon = Icons.Rounded.DeleteSweep,
+                title = "清空页面缓存",
+                trailing = "已缓存 $cacheCount 项",
+                danger = true,
+            ) {
+                confirmClearCache = true
+            }
+        }
 
-        // 3. APP & CACHE
-        SettingsGroupSection(title = "应用与缓存") {
+        // 4. 关于与支持（软件更新 + 访问官网[系统浏览器] + 隐私协议[WebView] + 关于我们[WebView]）
+        SettingsGroupSection(title = "关于与支持") {
+            SettingsClickableRow(
+                icon = Icons.Rounded.SystemUpdate,
+                title = "检查应用更新",
+                trailing = if (checkingUpdate) "检查中…" else "v${BuildConfig.VERSION_NAME}",
+                accentCyan = true,
+            ) {
+                if (!checkingUpdate) vm.checkAppUpdate(silent = false)
+            }
+            HorizontalDivider(thickness = 0.5.dp, color = CinemaTheme.Hairline, modifier = Modifier.padding(horizontal = 16.dp))
             Row(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                    SettingsIconBadge(Icons.Rounded.SystemUpdate)
+                    SettingsIconBadge(Icons.Rounded.Autorenew)
                     Spacer(Modifier.width(12.dp))
                     Column {
                         Text("自动检查更新", color = CinemaTheme.TextPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
-                        Text("当前版本 v${BuildConfig.VERSION_NAME}", color = CinemaTheme.TextMuted, fontSize = 11.5.sp)
+                        Text("每 2 天自动检查是否有新版本", color = CinemaTheme.TextMuted, fontSize = 11.5.sp)
                     }
                 }
                 Switch(
@@ -5002,35 +5082,43 @@ private fun MobileSettingsScreen(
                     ),
                 )
             }
-
             HorizontalDivider(thickness = 0.5.dp, color = CinemaTheme.Hairline, modifier = Modifier.padding(horizontal = 16.dp))
-            SettingsClickableRow(Icons.Rounded.NotificationsActive, "检查追更更新", "${follows.size} 部在追") {
-                vm.checkFollowedSeriesSilently()
-                vm.showToast("正在检查更新")
+            SettingsClickableRow(
+                icon = Icons.Rounded.Public,
+                title = "访问官网",
+                trailing = "docs.auvtv.ccwu.cc",
+                trailingIcon = Icons.AutoMirrored.Rounded.OpenInNew,
+                accentCyan = true,
+            ) {
+                val opened = AuvOfficialLinks.openInSystemBrowser(context, AuvOfficialLinks.OFFICIAL_WEBSITE_URL)
+                if (!opened) {
+                    vm.showToast("未找到系统浏览器，请手动访问 ${AuvOfficialLinks.OFFICIAL_WEBSITE_URL}")
+                }
             }
             HorizontalDivider(thickness = 0.5.dp, color = CinemaTheme.Hairline, modifier = Modifier.padding(horizontal = 16.dp))
             SettingsClickableRow(
-                Icons.Rounded.Tune,
-                "检查应用更新",
-                if (checkingUpdate) "检查中…" else "v${BuildConfig.VERSION_NAME}",
+                icon = Icons.Rounded.PrivacyTip,
+                title = "隐私协议",
+                trailing = "查看",
             ) {
-                if (!checkingUpdate) vm.checkAppUpdate(silent = false)
+                vm.openWebView(
+                    title = "隐私协议",
+                    embedUrl = AuvOfficialLinks.PRIVACY_POLICY_EMBED_URL,
+                    externalUrl = AuvOfficialLinks.PRIVACY_POLICY_URL,
+                )
             }
             HorizontalDivider(thickness = 0.5.dp, color = CinemaTheme.Hairline, modifier = Modifier.padding(horizontal = 16.dp))
-            SettingsClickableRow(Icons.Rounded.History, "观看历史", "${history.size} 条") { vm.selectTab(MobileTab.HISTORY) }
-            HorizontalDivider(thickness = 0.5.dp, color = CinemaTheme.Hairline, modifier = Modifier.padding(horizontal = 16.dp))
-            val activeOfflineCount = offlineEntries.count { it.isActive }
-            val completedOfflineCount = offlineEntries.count { it.isCompleted }
-            val offlineTrailing = when {
-                activeOfflineCount > 0 -> "正在缓存 $activeOfflineCount 集"
-                completedOfflineCount > 0 -> "已缓存 $completedOfflineCount 集 · ${com.auv.core.OfflineCacheFormatting.formatBytes(offlineVaultUsedBytes)}"
-                else -> "无网观看"
+            SettingsClickableRow(
+                icon = Icons.Rounded.Info,
+                title = "关于我们",
+                trailing = "v${BuildConfig.VERSION_NAME}",
+            ) {
+                vm.openWebView(
+                    title = "关于我们",
+                    embedUrl = AuvOfficialLinks.ABOUT_US_EMBED_URL,
+                    externalUrl = AuvOfficialLinks.ABOUT_US_URL,
+                )
             }
-            SettingsClickableRow(Icons.Rounded.DownloadForOffline, "缓存管理", offlineTrailing) {
-                vm.openOfflineCacheManager()
-            }
-            HorizontalDivider(thickness = 0.5.dp, color = CinemaTheme.Hairline, modifier = Modifier.padding(horizontal = 16.dp))
-            SettingsClickableRow(Icons.Rounded.DeleteOutline, "清空页面缓存", "已缓存 $cacheCount 项", danger = true) { confirmClearCache = true }
         }
         Spacer(Modifier.height(104.dp))
     }
@@ -5073,7 +5161,7 @@ private fun MobileSettingsScreen(
                             .padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text("1. 先选择一个常用网盘登录（支持夸克、UC、阿里、百度、123 云盘）。", color = CinemaTheme.TextPrimary, fontSize = 12.5.sp, lineHeight = 18.sp)
+                        Text("1. 先在上方登录一个常用网盘（支持夸克、UC、百度、阿里、123 云盘）。", color = CinemaTheme.TextPrimary, fontSize = 12.5.sp, lineHeight = 18.sp)
                         Text("2. 在另一台设备登录同一个网盘，输入本机 6 位匹配码，即可完成多台设备关联并自动同步观看历史。", color = CinemaTheme.TextPrimary, fontSize = 12.5.sp, lineHeight = 18.sp)
                     }
                 }
@@ -5090,7 +5178,7 @@ private fun MobileSettingsScreen(
             containerColor = CinemaTheme.SurfacePanel,
             shape = RoundedCornerShape(22.dp),
             title = { Text("确认清空页面缓存？", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold) },
-            text = { Text("将清除已缓存的首页片单、详情和直播列表，下次打开会重新拉取。不会影响「缓存管理」中已下载的离线视频。", color = CinemaTheme.TextSecondary, fontSize = 13.5.sp) },
+            text = { Text("将清除已缓存的首页片单、详情和直播列表，下次打开会重新拉取。不会影响「离线缓存管理」中已下载的离线视频。", color = CinemaTheme.TextSecondary, fontSize = 13.5.sp) },
             confirmButton = {
                 TextButton(onClick = { confirmClearCache = false; vm.clearPageCache() }) {
                     Text("确认清空", color = CinemaTheme.Danger, fontWeight = FontWeight.Bold)
@@ -5116,23 +5204,25 @@ private fun devicePlatformLabel(platform: String): String = when (platform.lower
 }
 
 @Composable
-private fun MobileMyDevicesSection(
+private fun MobileMyDevicesEmbeddedSection(
     syncStatus: NetdiskSyncStatus,
     loggedInDrives: List<LoggedInSyncDrive>,
     removingDeviceId: String?,
     onOpenTips: () -> Unit,
     onOpenDrivePicker: () -> Unit,
-    onLoginDriveForSync: (SyncDriveProvider) -> Unit,
     onSelectLoggedDrive: (SyncDriveProvider) -> Unit,
     onShowPairingCode: () -> Unit,
     onOpenLinkDevice: () -> Unit,
     onRequestUnlinkDevice: (SyncedDeviceInfo) -> Unit,
 ) {
-    Column(modifier = Modifier.fillMaxWidth()) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 6.dp, end = 2.dp, bottom = 10.dp),
+            modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -5142,10 +5232,9 @@ private fun MobileMyDevicesSection(
             ) {
                 Text(
                     text = "我的设备",
-                    color = CinemaTheme.IceCrystal,
-                    fontSize = 12.5.sp,
+                    color = CinemaTheme.TextPrimary,
+                    fontSize = 14.5.sp,
                     fontWeight = FontWeight.SemiBold,
-                    letterSpacing = 0.6.sp,
                 )
                 Box(
                     modifier = Modifier
@@ -5167,15 +5256,10 @@ private fun MobileMyDevicesSection(
                     modifier = Modifier
                         .cyanSelectedGlass(RoundedCornerShape(999.dp), borderWidth = 0.9.dp)
                         .clickable(onClick = onOpenDrivePicker)
-                        .padding(horizontal = 11.dp, vertical = 5.dp),
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(CinemaTheme.Success),
-                    )
+                    MobileNetdiskBrandBadge(provider = activeDrive, size = 18.dp)
                     Spacer(Modifier.width(6.dp))
                     Text(
                         text = "${activeDrive.displayName} · 切换",
@@ -5189,84 +5273,39 @@ private fun MobileMyDevicesSection(
 
         when {
             loggedInDrives.isEmpty() -> {
-                // State 1: No netdisk logged in -> clean frosted guidance + 5 netdisk login options
-                Column(
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .frostedGlass(RoundedCornerShape(18.dp), elevated = true)
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                        .frostedGlass(RoundedCornerShape(14.dp))
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        SettingsIconBadge(Icons.Rounded.Cloud, accentCyan = true)
-                        Spacer(Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "选择个人网盘开启多端同步",
-                                color = CinemaTheme.TextPrimary,
-                                fontWeight = FontWeight.SemiBold,
-                                fontSize = 14.5.sp,
-                            )
-                            Spacer(Modifier.height(2.dp))
-                            Text(
-                                text = "多端同步数据保存在您的个人网盘，请先选择一个网盘登录",
-                                color = CinemaTheme.TextMuted,
-                                fontSize = 12.sp,
-                                lineHeight = 17.sp,
-                            )
-                        }
-                    }
-
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        SyncDriveProvider.entries.forEach { provider ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .frostedGlass(RoundedCornerShape(13.dp))
-                                    .clickable { onLoginDriveForSync(provider) }
-                                    .padding(horizontal = 14.dp, vertical = 11.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(Icons.Rounded.Cloud, null, tint = CinemaTheme.AccentCyan, modifier = Modifier.size(18.dp))
-                                    Spacer(Modifier.width(10.dp))
-                                    Text(
-                                        text = provider.displayName,
-                                        color = CinemaTheme.TextPrimary,
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.Medium,
-                                    )
-                                }
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        text = if (provider.usesAccountPassword) "账号登录" else "扫码登录",
-                                        color = CinemaTheme.AccentCyan,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Medium,
-                                    )
-                                    Spacer(Modifier.width(2.dp))
-                                    Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null, tint = CinemaTheme.AccentCyan, modifier = Modifier.size(16.dp))
-                                }
-                            }
-                        }
+                    SettingsIconBadge(Icons.Rounded.Devices, accentCyan = true)
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "登录上方任意网盘即可开启多端同步",
+                            color = CinemaTheme.TextPrimary,
+                            fontWeight = FontWeight.Medium,
+                            fontSize = 13.5.sp,
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = "同步记录保存在您自己的个人网盘，支持 6 位匹配码关联手机、电视与电脑",
+                            color = CinemaTheme.TextMuted,
+                            fontSize = 11.5.sp,
+                            lineHeight = 16.sp,
+                        )
                     }
                 }
             }
 
             !syncStatus.hasSelectedDrive -> {
-                // State 2: Logged in >= 1 drive, but not yet selected as sync drive
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .frostedGlass(RoundedCornerShape(18.dp), elevated = true)
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
                         text = "选择一个已登录的网盘用于多端设备同步",
                         color = CinemaTheme.TextSecondary,
-                        fontSize = 13.sp,
+                        fontSize = 12.5.sp,
                     )
                     loggedInDrives.forEach { entry ->
                         Row(
@@ -5274,12 +5313,12 @@ private fun MobileMyDevicesSection(
                                 .fillMaxWidth()
                                 .frostedGlass(RoundedCornerShape(13.dp))
                                 .clickable { onSelectLoggedDrive(entry.provider) }
-                                .padding(horizontal = 14.dp, vertical = 11.dp),
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                                Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(CinemaTheme.Success))
+                                MobileNetdiskBrandBadge(provider = entry.provider, size = 30.dp)
                                 Spacer(Modifier.width(10.dp))
                                 Column {
                                     Text(entry.provider.displayName, color = CinemaTheme.TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
@@ -5299,36 +5338,20 @@ private fun MobileMyDevicesSection(
                             }
                         }
                     }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .clickable(onClick = onOpenDrivePicker)
-                            .padding(vertical = 8.dp),
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text("登录其他网盘", color = CinemaTheme.AccentCyan, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
-                        Spacer(Modifier.width(2.dp))
-                        Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null, tint = CinemaTheme.AccentCyan, modifier = Modifier.size(16.dp))
-                    }
                 }
             }
 
             else -> {
-                // State 3: Sync drive selected -> WeChat Input Method dual-card layout
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    // Card 1: This device + linked peer devices
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .frostedGlass(RoundedCornerShape(18.dp), elevated = true),
+                            .frostedGlass(RoundedCornerShape(15.dp), elevated = true),
                     ) {
-                        // Row 1: Current device + coral-orange gradient "查看匹配码" primary button
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             SettingsIconBadge(devicePlatformIcon(syncStatus.platform), accentCyan = true)
@@ -5338,7 +5361,7 @@ private fun MobileMyDevicesSection(
                                     text = syncStatus.deviceName.ifBlank { "本机" },
                                     color = CinemaTheme.TextPrimary,
                                     fontWeight = FontWeight.SemiBold,
-                                    fontSize = 15.sp,
+                                    fontSize = 14.5.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
@@ -5350,7 +5373,7 @@ private fun MobileMyDevicesSection(
                                         "本机"
                                     },
                                     color = CinemaTheme.TextMuted,
-                                    fontSize = 12.sp,
+                                    fontSize = 11.5.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
@@ -5367,30 +5390,29 @@ private fun MobileMyDevicesSection(
                                     .clip(RoundedCornerShape(999.dp))
                                     .background(CinemaTheme.PrimaryCtaBrush)
                                     .clickable(onClick = onShowPairingCode)
-                                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                                    .padding(horizontal = 13.dp, vertical = 7.dp),
                             ) {
                                 Text(
                                     text = "查看匹配码",
                                     color = CinemaTheme.PureWhite,
-                                    fontSize = 12.5.sp,
+                                    fontSize = 12.sp,
                                     fontWeight = FontWeight.Bold,
                                     maxLines = 1,
                                 )
                             }
                         }
 
-                        // Subsequent rows: Other linked devices
                         syncStatus.otherDevices.forEach { dev ->
                             HorizontalDivider(
                                 thickness = 0.5.dp,
                                 color = CinemaTheme.Hairline,
-                                modifier = Modifier.padding(horizontal = 16.dp),
+                                modifier = Modifier.padding(horizontal = 14.dp),
                             )
                             val isRemoving = removingDeviceId == dev.deviceId
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 16.dp, vertical = 13.dp),
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 SettingsIconBadge(devicePlatformIcon(dev.platform))
@@ -5400,7 +5422,7 @@ private fun MobileMyDevicesSection(
                                         text = dev.name.ifBlank { "已关联设备" },
                                         color = CinemaTheme.TextPrimary,
                                         fontWeight = FontWeight.Medium,
-                                        fontSize = 14.5.sp,
+                                        fontSize = 14.sp,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
@@ -5415,7 +5437,7 @@ private fun MobileMyDevicesSection(
                                     modifier = Modifier
                                         .frostedGlass(RoundedCornerShape(999.dp))
                                         .clickable(enabled = !isRemoving) { onRequestUnlinkDevice(dev) }
-                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                                        .padding(horizontal = 11.dp, vertical = 6.dp),
                                 ) {
                                     Text(
                                         text = if (isRemoving) "处理中..." else "取消关联",
@@ -5428,8 +5450,7 @@ private fun MobileMyDevicesSection(
                         }
                     }
 
-                    // Card 2: Full-width aurora-cyan accented action card「关联设备」
-                    val linkCardShape = RoundedCornerShape(16.dp)
+                    val linkCardShape = RoundedCornerShape(14.dp)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -5437,7 +5458,7 @@ private fun MobileMyDevicesSection(
                             .background(CinemaTheme.GlassElevatedBrush)
                             .border(1.dp, CinemaTheme.AccentCyanBorder, linkCardShape)
                             .clickable(onClick = onOpenLinkDevice)
-                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
@@ -5448,7 +5469,7 @@ private fun MobileMyDevicesSection(
                                 text = "关联设备",
                                 color = CinemaTheme.TextPrimary,
                                 fontWeight = FontWeight.SemiBold,
-                                fontSize = 15.sp,
+                                fontSize = 14.5.sp,
                             )
                         }
                         Icon(
@@ -5457,6 +5478,213 @@ private fun MobileMyDevicesSection(
                             tint = CinemaTheme.AccentCyan,
                             modifier = Modifier.size(20.dp),
                         )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun MobileWebViewScreen(
+    title: String,
+    embedUrl: String,
+    externalUrl: String,
+    onBack: () -> Unit,
+    onShowToast: (String) -> Unit,
+) {
+    val context = LocalContext.current
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var progress by remember { mutableIntStateOf(0) }
+    var loadError by remember { mutableStateOf<String?>(null) }
+
+    BackHandler {
+        val wv = webViewRef
+        if (wv != null && wv.canGoBack()) {
+            wv.goBack()
+        } else {
+            onBack()
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            runCatching {
+                webViewRef?.stopLoading()
+                webViewRef?.destroy()
+            }
+            webViewRef = null
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(CinemaTheme.BgCanvas)
+            .statusBarsPadding()
+            .navigationBarsPadding(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            CircularBackButton(onClick = onBack)
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    color = CinemaTheme.TextPrimary,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = externalUrl.removePrefix("https://").removePrefix("http://"),
+                    color = CinemaTheme.TextMuted,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            Row(
+                modifier = Modifier
+                    .frostedGlass(RoundedCornerShape(999.dp))
+                    .clickable {
+                        if (!AuvOfficialLinks.openInSystemBrowser(context, externalUrl)) {
+                            onShowToast("未找到系统浏览器")
+                        }
+                    }
+                    .padding(horizontal = 11.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                    contentDescription = "浏览器打开",
+                    tint = CinemaTheme.AccentCyan,
+                    modifier = Modifier.size(14.dp),
+                )
+                Text(
+                    text = "浏览器",
+                    color = CinemaTheme.TextPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
+        }
+
+        if (progress in 1..99) {
+            LinearProgressIndicator(
+                progress = { progress / 100f },
+                modifier = Modifier.fillMaxWidth().height(2.dp),
+                color = CinemaTheme.AccentCyan,
+                trackColor = CinemaTheme.GlassFill,
+            )
+        } else {
+            HorizontalDivider(thickness = 0.5.dp, color = CinemaTheme.Hairline)
+        }
+
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { ctx ->
+                    WebView(ctx).apply {
+                        setBackgroundColor(AndroidColor.parseColor("#0B0F19"))
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        settings.loadWithOverviewMode = true
+                        settings.useWideViewPort = true
+                        settings.builtInZoomControls = false
+                        settings.displayZoomControls = false
+                        webChromeClient = object : WebChromeClient() {
+                            override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                                progress = newProgress
+                            }
+                        }
+                        webViewClient = object : WebViewClient() {
+                            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                                loadError = null
+                            }
+
+                            override fun shouldOverrideUrlLoading(
+                                view: WebView?,
+                                request: WebResourceRequest?,
+                            ): Boolean {
+                                val target = request?.url?.toString() ?: return false
+                                val isDocsHost = request.url?.host?.equals("docs.auvtv.ccwu.cc", ignoreCase = true) == true
+                                if (isDocsHost) {
+                                    if (!target.contains("embed=1")) {
+                                        val nextUrl = if (target.contains("?")) "$target&embed=1" else "$target?embed=1"
+                                        view?.loadUrl(nextUrl)
+                                        return true
+                                    }
+                                    return false
+                                }
+                                AuvOfficialLinks.openInSystemBrowser(ctx, target)
+                                return true
+                            }
+
+                            override fun onReceivedError(
+                                view: WebView?,
+                                request: WebResourceRequest?,
+                                error: WebResourceError?,
+                            ) {
+                                if (request?.isForMainFrame == true) {
+                                    loadError = error?.description?.toString()?.takeIf { it.isNotBlank() }
+                                        ?: "页面加载失败，请检查网络连接"
+                                }
+                            }
+                        }
+                        webViewRef = this
+                        loadUrl(embedUrl)
+                    }
+                },
+            )
+
+            loadError?.let { errText ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(CinemaTheme.BgCanvas)
+                        .padding(28.dp),
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ErrorOutline,
+                        contentDescription = null,
+                        tint = CinemaTheme.TextMuted,
+                        modifier = Modifier.size(42.dp),
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        text = "文档加载失败",
+                        color = CinemaTheme.TextPrimary,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = errText,
+                        color = CinemaTheme.TextMuted,
+                        fontSize = 13.sp,
+                    )
+                    Spacer(Modifier.height(18.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        FrostedGlassPill("浏览器打开") {
+                            if (!AuvOfficialLinks.openInSystemBrowser(context, externalUrl)) {
+                                onShowToast("未找到系统浏览器")
+                            }
+                        }
+                        WhitePrimaryPill("重新加载") {
+                            loadError = null
+                            webViewRef?.loadUrl(embedUrl)
+                        }
                     }
                 }
             }
@@ -5521,17 +5749,42 @@ private fun SettingsIconBadge(icon: ImageVector, danger: Boolean = false, accent
 }
 
 @Composable
-private fun SettingsClickableRow(icon: ImageVector, title: String, trailing: String, danger: Boolean = false, onClick: () -> Unit) {
+private fun SettingsClickableRow(
+    icon: ImageVector,
+    title: String,
+    trailing: String,
+    danger: Boolean = false,
+    accentCyan: Boolean = false,
+    trailingIcon: ImageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+    onClick: () -> Unit,
+) {
     Row(
         modifier = Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 16.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        SettingsIconBadge(icon, danger)
+        SettingsIconBadge(icon, danger = danger, accentCyan = accentCyan)
         Spacer(Modifier.width(12.dp))
-        Text(title, color = if (danger) CinemaTheme.Danger else CinemaTheme.TextPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
-        Text(trailing, color = CinemaTheme.TextMuted, fontSize = 12.sp)
+        Text(
+            title,
+            color = if (danger) CinemaTheme.Danger else CinemaTheme.TextPrimary,
+            fontSize = 14.5.sp,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.weight(1f),
+        )
+        Text(
+            trailing,
+            color = CinemaTheme.TextMuted,
+            fontSize = 12.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
         Spacer(Modifier.width(4.dp))
-        Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null, tint = CinemaTheme.TextSubtle, modifier = Modifier.size(18.dp))
+        Icon(
+            trailingIcon,
+            null,
+            tint = if (trailingIcon == Icons.AutoMirrored.Rounded.OpenInNew) CinemaTheme.AccentCyan else CinemaTheme.TextSubtle,
+            modifier = Modifier.size(if (trailingIcon == Icons.AutoMirrored.Rounded.OpenInNew) 15.dp else 18.dp),
+        )
     }
 }
 

@@ -92,6 +92,28 @@ const DOC_ROUTES = [
     changefreq: 'weekly',
     includeOgImage: false,
   },
+  {
+    route: '/about',
+    src: 'docs/about.md',
+    distMd: 'about.md',
+    title: '关于我们',
+    summary:
+      '地道影视 · AUV 开源全平台纯空壳影视播放器介绍、产品理念、全平台覆盖、核心技术架构、官方入口与免责声明。',
+    priority: '0.7',
+    changefreq: 'monthly',
+    includeOgImage: false,
+  },
+  {
+    route: '/privacy',
+    src: 'docs/privacy.md',
+    distMd: 'privacy.md',
+    title: '隐私协议',
+    summary:
+      '地道影视 · AUV 隐私政策：纯本地优先存储、零第三方同步服务器（个人网盘同步）、AES-256-CTR 私有加密离线缓存、敏感字段脱敏与用户数据控制权。',
+    priority: '0.6',
+    changefreq: 'monthly',
+    includeOgImage: false,
+  },
 ];
 
 function readVersionsSnapshot() {
@@ -337,9 +359,19 @@ const STATIC_REDIRECTS = new Map([
   ['/deploy/', '/'],
 ]);
 
-function applySecurityHeaders(headers) {
+const EMBEDDABLE_DOC_PATHS = new Set(['/privacy', '/privacy/', '/privacy.html', '/about', '/about/', '/about.html']);
+
+function applySecurityHeaders(headers, pathname = '') {
   headers.set('X-Content-Type-Options', 'nosniff');
-  headers.set('X-Frame-Options', 'SAMEORIGIN');
+  if (EMBEDDABLE_DOC_PATHS.has(pathname)) {
+    headers.delete('X-Frame-Options');
+    headers.set(
+      'Content-Security-Policy',
+      "frame-ancestors 'self' https://auvtv.bbroot.com https://auvbox.bbroot.com https://auvtv.ccwu.cc https://*.tvbox-web-87r.pages.dev http://localhost:* http://127.0.0.1:* tauri://localhost http://tauri.localhost https://tauri.localhost"
+    );
+  } else {
+    headers.set('X-Frame-Options', 'SAMEORIGIN');
+  }
   headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');
   headers.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
 }
@@ -443,7 +475,7 @@ export default {
     }
 
     const headers = new Headers(assetResp.headers);
-    applySecurityHeaders(headers);
+    applySecurityHeaders(headers, url.pathname);
 
     if (url.pathname.startsWith('/assets/')) {
       headers.set('Cache-Control', 'public, max-age=31536000, immutable');

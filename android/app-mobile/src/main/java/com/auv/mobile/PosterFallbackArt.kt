@@ -46,8 +46,10 @@ import androidx.compose.ui.unit.sp
 import androidx.core.graphics.drawable.toBitmap
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.auv.core.AuvOfficialLinks
 import com.auv.core.PosterFallbackKind
 import com.auv.core.PosterFallbackResolver
+import com.auv.core.SyncDriveProvider
 
 /**
  * Unified poster renderer for Mobile & Tablet:
@@ -416,5 +418,31 @@ private fun MobileFallbackEmblem(kind: PosterFallbackKind, size: Dp) {
                 modifier = Modifier.size(size * 0.92f),
             )
         }
+    }
+}
+
+/**
+ * Compact authentic brand-colored icon badge for each netdisk provider (Quark, UC, Baidu, Ali, 123).
+ * Used in Settings account rows and multi-device sync drive pickers.
+ */
+@Composable
+fun MobileNetdiskBrandBadge(
+    provider: SyncDriveProvider,
+    size: Dp = 36.dp,
+    modifier: Modifier = Modifier,
+) {
+    val kind = remember(provider) { AuvOfficialLinks.toFallbackKind(provider) }
+    val palette = remember(kind) { mobileFallbackPalette(kind) }
+    val cornerRadius = (size.value * 0.28f).dp
+    val shape = RoundedCornerShape(cornerRadius)
+    Box(
+        modifier = modifier
+            .size(size)
+            .clip(shape)
+            .background(palette.medallionBrush)
+            .border(0.85.dp, palette.medallionBorder, shape),
+        contentAlignment = Alignment.Center,
+    ) {
+        MobileFallbackEmblem(kind = kind, size = size * 0.68f)
     }
 }

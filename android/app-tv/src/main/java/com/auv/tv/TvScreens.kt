@@ -1,8 +1,18 @@
 package com.auv.tv
 
+import android.annotation.SuppressLint
 import android.app.Activity
+import android.graphics.Bitmap
+import android.graphics.Color as AndroidColor
 import android.os.Build
 import android.os.SystemClock
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.compose.ui.viewinterop.AndroidView
+import com.auv.core.AuvOfficialLinks
 import androidx.activity.compose.BackHandler
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -44,6 +54,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
@@ -51,6 +62,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.DownloadForOffline
 import androidx.compose.material.icons.rounded.ErrorOutline
@@ -58,6 +70,7 @@ import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.LiveTv
 import androidx.compose.material.icons.rounded.Movie
@@ -65,8 +78,11 @@ import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.NotificationsNone
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.PrivacyTip
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.RssFeed
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Smartphone
@@ -74,6 +90,7 @@ import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Tv
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -294,6 +311,14 @@ fun TvRootScreen(vm: TvViewModel) {
         when (val ov = overlay) {
             is TvOverlay.OfflineCache -> {
                 TvOfflineCacheStage(vm = vm, onBack = { vm.dismissOverlay() })
+            }
+            is TvOverlay.WebView -> {
+                TvWebViewStage(
+                    title = ov.title,
+                    embedUrl = ov.url,
+                    externalUrl = ov.externalUrl,
+                    onBack = { vm.dismissOverlay() },
+                )
             }
             is TvOverlay.Player -> {
                 TvPlayerScreen(
@@ -1808,12 +1833,7 @@ private fun TvSyncDrivePickerDialog(
                                 .padding(horizontal = 16.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(7.dp)
-                                    .clip(CircleShape)
-                                    .background(if (logged != null) TvCinema.Success else TvCinema.TextMuted),
-                            )
+                            TvNetdiskBrandBadge(provider = provider, size = 36.dp)
                             Spacer(Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
@@ -4698,6 +4718,7 @@ private fun TvSettingsStage(
     onRequestDriveLogin: (SyncDriveProvider) -> Unit,
     onLoginDriveForSync: (SyncDriveProvider) -> Unit,
 ) {
+    val context = LocalContext.current
     val creds by vm.credentials.collectAsState()
     val lanInfo by vm.lanPushInfo.collectAsState()
     val lanStatus by vm.lanPushStatus.collectAsState()
@@ -4718,6 +4739,7 @@ private fun TvSettingsStage(
     var confirmUnlinkDevice by remember { mutableStateOf<SyncedDeviceInfo?>(null) }
     var manageConnectedDrive by remember { mutableStateOf<SyncDriveProvider?>(null) }
     var showSyncTipsDialog by remember { mutableStateOf(false) }
+    var showWebsiteQrFallback by remember { mutableStateOf(false) }
 
     DisposableEffect(Unit) {
         if (lanInfo == null) vm.startLanConfigPush()
@@ -4728,90 +4750,14 @@ private fun TvSettingsStage(
         modifier = Modifier.fillMaxSize().padding(horizontal = 44.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(24.dp),
     ) {
-        // Left Column: LAN QR Push first, then「我的设备」below (+ Tips button)
+        // Left Column: 1. 网盘与多端同步 (Merged) + 2. 片源与推送
         LazyColumn(
             state = vm.settingsLeftListState,
-            modifier = Modifier.weight(1.12f).fillMaxHeight(),
+            modifier = Modifier.weight(1.1f).fillMaxHeight(),
             contentPadding = PaddingValues(top = 2.dp, bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            // Compact LAN QR Push Card
-            item(key = "tv_lan_qr") {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .tvFrostedGlass(RoundedCornerShape(20.dp))
-                        .padding(18.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(18.dp),
-                ) {
-                    if (lanInfo != null) {
-                        val qrBmp = remember(lanInfo!!.url) { QrCodeBitmap.generate(lanInfo!!.url, 420) }
-                        if (qrBmp != null) {
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(Color.White)
-                                    .border(1.2.dp, TvCinema.AccentCyanBorder, RoundedCornerShape(14.dp))
-                                    .padding(8.dp),
-                            ) {
-                                Image(
-                                    bitmap = qrBmp.asImageBitmap(),
-                                    contentDescription = "LAN QR",
-                                    modifier = Modifier.size(104.dp),
-                                )
-                            }
-                        }
-                    } else {
-                        CircularProgressIndicator(color = TvCinema.AccentCyan, modifier = Modifier.size(28.dp))
-                    }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("手机扫码推送", color = TvCinema.TextPrimary, fontSize = 15.5.sp, fontWeight = FontWeight.Bold)
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            lanStatus.ifBlank { "同一局域网下手机扫码可推送订阅地址与个人网盘凭证" },
-                            color = TvCinema.TextMuted,
-                            fontSize = 12.sp,
-                            maxLines = 2,
-                        )
-                        lanInfo?.let { info ->
-                            Spacer(Modifier.height(6.dp))
-                            Text(
-                                text = info.url,
-                                color = TvCinema.AccentCyan,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 12.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        }
-                    }
-                }
-            }
-
-            item(key = "tv_my_devices") {
-                TvMyDevicesSection(
-                    syncStatus = syncStatus,
-                    loggedInDrives = loggedInDrives,
-                    removingDeviceId = removingDeviceId,
-                    onOpenTips = { showSyncTipsDialog = true },
-                    onOpenDrivePicker = onOpenDrivePicker,
-                    onLoginDriveForSync = onLoginDriveForSync,
-                    onSelectLoggedDrive = { prov -> vm.selectSyncDrive(prov.key) },
-                    onShowPairingCode = { vm.openShowCodeModal() },
-                    onOpenLinkDevice = { vm.openInputCodeModal() },
-                    onRequestUnlinkDevice = { dev -> confirmUnlinkDevice = dev },
-                )
-            }
-        }
-
-        // Right Column: Connect Netdisk Accounts, Source Status, Speed Patrol, Follow Patrol & System Controls
-        LazyColumn(
-            state = vm.settingsRightListState,
-            modifier = Modifier.weight(0.88f).fillMaxHeight(),
-            contentPadding = PaddingValues(top = 2.dp, bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            item(key = "tv_connect_netdisk") {
+            item(key = "tv_cloud_and_devices") {
                 val driveRows = listOf(
                     Triple(SyncDriveProvider.QUARK, creds.quarkCookie.isNotBlank(), creds.quarkNickname),
                     Triple(SyncDriveProvider.UC, creds.ucCookie.isNotBlank(), creds.ucNickname),
@@ -4819,14 +4765,7 @@ private fun TvSettingsStage(
                     Triple(SyncDriveProvider.ALI, creds.aliRefreshToken.isNotBlank(), creds.aliNickname),
                     Triple(SyncDriveProvider.PAN123, creds.pan123Token.isNotBlank(), creds.pan123Nickname),
                 )
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .tvFrostedGlass(RoundedCornerShape(20.dp))
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Text("连接网盘", color = TvCinema.TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                TvSettingsGroupContainer(title = "网盘与多端同步") {
                     driveRows.chunked(2).forEach { pair ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -4839,23 +4778,18 @@ private fun TvSettingsStage(
                                         else onRequestDriveLogin(provider)
                                     },
                                     selected = connected,
-                                    cornerRadius = 13.dp,
+                                    cornerRadius = 14.dp,
                                     scaleOnFocus = 1.03f,
                                     modifier = Modifier.weight(1f),
                                 ) { focused ->
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .padding(horizontal = 13.dp, vertical = 10.dp),
+                                            .padding(horizontal = 12.dp, vertical = 10.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(7.dp)
-                                                .clip(CircleShape)
-                                                .background(if (connected) TvCinema.Success else TvCinema.TextMuted),
-                                        )
-                                        Spacer(Modifier.width(9.dp))
+                                        TvNetdiskBrandBadge(provider = provider, size = 32.dp)
+                                        Spacer(Modifier.width(10.dp))
                                         Column(modifier = Modifier.weight(1f)) {
                                             Text(
                                                 text = provider.displayName,
@@ -4864,17 +4798,28 @@ private fun TvSettingsStage(
                                                 fontWeight = FontWeight.Bold,
                                                 maxLines = 1,
                                             )
-                                            Text(
-                                                text = when {
-                                                    connected -> nickname?.takeIf { it.isNotBlank() } ?: "已连接"
-                                                    provider.usesAccountPassword -> "账号登录"
-                                                    else -> "扫码登录"
-                                                },
-                                                color = if (connected) TvCinema.Success else TvCinema.TextMuted,
-                                                fontSize = 11.sp,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(5.5.dp)
+                                                        .clip(CircleShape)
+                                                        .background(if (connected) TvCinema.Success else TvCinema.TextMuted),
+                                                )
+                                                Text(
+                                                    text = when {
+                                                        connected -> nickname?.takeIf { it.isNotBlank() } ?: "已连接"
+                                                        provider.usesAccountPassword -> "账号登录"
+                                                        else -> "扫码登录"
+                                                    },
+                                                    color = if (connected) TvCinema.Success else TvCinema.TextMuted,
+                                                    fontSize = 11.sp,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -4882,160 +4827,201 @@ private fun TvSettingsStage(
                             if (pair.size == 1) Spacer(Modifier.weight(1f))
                         }
                     }
+
+                    HorizontalDivider(
+                        thickness = 0.7.dp,
+                        color = TvCinema.GlassBorder,
+                        modifier = Modifier.padding(vertical = 4.dp),
+                    )
+
+                    TvMyDevicesEmbeddedSection(
+                        syncStatus = syncStatus,
+                        loggedInDrives = loggedInDrives,
+                        removingDeviceId = removingDeviceId,
+                        onOpenTips = { showSyncTipsDialog = true },
+                        onOpenDrivePicker = onOpenDrivePicker,
+                        onSelectLoggedDrive = { prov -> vm.selectSyncDrive(prov.key) },
+                        onShowPairingCode = { vm.openShowCodeModal() },
+                        onOpenLinkDevice = { vm.openInputCodeModal() },
+                        onRequestUnlinkDevice = { dev -> confirmUnlinkDevice = dev },
+                    )
                 }
             }
-            item {
-                TvInfoGlassCard(
-                    label = "当前点播订阅源",
-                    value = sub?.let { "${it.sourceUrl}（可用活源 ${healthySites.size}/${it.sites.size}）" }
-                        ?: vm.repo.store.vodSubUrl.ifBlank { "未配置（可在「我的设备」关联同步或扫码推送）" },
-                )
-            }
-            item {
-                TvInfoGlassCard(
-                    label = "当前电视直播源",
-                    value = if (liveSources.isNotEmpty()) {
-                        "已就绪 ${liveSources.size} 条直播路线 · ${vm.repo.store.liveSubUrl.ifBlank { "跟随点播源" }}"
-                    } else {
-                        vm.repo.store.liveSubUrl.ifBlank { "跟随点播源或通过「我的设备」同步" }
-                    },
-                )
-            }
-            item {
-                TvFocusCard(
-                    onClick = { if (!siteProbing) vm.triggerSiteHealthPatrol(forceRefresh = true, manual = true) },
-                    cornerRadius = 14.dp,
-                    scaleOnFocus = 1.03f,
-                    modifier = Modifier.fillMaxWidth(),
-                ) { focused ->
+
+            item(key = "tv_sources_and_lan") {
+                TvSettingsGroupContainer(title = "片源与推送") {
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(15.dp))
+                            .background(TvCinema.GlassSubtle)
+                            .border(0.7.dp, TvCinema.GlassBorder, RoundedCornerShape(15.dp))
+                            .padding(14.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Rounded.Speed, null, tint = TvCinema.AccentCyan)
-                            Spacer(Modifier.width(12.dp))
-                            Text(
-                                if (siteProbing) "正在刷新站点状态..." else "刷新站点列表",
-                                color = if (focused) TvCinema.AccentCyan else TvCinema.TextPrimary,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Medium,
-                            )
+                        if (lanInfo != null) {
+                            val qrBmp = remember(lanInfo!!.url) { QrCodeBitmap.generate(lanInfo!!.url, 420) }
+                            if (qrBmp != null) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(Color.White)
+                                        .border(1.2.dp, TvCinema.AccentCyanBorder, RoundedCornerShape(12.dp))
+                                        .padding(6.dp),
+                                ) {
+                                    Image(
+                                        bitmap = qrBmp.asImageBitmap(),
+                                        contentDescription = "LAN QR",
+                                        modifier = Modifier.size(90.dp),
+                                    )
+                                }
+                            }
+                        } else {
+                            CircularProgressIndicator(color = TvCinema.AccentCyan, modifier = Modifier.size(26.dp))
                         }
-                        if (sub != null) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("手机扫码推送", color = TvCinema.TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                            Spacer(Modifier.height(3.dp))
                             Text(
-                                "${healthySites.size}/${sub!!.sites.size}",
-                                color = TvCinema.AccentCyan,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
+                                lanStatus.ifBlank { "同一局域网下手机扫码可推送订阅地址与个人网盘凭证" },
+                                color = TvCinema.TextMuted,
+                                fontSize = 12.sp,
+                                maxLines = 2,
                             )
+                            lanInfo?.let { info ->
+                                Spacer(Modifier.height(5.dp))
+                                Text(
+                                    text = info.url,
+                                    color = TvCinema.AccentCyan,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+                    }
+
+                    TvCompactSourceInfoRow(
+                        icon = Icons.Rounded.RssFeed,
+                        label = "点播订阅源",
+                        value = sub?.let { "可用活源 ${healthySites.size}/${it.sites.size} · ${it.sourceUrl}" }
+                            ?: vm.repo.store.vodSubUrl.ifBlank { "未配置（可在上方同步或扫码推送）" },
+                    )
+                    TvCompactSourceInfoRow(
+                        icon = Icons.Rounded.LiveTv,
+                        label = "电视直播源",
+                        value = if (liveSources.isNotEmpty()) {
+                            "已就绪 ${liveSources.size} 条路线 · ${vm.repo.store.liveSubUrl.ifBlank { "跟随点播源" }}"
+                        } else {
+                            vm.repo.store.liveSubUrl.ifBlank { "跟随点播源或通过多端同步" }
+                        },
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        TvSettingsActionRow(
+                            icon = Icons.Rounded.Refresh,
+                            title = if (siteProbing) "刷新中..." else "刷新站点",
+                            trailing = if (sub != null) "${healthySites.size}/${sub!!.sites.size}" else "",
+                            accentCyan = true,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            if (!siteProbing) vm.triggerSiteHealthPatrol(forceRefresh = true, manual = true)
+                        }
+                        TvSettingsActionRow(
+                            icon = Icons.Rounded.NotificationsActive,
+                            title = "检查追更",
+                            trailing = "${follows.size} 部",
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            vm.checkFollowedSeriesSilently()
+                            vm.showBanner("正在检查追更更新")
                         }
                     }
                 }
             }
-            item {
-                TvFocusCard(
-                    onClick = {
-                        vm.checkFollowedSeriesSilently()
-                        vm.showBanner("正在检查更新")
-                    },
-                    cornerRadius = 14.dp,
-                    scaleOnFocus = 1.03f,
-                    modifier = Modifier.fillMaxWidth(),
-                ) { focused ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(Icons.Rounded.NotificationsActive, null, tint = TvCinema.WarmBadgeText)
-                        Spacer(Modifier.width(12.dp))
-                        Text(
-                            "检查追更剧集更新（当前 ${follows.size} 部在追）",
-                            color = if (focused) TvCinema.AccentCyan else TvCinema.TextPrimary,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
-                    }
-                }
-            }
-            item {
-                TvFocusCard(
-                    onClick = { if (!checkingUpdate) vm.checkAppUpdate(silent = false) },
-                    cornerRadius = 14.dp,
-                    scaleOnFocus = 1.03f,
-                    modifier = Modifier.fillMaxWidth(),
-                ) { focused ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(Icons.Rounded.SystemUpdate, null, tint = TvCinema.AccentCyan)
-                        Spacer(Modifier.width(12.dp))
-                        Text(
-                            if (checkingUpdate) "正在检查更新…" else "检查应用更新（v${BuildConfig.VERSION_NAME}）",
-                            color = if (focused) TvCinema.AccentCyan else TvCinema.TextPrimary,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
-                    }
-                }
-            }
-            item {
+        }
+
+        // Right Column: 3. 存储与缓存 + 4. 关于与支持
+        LazyColumn(
+            state = vm.settingsRightListState,
+            modifier = Modifier.weight(0.9f).fillMaxHeight(),
+            contentPadding = PaddingValues(top = 2.dp, bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            item(key = "tv_storage_group") {
                 val activeOfflineCount = offlineEntries.count { it.isActive }
                 val completedOfflineCount = offlineEntries.count { it.isCompleted }
                 val cacheHint = when {
                     activeOfflineCount > 0 -> "正在缓存 $activeOfflineCount 集"
                     completedOfflineCount > 0 -> "已缓存 $completedOfflineCount 集 · ${com.auv.core.OfflineCacheFormatting.formatBytes(offlineVaultUsedBytes)}"
-                    else -> "无网观看"
+                    else -> "断网观看"
                 }
-                TvFocusCard(
-                    onClick = { vm.openOfflineCacheManager() },
-                    cornerRadius = 14.dp,
-                    scaleOnFocus = 1.03f,
-                    modifier = Modifier.fillMaxWidth(),
-                ) { focused ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
+                TvSettingsGroupContainer(title = "存储与缓存") {
+                    TvSettingsActionRow(
+                        icon = Icons.Rounded.DownloadForOffline,
+                        title = "离线缓存管理",
+                        trailing = cacheHint,
+                        accentCyan = completedOfflineCount > 0 || activeOfflineCount > 0,
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Rounded.DownloadForOffline, null, tint = TvCinema.AccentCyan)
-                            Spacer(Modifier.width(12.dp))
-                            Text(
-                                "缓存管理",
-                                color = if (focused) TvCinema.AccentCyan else TvCinema.TextPrimary,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Medium,
-                            )
-                        }
-                        Text(
-                            cacheHint,
-                            color = TvCinema.TextMuted,
-                            fontSize = 13.sp,
-                        )
+                        vm.openOfflineCacheManager()
+                    }
+                    TvSettingsActionRow(
+                        icon = Icons.Rounded.DeleteSweep,
+                        title = "清空页面缓存",
+                        trailing = "已缓存 $cacheCount 项",
+                        danger = true,
+                    ) {
+                        confirmClearCache = true
                     }
                 }
             }
-            item {
-                TvFocusCard(
-                    onClick = { confirmClearCache = true },
-                    cornerRadius = 14.dp,
-                    scaleOnFocus = 1.03f,
-                    modifier = Modifier.fillMaxWidth(),
-                ) { focused ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+
+            item(key = "tv_about_group") {
+                TvSettingsGroupContainer(title = "关于与支持") {
+                    TvSettingsActionRow(
+                        icon = Icons.Rounded.SystemUpdate,
+                        title = if (checkingUpdate) "正在检查更新…" else "检查应用更新",
+                        trailing = "v${BuildConfig.VERSION_NAME}",
+                        accentCyan = true,
                     ) {
-                        Icon(Icons.Rounded.DeleteOutline, null, tint = TvCinema.Danger)
-                        Spacer(Modifier.width(12.dp))
-                        Text(
-                            "清空本地页面缓存（已缓存 $cacheCount 项）",
-                            color = if (focused) TvCinema.TextPrimary else TvCinema.Danger,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Medium,
+                        if (!checkingUpdate) vm.checkAppUpdate(silent = false)
+                    }
+                    TvSettingsActionRow(
+                        icon = Icons.Rounded.Public,
+                        title = "访问官网",
+                        trailing = "docs.auvtv.ccwu.cc",
+                        trailingIcon = Icons.AutoMirrored.Rounded.OpenInNew,
+                        accentCyan = true,
+                    ) {
+                        val opened = AuvOfficialLinks.openInSystemBrowser(context, AuvOfficialLinks.OFFICIAL_WEBSITE_URL)
+                        if (!opened) {
+                            showWebsiteQrFallback = true
+                        }
+                    }
+                    TvSettingsActionRow(
+                        icon = Icons.Rounded.PrivacyTip,
+                        title = "隐私协议",
+                        trailing = "查看",
+                    ) {
+                        vm.openWebView(
+                            title = "隐私协议",
+                            embedUrl = AuvOfficialLinks.PRIVACY_POLICY_EMBED_URL,
+                            externalUrl = AuvOfficialLinks.PRIVACY_POLICY_URL,
+                        )
+                    }
+                    TvSettingsActionRow(
+                        icon = Icons.Rounded.Info,
+                        title = "关于我们",
+                        trailing = "v${BuildConfig.VERSION_NAME}",
+                    ) {
+                        vm.openWebView(
+                            title = "关于我们",
+                            embedUrl = AuvOfficialLinks.ABOUT_US_EMBED_URL,
+                            externalUrl = AuvOfficialLinks.ABOUT_US_URL,
                         )
                     }
                 }
@@ -5049,7 +5035,11 @@ private fun TvSettingsStage(
             containerColor = TvCinema.SurfaceCard,
             shape = RoundedCornerShape(22.dp),
             title = {
-                Text(targetDrive.displayName, color = TvCinema.TextPrimary, fontWeight = FontWeight.Bold)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TvNetdiskBrandBadge(provider = targetDrive, size = 30.dp)
+                    Spacer(Modifier.width(10.dp))
+                    Text(targetDrive.displayName, color = TvCinema.TextPrimary, fontWeight = FontWeight.Bold)
+                }
             },
             text = {
                 Text("已连接当前账号，可切换账号或退出登录。", color = TvCinema.TextSecondary, fontSize = 14.sp)
@@ -5095,6 +5085,60 @@ private fun TvSettingsStage(
         )
     }
 
+    if (showWebsiteQrFallback) {
+        val qrBmp = remember { QrCodeBitmap.generate(AuvOfficialLinks.OFFICIAL_WEBSITE_URL, 420) }
+        AlertDialog(
+            onDismissRequest = { showWebsiteQrFallback = false },
+            containerColor = TvCinema.SurfaceCard,
+            shape = RoundedCornerShape(22.dp),
+            title = {
+                Text("访问地道影视官网", color = TvCinema.TextPrimary, fontWeight = FontWeight.Bold)
+            },
+            text = {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        "当前电视未安装系统浏览器，请使用手机扫码访问官网：",
+                        color = TvCinema.TextSecondary,
+                        fontSize = 13.5.sp,
+                    )
+                    if (qrBmp != null) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Color.White)
+                                .padding(10.dp),
+                        ) {
+                            Image(
+                                bitmap = qrBmp.asImageBitmap(),
+                                contentDescription = "官网二维码",
+                                modifier = Modifier.size(164.dp),
+                            )
+                        }
+                    }
+                    Text(
+                        text = AuvOfficialLinks.OFFICIAL_WEBSITE_URL,
+                        color = TvCinema.AccentCyan,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 13.sp,
+                    )
+                }
+            },
+            confirmButton = {
+                TvFocusCard(
+                    onClick = { showWebsiteQrFallback = false },
+                    style = TvFocusStyle.PrimaryCta,
+                    cornerRadius = 999.dp,
+                ) {
+                    Text("知道了", color = TvCinema.OnPrimaryCta, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 20.dp, vertical = 9.dp))
+                }
+            },
+        )
+    }
+
     confirmUnlinkDevice?.let { target ->
         TvFrostedConfirmModal(
             title = "取消关联设备？",
@@ -5127,7 +5171,7 @@ private fun TvSettingsStage(
                         lineHeight = 21.sp,
                     )
                     Text(
-                        text = "1. 先选择一个常用网盘登录（夸克、UC、阿里、百度或 123 云盘）。\n2. 在另一台设备登录同一网盘，点击「关联设备」输入本机 6 位匹配码，即可完成关联并自动同步观看历史。",
+                        text = "1. 先在上方选择一个常用网盘登录（夸克、UC、百度、阿里或 123 云盘）。\n2. 在另一台设备登录同一网盘，点击「关联设备」输入本机 6 位匹配码，即可完成关联并自动同步观看历史。",
                         color = TvCinema.TextPrimary,
                         fontSize = 13.5.sp,
                         lineHeight = 21.sp,
@@ -5152,7 +5196,7 @@ private fun TvSettingsStage(
             containerColor = TvCinema.SurfaceCard,
             shape = RoundedCornerShape(20.dp),
             title = { Text("确认清空本地页面缓存？", color = TvCinema.TextPrimary, fontWeight = FontWeight.Bold) },
-            text = { Text("将清除已缓存的首页片单、详情和直播列表，下次打开重新拉取。不会影响「缓存管理」中已下载的离线视频。", color = TvCinema.TextSecondary) },
+            text = { Text("将清除已缓存的首页片单、详情和直播列表，下次打开重新拉取。不会影响「离线缓存管理」中已下载的离线视频。", color = TvCinema.TextSecondary) },
             confirmButton = {
                 TextButton(onClick = { confirmClearCache = false; vm.clearPageCache() }) {
                     Text("确认清空", color = TvCinema.Danger, fontWeight = FontWeight.Bold)
@@ -5168,13 +5212,144 @@ private fun TvSettingsStage(
 }
 
 @Composable
-private fun TvMyDevicesSection(
+private fun TvSettingsGroupContainer(
+    title: String,
+    content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .tvFrostedGlass(RoundedCornerShape(20.dp))
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text(
+            text = title,
+            color = TvCinema.TextSecondary,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 0.6.sp,
+            modifier = Modifier.padding(start = 2.dp, bottom = 2.dp),
+        )
+        content()
+    }
+}
+
+@Composable
+private fun TvCompactSourceInfoRow(
+    icon: ImageVector,
+    label: String,
+    value: String,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(13.dp))
+            .background(TvCinema.GlassSubtle)
+            .border(0.6.dp, TvCinema.GlassBorder, RoundedCornerShape(13.dp))
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(icon, null, tint = TvCinema.AccentCyan, modifier = Modifier.size(18.dp))
+        Spacer(Modifier.width(10.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(label, color = TvCinema.TextMuted, fontSize = 11.5.sp)
+            Text(value, color = TvCinema.TextPrimary, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+@Composable
+private fun TvSettingsActionRow(
+    icon: ImageVector,
+    title: String,
+    trailing: String = "",
+    danger: Boolean = false,
+    accentCyan: Boolean = false,
+    trailingIcon: ImageVector? = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+    modifier: Modifier = Modifier.fillMaxWidth(),
+    onClick: () -> Unit,
+) {
+    TvFocusCard(
+        onClick = onClick,
+        cornerRadius = 14.dp,
+        scaleOnFocus = 1.025f,
+        modifier = modifier,
+    ) { focused ->
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 13.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(32.dp)
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(
+                        when {
+                            danger -> Color(0x28F87171)
+                            accentCyan -> Color(0x2422D3EE)
+                            else -> TvCinema.GlassSubtle
+                        },
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = when {
+                        danger -> TvCinema.Danger
+                        accentCyan || focused -> TvCinema.AccentCyan
+                        else -> TvCinema.TextSecondary
+                    },
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            Spacer(Modifier.width(12.dp))
+            Text(
+                text = title,
+                color = when {
+                    danger && !focused -> TvCinema.Danger
+                    focused -> TvCinema.AccentCyan
+                    else -> TvCinema.TextPrimary
+                },
+                fontSize = 14.5.sp,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (trailing.isNotBlank()) {
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = trailing,
+                    color = TvCinema.TextMuted,
+                    fontSize = 12.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (trailingIcon != null) {
+                Spacer(Modifier.width(4.dp))
+                Icon(
+                    imageVector = trailingIcon,
+                    contentDescription = null,
+                    tint = if (trailingIcon == Icons.AutoMirrored.Rounded.OpenInNew || focused) TvCinema.AccentCyan else TvCinema.TextMuted,
+                    modifier = Modifier.size(if (trailingIcon == Icons.AutoMirrored.Rounded.OpenInNew) 15.dp else 18.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TvMyDevicesEmbeddedSection(
     syncStatus: NetdiskSyncStatus,
     loggedInDrives: List<LoggedInSyncDrive>,
     removingDeviceId: String?,
     onOpenTips: () -> Unit,
     onOpenDrivePicker: () -> Unit,
-    onLoginDriveForSync: (SyncDriveProvider) -> Unit,
     onSelectLoggedDrive: (SyncDriveProvider) -> Unit,
     onShowPairingCode: () -> Unit,
     onOpenLinkDevice: () -> Unit,
@@ -5185,7 +5360,7 @@ private fun TvMyDevicesSection(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -5196,7 +5371,7 @@ private fun TvMyDevicesSection(
                 Text(
                     text = "我的设备",
                     color = TvCinema.TextPrimary,
-                    fontSize = 18.sp,
+                    fontSize = 15.5.sp,
                     fontWeight = FontWeight.Bold,
                 )
                 TvFocusCard(
@@ -5208,7 +5383,7 @@ private fun TvMyDevicesSection(
                         imageVector = Icons.AutoMirrored.Rounded.HelpOutline,
                         contentDescription = "同步说明",
                         tint = if (focused) TvCinema.AccentCyan else TvCinema.TextSecondary,
-                        modifier = Modifier.padding(6.dp).size(16.dp),
+                        modifier = Modifier.padding(5.dp).size(15.dp),
                     )
                 }
             }
@@ -5220,18 +5395,13 @@ private fun TvMyDevicesSection(
                     scaleOnFocus = 1.04f,
                 ) { focused ->
                     Row(
-                        modifier = Modifier.padding(horizontal = 13.dp, vertical = 6.dp),
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(6.dp)
-                                .clip(CircleShape)
-                                .background(TvCinema.Success),
-                        )
+                        TvNetdiskBrandBadge(provider = activeDrive, size = 18.dp)
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            text = "同步网盘：${activeDrive.displayName} · 切换",
+                            text = "${activeDrive.displayName} · 切换",
                             color = if (focused) TvCinema.TextPrimary else TvCinema.AccentCyan,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -5244,103 +5414,54 @@ private fun TvMyDevicesSection(
 
         when {
             loggedInDrives.isEmpty() -> {
-                // State 1: No netdisk logged in -> 5 focusable drive cards
-                Column(
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .tvFrostedGlass(RoundedCornerShape(20.dp), elevated = true)
-                        .padding(18.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(TvCinema.GlassSubtle)
+                        .border(0.7.dp, TvCinema.GlassBorder, RoundedCornerShape(14.dp))
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    Icon(Icons.Rounded.Devices, null, tint = TvCinema.AccentCyan, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(12.dp))
                     Text(
-                        text = "多端同步数据保存在您的个人网盘，请先选择一个网盘登录",
+                        text = "登录上方任意网盘即可开启多端同步，通过 6 位匹配码同步片源、历史与追更。",
                         color = TvCinema.TextSecondary,
-                        fontSize = 13.5.sp,
+                        fontSize = 13.sp,
+                        lineHeight = 19.sp,
                     )
-                    val driveRows = SyncDriveProvider.entries.chunked(3)
-                    driveRows.forEach { rowProviders ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            rowProviders.forEach { provider ->
-                                TvFocusCard(
-                                    onClick = { onLoginDriveForSync(provider) },
-                                    cornerRadius = 14.dp,
-                                    modifier = Modifier.weight(1f),
-                                ) { focused ->
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 12.dp, vertical = 12.dp),
-                                        horizontalAlignment = Alignment.Start,
-                                    ) {
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            Icon(
-                                                Icons.Rounded.Cloud,
-                                                null,
-                                                tint = TvCinema.AccentCyan,
-                                                modifier = Modifier.size(16.dp),
-                                            )
-                                            Spacer(Modifier.width(6.dp))
-                                            Text(
-                                                text = provider.displayName,
-                                                color = if (focused) TvCinema.AccentCyan else TvCinema.TextPrimary,
-                                                fontSize = 13.5.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                maxLines = 1,
-                                            )
-                                        }
-                                        Spacer(Modifier.height(3.dp))
-                                        Text(
-                                            text = if (provider.usesAccountPassword) "账号登录" else "扫码登录",
-                                            color = if (focused) TvCinema.TextSecondary else TvCinema.TextMuted,
-                                            fontSize = 11.sp,
-                                        )
-                                    }
-                                }
-                            }
-                            repeat(3 - rowProviders.size) { Spacer(Modifier.weight(1f)) }
-                        }
-                    }
                 }
             }
 
             !syncStatus.hasSelectedDrive -> {
-                // State 2: Logged in >= 1 drive, select one as sync drive
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .tvFrostedGlass(RoundedCornerShape(20.dp), elevated = true)
-                        .padding(18.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
                         text = "选择一个已登录的网盘用于多端同步",
                         color = TvCinema.TextSecondary,
-                        fontSize = 13.5.sp,
+                        fontSize = 13.sp,
                     )
                     loggedInDrives.forEach { entry ->
                         TvFocusCard(
                             onClick = { onSelectLoggedDrive(entry.provider) },
-                            cornerRadius = 14.dp,
+                            cornerRadius = 13.dp,
                             scaleOnFocus = 1.03f,
                             modifier = Modifier.fillMaxWidth(),
                         ) { focused ->
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(TvCinema.Success))
+                                    TvNetdiskBrandBadge(provider = entry.provider, size = 28.dp)
                                     Spacer(Modifier.width(10.dp))
                                     Text(
                                         text = entry.provider.displayName,
                                         color = if (focused) TvCinema.AccentCyan else TvCinema.TextPrimary,
-                                        fontSize = 14.5.sp,
+                                        fontSize = 14.sp,
                                         fontWeight = FontWeight.Bold,
                                     )
                                 }
@@ -5353,59 +5474,42 @@ private fun TvMyDevicesSection(
                             }
                         }
                     }
-                    TvFocusCard(
-                        onClick = onOpenDrivePicker,
-                        cornerRadius = 12.dp,
-                        scaleOnFocus = 1.03f,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) { focused ->
-                        Text(
-                            text = "登录其他网盘 →",
-                            color = if (focused) TvCinema.TextPrimary else TvCinema.AccentCyan,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier
-                                .align(Alignment.Center)
-                                .padding(vertical = 10.dp),
-                        )
-                    }
                 }
             }
 
             else -> {
-                // State 3: Sync drive selected -> WeChat Input Method dual-card layout (100% D-Pad friendly)
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    // Card 1: This TV + linked devices
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .tvFrostedGlass(RoundedCornerShape(20.dp), elevated = true)
-                            .padding(14.dp),
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(TvCinema.GlassSubtle)
+                            .border(0.7.dp, TvCinema.GlassBorder, RoundedCornerShape(16.dp))
+                            .padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        // Row 1: This TV + right coral-orange primary button「查看匹配码」
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 4.dp, vertical = 4.dp),
+                                .padding(horizontal = 4.dp, vertical = 2.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(38.dp)
-                                    .clip(RoundedCornerShape(11.dp))
+                                    .size(36.dp)
+                                    .clip(RoundedCornerShape(10.dp))
                                     .background(TvCinema.SelectedCyanGlassBrush)
-                                    .border(1.dp, TvCinema.AccentCyanBorder, RoundedCornerShape(11.dp)),
+                                    .border(1.dp, TvCinema.AccentCyanBorder, RoundedCornerShape(10.dp)),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                Icon(Icons.Rounded.Tv, null, tint = TvCinema.AccentCyan, modifier = Modifier.size(20.dp))
+                                Icon(Icons.Rounded.Tv, null, tint = TvCinema.AccentCyan, modifier = Modifier.size(19.dp))
                             }
                             Spacer(Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = syncStatus.deviceName.ifBlank { "Android TV" },
                                     color = TvCinema.TextPrimary,
-                                    fontSize = 16.sp,
+                                    fontSize = 15.sp,
                                     fontWeight = FontWeight.Bold,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -5417,7 +5521,7 @@ private fun TvMyDevicesSection(
                                         "本机"
                                     },
                                     color = TvCinema.TextMuted,
-                                    fontSize = 12.sp,
+                                    fontSize = 11.5.sp,
                                     maxLines = 1,
                                 )
                             }
@@ -5430,21 +5534,20 @@ private fun TvMyDevicesSection(
                                 Text(
                                     text = "查看匹配码",
                                     color = TvCinema.OnPrimaryCta,
-                                    fontSize = 13.5.sp,
+                                    fontSize = 13.sp,
                                     fontWeight = FontWeight.Bold,
                                     maxLines = 1,
-                                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 9.dp),
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                                 )
                             }
                         }
 
-                        // Subsequent rows: Other linked devices (focusable to unlink with confirm dialog)
                         syncStatus.otherDevices.forEach { dev ->
                             HorizontalDivider(thickness = 0.6.dp, color = TvCinema.GlassBorder)
                             val isRemoving = removingDeviceId == dev.deviceId
                             TvFocusCard(
                                 onClick = { if (!isRemoving) onRequestUnlinkDevice(dev) },
-                                cornerRadius = 13.dp,
+                                cornerRadius = 12.dp,
                                 scaleOnFocus = 1.025f,
                                 idleBg = TvCinema.GlassSubtle,
                                 modifier = Modifier.fillMaxWidth(),
@@ -5452,21 +5555,21 @@ private fun TvMyDevicesSection(
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                        .padding(horizontal = 12.dp, vertical = 9.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Icon(
                                         imageVector = tvDevicePlatformIcon(dev.platform),
                                         contentDescription = null,
                                         tint = TvCinema.AccentCyan,
-                                        modifier = Modifier.size(20.dp),
+                                        modifier = Modifier.size(19.dp),
                                     )
                                     Spacer(Modifier.width(12.dp))
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
                                             text = dev.name.ifBlank { "已关联设备" },
                                             color = if (focused) TvCinema.AccentCyan else TvCinema.TextPrimary,
-                                            fontSize = 14.5.sp,
+                                            fontSize = 14.sp,
                                             fontWeight = FontWeight.SemiBold,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
@@ -5488,17 +5591,16 @@ private fun TvMyDevicesSection(
                         }
                     }
 
-                    // Card 2: Full-width focusable frosted button「关联设备」
                     TvFocusCard(
                         onClick = onOpenLinkDevice,
-                        cornerRadius = 16.dp,
+                        cornerRadius = 14.dp,
                         scaleOnFocus = 1.03f,
                         modifier = Modifier.fillMaxWidth(),
                     ) { focused ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 18.dp, vertical = 14.dp),
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
@@ -5507,13 +5609,13 @@ private fun TvMyDevicesSection(
                                     imageVector = Icons.Rounded.Devices,
                                     contentDescription = null,
                                     tint = TvCinema.AccentCyan,
-                                    modifier = Modifier.size(20.dp),
+                                    modifier = Modifier.size(19.dp),
                                 )
-                                Spacer(Modifier.width(12.dp))
+                                Spacer(Modifier.width(10.dp))
                                 Text(
                                     text = "关联设备",
                                     color = if (focused) TvCinema.AccentCyan else TvCinema.TextPrimary,
-                                    fontSize = 15.5.sp,
+                                    fontSize = 14.5.sp,
                                     fontWeight = FontWeight.Bold,
                                 )
                             }
@@ -5521,10 +5623,245 @@ private fun TvMyDevicesSection(
                                 imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                                 contentDescription = null,
                                 tint = if (focused) TvCinema.AccentCyan else TvCinema.TextSecondary,
-                                modifier = Modifier.size(20.dp),
+                                modifier = Modifier.size(19.dp),
                             )
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun TvWebViewStage(
+    title: String,
+    embedUrl: String,
+    externalUrl: String,
+    onBack: () -> Unit,
+) {
+    val context = LocalContext.current
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var progress by remember { mutableIntStateOf(0) }
+    var webViewError by remember { mutableStateOf<String?>(null) }
+    val backFocus = remember { FocusRequester() }
+
+    LaunchedEffect(Unit) {
+        delay(80)
+        runCatching { backFocus.requestFocus() }
+    }
+
+    BackHandler {
+        val wv = webViewRef
+        if (wv != null && wv.canGoBack()) {
+            wv.goBack()
+        } else {
+            onBack()
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            runCatching {
+                webViewRef?.stopLoading()
+                webViewRef?.destroy()
+            }
+            webViewRef = null
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(TvCinema.BgCanvas)
+            .padding(horizontal = 36.dp, vertical = 20.dp)
+            .onPreviewKeyEvent { ev ->
+                if (ev.type == KeyEventType.KeyDown && webViewError == null) {
+                    when (ev.key) {
+                        Key.DirectionDown -> {
+                            webViewRef?.scrollBy(0, 220)
+                            true
+                        }
+                        Key.DirectionUp -> {
+                            webViewRef?.scrollBy(0, -220)
+                            true
+                        }
+                        else -> false
+                    }
+                } else {
+                    false
+                }
+            },
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            TvFocusCard(
+                onClick = onBack,
+                cornerRadius = 999.dp,
+                modifier = Modifier.focusRequester(backFocus),
+            ) { focused ->
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        Icons.AutoMirrored.Rounded.ArrowBack,
+                        "返回",
+                        tint = if (focused) TvCinema.AccentCyan else TvCinema.TextPrimary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        "返回",
+                        color = if (focused) TvCinema.AccentCyan else TvCinema.TextPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(title, color = TvCinema.TextPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    "方向键上下滚动 · 返回键退出 · ${externalUrl.removePrefix("https://")}",
+                    color = TvCinema.TextMuted,
+                    fontSize = 12.sp,
+                )
+            }
+            TvFocusCard(
+                onClick = { AuvOfficialLinks.openInSystemBrowser(context, externalUrl) },
+                cornerRadius = 999.dp,
+            ) { focused ->
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        Icons.AutoMirrored.Rounded.OpenInNew,
+                        null,
+                        tint = if (focused) TvCinema.AccentCyan else TvCinema.TextSecondary,
+                        modifier = Modifier.size(15.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        "浏览器打开",
+                        color = if (focused) TvCinema.AccentCyan else TvCinema.TextPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+            }
+        }
+
+        if (progress in 1..99) {
+            LinearProgressIndicator(
+                progress = { progress / 100f },
+                modifier = Modifier.fillMaxWidth().height(2.5.dp).clip(RoundedCornerShape(99.dp)),
+                color = TvCinema.AccentCyan,
+                trackColor = TvCinema.GlassSubtle,
+            )
+            Spacer(Modifier.height(8.dp))
+        }
+
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(18.dp))
+                .border(0.8.dp, TvCinema.GlassBorder, RoundedCornerShape(18.dp))
+                .background(TvCinema.BgCanvas),
+        ) {
+            if (webViewError == null) {
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { ctx ->
+                        runCatching {
+                            WebView(ctx).apply {
+                                setBackgroundColor(AndroidColor.parseColor("#0B0F19"))
+                                settings.javaScriptEnabled = true
+                                settings.domStorageEnabled = true
+                                settings.loadWithOverviewMode = true
+                                settings.useWideViewPort = true
+                                webChromeClient = object : WebChromeClient() {
+                                    override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                                        progress = newProgress
+                                    }
+                                }
+                                webViewClient = object : WebViewClient() {
+                                    override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                                        webViewError = null
+                                    }
+
+                                    override fun shouldOverrideUrlLoading(
+                                        view: WebView?,
+                                        request: WebResourceRequest?,
+                                    ): Boolean {
+                                        val target = request?.url?.toString() ?: return false
+                                        val isDocsHost = request.url?.host?.equals("docs.auvtv.ccwu.cc", ignoreCase = true) == true
+                                        if (isDocsHost) {
+                                            if (!target.contains("embed=1")) {
+                                                val nextUrl = if (target.contains("?")) "$target&embed=1" else "$target?embed=1"
+                                                view?.loadUrl(nextUrl)
+                                                return true
+                                            }
+                                            return false
+                                        }
+                                        AuvOfficialLinks.openInSystemBrowser(ctx, target)
+                                        return true
+                                    }
+
+                                    override fun onReceivedError(
+                                        view: WebView?,
+                                        request: WebResourceRequest?,
+                                        error: WebResourceError?,
+                                    ) {
+                                        if (request?.isForMainFrame == true) {
+                                            webViewError = error?.description?.toString()?.takeIf { it.isNotBlank() }
+                                                ?: "页面加载失败，请检查网络连接"
+                                        }
+                                    }
+                                }
+                                webViewRef = this
+                                loadUrl(embedUrl)
+                            }
+                        }.getOrElse { ex ->
+                            webViewError = "当前电视系统缺少 WebView 组件（${ex.message ?: "无法初始化"}）"
+                            android.view.View(ctx)
+                        }
+                    },
+                )
+            }
+
+            webViewError?.let { errText ->
+                val qrBmp = remember(externalUrl) { QrCodeBitmap.generate(externalUrl, 400) }
+                Column(
+                    modifier = Modifier.fillMaxSize().background(TvCinema.BgCanvas).padding(28.dp),
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Text(errText, color = TvCinema.TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(10.dp))
+                    Text("也可使用手机扫码查看官网文档：", color = TvCinema.TextSecondary, fontSize = 13.5.sp)
+                    Spacer(Modifier.height(14.dp))
+                    if (qrBmp != null) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Color.White)
+                                .padding(10.dp),
+                        ) {
+                            Image(
+                                bitmap = qrBmp.asImageBitmap(),
+                                contentDescription = title,
+                                modifier = Modifier.size(160.dp),
+                            )
+                        }
+                        Spacer(Modifier.height(10.dp))
+                    }
+                    Text(externalUrl, color = TvCinema.AccentCyan, fontFamily = FontFamily.Monospace, fontSize = 13.sp)
                 }
             }
         }
@@ -5538,19 +5875,5 @@ private fun formatTvSyncTime(tsMs: Long): String {
         diffSec < 60L -> "刚刚同步"
         diffSec < 3600L -> "${diffSec / 60L} 分钟前同步"
         else -> SimpleDateFormat("MM-dd HH:mm 同步", Locale.getDefault()).format(Date(tsMs))
-    }
-}
-
-@Composable
-private fun TvInfoGlassCard(label: String, value: String) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .tvFrostedGlass(RoundedCornerShape(16.dp))
-            .padding(horizontal = 20.dp, vertical = 14.dp),
-    ) {
-        Text(label, color = TvCinema.TextMuted, fontSize = 12.sp)
-        Spacer(Modifier.height(4.dp))
-        Text(value, color = TvCinema.TextPrimary, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }

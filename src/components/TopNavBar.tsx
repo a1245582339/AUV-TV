@@ -32,6 +32,8 @@ export type TvTab = 'vod' | 'category' | 'live' | 'search' | 'history' | 'settin
 
 export const DOCS_SITE_URL = 'https://docs.auvtv.ccwu.cc';
 export const CLIENT_DOWNLOAD_URL = `${DOCS_SITE_URL}/download`;
+export const PRIVACY_POLICY_URL = `${DOCS_SITE_URL}/privacy`;
+export const ABOUT_US_URL = `${DOCS_SITE_URL}/about`;
 export const GITHUB_REPO_URL = 'https://github.com/a1245582339/AUV-TV';
 
 export const BACKUP_DOMAINS: Array<{

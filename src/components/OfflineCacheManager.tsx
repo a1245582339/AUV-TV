@@ -291,6 +291,7 @@ export const OfflineCachePickerModal: React.FC<OfflineCachePickerModalProps> = (
 interface OfflineCacheManagerSectionProps {
   onPlayOfflineEpisode: (entry: OfflineCacheEntry) => void;
   onOpenSeriesDetail?: (entry: OfflineCacheEntry) => void;
+  embedded?: boolean;
 }
 
 /**
@@ -301,6 +302,7 @@ interface OfflineCacheManagerSectionProps {
 export const OfflineCacheManagerSection: React.FC<OfflineCacheManagerSectionProps> = ({
   onPlayOfflineEpisode,
   onOpenSeriesDetail,
+  embedded = false,
 }) => {
   const { entries, stats } = useDesktopOfflineCache();
   const [editMode, setEditMode] = useState(false);
@@ -360,12 +362,20 @@ export const OfflineCacheManagerSection: React.FC<OfflineCacheManagerSectionProp
 
   return (
     <div
-      className="tv-settings-card tv-settings-section-gap tv-offline-cache-card"
+      className={
+        embedded
+          ? 'tv-offline-cache-embedded'
+          : 'tv-settings-card tv-settings-section-gap tv-offline-cache-card'
+      }
       data-testid="settings-offline-cache-card"
     >
       <div className="tv-offline-cache-head">
         <div>
-          <h2>离线缓存管理</h2>
+          {embedded ? (
+            <h3 className="tv-settings-subhead">离线缓存管理</h3>
+          ) : (
+            <h2>离线缓存管理</h2>
+          )}
           <p className="tv-offline-cache-storage-hint">
             <HardDrive size={14} aria-hidden="true" />
             <span>

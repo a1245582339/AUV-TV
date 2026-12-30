@@ -9427,3 +9427,295 @@ body,
   justify-content: flex-end;
 }
 
+/* ============================================================================
+ * Reorganized Settings: Row Icon Badges, Authentic Netdisk Brand Badges,
+ * Merged Subsections & In-App Docs WebView Modal
+ * ============================================================================ */
+.tv-setting-leading {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.tv-setting-icon-badge {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  background: rgba(148, 226, 255, 0.08);
+  border: 1px solid rgba(148, 226, 255, 0.16);
+  color: #b6c2d9;
+}
+
+.tv-setting-icon-badge.is-cyan {
+  background: rgba(34, 211, 238, 0.14);
+  border-color: rgba(34, 211, 238, 0.36);
+  color: #22d3ee;
+}
+
+.tv-setting-icon-badge.is-danger {
+  background: rgba(248, 113, 113, 0.14);
+  border-color: rgba(248, 113, 113, 0.34);
+  color: #fb7185;
+}
+
+.tv-settings-subhead {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.4px;
+  color: #93c5fd;
+  margin: 0 0 12px;
+}
+
+.tv-settings-subsection-divider {
+  height: 1px;
+  margin: 20px 0;
+  background: linear-gradient(
+    90deg,
+    rgba(148, 226, 255, 0.04) 0%,
+    rgba(148, 226, 255, 0.18) 50%,
+    rgba(148, 226, 255, 0.04) 100%
+  );
+}
+
+.tv-cloud-tools-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.tv-cloud-share-inner {
+  padding-top: 10px;
+}
+
+.tv-cloud-brand-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.tv-cloud-brand-title-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tv-my-devices-section.is-embedded .tv-my-devices-header {
+  margin-bottom: 12px;
+}
+
+.tv-my-devices-section.is-embedded .tv-settings-subhead {
+  margin-bottom: 0;
+}
+
+.tv-offline-cache-embedded {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.tv-sync-drive-popover-leading {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+/* Authentic Brand-Colored Netdisk Badges */
+.tv-netdisk-brand-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  border-radius: 9px;
+  color: #ffffff;
+  font-weight: 900;
+  line-height: 1;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25);
+}
+
+.tv-netdisk-brand-icon.is-sm {
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+}
+
+.tv-netdisk-brand-icon.is-md {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+}
+
+.tv-netdisk-brand-icon.is-lg {
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
+}
+
+.tv-netdisk-brand-icon.is-quark {
+  background: linear-gradient(135deg, #2563eb 0%, #6d28d9 100%);
+  border: 1px solid rgba(147, 197, 253, 0.5);
+}
+
+.tv-netdisk-brand-icon.is-uc {
+  background: linear-gradient(135deg, #ff6a00 0%, #ff9500 100%);
+  border: 1px solid rgba(253, 186, 116, 0.55);
+}
+
+.tv-netdisk-brand-icon.is-baidu {
+  background: linear-gradient(135deg, #1d4ed8 0%, #0284c7 100%);
+  border: 1px solid rgba(125, 211, 252, 0.5);
+}
+
+.tv-netdisk-brand-icon.is-ali {
+  background: linear-gradient(135deg, #446df6 0%, #06b6d4 100%);
+  border: 1px solid rgba(103, 232, 249, 0.5);
+}
+
+.tv-netdisk-brand-icon.is-pan123 {
+  background: linear-gradient(135deg, #1677ff 0%, #38bdf8 100%);
+  border: 1px solid rgba(125, 211, 252, 0.5);
+}
+
+.tv-netdisk-brand-icon.is-bili {
+  background: linear-gradient(135deg, #fb7299 0%, #ec4899 100%);
+  border: 1px solid rgba(251, 182, 206, 0.55);
+}
+
+.tv-netdisk-brand-svg {
+  width: 70%;
+  height: 70%;
+  display: block;
+}
+
+.tv-netdisk-brand-mono {
+  font-size: 13px;
+  letter-spacing: -0.04em;
+  font-weight: 900;
+  color: #ffffff;
+}
+
+.tv-netdisk-brand-icon.is-sm .tv-netdisk-brand-mono {
+  font-size: 8.5px;
+}
+
+.tv-netdisk-brand-icon.is-sm .tv-netdisk-brand-mono.is-123 {
+  font-size: 7.5px;
+}
+
+.tv-netdisk-brand-icon.is-md .tv-netdisk-brand-mono.is-123 {
+  font-size: 11px;
+}
+
+/* In-App Official Docs WebView Modal (Privacy Policy / About Us) */
+.tv-doc-webview-backdrop {
+  z-index: 10200;
+  padding: 20px;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  background: rgba(5, 8, 16, 0.78);
+}
+
+.tv-doc-webview-card {
+  width: min(860px, calc(100vw - 32px));
+  height: min(82vh, 760px);
+  padding: 0 !important;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  background: #0b0f19;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  border: 1px solid rgba(148, 226, 255, 0.22);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.62);
+}
+
+.tv-doc-webview-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px;
+  background: rgba(18, 25, 42, 0.92);
+  border-bottom: 1px solid rgba(148, 226, 255, 0.14);
+  flex-shrink: 0;
+}
+
+.tv-doc-webview-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+}
+
+.tv-doc-webview-title-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.tv-doc-webview-title-meta h3 {
+  margin: 0;
+  font-size: 15.5px;
+  font-weight: 700;
+  color: #f4f7fc;
+}
+
+.tv-doc-webview-host {
+  font-size: 11.5px;
+  color: #8b9bb8;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tv-doc-webview-body {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  background: #0b0f19;
+}
+
+.tv-doc-webview-loading {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  background: #0b0f19;
+  color: #b6c2d9;
+  font-size: 13.5px;
+}
+
+.tv-doc-webview-fallback-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.tv-doc-webview-iframe {
+  width: 100%;
+  height: 100%;
+  border: 0;
+  display: block;
+  background: #0b0f19;
+  transition: opacity 0.2s ease;
+}
+
+.tv-doc-webview-iframe.is-loading {
+  opacity: 0;
+}
+
+

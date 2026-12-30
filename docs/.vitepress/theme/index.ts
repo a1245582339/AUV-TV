@@ -12,10 +12,17 @@ const theme: Theme = {
     app.component('SupportSection', SupportSection);
 
     if (typeof window !== 'undefined') {
+      const syncEmbedMode = () => {
+        if (window.location.search.includes('embed=1')) {
+          document.documentElement.classList.add('auv-embed', 'dark');
+        }
+      };
+      syncEmbedMode();
       initDocsPostHog();
 
       const previousOnAfterRouteChanged = router.onAfterRouteChanged;
       router.onAfterRouteChanged = async (to) => {
+        syncEmbedMode();
         await previousOnAfterRouteChanged?.(to);
         captureDocsPageview();
       };

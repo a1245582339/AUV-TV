@@ -1602,3 +1602,49 @@
   background: #e0f2fe;
   color: #0369a1;
 }
+
+/* ============================================================================
+ * In-App WebView Embed Mode (?embed=1) — clean native-feeling legal/about view
+ * ============================================================================ */
+html.auv-embed {
+  color-scheme: dark;
+  background-color: #0b0f19 !important;
+}
+
+html.auv-embed body {
+  background-color: #0b0f19 !important;
+  background-attachment: scroll !important;
+}
+
+html.auv-embed .VPNav,
+html.auv-embed .VPLocalNav,
+html.auv-embed .VPSidebar,
+html.auv-embed .VPFooter,
+html.auv-embed .VPDocFooter,
+html.auv-embed .VPDocAside,
+html.auv-embed .aside {
+  display: none !important;
+}
+
+html.auv-embed .VPContent {
+  padding-top: 0 !important;
+  padding-left: 0 !important;
+  padding-right: 0 !important;
+}
+
+html.auv-embed .VPDoc {
+  padding: 18px 18px 40px !important;
+}
+
+html.auv-embed .VPDoc .container,
+html.auv-embed .VPDoc .content,
+html.auv-embed .VPDoc .content-container {
+  max-width: 780px !important;
+  margin: 0 auto !important;
+  padding: 0 !important;
+}
+
+html.auv-embed .vp-doc h1:first-child {
+  margin-top: 4px !important;
+  font-size: 24px !important;
+}

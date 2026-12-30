@@ -46,8 +46,10 @@ import androidx.compose.ui.unit.sp
 import androidx.core.graphics.drawable.toBitmap
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.auv.core.AuvOfficialLinks
 import com.auv.core.PosterFallbackKind
 import com.auv.core.PosterFallbackResolver
+import com.auv.core.SyncDriveProvider
 
 /**
  * Unified poster renderer for 10ft Android TV:
@@ -410,5 +412,29 @@ private fun TvFallbackEmblem(kind: PosterFallbackKind, size: Dp) {
                 modifier = Modifier.size(size * 0.92f),
             )
         }
+    }
+}
+
+/**
+ * Authentic brand-colored netdisk icon badge for Android TV Settings & Sync Drive Picker.
+ */
+@Composable
+fun TvNetdiskBrandBadge(
+    provider: SyncDriveProvider,
+    size: Dp = 34.dp,
+    modifier: Modifier = Modifier,
+) {
+    val kind = remember(provider) { AuvOfficialLinks.toFallbackKind(provider) }
+    val palette = remember(kind) { tvFallbackPalette(kind) }
+    val shape = RoundedCornerShape((size.value * 0.28f).dp)
+    Box(
+        modifier = modifier
+            .size(size)
+            .clip(shape)
+            .background(palette.medallionBrush)
+            .border(0.9.dp, palette.medallionBorder, shape),
+        contentAlignment = Alignment.Center,
+    ) {
+        TvFallbackEmblem(kind = kind, size = size * 0.68f)
     }
 }

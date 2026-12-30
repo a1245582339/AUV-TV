@@ -28,6 +28,10 @@ export const PAGE_KEYWORDS: Record<string, string> = {
     'TVBox常见问题,地道影视FAQ,加密离线缓存不污染相册,原生弹幕错集解决,多音轨外挂字幕,HDR开关,个人网盘多端同步,安卓电视老盒子32位APK,华为小米OPPO安装放行,Mac首次打开安全提示,Windows已保护你的电脑,地道影视备用域名',
   '/guide/changelog':
     '地道影视更新日志,AUV版本记录,全端加密离线缓存,原生弹幕手势,多音轨外挂字幕,HDR重构,安卓手机版与Android TV版,个人网盘多端同步,按端独立发版',
+  '/privacy':
+    '地道影视隐私协议,AUV隐私政策,纯本地优先,个人网盘多端同步隐私,加密离线缓存,无广告零追踪',
+  '/about':
+    '关于地道影视,关于AUV,开源TVBox播放器,全平台影视播放器,MIT开源空壳播放器',
 };
 
 const PRODUCT_INTENT_PATHS = new Set<string>([
@@ -44,6 +48,8 @@ const BREADCRUMB_LABELS: Record<string, string> = {
   '/guide/faq': '常见问题 FAQ',
   '/guide/changelog': '更新日志',
   '/download': '全平台客户端下载',
+  '/privacy': '隐私协议',
+  '/about': '关于我们',
 };
 
 export interface FaqEntry {

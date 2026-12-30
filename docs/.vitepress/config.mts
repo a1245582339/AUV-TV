@@ -23,6 +23,11 @@ export default defineConfig({
     ['link', { rel: 'icon', type: 'image/svg+xml', href: '/favicon.svg?v=2' }],
     ['link', { rel: 'icon', href: '/favicon.ico?v=2', sizes: 'any' }],
     ['meta', { name: 'theme-color', content: '#0B0F19' }],
+    [
+      'script',
+      {},
+      "if(typeof location!=='undefined'&&location.search.indexOf('embed=1')!==-1){document.documentElement.classList.add('auv-embed','dark');}",
+    ],
   ],
   transformHead: buildTransformHead,
   themeConfig: {
@@ -42,6 +47,13 @@ export default defineConfig({
           { text: '常见问题 FAQ', link: '/guide/faq' },
           { text: '全平台客户端下载', link: '/download' },
           { text: '更新日志', link: '/guide/changelog' },
+        ],
+      },
+      {
+        text: '关于与条款',
+        items: [
+          { text: '关于我们', link: '/about' },
+          { text: '隐私协议', link: '/privacy' },
         ],
       },
     ],

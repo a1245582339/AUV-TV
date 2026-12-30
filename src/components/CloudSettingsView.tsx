@@ -1,5 +1,24 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { BookOpen, Download, FolderOpen, RefreshCw, ShieldCheck, Sparkles } from 'lucide-react';
+import {
+  ChevronRight,
+  Clock,
+  Download,
+  ExternalLink,
+  FastForward,
+  Filter,
+  FolderOpen,
+  Globe,
+  Info,
+  MonitorPlay,
+  Radio,
+  RefreshCw,
+  Rss,
+  ShieldCheck,
+  SkipForward,
+  Sparkles,
+  Tag,
+  Trash2,
+} from 'lucide-react';
 import { trackEvent } from '../analytics/posthog';
 import {
   bootstrapWebAdmin,
@@ -47,9 +66,11 @@ import {
   type DesktopUpdaterState,
 } from '../updater/desktopUpdater';
 import { AppDownloadGateCard } from './AppDownloadGateModal';
+import { InAppDocWebViewModal, type InAppDocWebViewTarget } from './InAppDocWebViewModal';
 import { MultiDeviceSyncCard } from './MultiDeviceSyncCard';
+import { NetdiskBrandIcon } from './NetdiskBrandIcon';
 import { OfflineCacheManagerSection } from './OfflineCacheManager';
-import { DOCS_SITE_URL } from './TopNavBar';
+import { ABOUT_US_URL, DOCS_SITE_URL, PRIVACY_POLICY_URL } from './TopNavBar';
 import {
   desktopOfflineCacheManager,
   type OfflineCacheEntry,
@@ -118,6 +139,7 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
   const [creds, setCreds] = useState<CloudDriveCredentials>(getCloudCredentials);
   const [settings, setSettings] = useState<PlayerSettings>(getPlayerSettings);
   const [savedBanner, setSavedBanner] = useState('');
+  const [docWebViewTarget, setDocWebViewTarget] = useState<InAppDocWebViewTarget | null>(null);
 
   // Inline bottom Web Admin Login state
   const [adminLoginName, setAdminLoginName] = useState('管理员');
@@ -592,9 +614,10 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
 
   return (
     <section className="tv-settings-stage" data-testid="settings-view">
-      <div className="tv-settings-card">
+      {/* 1. 片源与网络 */}
+      <div className="tv-settings-card" data-testid="settings-sources-card">
         <div className="tv-section-topbar">
-          <h2>数据源配置</h2>
+          <h2>片源与网络</h2>
           {savedBanner && <span className="tv-save-toast">{savedBanner}</span>}
         </div>
 
@@ -604,9 +627,14 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
             data-ph-no-capture="true"
             data-testid="settings-vod-source-row"
           >
-            <div className="tv-setting-info">
-              <strong>点播源</strong>
-              <span>{subscription ? subscription.sourceUrl : '未配置（首页展示豆瓣热播）'}</span>
+            <div className="tv-setting-leading">
+              <span className="tv-setting-icon-badge is-cyan">
+                <Rss size={16} aria-hidden="true" />
+              </span>
+              <div className="tv-setting-info">
+                <strong>点播源</strong>
+                <span>{subscription ? subscription.sourceUrl : '未配置（首页展示豆瓣热播）'}</span>
+              </div>
             </div>
             <div className="tv-row-btns">
               <button
@@ -634,15 +662,20 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
             data-ph-no-capture="true"
             data-testid="settings-live-source-row"
           >
-            <div className="tv-setting-info">
-              <strong>直播源</strong>
-              <span>
-                {activeLiveUrl
-                  ? activeLiveUrl
-                  : subLiveCount > 0
-                    ? `跟随点播订阅内置直播源（${subLiveCount} 路）`
-                    : '未单独配置'}
+            <div className="tv-setting-leading">
+              <span className="tv-setting-icon-badge">
+                <Radio size={16} aria-hidden="true" />
               </span>
+              <div className="tv-setting-info">
+                <strong>直播源</strong>
+                <span>
+                  {activeLiveUrl
+                    ? activeLiveUrl
+                    : subLiveCount > 0
+                      ? `跟随点播订阅内置直播源（${subLiveCount} 路）`
+                      : '未单独配置'}
+                </span>
+              </div>
             </div>
             <div className="tv-row-btns">
               <button
@@ -669,9 +702,14 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
           </div>
 
           <div className="tv-setting-row ph-no-capture" data-ph-no-capture="true">
-            <div className="tv-setting-info">
-              <strong>自定义代理节点</strong>
-              <span>留空使用默认线路</span>
+            <div className="tv-setting-leading">
+              <span className="tv-setting-icon-badge">
+                <Globe size={16} aria-hidden="true" />
+              </span>
+              <div className="tv-setting-info">
+                <strong>自定义代理节点</strong>
+                <span>留空使用默认线路</span>
+              </div>
             </div>
             <input
               type="text"
@@ -684,14 +722,16 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
         </div>
       </div>
 
-      {/* Connect Netdisk Section (moved cleanly into Settings) */}
+      {/* 2. 网盘与多端同步（合并连接网盘 + 我的设备） */}
       <div
         className="tv-settings-card tv-settings-section-gap"
         data-testid="settings-cloud-accounts-card"
       >
         <div className="tv-section-topbar">
-          <h2>连接网盘</h2>
+          <h2>网盘与多端同步</h2>
         </div>
+
+        <h3 className="tv-settings-subhead">网盘账号</h3>
 
         {!webAccess.isDesktopClient && !webAccess.loaded ? (
           <div className="tv-loading-stage">
@@ -710,12 +750,17 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
                 >
                   <div className="tv-cloud-card-head">
                     <div className="tv-cloud-brand-row">
-                      <strong>{card.brand}</strong>
-                      <span className="tv-cloud-alias-chip">{card.alias}</span>
+                      <NetdiskBrandIcon provider={card.key} size="md" />
+                      <div className="tv-cloud-brand-text">
+                        <div className="tv-cloud-brand-title-line">
+                          <strong>{card.brand}</strong>
+                          <span className="tv-cloud-alias-chip">{card.alias}</span>
+                        </div>
+                        <span className={`tv-status-dot ${card.loggedIn ? 'is-ok' : ''}`}>
+                          {card.loggedIn ? card.nickname : '未登录'}
+                        </span>
+                      </div>
                     </div>
-                    <span className={`tv-status-dot ${card.loggedIn ? 'is-ok' : ''}`}>
-                      {card.loggedIn ? card.nickname : '未登录'}
-                    </span>
                   </div>
                   <div className="tv-row-btns">
                     <button
@@ -740,324 +785,253 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
               ))}
             </div>
 
-            <div className="tv-cloud-share-box ph-no-capture" data-ph-no-capture="true">
-              <h3>分享链接播放</h3>
-              <form className="tv-config-form" onSubmit={handleParseShareLink}>
-                <input
-                  type="text"
-                  className="tv-text-input"
-                  placeholder="粘贴夸克 / UC / 百度 / 阿里 / 123云盘分享链接"
-                  value={shareInput}
-                  onChange={(e) => setShareInput(e.target.value)}
-                />
-                <button
-                  type="submit"
-                  className="tv-pill-btn is-primary"
-                  disabled={shareParsing || !shareInput.trim()}
-                >
-                  {shareParsing ? '打开中…' : '打开'}
-                </button>
-              </form>
-              {shareError && <div className="tv-inline-alert">{shareError}</div>}
-            </div>
-
-            {hasBrowsableDrive && (
-              <details
-                className="tv-manual-creds-details ph-no-capture"
-                data-ph-no-capture="true"
-                onToggle={(e) => setDriveBrowserExpanded(e.currentTarget.open)}
-              >
-                <summary>浏览个人网盘文件</summary>
-                <div
-                  className="tv-my-drive-browser"
-                  data-testid="quark-drive-browser"
-                >
-                  <div className="tv-row-btns" style={{ marginBottom: 10 }}>
-                    {hasQuark && (
-                      <button
-                        type="button"
-                        data-testid="drive-tab-quark"
-                        className={`tv-pill-btn is-subtle ${activeBrowserDrive === 'quark' ? 'is-active' : ''}`}
-                        onClick={() => switchBrowserDrive('quark')}
-                      >
-                        夸克网盘
-                      </button>
-                    )}
-                    {hasBaidu && (
-                      <button
-                        type="button"
-                        data-testid="drive-tab-baidu"
-                        className={`tv-pill-btn is-subtle ${activeBrowserDrive === 'baidu' ? 'is-active' : ''}`}
-                        onClick={() => switchBrowserDrive('baidu')}
-                      >
-                        百度网盘
-                      </button>
-                    )}
-                    {hasAli && (
-                      <button
-                        type="button"
-                        data-testid="drive-tab-ali"
-                        className={`tv-pill-btn is-subtle ${activeBrowserDrive === 'ali' ? 'is-active' : ''}`}
-                        onClick={() => switchBrowserDrive('ali')}
-                      >
-                        阿里云盘
-                      </button>
-                    )}
-                  </div>
-                  <div className="tv-section-topbar">
-                    <div className="tv-drive-breadcrumbs">
-                      {folderStack.map((crumb, idx) => (
-                        <React.Fragment key={crumb.fid}>
-                          {idx > 0 && <span className="tv-crumb-sep">/</span>}
-                          <button
-                            type="button"
-                            className="tv-link-btn"
-                            onClick={() => setFolderStack(folderStack.slice(0, idx + 1))}
-                          >
-                            {crumb.name}
-                          </button>
-                        </React.Fragment>
-                      ))}
-                    </div>
+            <div className="tv-cloud-tools-stack">
+              <details className="tv-manual-creds-details ph-no-capture" data-ph-no-capture="true">
+                <summary>分享链接播放</summary>
+                <div className="tv-cloud-share-inner">
+                  <form className="tv-config-form" onSubmit={handleParseShareLink}>
+                    <input
+                      type="text"
+                      className="tv-text-input"
+                      placeholder="粘贴夸克 / UC / 百度 / 阿里 / 123云盘分享链接"
+                      value={shareInput}
+                      onChange={(e) => setShareInput(e.target.value)}
+                    />
                     <button
-                      type="button"
-                      className="tv-text-action-btn"
-                      onClick={() =>
-                        void loadDriveFolder(activeBrowserDrive, currentFolder.fid, true)
-                      }
+                      type="submit"
+                      className="tv-pill-btn is-primary"
+                      disabled={shareParsing || !shareInput.trim()}
                     >
-                      刷新
+                      {shareParsing ? '打开中…' : '打开'}
                     </button>
-                  </div>
-
-                  {driveLoading ? (
-                    <div className="tv-drive-empty">加载中…</div>
-                  ) : driveError ? (
-                    <div className="tv-inline-alert">{driveError}</div>
-                  ) : driveFiles.length === 0 ? (
-                    <div className="tv-drive-empty">空文件夹</div>
-                  ) : (
-                    <div className="tv-drive-file-list">
-                      {driveFiles.map((entry) => (
-                        <button
-                          key={entry.fid}
-                          type="button"
-                          className="tv-drive-file-row"
-                          disabled={!entry.isDir && !entry.isVideo}
-                          onClick={() => {
-                            if (entry.isDir) {
-                              setFolderStack([
-                                ...folderStack,
-                                { fid: entry.fid, name: entry.fileName },
-                              ]);
-                            } else if (entry.isVideo) {
-                              handlePlayMyCloudVideo(entry);
-                            }
-                          }}
-                        >
-                          <span className="tv-drive-file-name">
-                            {entry.isDir ? '📁' : entry.isVideo ? '🎬' : '📄'} {entry.fileName}
-                          </span>
-                          <span className="tv-drive-file-meta">
-                            {entry.isDir ? '文件夹' : formatBytes(entry.sizeBytes)}
-                          </span>
-                        </button>
-                      ))}
-                    </div>
-                  )}
+                  </form>
+                  {shareError && <div className="tv-inline-alert">{shareError}</div>}
                 </div>
               </details>
-            )}
 
-            <details className="tv-manual-creds-details ph-no-capture" data-ph-no-capture="true">
-              <summary>高级凭证与自建服务</summary>
-              <form className="tv-form-grid" onSubmit={handleSaveManualCreds}>
-                <label className="tv-field">
-                  <span>夸克网盘 Cookie</span>
-                  <input
-                    type="password"
-                    className="tv-text-input"
-                    data-testid="quark-cookie-input"
-                    placeholder="粘贴 Cookie"
-                    value={creds.quarkCookie}
-                    onChange={(e) => setCreds({ ...creds, quarkCookie: e.target.value })}
-                  />
-                </label>
+              {hasBrowsableDrive && (
+                <details
+                  className="tv-manual-creds-details ph-no-capture"
+                  data-ph-no-capture="true"
+                  onToggle={(e) => setDriveBrowserExpanded(e.currentTarget.open)}
+                >
+                  <summary>浏览个人网盘文件</summary>
+                  <div className="tv-my-drive-browser" data-testid="quark-drive-browser">
+                    <div className="tv-row-btns" style={{ marginBottom: 10 }}>
+                      {hasQuark && (
+                        <button
+                          type="button"
+                          data-testid="drive-tab-quark"
+                          className={`tv-pill-btn is-subtle tv-icon-label-btn ${activeBrowserDrive === 'quark' ? 'is-active' : ''}`}
+                          onClick={() => switchBrowserDrive('quark')}
+                        >
+                          <NetdiskBrandIcon provider="quark" size="sm" />
+                          <span>夸克网盘</span>
+                        </button>
+                      )}
+                      {hasBaidu && (
+                        <button
+                          type="button"
+                          data-testid="drive-tab-baidu"
+                          className={`tv-pill-btn is-subtle tv-icon-label-btn ${activeBrowserDrive === 'baidu' ? 'is-active' : ''}`}
+                          onClick={() => switchBrowserDrive('baidu')}
+                        >
+                          <NetdiskBrandIcon provider="baidu" size="sm" />
+                          <span>百度网盘</span>
+                        </button>
+                      )}
+                      {hasAli && (
+                        <button
+                          type="button"
+                          data-testid="drive-tab-ali"
+                          className={`tv-pill-btn is-subtle tv-icon-label-btn ${activeBrowserDrive === 'ali' ? 'is-active' : ''}`}
+                          onClick={() => switchBrowserDrive('ali')}
+                        >
+                          <NetdiskBrandIcon provider="ali" size="sm" />
+                          <span>阿里云盘</span>
+                        </button>
+                      )}
+                    </div>
+                    <div className="tv-section-topbar">
+                      <div className="tv-drive-breadcrumbs">
+                        {folderStack.map((crumb, idx) => (
+                          <React.Fragment key={crumb.fid}>
+                            {idx > 0 && <span className="tv-crumb-sep">/</span>}
+                            <button
+                              type="button"
+                              className="tv-link-btn"
+                              onClick={() => setFolderStack(folderStack.slice(0, idx + 1))}
+                            >
+                              {crumb.name}
+                            </button>
+                          </React.Fragment>
+                        ))}
+                      </div>
+                      <button
+                        type="button"
+                        className="tv-text-action-btn"
+                        onClick={() =>
+                          void loadDriveFolder(activeBrowserDrive, currentFolder.fid, true)
+                        }
+                      >
+                        刷新
+                      </button>
+                    </div>
 
-                <label className="tv-field">
-                  <span>UC网盘 Cookie</span>
-                  <input
-                    type="password"
-                    className="tv-text-input"
-                    data-testid="uc-cookie-input"
-                    placeholder="粘贴 Cookie"
-                    value={creds.ucCookie}
-                    onChange={(e) => setCreds({ ...creds, ucCookie: e.target.value })}
-                  />
-                </label>
+                    {driveLoading ? (
+                      <div className="tv-drive-empty">加载中…</div>
+                    ) : driveError ? (
+                      <div className="tv-inline-alert">{driveError}</div>
+                    ) : driveFiles.length === 0 ? (
+                      <div className="tv-drive-empty">空文件夹</div>
+                    ) : (
+                      <div className="tv-drive-file-list">
+                        {driveFiles.map((entry) => (
+                          <button
+                            key={entry.fid}
+                            type="button"
+                            className="tv-drive-file-row"
+                            disabled={!entry.isDir && !entry.isVideo}
+                            onClick={() => {
+                              if (entry.isDir) {
+                                setFolderStack([
+                                  ...folderStack,
+                                  { fid: entry.fid, name: entry.fileName },
+                                ]);
+                              } else if (entry.isVideo) {
+                                handlePlayMyCloudVideo(entry);
+                              }
+                            }}
+                          >
+                            <span className="tv-drive-file-name">
+                              {entry.isDir ? '📁' : entry.isVideo ? '🎬' : '📄'} {entry.fileName}
+                            </span>
+                            <span className="tv-drive-file-meta">
+                              {entry.isDir ? '文件夹' : formatBytes(entry.sizeBytes)}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </details>
+              )}
 
-                <label className="tv-field">
-                  <span>百度网盘 Cookie</span>
-                  <input
-                    type="password"
-                    className="tv-text-input"
-                    data-testid="baidu-cookie-input"
-                    placeholder="粘贴含 BDUSS 的 Cookie"
-                    value={creds.baiduCookie}
-                    onChange={(e) => setCreds({ ...creds, baiduCookie: e.target.value })}
-                  />
-                </label>
+              <details className="tv-manual-creds-details ph-no-capture" data-ph-no-capture="true">
+                <summary>高级凭证与自建服务</summary>
+                <form className="tv-form-grid" onSubmit={handleSaveManualCreds}>
+                  <label className="tv-field">
+                    <span>夸克网盘 Cookie</span>
+                    <input
+                      type="password"
+                      className="tv-text-input"
+                      data-testid="quark-cookie-input"
+                      placeholder="粘贴 Cookie"
+                      value={creds.quarkCookie}
+                      onChange={(e) => setCreds({ ...creds, quarkCookie: e.target.value })}
+                    />
+                  </label>
 
-                <label className="tv-field">
-                  <span>阿里云盘 Refresh Token</span>
-                  <input
-                    type="password"
-                    className="tv-text-input"
-                    placeholder="粘贴 refresh_token"
-                    value={creds.aliRefreshToken}
-                    onChange={(e) => setCreds({ ...creds, aliRefreshToken: e.target.value })}
-                  />
-                </label>
+                  <label className="tv-field">
+                    <span>UC网盘 Cookie</span>
+                    <input
+                      type="password"
+                      className="tv-text-input"
+                      data-testid="uc-cookie-input"
+                      placeholder="粘贴 Cookie"
+                      value={creds.ucCookie}
+                      onChange={(e) => setCreds({ ...creds, ucCookie: e.target.value })}
+                    />
+                  </label>
 
-                <label className="tv-field">
-                  <span>123云盘 Token</span>
-                  <input
-                    type="password"
-                    className="tv-text-input"
-                    placeholder="粘贴 Bearer Token"
-                    value={creds.pan123Token}
-                    onChange={(e) => setCreds({ ...creds, pan123Token: e.target.value })}
-                  />
-                </label>
+                  <label className="tv-field">
+                    <span>百度网盘 Cookie</span>
+                    <input
+                      type="password"
+                      className="tv-text-input"
+                      data-testid="baidu-cookie-input"
+                      placeholder="粘贴含 BDUSS 的 Cookie"
+                      value={creds.baiduCookie}
+                      onChange={(e) => setCreds({ ...creds, baiduCookie: e.target.value })}
+                    />
+                  </label>
 
-                <label className="tv-field">
-                  <span>AList / OpenList 地址</span>
-                  <input
-                    type="text"
-                    className="tv-text-input"
-                    placeholder="选填服务地址"
-                    value={creds.alistBaseUrl}
-                    onChange={(e) => setCreds({ ...creds, alistBaseUrl: e.target.value })}
-                  />
-                </label>
+                  <label className="tv-field">
+                    <span>阿里云盘 Refresh Token</span>
+                    <input
+                      type="password"
+                      className="tv-text-input"
+                      placeholder="粘贴 refresh_token"
+                      value={creds.aliRefreshToken}
+                      onChange={(e) => setCreds({ ...creds, aliRefreshToken: e.target.value })}
+                    />
+                  </label>
 
-                <div className="tv-form-actions">
-                  <button
-                    type="submit"
-                    className="tv-pill-btn is-primary"
-                    data-testid="save-cloud-creds-btn"
-                  >
-                    保存
-                  </button>
-                </div>
-              </form>
-            </details>
+                  <label className="tv-field">
+                    <span>123云盘 Token</span>
+                    <input
+                      type="password"
+                      className="tv-text-input"
+                      placeholder="粘贴 Bearer Token"
+                      value={creds.pan123Token}
+                      onChange={(e) => setCreds({ ...creds, pan123Token: e.target.value })}
+                    />
+                  </label>
+
+                  <label className="tv-field">
+                    <span>AList / OpenList 地址</span>
+                    <input
+                      type="text"
+                      className="tv-text-input"
+                      placeholder="选填服务地址"
+                      value={creds.alistBaseUrl}
+                      onChange={(e) => setCreds({ ...creds, alistBaseUrl: e.target.value })}
+                    />
+                  </label>
+
+                  <div className="tv-form-actions">
+                    <button
+                      type="submit"
+                      className="tv-pill-btn is-primary"
+                      data-testid="save-cloud-creds-btn"
+                    >
+                      保存
+                    </button>
+                  </div>
+                </form>
+              </details>
+            </div>
           </>
         )}
-      </div>
 
-      <div className="tv-settings-section-gap">
+        <div className="tv-settings-subsection-divider" />
+
         <MultiDeviceSyncCard
           creds={creds}
           onOpenQrLogin={onOpenQrLogin}
           webAccess={webAccess}
+          embedded
         />
       </div>
 
-      {webAccess.isDesktopClient && (
-        <div
-          className="tv-settings-card tv-settings-section-gap"
-          data-testid="settings-software-update-card"
-        >
-          <h2>软件更新</h2>
-
-          <div className="tv-settings-rows">
-            <div className="tv-setting-row" data-testid="settings-auto-update-row">
-              <div className="tv-setting-info">
-                <strong>自动检查更新</strong>
-                <span>每 2 天自动检查是否有新版本。</span>
-              </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={autoCheckUpdates}
-                aria-label="自动检查更新"
-                data-testid="auto-update-toggle"
-                className={`tv-toggle-switch ${autoCheckUpdates ? 'is-on' : ''}`}
-                onClick={() => {
-                  const next = !autoCheckUpdates;
-                  setLocalAutoCheck(next);
-                  onToggleAutoCheckUpdates?.(next);
-                }}
-              >
-                <span className="tv-toggle-thumb" />
-              </button>
-            </div>
-
-            <div className="tv-setting-row" data-testid="settings-check-update-row">
-              <div className="tv-setting-info">
-                <div className="tv-setting-title-inline">
-                  <strong>版本与更新</strong>
-                  {availableUpdate && (
-                    <button
-                      type="button"
-                      className="tv-update-available-pill"
-                      data-testid="settings-update-available-pill"
-                      onClick={() => onOpenUpdateModal?.()}
-                    >
-                      <Sparkles size={11} aria-hidden="true" />
-                      <span>
-                        {updaterPhase === 'ready-to-relaunch'
-                          ? `${formatVersion(availableUpdate.version)} 待重启`
-                          : `发现 ${formatVersion(availableUpdate.version)}`}
-                      </span>
-                    </button>
-                  )}
-                </div>
-                <span>
-                  当前版本：{appVersionTag}
-                  {platformLabel ? ` · ${platformLabel}` : ''}
-                </span>
-              </div>
-              <button
-                type="button"
-                className="tv-pill-btn is-subtle is-primary tv-check-update-btn"
-                data-testid="check-update-btn"
-                disabled={isUpdateBusy}
-                onClick={() => onCheckForUpdates?.()}
-              >
-                <RefreshCw
-                  size={13}
-                  className={isUpdateBusy ? 'tv-spin-icon' : undefined}
-                  aria-hidden="true"
-                />
-                <span>
-                  {updaterPhase === 'checking'
-                    ? '检查中…'
-                    : updaterPhase === 'downloading'
-                      ? '下载中…'
-                      : updaterPhase === 'installing'
-                        ? '安装中…'
-                        : '立即检查更新'}
-                </span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      <div className="tv-settings-card tv-settings-section-gap">
-        <h2>播放设置</h2>
+      {/* 3. 播放偏好 */}
+      <div className="tv-settings-card tv-settings-section-gap" data-testid="settings-playback-card">
+        <h2>播放偏好</h2>
 
         <div className="tv-settings-rows">
           <div className="tv-setting-row">
-            <div className="tv-setting-info">
-              <strong>播放模式</strong>
-              <span>
-                {webAccess.isDesktopClient
-                  ? '自动模式优先使用内置 libmpv + libplacebo 真 HDR 引擎；兼容模式回退 WebView'
-                  : '根据视频格式自动匹配最佳播放方式'}
+            <div className="tv-setting-leading">
+              <span className="tv-setting-icon-badge is-cyan">
+                <MonitorPlay size={16} aria-hidden="true" />
               </span>
+              <div className="tv-setting-info">
+                <strong>播放模式</strong>
+                <span>
+                  {webAccess.isDesktopClient
+                    ? '自动模式优先使用内置 libmpv + libplacebo 真 HDR 引擎；兼容模式回退 WebView'
+                    : '根据视频格式自动匹配最佳播放方式'}
+                </span>
+              </div>
             </div>
             <div className="tv-row-btns">
               {(
@@ -1080,9 +1054,14 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
           </div>
 
           <div className="tv-setting-row">
-            <div className="tv-setting-info">
-              <strong>自动跳过片头</strong>
-              <span>播放剧集时自动跳过指定时长</span>
+            <div className="tv-setting-leading">
+              <span className="tv-setting-icon-badge">
+                <FastForward size={16} aria-hidden="true" />
+              </span>
+              <div className="tv-setting-info">
+                <strong>自动跳过片头</strong>
+                <span>播放剧集时自动跳过指定时长</span>
+              </div>
             </div>
             <div className="tv-row-btns">
               {[0, 30, 60, 90, 120].map((sec) => (
@@ -1099,9 +1078,14 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
           </div>
 
           <div className="tv-setting-row">
-            <div className="tv-setting-info">
-              <strong>自动跳过片尾</strong>
-              <span>临近片尾时自动切换下一集</span>
+            <div className="tv-setting-leading">
+              <span className="tv-setting-icon-badge">
+                <SkipForward size={16} aria-hidden="true" />
+              </span>
+              <div className="tv-setting-info">
+                <strong>自动跳过片尾</strong>
+                <span>临近片尾时自动切换下一集</span>
+              </div>
             </div>
             <div className="tv-row-btns">
               {[0, 30, 60, 90, 120].map((sec) => (
@@ -1118,9 +1102,14 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
           </div>
 
           <div className="tv-setting-row">
-            <div className="tv-setting-info">
-              <strong>广告过滤</strong>
-              <span>自动过滤视频流中的插播片段</span>
+            <div className="tv-setting-leading">
+              <span className="tv-setting-icon-badge">
+                <Filter size={16} aria-hidden="true" />
+              </span>
+              <div className="tv-setting-info">
+                <strong>广告过滤</strong>
+                <span>自动过滤视频流中的插播片段</span>
+              </div>
             </div>
             <button
               type="button"
@@ -1133,9 +1122,14 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
 
           {webAccess.isDesktopClient ? (
             <div className="tv-setting-row" data-testid="settings-hdr-passthrough-row">
-              <div className="tv-setting-info">
-                <strong>HDR / 杜比视界直出</strong>
-                <span>开启后通过 libmpv + libplacebo 在 HDR / XDR 屏点亮真 HDR，关闭则强制映射为 SDR</span>
+              <div className="tv-setting-leading">
+                <span className="tv-setting-icon-badge is-cyan">
+                  <Sparkles size={16} aria-hidden="true" />
+                </span>
+                <div className="tv-setting-info">
+                  <strong>HDR / 杜比视界直出</strong>
+                  <span>开启后通过 libmpv + libplacebo 在 HDR / XDR 屏点亮真 HDR，关闭则强制映射为 SDR</span>
+                </div>
               </div>
               <button
                 type="button"
@@ -1148,9 +1142,14 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
             </div>
           ) : (
             <div className="tv-setting-row">
-              <div className="tv-setting-info">
-                <strong>杜比视界色彩修正</strong>
-                <span>改善非 HDR 屏幕播放杜比视界片源时的偏色</span>
+              <div className="tv-setting-leading">
+                <span className="tv-setting-icon-badge is-cyan">
+                  <Sparkles size={16} aria-hidden="true" />
+                </span>
+                <div className="tv-setting-info">
+                  <strong>杜比视界色彩修正</strong>
+                  <span>改善非 HDR 屏幕播放杜比视界片源时的偏色</span>
+                </div>
               </div>
               <button
                 type="button"
@@ -1164,67 +1163,36 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
         </div>
       </div>
 
-      {webAccess.isDesktopClient && (
-        <div
-          className="tv-settings-card tv-settings-section-gap"
-          data-testid="settings-desktop-env-card"
-        >
-          <h2>快捷工具</h2>
+      {/* 4. 存储与缓存（合并离线缓存管理 + 页面缓存与记录 + 本地数据目录） */}
+      <div className="tv-settings-card tv-settings-section-gap" data-testid="settings-storage-card">
+        <h2>存储与缓存</h2>
 
-          <div className="tv-settings-rows">
-            <div className="tv-setting-row" data-testid="settings-desktop-tools-row">
-              <div className="tv-setting-info">
-                <strong>应用目录与帮助</strong>
-                <span>打开本地数据目录或查阅使用指南</span>
-              </div>
-              <div className="tv-row-btns">
-                <button
-                  type="button"
-                  className="tv-pill-btn is-subtle tv-icon-label-btn"
-                  data-testid="open-app-data-dir-btn"
-                  onClick={() => void onOpenAppDataDir?.()}
-                >
-                  <FolderOpen size={13} aria-hidden="true" />
-                  <span>打开数据目录</span>
-                </button>
-                <button
-                  type="button"
-                  className="tv-pill-btn is-subtle tv-icon-label-btn"
-                  data-testid="desktop-docs-btn"
-                  onClick={() => {
-                    trackEvent('docs_link_clicked', { placement: 'desktop_settings' });
-                    handleOpenExternal(DOCS_SITE_URL);
-                  }}
-                >
-                  <BookOpen size={13} aria-hidden="true" />
-                  <span>使用文档</span>
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {(webAccess.isDesktopClient || desktopOfflineCacheManager.isAvailable()) &&
-        onPlayOfflineEpisode && (
-          <OfflineCacheManagerSection
-            onPlayOfflineEpisode={onPlayOfflineEpisode}
-            onOpenSeriesDetail={onOpenOfflineSeriesDetail}
-          />
-        )}
-
-      <div className="tv-settings-card tv-settings-section-gap">
-        <h2>数据与关于</h2>
+        {(webAccess.isDesktopClient || desktopOfflineCacheManager.isAvailable()) &&
+          onPlayOfflineEpisode && (
+            <>
+              <OfflineCacheManagerSection
+                onPlayOfflineEpisode={onPlayOfflineEpisode}
+                onOpenSeriesDetail={onOpenOfflineSeriesDetail}
+                embedded
+              />
+              <div className="tv-settings-subsection-divider" />
+            </>
+          )}
 
         <div className="tv-settings-rows">
           <div className="tv-setting-row">
-            <div className="tv-setting-info">
-              <strong>页面缓存与记录清理</strong>
-              <span>
-                {cacheStats.entries > 0
-                  ? `已缓存 ${cacheStats.entries} 项页面数据（约 ${Math.max(1, Math.round(cacheStats.bytes / 1024))} KB），不影响离线缓存视频`
-                  : '清空页面缓存、搜索与观看记录（不影响离线缓存视频）'}
+            <div className="tv-setting-leading">
+              <span className="tv-setting-icon-badge is-danger">
+                <Trash2 size={16} aria-hidden="true" />
               </span>
+              <div className="tv-setting-info">
+                <strong>页面缓存与记录清理</strong>
+                <span>
+                  {cacheStats.entries > 0
+                    ? `已缓存 ${cacheStats.entries} 项页面数据（约 ${Math.max(1, Math.round(cacheStats.bytes / 1024))} KB），不影响离线缓存视频`
+                    : '清空页面缓存、搜索与观看记录（不影响离线缓存视频）'}
+                </span>
+              </div>
             </div>
             <div className="tv-row-btns">
               <button
@@ -1262,11 +1230,221 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
             </div>
           </div>
 
+          {webAccess.isDesktopClient && (
+            <div
+              className="tv-setting-row"
+              data-testid="settings-desktop-env-card"
+            >
+              <div className="tv-setting-leading">
+                <span className="tv-setting-icon-badge">
+                  <FolderOpen size={16} aria-hidden="true" />
+                </span>
+                <div className="tv-setting-info">
+                  <strong>本地应用数据目录</strong>
+                  <span>打开本机配置与日志所在文件夹</span>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="tv-pill-btn is-subtle tv-icon-label-btn"
+                data-testid="open-app-data-dir-btn"
+                onClick={() => void onOpenAppDataDir?.()}
+              >
+                <FolderOpen size={13} aria-hidden="true" />
+                <span>打开数据目录</span>
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* 5. 关于与支持（合并软件更新 + 访问官网 + 隐私协议 WebView + 关于我们 WebView + 版本信息） */}
+      <div
+        className="tv-settings-card tv-settings-section-gap"
+        data-testid="settings-about-support-card"
+      >
+        <h2>关于与支持</h2>
+
+        <div className="tv-settings-rows">
+          {webAccess.isDesktopClient && (
+            <>
+              <div className="tv-setting-row" data-testid="settings-check-update-row">
+                <div className="tv-setting-leading">
+                  <span className="tv-setting-icon-badge is-cyan">
+                    <RefreshCw
+                      size={16}
+                      className={isUpdateBusy ? 'tv-spin-icon' : undefined}
+                      aria-hidden="true"
+                    />
+                  </span>
+                  <div className="tv-setting-info">
+                    <div className="tv-setting-title-inline">
+                      <strong>版本与更新</strong>
+                      {availableUpdate && (
+                        <button
+                          type="button"
+                          className="tv-update-available-pill"
+                          data-testid="settings-update-available-pill"
+                          onClick={() => onOpenUpdateModal?.()}
+                        >
+                          <Sparkles size={11} aria-hidden="true" />
+                          <span>
+                            {updaterPhase === 'ready-to-relaunch'
+                              ? `${formatVersion(availableUpdate.version)} 待重启`
+                              : `发现 ${formatVersion(availableUpdate.version)}`}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+                    <span>
+                      当前版本：{appVersionTag}
+                      {platformLabel ? ` · ${platformLabel}` : ''}
+                    </span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="tv-pill-btn is-subtle is-primary tv-check-update-btn"
+                  data-testid="check-update-btn"
+                  disabled={isUpdateBusy}
+                  onClick={() => onCheckForUpdates?.()}
+                >
+                  <RefreshCw
+                    size={13}
+                    className={isUpdateBusy ? 'tv-spin-icon' : undefined}
+                    aria-hidden="true"
+                  />
+                  <span>
+                    {updaterPhase === 'checking'
+                      ? '检查中…'
+                      : updaterPhase === 'downloading'
+                        ? '下载中…'
+                        : updaterPhase === 'installing'
+                          ? '安装中…'
+                          : '立即检查更新'}
+                  </span>
+                </button>
+              </div>
+
+              <div className="tv-setting-row" data-testid="settings-auto-update-row">
+                <div className="tv-setting-leading">
+                  <span className="tv-setting-icon-badge">
+                    <Clock size={16} aria-hidden="true" />
+                  </span>
+                  <div className="tv-setting-info">
+                    <strong>自动检查更新</strong>
+                    <span>每 2 天自动检查是否有新版本</span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={autoCheckUpdates}
+                  aria-label="自动检查更新"
+                  data-testid="auto-update-toggle"
+                  className={`tv-toggle-switch ${autoCheckUpdates ? 'is-on' : ''}`}
+                  onClick={() => {
+                    const next = !autoCheckUpdates;
+                    setLocalAutoCheck(next);
+                    onToggleAutoCheckUpdates?.(next);
+                  }}
+                >
+                  <span className="tv-toggle-thumb" />
+                </button>
+              </div>
+            </>
+          )}
+
+          <div className="tv-setting-row" data-testid="settings-official-site-row">
+            <div className="tv-setting-leading">
+              <span className="tv-setting-icon-badge is-cyan">
+                <Globe size={16} aria-hidden="true" />
+              </span>
+              <div className="tv-setting-info">
+                <strong>访问官网</strong>
+                <span>使用指南、常见问题与全平台下载 · docs.auvtv.ccwu.cc</span>
+              </div>
+            </div>
+            <button
+              type="button"
+              className="tv-pill-btn is-subtle tv-icon-label-btn"
+              data-testid="desktop-docs-btn"
+              onClick={() => {
+                trackEvent('docs_link_clicked', {
+                  placement: webAccess.isDesktopClient ? 'desktop_settings' : 'web_settings',
+                });
+                handleOpenExternal(DOCS_SITE_URL);
+              }}
+            >
+              <span>访问官网</span>
+              <ExternalLink size={13} aria-hidden="true" />
+            </button>
+          </div>
+
+          <div className="tv-setting-row" data-testid="settings-privacy-policy-row">
+            <div className="tv-setting-leading">
+              <span className="tv-setting-icon-badge">
+                <ShieldCheck size={16} aria-hidden="true" />
+              </span>
+              <div className="tv-setting-info">
+                <strong>隐私协议</strong>
+                <span>了解本地存储、个人网盘同步与隐私保护细则</span>
+              </div>
+            </div>
+            <button
+              type="button"
+              className="tv-pill-btn is-subtle tv-icon-label-btn"
+              data-testid="settings-privacy-policy-btn"
+              onClick={() =>
+                setDocWebViewTarget({
+                  kind: 'privacy',
+                  title: '隐私协议',
+                  url: PRIVACY_POLICY_URL,
+                })
+              }
+            >
+              <span>查看</span>
+              <ChevronRight size={14} aria-hidden="true" />
+            </button>
+          </div>
+
+          <div className="tv-setting-row" data-testid="settings-about-us-row">
+            <div className="tv-setting-leading">
+              <span className="tv-setting-icon-badge">
+                <Info size={16} aria-hidden="true" />
+              </span>
+              <div className="tv-setting-info">
+                <strong>关于我们</strong>
+                <span>了解地道影视 · AUV 产品理念、技术特性与开源声明</span>
+              </div>
+            </div>
+            <button
+              type="button"
+              className="tv-pill-btn is-subtle tv-icon-label-btn"
+              data-testid="settings-about-us-btn"
+              onClick={() =>
+                setDocWebViewTarget({
+                  kind: 'about',
+                  title: '关于我们',
+                  url: ABOUT_US_URL,
+                })
+              }
+            >
+              <span>查看</span>
+              <ChevronRight size={14} aria-hidden="true" />
+            </button>
+          </div>
+
           {!webAccess.isDesktopClient && (
             <div className="tv-setting-row" data-testid="settings-desktop-download-row">
-              <div className="tv-setting-info">
-                <strong>桌面客户端下载</strong>
-                <span>支持 macOS / Windows / Linux</span>
+              <div className="tv-setting-leading">
+                <span className="tv-setting-icon-badge is-cyan">
+                  <Download size={16} aria-hidden="true" />
+                </span>
+                <div className="tv-setting-info">
+                  <strong>全平台客户端下载</strong>
+                  <span>支持 Android 手机 / 电视、macOS、Windows、Linux</span>
+                </div>
               </div>
               <a
                 href={DESKTOP_DOWNLOAD_PAGE_URL}
@@ -1287,18 +1465,29 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
             data-testid="settings-version-row"
             onClick={webAccess.isDesktopClient ? undefined : handleVersionTap}
           >
-            <div className="tv-setting-info">
-              <strong>版本信息</strong>
-              <span>
-                {webAccess.isDesktopClient
-                  ? `地道影视 · AUV 桌面客户端 ${appVersionTag}`
-                  : `地道影视 · AUV 网页版 ${appVersionTag}`}
+            <div className="tv-setting-leading">
+              <span className="tv-setting-icon-badge">
+                <Tag size={16} aria-hidden="true" />
               </span>
+              <div className="tv-setting-info">
+                <strong>版本信息</strong>
+                <span>
+                  {webAccess.isDesktopClient
+                    ? `地道影视 · AUV 桌面客户端 ${appVersionTag}`
+                    : `地道影视 · AUV 网页版 ${appVersionTag}`}
+                </span>
+              </div>
             </div>
             <span className="tv-version-tag">{appVersionTag}</span>
           </div>
         </div>
       </div>
+
+      <InAppDocWebViewModal
+        target={docWebViewTarget}
+        onClose={() => setDocWebViewTarget(null)}
+        onOpenExternalUrl={handleOpenExternal}
+      />
 
       {!webAccess.isDesktopClient && (
         <div
