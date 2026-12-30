@@ -2950,6 +2950,12 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
         showBanner("已清空本地页面缓存")
     }
 
+    fun removeWatchHistoryItem(item: WatchHistoryItem) {
+        _history.value = repo.store.removeWatchHistoryItem(item)
+        scheduleDebouncedSyncPush()
+        showBanner("已删除「${item.vodName}」")
+    }
+
     fun clearWatchHistory() {
         repo.store.clearWatchHistory()
         _history.value = emptyList()

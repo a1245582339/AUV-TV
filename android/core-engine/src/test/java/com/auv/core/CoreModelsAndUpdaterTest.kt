@@ -1201,4 +1201,58 @@ class CoreModelsAndUpdaterTest {
         assertEquals("中英双语.ass", parsed.subtitles[0].name)
         assertEquals("ass", parsed.subtitles[0].format)
     }
+
+    @Test
+    fun removeWatchHistoryItemSoftDeletesOnlyTargetWithNewerTombstone() {
+        val raw = listOf(
+            WatchHistoryItem(
+                id = "site_a::101",
+                vodId = "101",
+                vodName = "庆余年 第二季",
+                vodPic = "",
+                siteKey = "site_a",
+                siteName = "极速源",
+                lineIndex = 0,
+                lineName = "主线",
+                episodeIndex = 2,
+                episodeName = "第03集",
+                positionMs = 120_000L,
+                durationMs = 2_400_000L,
+                updatedAtMs = 5_000L,
+            ),
+            WatchHistoryItem(
+                id = "site_b::202",
+                vodId = "202",
+                vodName = "唐朝诡事录之西行",
+                vodPic = "",
+                siteKey = "site_b",
+                siteName = "高清源",
+                lineIndex = 0,
+                lineName = "蓝光",
+                episodeIndex = 7,
+                episodeName = "第08集",
+                positionMs = 300_000L,
+                durationMs = 2_600_000L,
+                updatedAtMs = 6_000L,
+            ),
+        )
+
+        val afterRaw = AndroidSecretStore.removeWatchHistoryItemFromRaw(
+            rawItems = raw,
+            itemId = "site_a::101",
+            siteKey = "site_a",
+            vodId = "101",
+            vodName = "庆余年 第二季",
+            nowMs = 4_000L, // Even if local clock is slightly behind, tombstone must beat old updatedAtMs
+        )
+
+        val active = afterRaw.filter { !it.deleted }
+        assertEquals(1, active.size)
+        assertEquals("site_b::202", active.first().id)
+
+        val deletedEntry = afterRaw.first { it.id == "site_a::101" }
+        assertTrue(deletedEntry.deleted)
+        assertTrue(deletedEntry.updatedAtMs > 5_000L)
+        assertEquals("庆余年第二季", deletedEntry.normKey)
+    }
 }

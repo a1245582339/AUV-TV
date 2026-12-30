@@ -317,7 +317,7 @@ function recordHistoryTombstones(removed: WatchHistoryItem[], now = Date.now()):
       episodeName: item.episodeName || '',
       positionSec: Math.max(0, Math.round(item.positionSec || 0)),
       durationSec: Math.max(0, Math.round(item.durationSec || 0)),
-      updatedAt: Math.round(now),
+      updatedAt: Math.max(Math.round(now), Math.round(item.updatedAt || 0) + 1),
       deleted: true,
     });
   }
@@ -397,8 +397,16 @@ export function findWatchHistory(
 
 export function removeWatchHistoryItem(id: string): WatchHistoryItem[] {
   const current = getWatchHistory();
-  const removed = current.filter((x) => x.id === id);
-  const next = current.filter((x) => x.id !== id);
+  const target = current.find((x) => x.id === id);
+  const targetNorm = target ? normalizeMediaTitle(target.vod_name) || target.vod_name.trim() : '';
+  const matchesTarget = (x: WatchHistoryItem) => {
+    if (x.id === id) return true;
+    if (!targetNorm) return false;
+    const norm = normalizeMediaTitle(x.vod_name) || x.vod_name.trim();
+    return Boolean(norm && norm === targetNorm);
+  };
+  const removed = current.filter(matchesTarget);
+  const next = current.filter((x) => !matchesTarget(x));
   recordHistoryTombstones(removed);
   writeJson(KEYS.HISTORY, next);
   if (typeof window !== 'undefined') {

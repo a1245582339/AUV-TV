@@ -265,12 +265,25 @@ class AndroidSecretStore(context: Context) : NativeSecretStoreCallback {
         prefs.edit().putString(KEY_WATCH_HISTORY, json.encodeToString(sanitized)).apply()
     }
 
+    fun removeWatchHistoryItem(item: WatchHistoryItem): List<WatchHistoryItem> {
+        val updated = removeWatchHistoryItemFromRaw(
+            rawItems = loadAllWatchHistoryRaw(),
+            itemId = item.id,
+            siteKey = item.siteKey,
+            vodId = item.vodId,
+            vodName = item.vodName,
+            normKeyHint = item.normKey,
+        )
+        prefs.edit().putString(KEY_WATCH_HISTORY, json.encodeToString(updated)).apply()
+        return updated.filter { !it.deleted }
+    }
+
     fun clearWatchHistory() {
         val now = System.currentTimeMillis()
         val tombstones = sanitizeWatchHistoryItems(
             loadAllWatchHistoryRaw().map {
                 val norm = it.normKey.ifBlank { MediaTitleNormalizer.normalizeTitle(it.vodName) }
-                it.copy(normKey = norm, deleted = true, updatedAtMs = now)
+                it.copy(normKey = norm, deleted = true, updatedAtMs = maxOf(now, it.updatedAtMs + 1L))
             },
         )
         prefs.edit().putString(KEY_WATCH_HISTORY, json.encodeToString(tombstones)).apply()
@@ -495,6 +508,43 @@ class AndroidSecretStore(context: Context) : NativeSecretStoreCallback {
                 if (result.size >= limit) break
             }
             return result
+        }
+
+        /**
+         * Soft-deletes a single watch history entry (matching by id, siteKey+vodId, or normalized
+         * title) while recording a newer tombstone timestamp so multi-device sync removes it
+         * cleanly across linked devices without resurrecting it.
+         */
+        fun removeWatchHistoryItemFromRaw(
+            rawItems: List<WatchHistoryItem>,
+            itemId: String,
+            siteKey: String = "",
+            vodId: String = "",
+            vodName: String = "",
+            normKeyHint: String = "",
+            nowMs: Long = System.currentTimeMillis(),
+        ): List<WatchHistoryItem> {
+            if (rawItems.isEmpty()) return emptyList()
+            val targetNorm = normKeyHint.trim().ifBlank { MediaTitleNormalizer.normalizeTitle(vodName) }
+            val updated = rawItems.map { existing ->
+                val existingNorm = existing.normKey.trim().ifBlank {
+                    MediaTitleNormalizer.normalizeTitle(existing.vodName)
+                }
+                val matches =
+                    (itemId.isNotBlank() && existing.id == itemId) ||
+                        (siteKey.isNotBlank() && vodId.isNotBlank() && existing.siteKey == siteKey && existing.vodId == vodId) ||
+                        (targetNorm.isNotBlank() && existingNorm == targetNorm)
+                if (matches) {
+                    existing.copy(
+                        normKey = existingNorm.ifBlank { targetNorm },
+                        deleted = true,
+                        updatedAtMs = maxOf(nowMs, existing.updatedAtMs + 1L),
+                    )
+                } else {
+                    existing
+                }
+            }
+            return sanitizeWatchHistoryItems(updated)
         }
 
         /**

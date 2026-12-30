@@ -4704,18 +4704,19 @@ private fun MobileHistoryScreen(
                 Text("观看过的影视将自动记录在这里", color = CinemaTheme.TextMuted, fontSize = 13.5.sp)
             }
         } else {
+            val uniqueHistory = remember(history) { history.distinctBy { it.id } }
             LazyColumn(
                 state = vm.historyListState,
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 contentPadding = PaddingValues(bottom = 104.dp),
             ) {
-                itemsIndexed(history, key = { idx, item -> "hist_${item.id}_${item.normKey}_$idx" }) { _, item ->
+                items(uniqueHistory, key = { item -> "hist_${item.id}" }) { item ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .frostedGlass(RoundedCornerShape(14.dp))
                             .clickable { vm.openHistoryItem(item) }
-                            .padding(10.dp),
+                            .padding(start = 10.dp, top = 10.dp, bottom = 10.dp, end = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Box(
@@ -4732,6 +4733,22 @@ private fun MobileHistoryScreen(
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.fillMaxSize(),
                             )
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .padding(4.dp)
+                                    .size(20.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0xB30B101D)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    Icons.Rounded.PlayArrow,
+                                    contentDescription = null,
+                                    tint = CinemaTheme.AccentCyan,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                            }
                         }
                         Spacer(Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
@@ -4748,7 +4765,23 @@ private fun MobileHistoryScreen(
                                 Text("上次看到 ${item.positionMs / 60000} 分 ${(item.positionMs / 1000) % 60} 秒", color = CinemaTheme.TextMuted, fontSize = 11.5.sp)
                             }
                         }
-                        Icon(Icons.Rounded.PlayArrow, "续播", tint = CinemaTheme.AccentCyan, modifier = Modifier.size(22.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .background(CinemaTheme.GlassElevated)
+                                .border(0.75.dp, CinemaTheme.GlassBorder, CircleShape)
+                                .clickable { vm.removeWatchHistoryItem(item) },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                Icons.Rounded.DeleteOutline,
+                                contentDescription = "删除 ${item.vodName}",
+                                tint = CinemaTheme.TextSecondary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
                     }
                 }
             }

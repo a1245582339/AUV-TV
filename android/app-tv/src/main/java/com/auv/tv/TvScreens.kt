@@ -4638,38 +4638,69 @@ private fun TvHistoryStage(vm: TvViewModel) {
                 Text("观看过的影视将自动记录在这里", color = TvCinema.TextMuted, fontSize = 16.sp)
             }
         } else {
+            val uniqueHistory = remember(history) { history.distinctBy { it.id } }
             LazyColumn(
                 state = vm.historyListState,
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                itemsIndexed(history, key = { idx, item -> "tv_all_hist_${item.id}_${item.normKey}_$idx" }) { _, item ->
-                    TvFocusCard(
-                        onClick = { vm.openHistoryItem(item) },
-                        cornerRadius = 14.dp,
-                        scaleOnFocus = 1.03f,
+                items(uniqueHistory, key = { item -> "tv_all_hist_${item.id}" }) { item ->
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
-                    ) { focused ->
-                        Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                            TvPosterImage(
-                                posterUrl = vm.repo.buildPosterProxyUrl(item.vodPic),
-                                contentDescription = item.vodName,
-                                fallbackKind = PosterFallbackResolver.resolveForHistory(item, vm.findSiteByKey(item.siteKey)),
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.width(56.dp).height(78.dp).clip(RoundedCornerShape(8.dp)),
-                            )
-                            Spacer(Modifier.width(16.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(item.vodName, color = if (focused) TvCinema.AccentCyan else TvCinema.TextPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-                                val sub = listOfNotNull(
-                                    item.siteName.takeIf { it.isNotBlank() },
-                                    item.lineName.takeIf { it.isNotBlank() },
-                                    item.episodeName.takeIf { it.isNotBlank() },
-                                    item.positionMs.takeIf { it > 0L }?.let { "看到 ${it / 60000} 分 ${(it / 1000) % 60} 秒" },
-                                ).joinToString(" · ")
-                                Text(sub, color = if (focused) TvCinema.TextSecondary else TvCinema.AccentCyan, fontSize = 13.5.sp)
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        TvFocusCard(
+                            onClick = { vm.openHistoryItem(item) },
+                            cornerRadius = 14.dp,
+                            scaleOnFocus = 1.02f,
+                            modifier = Modifier.weight(1f),
+                        ) { focused ->
+                            Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                                TvPosterImage(
+                                    posterUrl = vm.repo.buildPosterProxyUrl(item.vodPic),
+                                    contentDescription = item.vodName,
+                                    fallbackKind = PosterFallbackResolver.resolveForHistory(item, vm.findSiteByKey(item.siteKey)),
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.width(56.dp).height(78.dp).clip(RoundedCornerShape(8.dp)),
+                                )
+                                Spacer(Modifier.width(16.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(item.vodName, color = if (focused) TvCinema.AccentCyan else TvCinema.TextPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                                    val sub = listOfNotNull(
+                                        item.siteName.takeIf { it.isNotBlank() },
+                                        item.lineName.takeIf { it.isNotBlank() },
+                                        item.episodeName.takeIf { it.isNotBlank() },
+                                        item.positionMs.takeIf { it > 0L }?.let { "看到 ${it / 60000} 分 ${(it / 1000) % 60} 秒" },
+                                    ).joinToString(" · ")
+                                    Text(sub, color = if (focused) TvCinema.TextSecondary else TvCinema.AccentCyan, fontSize = 13.5.sp)
+                                }
+                                Icon(Icons.Rounded.PlayArrow, null, tint = if (focused) TvCinema.AccentCyan else TvCinema.PrimaryCtaStart)
                             }
-                            Icon(Icons.Rounded.PlayArrow, null, tint = if (focused) TvCinema.AccentCyan else TvCinema.PrimaryCtaStart)
+                        }
+                        TvFocusCard(
+                            onClick = { vm.removeWatchHistoryItem(item) },
+                            cornerRadius = 14.dp,
+                            scaleOnFocus = 1.05f,
+                        ) { focused ->
+                            Row(
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 20.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(
+                                    Icons.Rounded.DeleteOutline,
+                                    contentDescription = "删除 ${item.vodName}",
+                                    tint = if (focused) TvCinema.TextPrimary else TvCinema.Danger,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Text(
+                                    "删除",
+                                    color = if (focused) TvCinema.TextPrimary else TvCinema.Danger,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
                         }
                     }
                 }

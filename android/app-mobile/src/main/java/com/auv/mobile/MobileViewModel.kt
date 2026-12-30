@@ -2950,6 +2950,12 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         showToast("已清空页面缓存")
     }
 
+    fun removeWatchHistoryItem(item: WatchHistoryItem) {
+        _history.value = repo.store.removeWatchHistoryItem(item)
+        scheduleDebouncedSyncPush()
+        showToast("已删除「${item.vodName}」")
+    }
+
     fun clearWatchHistory() {
         repo.store.clearWatchHistory()
         _history.value = emptyList()

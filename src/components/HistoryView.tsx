@@ -1,4 +1,5 @@
-import React from 'react';
+import React, { useState } from 'react';
+import { Trash2 } from 'lucide-react';
 import { formatDurationClock } from '../player/DualCorePlayer';
 import type { VodItem, WatchHistoryItem } from '../types/tvbox';
 import { PosterCard } from './PosterCard';
@@ -19,6 +20,8 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
   onRemoveHistoryItem,
   onClearHistory,
 }) => {
+  const [confirmClear, setConfirmClear] = useState(false);
+
   return (
     <section className="tv-home-view" data-testid="history-view">
       <div className="tv-section-topbar tv-history-topbar">
@@ -28,10 +31,12 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
             <button
               type="button"
               className="tv-pill-btn"
+              data-testid="clear-history-btn"
               data-focusable="true"
-              onClick={onClearHistory}
+              onClick={() => setConfirmClear(true)}
             >
-              清空记录
+              <Trash2 size={14} />
+              <span>清空全部</span>
             </button>
           )}
         </div>
@@ -71,18 +76,56 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                   type="button"
                   className="tv-history-remove-btn"
                   data-testid={`remove-history-${h.id}`}
-                  title="移除该条记录"
-                  aria-label={`移除 ${h.vod_name}`}
+                  title={`删除 ${h.vod_name}`}
+                  aria-label={`删除 ${h.vod_name}`}
                   onClick={(e) => {
                     e.stopPropagation();
                     onRemoveHistoryItem(h.id);
                   }}
                 >
-                  ✕
+                  <Trash2 size={13} />
                 </button>
               )}
             </div>
           ))}
+        </div>
+      )}
+
+      {confirmClear && (
+        <div
+          className="tv-cache-picker-backdrop"
+          data-testid="clear-history-confirm-modal"
+          onClick={() => setConfirmClear(false)}
+        >
+          <div
+            className="tv-offline-confirm-dialog"
+            role="dialog"
+            aria-modal="true"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h4>清空全部观看历史？</h4>
+            <p>清空后将移除全部 {historyList.length} 条观看记录。</p>
+            <div className="tv-row-btns tv-offline-confirm-actions">
+              <button
+                type="button"
+                className="tv-pill-btn is-subtle"
+                onClick={() => setConfirmClear(false)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="tv-pill-btn tv-offline-danger-btn"
+                data-testid="clear-history-confirm-btn"
+                onClick={() => {
+                  setConfirmClear(false);
+                  onClearHistory();
+                }}
+              >
+                确认清空
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </section>
