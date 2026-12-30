@@ -230,10 +230,6 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
     [heroItem]
   );
 
-  const heroPosterSrc = heroItem?.vod_pic ? formatPosterUrl(heroItem.vod_pic) : '';
-  const flankItem =
-    heroSlides.length > 1 ? heroSlides[(safeSlideIdx + 1) % heroSlides.length] : null;
-  const flankPosterSrc = flankItem?.vod_pic ? formatPosterUrl(flankItem.vod_pic) : '';
   const showHero = activeCategoryId === '__recommend__' && !isAggPan && heroItem !== null;
   const showPersonalShelves =
     activeCategoryId === '__recommend__' &&
@@ -310,26 +306,23 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
             }
           }}
         >
-          {/* Frameless Ambient Dual-Tone Color Bleed */}
+          {/* Flicker-Free Pre-Mounted Ambient Crossfade Backdrop */}
           <div className="tv-coverflow-ambient" aria-hidden="true">
-            {heroPosterSrc && (
-              <img
-                key={`cf-bg-main-${heroItem.siteKey}-${heroItem.vod_id}`}
-                src={heroPosterSrc}
-                alt=""
-                className="tv-coverflow-ambient-img is-primary tv-hero-slide-fade"
-                referrerPolicy="no-referrer"
-              />
-            )}
-            {flankPosterSrc && (
-              <img
-                key={`cf-bg-flank-${flankItem?.siteKey}-${flankItem?.vod_id}`}
-                src={flankPosterSrc}
-                alt=""
-                className="tv-coverflow-ambient-img is-flank tv-hero-slide-fade"
-                referrerPolicy="no-referrer"
-              />
-            )}
+            {heroSlides.map((slide, idx) => {
+              const pic = slide.vod_pic ? formatPosterUrl(slide.vod_pic) : '';
+              const slideKey = `${slide.siteKey}:${slide.vod_id}:${idx}`;
+              if (!pic || failedSlideKeys[slideKey]) return null;
+              const isCurrent = idx === safeSlideIdx;
+              return (
+                <img
+                  key={`cf-ambient-${slideKey}`}
+                  src={pic}
+                  alt=""
+                  className={`tv-coverflow-ambient-img ${isCurrent ? 'is-active' : ''}`}
+                  referrerPolicy="no-referrer"
+                />
+              );
+            })}
             <div className="tv-coverflow-ambient-wash" />
           </div>
 
