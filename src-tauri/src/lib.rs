@@ -168,6 +168,8 @@ fn set_window_fullscreen(app: tauri::AppHandle, fullscreen: bool) -> Result<bool
         .or_else(|| app.webview_windows().into_values().next())
         .ok_or_else(|| "Main window not found".to_string())?;
     window.set_fullscreen(fullscreen).map_err(|e| e.to_string())?;
+    let st = app.state::<MpvState>();
+    st.sync_video_window(&app);
     Ok(window.is_fullscreen().unwrap_or(fullscreen))
 }
 

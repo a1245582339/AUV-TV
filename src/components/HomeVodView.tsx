@@ -239,7 +239,7 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
     hasStartedEntranceRef.current = true;
     const doneTimer = window.setTimeout(() => {
       setEntrancePlaying(false);
-    }, 1250);
+    }, 1020);
     return () => window.clearTimeout(doneTimer);
   }, [showHero]);
   const showPersonalShelves =
@@ -419,22 +419,16 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
 
               const entryDelayMs =
                 offset === 0
-                  ? 40
+                  ? 30
                   : offset === -1
-                    ? 135
+                    ? 110
                     : offset === 1
-                      ? 175
+                      ? 145
                       : offset === -2
-                        ? 265
+                        ? 220
                         : offset === 2
-                          ? 310
+                          ? 260
                           : 0;
-              const entryTiltDeg =
-                offset === 0
-                  ? '0deg'
-                  : offset < 0
-                    ? `${offset * 3.5}deg`
-                    : `${offset * 3.5}deg`;
 
               return (
                 <button
@@ -452,7 +446,6 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
                   tabIndex={absOffset <= 2 ? 0 : -1}
                   style={{
                     ['--cf-entry-delay' as string]: `${entryDelayMs}ms`,
-                    ['--cf-entry-tilt' as string]: entryTiltDeg,
                   }}
                   onClick={() => {
                     if (suppressCardClickRef.current) {
@@ -489,7 +482,6 @@ export const HomeVodView: React.FC<HomeVodViewProps> = ({
                         vodRemarks={slide.vod_remarks}
                       />
                     )}
-                    <div className="tv-coverflow-card-sheen" aria-hidden="true" />
                     <div className="tv-coverflow-card-caption" aria-hidden={offset !== 0}>
                       <div className="tv-coverflow-card-title">{slide.vod_name}</div>
                       {(slide.vod_score || cleanRemark) && (

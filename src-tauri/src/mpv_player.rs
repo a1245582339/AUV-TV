@@ -555,7 +555,8 @@ unsafe fn find_metal_layer_in_view(view: *mut AnyObject, depth: usize) -> Option
     find_metal_layer_recursive(layer, 0)
 }
 
-/// Windows minimal Win32 FFI for creating an owned borderless HWND directly behind the transparent Tauri WebView2 window.
+/// Windows minimal Win32 FFI for creating an UNOWNED borderless HWND placed strictly behind
+/// the transparent Tauri WebView2 window so UI controls/progress bar always render on top.
 #[cfg(target_os = "windows")]
 mod win_host {
     use std::ffi::c_void;
@@ -580,9 +581,17 @@ mod win_host {
     const WS_EX_NOACTIVATE: u32 = 0x08000000;
     const WS_EX_TRANSPARENT: u32 = 0x00000020;
 
+    const WM_ERASEBKGND: u32 = 0x0014;
+    const WM_MOUSEACTIVATE: u32 = 0x0021;
+    const WM_NCHITTEST: u32 = 0x0084;
+    const MA_NOACTIVATEANDEAT: LRESULT = 4;
+    const HTTRANSPARENT: LRESULT = -1;
+
     const SW_HIDE: i32 = 0;
     const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_SHOWWINDOW: u32 = 0x0040;
+    const SWP_HIDEWINDOW: u32 = 0x0080;
+    const SWP_NOOWNERZORDER: u32 = 0x0200;
     const BLACK_BRUSH: i32 = 4;
 
     #[repr(C)]
@@ -643,6 +652,8 @@ mod win_host {
         fn ShowWindow(hwnd: HWND, n_cmd_show: i32) -> BOOL;
         fn GetClientRect(hwnd: HWND, lp_rect: *mut RECT) -> BOOL;
         fn ClientToScreen(hwnd: HWND, lp_point: *mut POINT) -> BOOL;
+        fn IsIconic(hwnd: HWND) -> BOOL;
+        fn IsWindowVisible(hwnd: HWND) -> BOOL;
         fn DestroyWindow(hwnd: HWND) -> BOOL;
     }
 
@@ -662,13 +673,54 @@ mod win_host {
         "AuvMpvVideoHost\0".encode_utf16().collect()
     }
 
+    unsafe extern "system" fn video_host_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_MOUSEACTIVATE => MA_NOACTIVATEANDEAT,
+            WM_NCHITTEST => HTTRANSPARENT,
+            WM_ERASEBKGND => 1,
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    fn client_screen_bounds(main_hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
+        if main_hwnd.is_null() {
+            return None;
+        }
+        unsafe {
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetClientRect(main_hwnd, &mut rect) == 0 {
+                return None;
+            }
+            let width = rect.right - rect.left;
+            let height = rect.bottom - rect.top;
+            if width <= 1 || height <= 1 {
+                return None;
+            }
+            let mut origin = POINT { x: 0, y: 0 };
+            if ClientToScreen(main_hwnd, &mut origin) == 0 {
+                return None;
+            }
+            Some((origin.x, origin.y, width, height))
+        }
+    }
+
     pub unsafe fn create_video_host_hwnd(main_hwnd: HWND) -> HWND {
         let cls = class_name_wide();
         let hinst = GetModuleHandleW(ptr::null());
         REGISTER_ONCE.call_once(|| {
             let wc = WNDCLASSW {
                 style: 0,
-                lpfn_wnd_proc: DefWindowProcW,
+                lpfn_wnd_proc: video_host_wnd_proc,
                 cb_cls_extra: 0,
                 cb_wnd_extra: 0,
                 h_instance: hinst,
@@ -681,56 +733,62 @@ mod win_host {
             let _ = RegisterClassW(&wc);
         });
 
+        let (x, y, w, h) = client_screen_bounds(main_hwnd).unwrap_or((0, 0, 640, 360));
         let title: Vec<u16> = "AUV Video Surface\0".encode_utf16().collect();
-        CreateWindowExW(
+        // IMPORTANT: h_wnd_parent MUST be NULL (unowned)! On Win32, an owned WS_POPUP window is
+        // strictly forced ABOVE its owner in Z-order and can never be placed behind main_hwnd.
+        let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
             cls.as_ptr(),
             title.as_ptr(),
             WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
-            0,
-            0,
-            640,
-            360,
-            main_hwnd,
+            x,
+            y,
+            w,
+            h,
+            ptr::null_mut(),
             ptr::null_mut(),
             hinst,
             ptr::null_mut(),
-        )
+        );
+        if !hwnd.is_null() && !main_hwnd.is_null() {
+            let _ = SetWindowPos(
+                hwnd,
+                main_hwnd,
+                x,
+                y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_HIDEWINDOW | SWP_NOOWNERZORDER,
+            );
+        }
+        hwnd
     }
 
-    pub unsafe fn sync_video_hwnd(main_hwnd: HWND, mpv_hwnd: HWND, visible: bool) {
+    pub unsafe fn sync_video_hwnd(main_hwnd: HWND, mpv_hwnd: HWND, visible: bool) -> bool {
         if main_hwnd.is_null() || mpv_hwnd.is_null() {
-            return;
+            return false;
         }
-        if !visible {
+        if !visible || IsIconic(main_hwnd) != 0 || IsWindowVisible(main_hwnd) == 0 {
             let _ = ShowWindow(mpv_hwnd, SW_HIDE);
-            return;
+            return false;
         }
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
+        let Some((x, y, width, height)) = client_screen_bounds(main_hwnd) else {
+            let _ = ShowWindow(mpv_hwnd, SW_HIDE);
+            return false;
         };
-        if GetClientRect(main_hwnd, &mut rect) == 0 {
-            return;
-        }
-        let mut origin = POINT { x: 0, y: 0 };
-        if ClientToScreen(main_hwnd, &mut origin) == 0 {
-            return;
-        }
-        let width = (rect.right - rect.left).max(1);
-        let height = (rect.bottom - rect.top).max(1);
-        // Placing mpv_hwnd right after main_hwnd puts it directly underneath main_hwnd in Z-order.
-        let _ = SetWindowPos(
+        // Unowned mpv_hwnd placed directly AFTER (behind) main_hwnd in Win32 Z-order so the
+        // transparent Tauri WebView2 UI controls always render cleanly on top of the video.
+        let ok = SetWindowPos(
             mpv_hwnd,
             main_hwnd,
-            origin.x,
-            origin.y,
+            x,
+            y,
             width,
             height,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
         );
+        ok != 0
     }
 
     pub unsafe fn destroy_video_hwnd(mpv_hwnd: HWND) {
@@ -897,7 +955,17 @@ impl MpvState {
         {
             let _ = lib.set_option_string(handle, "gpu-api", "d3d11");
             let _ = lib.set_option_string(handle, "hwdec", "d3d11va,auto-safe");
-            let _ = lib.set_option_i64(handle, "wid", win_wid);
+            let _ = lib.set_option_string(handle, "d3d11-exclusive-fs", "no");
+            let _ = lib.set_option_string(handle, "auto-window-resize", "no");
+            let _ = lib.set_option_string(handle, "keepaspect-window", "no");
+            let _ = lib.set_option_string(handle, "fullscreen", "no");
+            let _ = lib.set_option_string(handle, "ontop", "no");
+            let _ = lib.set_option_string(handle, "input-cursor", "no");
+            let _ = lib.set_option_string(handle, "window-dragging", "no");
+            if let Err(e) = lib.set_option_i64(handle, "wid", win_wid) {
+                lib.terminate_destroy(handle);
+                return Err(format!("绑定 Windows 视频层失败: {}", e));
+            }
         }
 
         let _ = lib.set_option_string(
@@ -1155,13 +1223,18 @@ impl MpvState {
                 self.surface_aligned.store(false, Ordering::SeqCst);
                 return;
             }
-            self.surface_aligned.store(visible, Ordering::SeqCst);
+            let app_clone = app.clone();
             let _ = app.run_on_main_thread(move || unsafe {
-                win_host::sync_video_hwnd(
+                let st = app_clone.state::<MpvState>();
+                if st.shutting_down.load(Ordering::SeqCst) {
+                    return;
+                }
+                let aligned = win_host::sync_video_hwnd(
                     main_p as win_host::HWND,
                     mpv_p as win_host::HWND,
                     visible,
                 );
+                st.surface_aligned.store(visible && aligned, Ordering::SeqCst);
             });
         }
 
@@ -1224,6 +1297,20 @@ impl MpvState {
 
         lib.command(h, &["loadfile", url, "replace"])?;
         self.sync_video_window(app);
+        #[cfg(target_os = "windows")]
+        {
+            let app_sync = app.clone();
+            std::thread::spawn(move || {
+                for delay_ms in [120u64, 350, 800] {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                    let st = app_sync.state::<MpvState>();
+                    if st.shutting_down.load(Ordering::SeqCst) || !st.active.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    st.sync_video_window(&app_sync);
+                }
+            });
+        }
         Ok(())
     }
 

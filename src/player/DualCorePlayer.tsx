@@ -1831,6 +1831,10 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
         e.preventDefault();
         revealOsd();
         togglePlay();
+      } else if (e.key === 'Escape' && effectiveFullscreen) {
+        e.preventDefault();
+        revealOsd();
+        toggleFullscreen();
       }
     };
     window.addEventListener('keydown', onKey);
