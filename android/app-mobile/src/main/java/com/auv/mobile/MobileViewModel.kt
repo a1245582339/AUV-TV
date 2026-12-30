@@ -173,6 +173,22 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         _hdrEnabled.value = enabled
     }
 
+    fun getVodSkipConfig(detail: VodDetail): com.auv.core.VodSkipConfig =
+        repo.store.getVodSkipConfig(detail.siteKey, detail.vodId, detail.vodName)
+
+    fun saveVodSkipConfig(
+        detail: VodDetail,
+        introSec: Int? = null,
+        outroSec: Int? = null,
+    ): com.auv.core.VodSkipConfig =
+        repo.store.saveVodSkipConfig(
+            siteKey = detail.siteKey,
+            vodId = detail.vodId,
+            vodName = detail.vodName,
+            introSec = introSec,
+            outroSec = outroSec,
+        )
+
     // --- Dedicated "分类" (Category Hub) State ---
     private val _categorySiteKey = MutableStateFlow("")
     val categorySiteKey: StateFlow<String> = _categorySiteKey.asStateFlow()

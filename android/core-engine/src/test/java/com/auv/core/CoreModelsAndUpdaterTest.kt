@@ -1255,4 +1255,52 @@ class CoreModelsAndUpdaterTest {
         assertTrue(deletedEntry.updatedAtMs > 5_000L)
         assertEquals("庆余年第二季", deletedEntry.normKey)
     }
+
+    @Test
+    fun vodSkipPolicyIsolatesPerResourceAndGuardsIntroOutroBounds() {
+        val s2a = VodSkipPolicy.resolveKey("site_a", "101", "庆余年 第二季 [4K HDR]")
+        val s2b = VodSkipPolicy.resolveKey("site_b", "999", "庆余年 第二季 (2024)")
+        val s1 = VodSkipPolicy.resolveKey("site_a", "100", "庆余年 第一季")
+        assertEquals(s2a, s2b)
+        assertTrue(s2a != s1)
+        assertEquals("vod::site_x::42", VodSkipPolicy.resolveKey("site_x", "42", ""))
+
+        assertEquals(0, VodSkipPolicy.clampSec(-10))
+        assertEquals(VodSkipPolicy.MAX_SKIP_SEC, VodSkipPolicy.clampSec(9999))
+
+        assertEquals(90_000L, VodSkipPolicy.resolveStartPositionMs(0L, 90, 2_700_000L))
+        assertEquals(340_000L, VodSkipPolicy.resolveStartPositionMs(340_000L, 90, 2_700_000L))
+        assertEquals(0L, VodSkipPolicy.resolveStartPositionMs(0L, 90, 80_000L))
+
+        assertTrue(
+            VodSkipPolicy.shouldAutoSkipOutro(
+                outroSec = 120,
+                introSec = 90,
+                positionMs = 2_585_000L,
+                durationMs = 2_700_000L,
+                hasNextEpisode = true,
+            ),
+        )
+        assertFalse(
+            VodSkipPolicy.shouldAutoSkipOutro(
+                outroSec = 120,
+                introSec = 90,
+                positionMs = 2_585_000L,
+                durationMs = 2_700_000L,
+                hasNextEpisode = false,
+            ),
+        )
+        assertFalse(
+            VodSkipPolicy.shouldAutoSkipOutro(
+                outroSec = 120,
+                introSec = 90,
+                positionMs = 40_000L,
+                durationMs = 2_700_000L,
+                hasNextEpisode = true,
+            ),
+        )
+        assertEquals("1:42", VodSkipPolicy.formatBadgeLabel(102))
+        assertEquals("90秒", VodSkipPolicy.formatBadgeLabel(90))
+        assertEquals("关闭", VodSkipPolicy.formatBadgeLabel(0))
+    }
 }

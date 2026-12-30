@@ -157,6 +157,7 @@ import com.auv.core.PlayerHdrWindowPolicy
 import com.auv.core.PlayerSlideGestureMode
 import com.auv.core.StreamProbeResult
 import com.auv.core.VodDetail
+import com.auv.core.VodSkipPolicy
 import com.auv.core.WatchHistoryItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -232,10 +233,18 @@ fun MobilePlayerScreen(
     var lineIndex by remember { mutableIntStateOf(initialLineIndex) }
     var episodeIndex by remember { mutableIntStateOf(initialEpisodeIndex) }
     var pendingResumeMs by remember { mutableLongStateOf(startPositionMs) }
+    var vodSkip by remember(activeDetail.siteKey, activeDetail.vodId, activeDetail.vodName) {
+        mutableStateOf(vm.getVodSkipConfig(activeDetail))
+    }
+    val currentEpKey = "${activeDetail.siteKey}::${activeDetail.vodId}::$lineIndex::$episodeIndex"
+    var outroTriggeredEpKey by remember(currentEpKey) { mutableStateOf("") }
+    var outroSuppressedEpKey by remember(currentEpKey) { mutableStateOf("") }
     val latestDetail by rememberUpdatedState(activeDetail)
     val latestLineIndex by rememberUpdatedState(lineIndex)
     val latestEpisodeIndex by rememberUpdatedState(episodeIndex)
     val latestPendingResumeMs by rememberUpdatedState(pendingResumeMs)
+    val latestVodSkip by rememberUpdatedState(vodSkip)
+    val latestEpKey by rememberUpdatedState(currentEpKey)
 
     // Sync selection when background detail hydration or Tier-2 relay resolution finishes
     // without disrupting an already-playing stream.
@@ -629,6 +638,10 @@ fun MobilePlayerScreen(
         val entry = activeOfflineEntry ?: return@LaunchedEffect
         val resumeMs = pendingResumeMs
         pendingResumeMs = 0L
+        val effectiveStartMs = VodSkipPolicy.resolveStartPositionMs(
+            resumeMs = resumeMs,
+            introSec = latestVodSkip.introSec,
+        )
         val mime = if (entry.streamKind == OfflineStreamKind.HLS) {
             MimeTypes.APPLICATION_M3U8
         } else {
@@ -636,7 +649,7 @@ fun MobilePlayerScreen(
         }
         player.open(
             url = OfflineCacheController.buildOfflinePlaybackUri(entry),
-            startPositionMs = resumeMs,
+            startPositionMs = effectiveStartMs,
             headers = emptyMap(),
             externalSubtitles = OfflineCacheController.buildOfflineSubtitles(entry),
             mimeTypeOverride = mime,
@@ -650,12 +663,34 @@ fun MobilePlayerScreen(
         if (url.isBlank()) return@LaunchedEffect
         val resumeMs = pendingResumeMs
         pendingResumeMs = 0L
+        val effectiveStartMs = VodSkipPolicy.resolveStartPositionMs(
+            resumeMs = resumeMs,
+            introSec = latestVodSkip.introSec,
+        )
         player.open(
             url = url,
-            startPositionMs = resumeMs,
+            startPositionMs = effectiveStartMs,
             headers = stream.headers,
             externalSubtitles = stream.subtitles,
         )
+    }
+
+    fun advanceToNextEpisode(): Boolean {
+        val line = activeDetail.playLines.getOrNull(lineIndex) ?: return false
+        val nextIdx = episodeIndex + 1
+        if (nextIdx >= line.episodes.size) return false
+        if (isOfflineMode) {
+            val nextEntryId = line.episodes.getOrNull(nextIdx)?.url
+            val nextEntry = offlineEntries.firstOrNull { it.entryId == nextEntryId }
+            episodeIndex = nextIdx
+            pendingResumeMs = nextEntry?.lastPositionMs ?: 0L
+        } else {
+            episodeIndex = nextIdx
+            pendingResumeMs = 0L
+            vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, 0L, 0L, triggerSync = true)
+            vm.resolveCurrentEpisode(activeDetail, lineIndex, episodeIndex)
+        }
+        return true
     }
 
     // Progress polling & throughput telemetry (strictly honors user-selected line; NEVER auto-switches lines)
@@ -679,6 +714,26 @@ fun MobilePlayerScreen(
                 }
                 if ((st.isPlaying || st.videoWidth > 0) && stats.bps > 0uL) {
                     vm.markLinePlaybackHealthy(lineIndex, stats.bps.toLong())
+                }
+            }
+            val epKey = latestEpKey
+            val skipCfg = latestVodSkip
+            val hasNext = (activeDetail.playLines.getOrNull(lineIndex)?.episodes?.size ?: 0) > episodeIndex + 1
+            if (
+                st.isPlaying &&
+                outroTriggeredEpKey != epKey &&
+                outroSuppressedEpKey != epKey &&
+                VodSkipPolicy.shouldAutoSkipOutro(
+                    outroSec = skipCfg.outroSec,
+                    introSec = skipCfg.introSec,
+                    positionMs = st.positionMs,
+                    durationMs = st.durationMs,
+                    hasNextEpisode = hasNext,
+                )
+            ) {
+                outroTriggeredEpKey = epKey
+                if (advanceToNextEpisode()) {
+                    gestureHint = "已跳过片尾"
                 }
             }
         }
@@ -901,6 +956,14 @@ fun MobilePlayerScreen(
                             }
 
                             if (!cancelled && mode == PlayerSlideGestureMode.SEEK && committedSeekMs != null) {
+                                val skipCfg = latestVodSkip
+                                if (
+                                    skipCfg.outroSec > 0 &&
+                                    totalDurationMs > 60_000L &&
+                                    totalDurationMs - committedSeekMs <= skipCfg.outroSec * 1_000L
+                                ) {
+                                    outroSuppressedEpKey = latestEpKey
+                                }
                                 player.seekTo(committedSeekMs)
                             }
                             if (mode != PlayerSlideGestureMode.NONE) {
@@ -1377,7 +1440,19 @@ fun MobilePlayerScreen(
                                 Text(formatClock(playbackState.positionMs), color = CinemaTheme.TextPrimary, fontSize = 11.sp)
                                 Slider(
                                     value = progress,
-                                    onValueChange = { frac -> if (dur > 0L) player.seekTo((frac * dur).toLong()) },
+                                    onValueChange = { frac ->
+                                        if (dur > 0L) {
+                                            val targetMs = (frac * dur).toLong()
+                                            if (
+                                                vodSkip.outroSec > 0 &&
+                                                dur > 60_000L &&
+                                                dur - targetMs <= vodSkip.outroSec * 1_000L
+                                            ) {
+                                                outroSuppressedEpKey = currentEpKey
+                                            }
+                                            player.seekTo(targetMs)
+                                        }
+                                    },
                                     modifier = Modifier
                                         .weight(1f)
                                         .height(28.dp)
@@ -1452,20 +1527,7 @@ fun MobilePlayerScreen(
                                     val hasNext = currentLine != null && episodeIndex + 1 < currentLine.episodes.size
                                     if (hasNext) {
                                         IconButton(
-                                            onClick = {
-                                                val nextIdx = episodeIndex + 1
-                                                if (isOfflineMode) {
-                                                    val nextEntryId = currentLine?.episodes?.getOrNull(nextIdx)?.url
-                                                    val nextEntry = offlineEntries.firstOrNull { it.entryId == nextEntryId }
-                                                    episodeIndex = nextIdx
-                                                    pendingResumeMs = nextEntry?.lastPositionMs ?: 0L
-                                                } else {
-                                                    episodeIndex = nextIdx
-                                                    pendingResumeMs = 0L
-                                                    vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, 0L, 0L, triggerSync = true)
-                                                    vm.resolveCurrentEpisode(activeDetail, lineIndex, episodeIndex)
-                                                }
-                                            },
+                                            onClick = { advanceToNextEpisode() },
                                             modifier = Modifier.size(36.dp),
                                         ) {
                                             Icon(Icons.Rounded.SkipNext, "下一集", tint = CinemaTheme.TextPrimary, modifier = Modifier.size(21.dp))
@@ -2013,6 +2075,97 @@ fun MobilePlayerScreen(
                                     ).forEach { (mode, lbl) ->
                                         CinemaFilterPill(lbl, resizeMode == mode) {
                                             resizeMode = mode
+                                        }
+                                    }
+                                }
+                            }
+
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(Icons.Rounded.FastForward, null, tint = CinemaTheme.AccentCyan, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("跳过片头", color = CinemaTheme.TextSecondary, fontSize = 13.sp)
+                                }
+                                val curSec = (playbackState.positionMs / 1000L).toInt()
+                                val durSec = (playbackState.durationMs / 1000L).toInt()
+                                val canMarkIntro = curSec in 1..VodSkipPolicy.MAX_SKIP_SEC &&
+                                    (durSec <= 0 || curSec < durSec - 15)
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    items(VodSkipPolicy.PRESETS) { sec ->
+                                        CinemaFilterPill(
+                                            if (sec == 0) "关闭" else "${sec}秒",
+                                            vodSkip.introSec == sec,
+                                        ) {
+                                            val saved = vm.saveVodSkipConfig(activeDetail, introSec = sec)
+                                            vodSkip = saved
+                                            if (
+                                                saved.introSec > 0 &&
+                                                playbackState.positionMs < saved.introSec * 1_000L &&
+                                                (playbackState.durationMs <= 0L || saved.introSec * 1_000L < playbackState.durationMs - 10_000L)
+                                            ) {
+                                                player.seekTo(saved.introSec * 1_000L)
+                                            }
+                                            gestureHint = if (saved.introSec > 0) "片头跳过 ${VodSkipPolicy.formatBadgeLabel(saved.introSec)}" else "已关闭跳过片头"
+                                        }
+                                    }
+                                    if (vodSkip.introSec > 0 && vodSkip.introSec !in VodSkipPolicy.PRESETS) {
+                                        item {
+                                            CinemaFilterPill(VodSkipPolicy.formatBadgeLabel(vodSkip.introSec), true) {}
+                                        }
+                                    }
+                                    if (canMarkIntro) {
+                                        item {
+                                            CinemaFilterPill("设为当前", false) {
+                                                val saved = vm.saveVodSkipConfig(activeDetail, introSec = curSec)
+                                                vodSkip = saved
+                                                gestureHint = "片头已设为 ${VodSkipPolicy.formatBadgeLabel(saved.introSec)}"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(Icons.Rounded.SkipNext, null, tint = CinemaTheme.AccentCyan, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("跳过片尾", color = CinemaTheme.TextSecondary, fontSize = 13.sp)
+                                }
+                                val curSec = (playbackState.positionMs / 1000L).toInt()
+                                val durSec = (playbackState.durationMs / 1000L).toInt()
+                                val remSec = (durSec - curSec).coerceAtLeast(0)
+                                val canMarkOutro = durSec > 60 &&
+                                    remSec in 1..VodSkipPolicy.MAX_SKIP_SEC &&
+                                    remSec < durSec - 15
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    items(VodSkipPolicy.PRESETS) { sec ->
+                                        CinemaFilterPill(
+                                            if (sec == 0) "关闭" else "${sec}秒",
+                                            vodSkip.outroSec == sec,
+                                        ) {
+                                            val saved = vm.saveVodSkipConfig(activeDetail, outroSec = sec)
+                                            vodSkip = saved
+                                            if (saved.outroSec <= 0) {
+                                                outroSuppressedEpKey = ""
+                                            } else if (durSec > 60 && durSec - curSec <= saved.outroSec + 2) {
+                                                outroSuppressedEpKey = currentEpKey
+                                            }
+                                            gestureHint = if (saved.outroSec > 0) "片尾跳过 ${VodSkipPolicy.formatBadgeLabel(saved.outroSec)}" else "已关闭跳过片尾"
+                                        }
+                                    }
+                                    if (vodSkip.outroSec > 0 && vodSkip.outroSec !in VodSkipPolicy.PRESETS) {
+                                        item {
+                                            CinemaFilterPill(VodSkipPolicy.formatBadgeLabel(vodSkip.outroSec), true) {}
+                                        }
+                                    }
+                                    if (canMarkOutro) {
+                                        item {
+                                            CinemaFilterPill("设为当前", false) {
+                                                val saved = vm.saveVodSkipConfig(activeDetail, outroSec = remSec)
+                                                vodSkip = saved
+                                                outroSuppressedEpKey = currentEpKey
+                                                gestureHint = "片尾已设为 ${VodSkipPolicy.formatBadgeLabel(saved.outroSec)}"
+                                            }
                                         }
                                     }
                                 }

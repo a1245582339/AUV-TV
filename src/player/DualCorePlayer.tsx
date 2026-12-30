@@ -59,9 +59,14 @@ import {
 } from '../storage/followStore';
 import {
   getPlayerSettings,
+  getVodSkipConfig,
   hasCloudCredential,
+  resolveIntroStartSec,
   savePlayerSettings,
+  saveVodSkipConfig,
   saveWatchProgress,
+  shouldTriggerOutroSkip,
+  VOD_SKIP_MAX_SEC,
 } from '../storage/localStore';
 import { scheduleSyncPush } from '../sync/e2eeSync';
 import {
@@ -79,6 +84,7 @@ import type {
   VodDetail,
   VodEpisode,
   VodPlayLine,
+  VodSkipConfig,
 } from '../types/tvbox';
 import { isMobilePlaybackDevice } from '../utils/deviceEnv';
 import { countRealEpisodesFromEpisodes } from '../utils/mediaTitle';
@@ -242,6 +248,16 @@ const RATIO_OPTIONS: Array<{ key: 'contain' | 'cover' | 'fill'; label: string }>
   { key: 'fill', label: '拉伸' },
 ];
 
+const SKIP_PRESET_OPTIONS = [0, 30, 60, 90, 120] as const;
+
+function formatSkipBadgeLabel(sec: number): string {
+  if (sec <= 0) return '关闭';
+  if (sec < 60 || (SKIP_PRESET_OPTIONS as readonly number[]).includes(sec)) return `${sec}秒`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
 export function formatTransferSpeed(bps: number): string {
   if (!Number.isFinite(bps) || bps < 32 * 1024) return '';
   const mb = bps / (1024 * 1024);
@@ -383,6 +399,13 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
   }, [initialLineIndex, initialEpisodeIndex, detailHydrationKey]);
 
   const [settings, setSettings] = useState(getPlayerSettings);
+  const [vodSkip, setVodSkip] = useState<VodSkipConfig>(() =>
+    getVodSkipConfig(detail.siteKey, detail.vod_id, detail.vod_name)
+  );
+  const vodSkipRef = useRef<VodSkipConfig>(vodSkip);
+  vodSkipRef.current = vodSkip;
+  const outroTriggeredEpKeyRef = useRef<string>('');
+  const outroSuppressedEpKeyRef = useRef<string>('');
   const danmakuEnabled = settings.danmakuEnabled !== false;
   const [danmakuComments, setDanmakuComments] = useState<DanmakuComment[]>([]);
   const danmakuSessionRef = useRef<DanmakuEpisodeSession | null>(null);
@@ -591,6 +614,8 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
       : Math.max(0, (currentLine?.episodes.length || 1) - 1);
   const currentEpisode = currentLine?.episodes[safeEpIdx];
   const effectiveEpisodeUrl = currentEpisode?.url || '';
+  const currentEpKey = `${detail.siteKey}::${detail.vod_id}::${safeLineIdx}::${safeEpIdx}`;
+  const hasNextEpisode = Boolean(currentLine && safeEpIdx + 1 < currentLine.episodes.length);
   currentTimeRef.current = currentTime;
 
   const danmakuEpisodeLabel = currentEpisode?.name || pendingEpisodeName || '';
@@ -603,6 +628,22 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
     window.addEventListener('tvbox-player-settings-updated', syncSettings);
     return () => window.removeEventListener('tvbox-player-settings-updated', syncSettings);
   }, []);
+
+  useEffect(() => {
+    const syncVodSkip = () => {
+      const next = getVodSkipConfig(detail.siteKey, detail.vod_id, detail.vod_name);
+      vodSkipRef.current = next;
+      setVodSkip(next);
+    };
+    syncVodSkip();
+    window.addEventListener('tvbox-vod-skip-updated', syncVodSkip);
+    return () => window.removeEventListener('tvbox-vod-skip-updated', syncVodSkip);
+  }, [detail.siteKey, detail.vod_id, detail.vod_name]);
+
+  useEffect(() => {
+    outroTriggeredEpKeyRef.current = '';
+    outroSuppressedEpKeyRef.current = '';
+  }, [currentEpKey]);
 
   useEffect(() => {
     danmakuSessionRef.current = null;
@@ -1079,12 +1120,10 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
           if (cancelled) return;
           if (avail.available) {
             try {
-              const startSec =
-                pendingSeekSecRef.current > 2
-                  ? pendingSeekSecRef.current
-                  : settings.skipIntroSec > 0
-                    ? settings.skipIntroSec
-                    : 0;
+              const startSec = resolveIntroStartSec(
+                pendingSeekSecRef.current,
+                vodSkipRef.current.introSec
+              );
               pendingSeekSecRef.current = 0;
               const mpvProxyBase =
                 resolvedExternalSubs.some((s) => s.url.startsWith('/api/proxy'))
@@ -1228,8 +1267,8 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
             const hlsStartPos =
               pendingSeekSecRef.current > 3
                 ? pendingSeekSecRef.current
-                : settings.skipIntroSec > 0
-                  ? settings.skipIntroSec
+                : vodSkipRef.current.introSec > 0
+                  ? vodSkipRef.current.introSec
                   : -1;
             const hls = new Hls({
               enableWorker: true,
@@ -1700,12 +1739,17 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
 
       // Auto-skip outro or advance next episode on EOF
       const hitOutro =
-        settings.skipOutroSec > 0 &&
-        st.duration > 60 &&
-        st.timePos > 0 &&
-        st.timePos >= st.duration - settings.skipOutroSec;
+        outroSuppressedEpKeyRef.current !== currentEpKey &&
+        shouldTriggerOutroSkip({
+          outroSec: vodSkipRef.current.outroSec,
+          introSec: vodSkipRef.current.introSec,
+          currentSec: st.timePos,
+          durationSec: st.duration,
+          hasNextEpisode,
+        });
       if ((st.eofReached || hitOutro) && !mpvAutoNextTriggeredRef.current) {
         mpvAutoNextTriggeredRef.current = true;
+        outroTriggeredEpKeyRef.current = currentEpKey;
         if (currentLine && safeEpIdx + 1 < currentLine.episodes.length) {
           pendingSeekSecRef.current = 0;
           triedOnlineLinesRef.current.clear();
@@ -1743,7 +1787,9 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
     };
   }, [
     activeCore,
+    currentEpKey,
     currentLine,
+    hasNextEpisode,
     isCurrentNetdiskLine,
     onRouteSelectionChange,
     persistProgress,
@@ -1751,7 +1797,6 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
     reportVodPlayStarted,
     safeEpIdx,
     safeLineIdx,
-    settings.skipOutroSec,
     tryAutoOnlineLineFailover,
   ]);
 
@@ -1970,11 +2015,52 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
     void setNativeMpvHdrPassthrough(next);
   };
 
+  const applySkipIntroSec = (sec: number, applyNow = false) => {
+    const saved = saveVodSkipConfig(detail.siteKey, detail.vod_id, detail.vod_name, {
+      introSec: sec,
+    });
+    vodSkipRef.current = saved;
+    setVodSkip(saved);
+    if (
+      applyNow &&
+      saved.introSec > 0 &&
+      currentTime < saved.introSec &&
+      (duration <= 0 || saved.introSec < duration - 10)
+    ) {
+      setCurrentTime(saved.introSec);
+      if (activeCore === 'native-mpv') {
+        void seekNativeMpv(saved.introSec);
+      } else if (videoRef.current) {
+        videoRef.current.currentTime = saved.introSec;
+      }
+    }
+  };
+
+  const applySkipOutroSec = (sec: number) => {
+    const saved = saveVodSkipConfig(detail.siteKey, detail.vod_id, detail.vod_name, {
+      outroSec: sec,
+    });
+    vodSkipRef.current = saved;
+    setVodSkip(saved);
+    if (saved.outroSec <= 0) {
+      outroSuppressedEpKeyRef.current = '';
+    } else if (duration > 60 && duration - currentTime <= saved.outroSec + 2) {
+      outroSuppressedEpKeyRef.current = currentEpKey;
+    }
+  };
+
   const markIntroAtCurrent = () => {
     const sec = Math.floor(currentTime);
-    const updated = { ...settings, skipIntroSec: sec > 0 && sec < 300 ? sec : 0 };
-    setSettings(updated);
-    savePlayerSettings(updated);
+    if (sec < 1 || sec > VOD_SKIP_MAX_SEC) return;
+    if (duration > 0 && sec >= duration - 15) return;
+    applySkipIntroSec(sec, false);
+  };
+
+  const markOutroAtCurrent = () => {
+    if (duration <= 60) return;
+    const rem = Math.floor(duration - currentTime);
+    if (rem < 1 || rem > VOD_SKIP_MAX_SEC || rem >= duration - 15) return;
+    applySkipOutroSec(rem);
   };
 
   const toggleMute = () => {
@@ -2235,6 +2321,13 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
         setSlideGestureHud(null);
       }
       if (!cancelled && finishedMode === 'seek' && targetSeek !== null) {
+        if (
+          vodSkipRef.current.outroSec > 0 &&
+          totalDurSec > 60 &&
+          totalDurSec - targetSeek <= vodSkipRef.current.outroSec
+        ) {
+          outroSuppressedEpKeyRef.current = currentEpKey;
+        }
         if (activeCore === 'native-mpv') {
           setCurrentTime(targetSeek);
           externalClockSampleRef.current = {
@@ -2263,7 +2356,7 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
       stageEl.removeEventListener('touchend', onTouchEnd);
       stageEl.removeEventListener('touchcancel', onTouchCancel);
     };
-  }, [activeCore, duration]);
+  }, [activeCore, currentEpKey, duration]);
 
   const handleExit = () => {
     const livePos = activeCore === 'native-mpv' ? currentTime : videoRef.current?.currentTime || 0;
@@ -2376,12 +2469,11 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
               reportVodPlayFailed('decode_error');
             }, 1500);
           }
-          const seekTarget =
-            pendingSeekSecRef.current > 3
-              ? pendingSeekSecRef.current
-              : settings.skipIntroSec > 0
-                ? settings.skipIntroSec
-                : 0;
+          const seekTarget = resolveIntroStartSec(
+            pendingSeekSecRef.current,
+            vodSkipRef.current.introSec,
+            v.duration
+          );
           if (seekTarget > 0) {
             if (!v.duration || seekTarget < v.duration - 5) {
               if (Math.abs(v.currentTime - seekTarget) > 2) {
@@ -2515,10 +2607,17 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
           }
           setCurrentTime(v.currentTime);
           if (
-            settings.skipOutroSec > 0 &&
-            v.duration > 60 &&
-            v.duration - v.currentTime <= settings.skipOutroSec
+            outroTriggeredEpKeyRef.current !== currentEpKey &&
+            outroSuppressedEpKeyRef.current !== currentEpKey &&
+            shouldTriggerOutroSkip({
+              outroSec: vodSkipRef.current.outroSec,
+              introSec: vodSkipRef.current.introSec,
+              currentSec: v.currentTime,
+              durationSec: v.duration,
+              hasNextEpisode,
+            })
           ) {
+            outroTriggeredEpKeyRef.current = currentEpKey;
             handleNextEpisode();
           }
         }}
@@ -2877,6 +2976,13 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
                 value={Math.floor(currentTime)}
                 onChange={(e) => {
                   const target = Number(e.target.value);
+                  if (
+                    vodSkipRef.current.outroSec > 0 &&
+                    duration > 60 &&
+                    duration - target <= vodSkipRef.current.outroSec
+                  ) {
+                    outroSuppressedEpKeyRef.current = currentEpKey;
+                  }
                   setCurrentTime(target);
                   if (activeCore === 'native-mpv') {
                     void seekNativeMpv(target);
@@ -3127,6 +3233,79 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
                     )}
                   </div>
                 )}
+                <div className="tv-osd-drawer-row" data-testid="player-skip-intro-row">
+                  <span className="tv-osd-drawer-label">跳过片头</span>
+                  {SKIP_PRESET_OPTIONS.map((sec) => (
+                    <button
+                      key={`intro-${sec}`}
+                      type="button"
+                      data-testid={`player-skip-intro-${sec}`}
+                      className={`tv-pill-btn ${vodSkip.introSec === sec ? 'is-active' : ''}`}
+                      onClick={() => applySkipIntroSec(sec, sec > 0)}
+                    >
+                      {sec === 0 ? '关闭' : `${sec}秒`}
+                    </button>
+                  ))}
+                  {vodSkip.introSec > 0 &&
+                    !(SKIP_PRESET_OPTIONS as readonly number[]).includes(vodSkip.introSec) && (
+                      <span
+                        className="tv-pill-btn is-active"
+                        data-testid="player-skip-intro-custom"
+                      >
+                        {formatSkipBadgeLabel(vodSkip.introSec)}
+                      </span>
+                    )}
+                  <button
+                    type="button"
+                    className="tv-pill-btn"
+                    data-testid="player-skip-intro-current-btn"
+                    disabled={
+                      Math.floor(currentTime) < 1 ||
+                      Math.floor(currentTime) > VOD_SKIP_MAX_SEC ||
+                      (duration > 0 && Math.floor(currentTime) >= duration - 15)
+                    }
+                    onClick={markIntroAtCurrent}
+                  >
+                    设为当前
+                  </button>
+                </div>
+                <div className="tv-osd-drawer-row" data-testid="player-skip-outro-row">
+                  <span className="tv-osd-drawer-label">跳过片尾</span>
+                  {SKIP_PRESET_OPTIONS.map((sec) => (
+                    <button
+                      key={`outro-${sec}`}
+                      type="button"
+                      data-testid={`player-skip-outro-${sec}`}
+                      className={`tv-pill-btn ${vodSkip.outroSec === sec ? 'is-active' : ''}`}
+                      onClick={() => applySkipOutroSec(sec)}
+                    >
+                      {sec === 0 ? '关闭' : `${sec}秒`}
+                    </button>
+                  ))}
+                  {vodSkip.outroSec > 0 &&
+                    !(SKIP_PRESET_OPTIONS as readonly number[]).includes(vodSkip.outroSec) && (
+                      <span
+                        className="tv-pill-btn is-active"
+                        data-testid="player-skip-outro-custom"
+                      >
+                        {formatSkipBadgeLabel(vodSkip.outroSec)}
+                      </span>
+                    )}
+                  <button
+                    type="button"
+                    className="tv-pill-btn"
+                    data-testid="player-skip-outro-current-btn"
+                    disabled={
+                      duration <= 60 ||
+                      Math.floor(duration - currentTime) < 1 ||
+                      Math.floor(duration - currentTime) > VOD_SKIP_MAX_SEC ||
+                      Math.floor(duration - currentTime) >= duration - 15
+                    }
+                    onClick={markOutroAtCurrent}
+                  >
+                    设为当前
+                  </button>
+                </div>
                 <div className="tv-osd-drawer-row">
                   {activeCore === 'native-mpv' && (
                     <button
@@ -3138,11 +3317,6 @@ export const DualCorePlayer: React.FC<DualCorePlayerProps> = ({
                       {mpvHdrPassthrough ? 'HDR 直出：开启' : 'HDR 直出：关闭（强制 SDR）'}
                     </button>
                   )}
-                  <button type="button" className="tv-pill-btn" onClick={markIntroAtCurrent}>
-                    {settings.skipIntroSec > 0
-                      ? `片头已设 ${settings.skipIntroSec}秒（点击重设）`
-                      : '将当前位置设为片头'}
-                  </button>
                   {(externalPlayUrl || rawPlayUrl) && (
                     <>
                       <a

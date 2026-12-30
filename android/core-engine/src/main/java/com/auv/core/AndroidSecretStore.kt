@@ -89,6 +89,59 @@ class AndroidSecretStore(context: Context) : NativeSecretStoreCallback {
         get() = prefs.getBoolean(KEY_HDR_ENABLED, true)
         set(value) = prefs.edit().putBoolean(KEY_HDR_ENABLED, value).apply()
 
+    // --- Per-Resource Intro/Outro Skip Configs ---
+
+    private fun loadVodSkipMap(): MutableMap<String, VodSkipConfig> {
+        val raw = prefs.getString(KEY_VOD_SKIP_CONFIGS, null) ?: return LinkedHashMap()
+        return runCatching {
+            json.decodeFromString<Map<String, VodSkipConfig>>(raw).toMutableMap()
+        }.getOrDefault(LinkedHashMap())
+    }
+
+    fun getVodSkipConfig(siteKey: String, vodId: String, vodName: String): VodSkipConfig {
+        val key = VodSkipPolicy.resolveKey(siteKey, vodId, vodName)
+        if (key.isBlank()) return VodSkipConfig()
+        val hit = loadVodSkipMap()[key] ?: return VodSkipConfig()
+        return VodSkipConfig(
+            introSec = VodSkipPolicy.clampSec(hit.introSec),
+            outroSec = VodSkipPolicy.clampSec(hit.outroSec),
+            updatedAtMs = hit.updatedAtMs,
+        )
+    }
+
+    fun saveVodSkipConfig(
+        siteKey: String,
+        vodId: String,
+        vodName: String,
+        introSec: Int? = null,
+        outroSec: Int? = null,
+    ): VodSkipConfig {
+        val key = VodSkipPolicy.resolveKey(siteKey, vodId, vodName)
+        val cur = getVodSkipConfig(siteKey, vodId, vodName)
+        val next = VodSkipConfig(
+            introSec = introSec?.let { VodSkipPolicy.clampSec(it) } ?: cur.introSec,
+            outroSec = outroSec?.let { VodSkipPolicy.clampSec(it) } ?: cur.outroSec,
+            updatedAtMs = System.currentTimeMillis(),
+        )
+        if (key.isBlank()) return next
+        val map = loadVodSkipMap()
+        if (next.introSec == 0 && next.outroSec == 0) {
+            map.remove(key)
+        } else {
+            map[key] = next
+            if (map.size > VOD_SKIP_MAX_ENTRIES) {
+                val keepKeys = map.entries
+                    .sortedByDescending { it.value.updatedAtMs }
+                    .take(VOD_SKIP_MAX_ENTRIES)
+                    .map { it.key }
+                    .toHashSet()
+                map.keys.retainAll(keepKeys)
+            }
+        }
+        prefs.edit().putString(KEY_VOD_SKIP_CONFIGS, json.encodeToString(map)).apply()
+        return next
+    }
+
     // --- Personal Netdisk Multi-Device Sync Metadata ---
 
     @Synchronized
@@ -432,6 +485,8 @@ class AndroidSecretStore(context: Context) : NativeSecretStoreCallback {
         private const val KEY_LAST_UPDATE_CHECK_AT = "auv_last_update_check_at_ms"
         private const val KEY_DANMAKU_ENABLED = "auv_danmaku_enabled"
         private const val KEY_HDR_ENABLED = "auv_hdr_enabled"
+        private const val KEY_VOD_SKIP_CONFIGS = "auv_vod_skip_configs_v1"
+        private const val VOD_SKIP_MAX_ENTRIES = 200
         private const val KEY_CACHED_SUB = "auv_cached_subscription_v1"
         private const val KEY_WATCH_HISTORY = "auv_watch_history_v1"
         private const val KEY_FOLLOW_SERIES = "auv_follow_series_v1"

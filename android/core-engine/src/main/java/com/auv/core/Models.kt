@@ -209,6 +209,69 @@ data class ExternalSubtitle(
 )
 
 @Serializable
+data class VodSkipConfig(
+    val introSec: Int = 0,
+    val outroSec: Int = 0,
+    val updatedAtMs: Long = 0L,
+)
+
+object VodSkipPolicy {
+    const val MAX_SKIP_SEC: Int = 600
+    val PRESETS: List<Int> = listOf(0, 30, 60, 90, 120)
+
+    fun clampSec(sec: Int): Int = when {
+        sec <= 0 -> 0
+        sec > MAX_SKIP_SEC -> MAX_SKIP_SEC
+        else -> sec
+    }
+
+    fun resolveKey(siteKey: String, vodId: String, vodName: String): String {
+        val norm = MediaTitleNormalizer.normalizeTitle(vodName)
+        if (norm.isNotBlank()) return "title::$norm"
+        val cleanSite = siteKey.trim()
+        val cleanVod = vodId.trim()
+        if (cleanSite.isNotEmpty() || cleanVod.isNotEmpty()) return "vod::$cleanSite::$cleanVod"
+        return ""
+    }
+
+    fun resolveStartPositionMs(
+        resumeMs: Long,
+        introSec: Int,
+        durationMs: Long = 0L,
+    ): Long {
+        if (resumeMs > 2_000L) return resumeMs
+        val clampedIntro = clampSec(introSec)
+        if (clampedIntro <= 0) return 0L
+        val introMs = clampedIntro * 1_000L
+        if (durationMs > 0L && introMs >= durationMs - 10_000L) return 0L
+        return introMs
+    }
+
+    fun shouldAutoSkipOutro(
+        outroSec: Int,
+        introSec: Int,
+        positionMs: Long,
+        durationMs: Long,
+        hasNextEpisode: Boolean,
+    ): Boolean {
+        if (!hasNextEpisode || outroSec <= 0) return false
+        if (durationMs <= 60_000L) return false
+        val outroMs = clampSec(outroSec) * 1_000L
+        if (outroMs <= 0L || outroMs >= durationMs - 15_000L) return false
+        val minPosMs = maxOf(5_000L, (clampSec(introSec) + 3) * 1_000L)
+        if (positionMs <= minPosMs) return false
+        return durationMs - positionMs <= outroMs
+    }
+
+    fun formatBadgeLabel(sec: Int): String {
+        val s = clampSec(sec)
+        if (s <= 0) return "关闭"
+        if (s < 60 || s in PRESETS) return "${s}秒"
+        return "${s / 60}:${(s % 60).toString().padStart(2, '0')}"
+    }
+}
+
+@Serializable
 data class ResolvedStream(
     val streamUrl: String = "",
     val rawUrl: String = "",

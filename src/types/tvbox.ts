@@ -220,10 +220,14 @@ export interface PlayerSettings {
   dvToneMap: boolean;
   hdrPassthrough?: boolean;
   danmakuEnabled?: boolean;
-  skipIntroSec: number;
-  skipOutroSec: number;
   adFilter: boolean;
   customStreamProxy: string;
+}
+
+export interface VodSkipConfig {
+  introSec: number;
+  outroSec: number;
+  updatedAt: number;
 }
 
 export interface SavedSubRecord {

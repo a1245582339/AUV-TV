@@ -6,6 +6,7 @@ import type {
   TvBoxLiveSource,
   TvBoxSubscription,
   VodDetail,
+  VodSkipConfig,
   WatchHistoryItem,
 } from '../types/tvbox';
 import { normalizeMediaTitle } from '../utils/mediaTitle';
@@ -24,6 +25,7 @@ const KEYS = {
   HISTORY_TOMBSTONES: 'tvbox.watch_history_tombstones.v1',
   CLOUD_CREDS: 'tvbox.cloud_creds.v1',
   PLAYER_SETTINGS: 'tvbox.player_settings.v1',
+  VOD_SKIP_CONFIGS: 'tvbox.vod_skip_configs.v1',
   SEARCH_HISTORY: 'tvbox.search_history.v1',
   DETAIL_SNAPSHOT_PREFIX: 'tvbox.detail_snap.v1::',
 };
@@ -50,8 +52,6 @@ const DEFAULT_SETTINGS: PlayerSettings = {
   dvToneMap: true,
   hdrPassthrough: true,
   danmakuEnabled: true,
-  skipIntroSec: 0,
-  skipOutroSec: 0,
   adFilter: true,
   customStreamProxy: '',
 };
@@ -510,7 +510,15 @@ export function hasAnyCloudCredential(): Record<CloudProviderKey, boolean> {
 }
 
 export function getPlayerSettings(): PlayerSettings {
-  return { ...DEFAULT_SETTINGS, ...readJson<Partial<PlayerSettings>>(KEYS.PLAYER_SETTINGS, {}) };
+  const stored = readJson<Partial<PlayerSettings>>(KEYS.PLAYER_SETTINGS, {});
+  return {
+    preferredCore: stored.preferredCore ?? DEFAULT_SETTINGS.preferredCore,
+    dvToneMap: stored.dvToneMap ?? DEFAULT_SETTINGS.dvToneMap,
+    hdrPassthrough: stored.hdrPassthrough ?? DEFAULT_SETTINGS.hdrPassthrough,
+    danmakuEnabled: stored.danmakuEnabled ?? DEFAULT_SETTINGS.danmakuEnabled,
+    adFilter: stored.adFilter ?? DEFAULT_SETTINGS.adFilter,
+    customStreamProxy: stored.customStreamProxy ?? DEFAULT_SETTINGS.customStreamProxy,
+  };
 }
 
 export function savePlayerSettings(settings: PlayerSettings): void {
@@ -518,6 +526,108 @@ export function savePlayerSettings(settings: PlayerSettings): void {
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent('tvbox-player-settings-updated'));
   }
+}
+
+export const VOD_SKIP_MAX_SEC = 600;
+const VOD_SKIP_MAX_ENTRIES = 200;
+
+export function clampVodSkipSec(sec: number): number {
+  if (!Number.isFinite(sec) || sec <= 0) return 0;
+  return Math.min(VOD_SKIP_MAX_SEC, Math.floor(sec));
+}
+
+export function resolveIntroStartSec(
+  resumeSec: number,
+  introSec: number,
+  durationSec = 0
+): number {
+  if (Number.isFinite(resumeSec) && resumeSec > 2) return resumeSec;
+  const clampedIntro = clampVodSkipSec(introSec);
+  if (clampedIntro <= 0) return 0;
+  if (Number.isFinite(durationSec) && durationSec > 0 && clampedIntro >= durationSec - 10) {
+    return 0;
+  }
+  return clampedIntro;
+}
+
+export function shouldTriggerOutroSkip(params: {
+  outroSec: number;
+  introSec: number;
+  currentSec: number;
+  durationSec: number;
+  hasNextEpisode: boolean;
+}): boolean {
+  const { outroSec, introSec, currentSec, durationSec, hasNextEpisode } = params;
+  if (!hasNextEpisode || outroSec <= 0) return false;
+  if (!Number.isFinite(durationSec) || durationSec <= 60) return false;
+  if (outroSec >= durationSec - 15) return false;
+  if (!Number.isFinite(currentSec) || currentSec <= Math.max(5, introSec + 3)) return false;
+  return durationSec - currentSec <= outroSec;
+}
+
+export function resolveVodSkipKey(siteKey: string, vodId: string, vodName: string): string {
+  const norm = normalizeMediaTitle(vodName);
+  if (norm) return `title::${norm}`;
+  const cleanSite = (siteKey || '').trim();
+  const cleanVod = (vodId || '').trim();
+  if (cleanSite || cleanVod) return `vod::${cleanSite}::${cleanVod}`;
+  return '';
+}
+
+export function getVodSkipConfig(
+  siteKey: string,
+  vodId: string,
+  vodName: string
+): VodSkipConfig {
+  const key = resolveVodSkipKey(siteKey, vodId, vodName);
+  if (!key) return { introSec: 0, outroSec: 0, updatedAt: 0 };
+  const map = readJson<Record<string, Partial<VodSkipConfig>>>(KEYS.VOD_SKIP_CONFIGS, {});
+  const hit = map[key];
+  if (!hit) return { introSec: 0, outroSec: 0, updatedAt: 0 };
+  return {
+    introSec: clampVodSkipSec(Number(hit.introSec ?? 0)),
+    outroSec: clampVodSkipSec(Number(hit.outroSec ?? 0)),
+    updatedAt: Number.isFinite(hit.updatedAt) ? Number(hit.updatedAt) : 0,
+  };
+}
+
+export function saveVodSkipConfig(
+  siteKey: string,
+  vodId: string,
+  vodName: string,
+  patch: Partial<Pick<VodSkipConfig, 'introSec' | 'outroSec'>>
+): VodSkipConfig {
+  const key = resolveVodSkipKey(siteKey, vodId, vodName);
+  const current = getVodSkipConfig(siteKey, vodId, vodName);
+  const next: VodSkipConfig = {
+    introSec:
+      patch.introSec !== undefined ? clampVodSkipSec(patch.introSec) : current.introSec,
+    outroSec:
+      patch.outroSec !== undefined ? clampVodSkipSec(patch.outroSec) : current.outroSec,
+    updatedAt: Date.now(),
+  };
+  if (!key) return next;
+
+  const map = readJson<Record<string, VodSkipConfig>>(KEYS.VOD_SKIP_CONFIGS, {});
+  if (next.introSec === 0 && next.outroSec === 0) {
+    delete map[key];
+  } else {
+    map[key] = next;
+    const keys = Object.keys(map);
+    if (keys.length > VOD_SKIP_MAX_ENTRIES) {
+      keys
+        .sort((a, b) => (map[b]?.updatedAt || 0) - (map[a]?.updatedAt || 0))
+        .slice(VOD_SKIP_MAX_ENTRIES)
+        .forEach((staleKey) => {
+          delete map[staleKey];
+        });
+    }
+  }
+  writeJson(KEYS.VOD_SKIP_CONFIGS, map);
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('tvbox-vod-skip-updated', { detail: { key, config: next } }));
+  }
+  return next;
 }
 
 export function getSearchHistory(): string[] {

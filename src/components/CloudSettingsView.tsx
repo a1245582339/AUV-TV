@@ -4,7 +4,6 @@ import {
   Clock,
   Download,
   ExternalLink,
-  FastForward,
   Filter,
   FolderOpen,
   Globe,
@@ -14,7 +13,6 @@ import {
   RefreshCw,
   Rss,
   ShieldCheck,
-  SkipForward,
   Sparkles,
   Tag,
   Trash2,
@@ -1043,52 +1041,6 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
                   onClick={() => updateSetting('preferredCore', modeKey)}
                 >
                   {lbl}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="tv-setting-row">
-            <div className="tv-setting-leading">
-              <span className="tv-setting-icon-badge">
-                <FastForward size={16} aria-hidden="true" />
-              </span>
-              <div className="tv-setting-info">
-                <strong>自动跳过片头</strong>
-              </div>
-            </div>
-            <div className="tv-row-btns">
-              {[0, 30, 60, 90, 120].map((sec) => (
-                <button
-                  key={sec}
-                  type="button"
-                  className={`tv-pill-btn is-subtle ${settings.skipIntroSec === sec ? 'is-active' : ''}`}
-                  onClick={() => updateSetting('skipIntroSec', sec)}
-                >
-                  {sec === 0 ? '关闭' : `${sec}秒`}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="tv-setting-row">
-            <div className="tv-setting-leading">
-              <span className="tv-setting-icon-badge">
-                <SkipForward size={16} aria-hidden="true" />
-              </span>
-              <div className="tv-setting-info">
-                <strong>自动跳过片尾</strong>
-              </div>
-            </div>
-            <div className="tv-row-btns">
-              {[0, 30, 60, 90, 120].map((sec) => (
-                <button
-                  key={sec}
-                  type="button"
-                  className={`tv-pill-btn is-subtle ${settings.skipOutroSec === sec ? 'is-active' : ''}`}
-                  onClick={() => updateSetting('skipOutroSec', sec)}
-                >
-                  {sec === 0 ? '关闭' : `${sec}秒`}
                 </button>
               ))}
             </div>

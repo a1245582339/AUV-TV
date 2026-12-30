@@ -29,6 +29,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -94,6 +96,7 @@ import com.auv.core.OfflineCacheController
 import com.auv.core.OfflineStreamKind
 import com.auv.core.PlayerHdrWindowPolicy
 import com.auv.core.VodDetail
+import com.auv.core.VodSkipPolicy
 import com.auv.core.WatchHistoryItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -145,10 +148,18 @@ fun TvPlayerScreen(
     var lineIndex by remember { mutableIntStateOf(initialLineIndex) }
     var episodeIndex by remember { mutableIntStateOf(initialEpisodeIndex) }
     var pendingResumeMs by remember { mutableLongStateOf(startPositionMs) }
+    var vodSkip by remember(activeDetail.siteKey, activeDetail.vodId, activeDetail.vodName) {
+        mutableStateOf(vm.getVodSkipConfig(activeDetail))
+    }
+    val currentEpKey = "${activeDetail.siteKey}::${activeDetail.vodId}::$lineIndex::$episodeIndex"
+    var outroTriggeredEpKey by remember(currentEpKey) { mutableStateOf("") }
+    var outroSuppressedEpKey by remember(currentEpKey) { mutableStateOf("") }
     val latestDetail by rememberUpdatedState(activeDetail)
     val latestLineIndex by rememberUpdatedState(lineIndex)
     val latestEpisodeIndex by rememberUpdatedState(episodeIndex)
     val latestPendingResumeMs by rememberUpdatedState(pendingResumeMs)
+    val latestVodSkip by rememberUpdatedState(vodSkip)
+    val latestEpKey by rememberUpdatedState(currentEpKey)
 
     LaunchedEffect(hydrationSeq) {
         if (hydrationSeq > 0) {
@@ -409,6 +420,10 @@ fun TvPlayerScreen(
         val entry = activeOfflineEntry ?: return@LaunchedEffect
         val resumeMs = pendingResumeMs
         pendingResumeMs = 0L
+        val effectiveStartMs = VodSkipPolicy.resolveStartPositionMs(
+            resumeMs = resumeMs,
+            introSec = latestVodSkip.introSec,
+        )
         val mime = if (entry.streamKind == OfflineStreamKind.HLS) {
             MimeTypes.APPLICATION_M3U8
         } else {
@@ -416,7 +431,7 @@ fun TvPlayerScreen(
         }
         player.open(
             url = OfflineCacheController.buildOfflinePlaybackUri(entry),
-            startPositionMs = resumeMs,
+            startPositionMs = effectiveStartMs,
             headers = emptyMap(),
             externalSubtitles = OfflineCacheController.buildOfflineSubtitles(entry),
             mimeTypeOverride = mime,
@@ -430,12 +445,34 @@ fun TvPlayerScreen(
         if (url.isBlank()) return@LaunchedEffect
         val resumeMs = pendingResumeMs
         pendingResumeMs = 0L
+        val effectiveStartMs = VodSkipPolicy.resolveStartPositionMs(
+            resumeMs = resumeMs,
+            introSec = latestVodSkip.introSec,
+        )
         player.open(
             url = url,
-            startPositionMs = resumeMs,
+            startPositionMs = effectiveStartMs,
             headers = stream.headers,
             externalSubtitles = stream.subtitles,
         )
+    }
+
+    fun advanceToNextEpisode(): Boolean {
+        val line = activeDetail.playLines.getOrNull(lineIndex) ?: return false
+        val nextIdx = episodeIndex + 1
+        if (nextIdx >= line.episodes.size) return false
+        if (isOfflineMode) {
+            val nextEntryId = line.episodes.getOrNull(nextIdx)?.url
+            val nextEntry = offlineEntries.firstOrNull { it.entryId == nextEntryId }
+            episodeIndex = nextIdx
+            pendingResumeMs = nextEntry?.lastPositionMs ?: 0L
+        } else {
+            episodeIndex = nextIdx
+            pendingResumeMs = 0L
+            vm.recordPlaybackProgress(activeDetail, lineIndex, episodeIndex, 0L, 0L, triggerSync = true)
+            vm.resolveEpisode(activeDetail, lineIndex, episodeIndex)
+        }
+        return true
     }
 
     // 1s progress poll & throughput telemetry (strictly honors user-selected line; NEVER auto-switches lines)
@@ -459,6 +496,26 @@ fun TvPlayerScreen(
                 }
                 if ((st.isPlaying || st.videoWidth > 0) && stats.bps > 0uL) {
                     vm.markLinePlaybackHealthy(lineIndex, stats.bps.toLong())
+                }
+            }
+            val epKey = latestEpKey
+            val skipCfg = latestVodSkip
+            val hasNext = (activeDetail.playLines.getOrNull(lineIndex)?.episodes?.size ?: 0) > episodeIndex + 1
+            if (
+                st.isPlaying &&
+                outroTriggeredEpKey != epKey &&
+                outroSuppressedEpKey != epKey &&
+                VodSkipPolicy.shouldAutoSkipOutro(
+                    outroSec = skipCfg.outroSec,
+                    introSec = skipCfg.introSec,
+                    positionMs = st.positionMs,
+                    durationMs = st.durationMs,
+                    hasNextEpisode = hasNext,
+                )
+            ) {
+                outroTriggeredEpKey = epKey
+                if (advanceToNextEpisode()) {
+                    failoverHint = "已跳过片尾"
                 }
             }
         }
@@ -497,6 +554,15 @@ fun TvPlayerScreen(
                         true
                     }
                     Key.DirectionRight, Key.MediaFastForward -> {
+                        val st = player.state.value
+                        val nextPos = (st.positionMs + 15_000L).coerceAtLeast(0L)
+                        if (
+                            vodSkip.outroSec > 0 &&
+                            st.durationMs > 60_000L &&
+                            st.durationMs - nextPos <= vodSkip.outroSec * 1_000L
+                        ) {
+                            outroSuppressedEpKey = currentEpKey
+                        }
                         player.seekBy(15_000L)
                         osdVisible = true
                         true
@@ -1243,6 +1309,151 @@ fun TvPlayerScreen(
                                                     fontWeight = if (sel || focused) FontWeight.Bold else FontWeight.Medium,
                                                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                                                 )
+                                            }
+                                        }
+                                    }
+                                }
+                                item {
+                                    val curSec = (pState.positionMs / 1000L).toInt()
+                                    val durSec = (pState.durationMs / 1000L).toInt()
+                                    val canMarkIntro = curSec in 1..VodSkipPolicy.MAX_SKIP_SEC &&
+                                        (durSec <= 0 || curSec < durSec - 15)
+                                    Text("跳过片头", color = TvCinema.TextMuted, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                                    Spacer(Modifier.height(8.dp))
+                                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        items(VodSkipPolicy.PRESETS) { sec ->
+                                            val sel = vodSkip.introSec == sec
+                                            TvFocusCard(
+                                                onClick = {
+                                                    val saved = vm.saveVodSkipConfig(activeDetail, introSec = sec)
+                                                    vodSkip = saved
+                                                    if (
+                                                        saved.introSec > 0 &&
+                                                        pState.positionMs < saved.introSec * 1_000L &&
+                                                        (pState.durationMs <= 0L || saved.introSec * 1_000L < pState.durationMs - 10_000L)
+                                                    ) {
+                                                        player.seekTo(saved.introSec * 1_000L)
+                                                    }
+                                                },
+                                                selected = sel,
+                                                cornerRadius = 999.dp,
+                                            ) { focused ->
+                                                Text(
+                                                    if (sec == 0) "关闭" else "${sec}秒",
+                                                    color = if (sel || focused) TvCinema.AccentCyan else TvCinema.TextPrimary,
+                                                    fontSize = 14.sp,
+                                                    fontWeight = if (sel || focused) FontWeight.Bold else FontWeight.Medium,
+                                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                                                )
+                                            }
+                                        }
+                                        if (vodSkip.introSec > 0 && vodSkip.introSec !in VodSkipPolicy.PRESETS) {
+                                            item {
+                                                TvFocusCard(
+                                                    onClick = {},
+                                                    selected = true,
+                                                    cornerRadius = 999.dp,
+                                                ) { _ ->
+                                                    Text(
+                                                        VodSkipPolicy.formatBadgeLabel(vodSkip.introSec),
+                                                        color = TvCinema.AccentCyan,
+                                                        fontSize = 14.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        if (canMarkIntro) {
+                                            item {
+                                                TvFocusCard(
+                                                    onClick = {
+                                                        vodSkip = vm.saveVodSkipConfig(activeDetail, introSec = curSec)
+                                                    },
+                                                    selected = false,
+                                                    cornerRadius = 999.dp,
+                                                ) { focused ->
+                                                    Text(
+                                                        "设为当前",
+                                                        color = if (focused) TvCinema.AccentCyan else TvCinema.TextPrimary,
+                                                        fontSize = 14.sp,
+                                                        fontWeight = if (focused) FontWeight.Bold else FontWeight.Medium,
+                                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                item {
+                                    val curSec = (pState.positionMs / 1000L).toInt()
+                                    val durSec = (pState.durationMs / 1000L).toInt()
+                                    val remSec = (durSec - curSec).coerceAtLeast(0)
+                                    val canMarkOutro = durSec > 60 &&
+                                        remSec in 1..VodSkipPolicy.MAX_SKIP_SEC &&
+                                        remSec < durSec - 15
+                                    Text("跳过片尾", color = TvCinema.TextMuted, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                                    Spacer(Modifier.height(8.dp))
+                                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        items(VodSkipPolicy.PRESETS) { sec ->
+                                            val sel = vodSkip.outroSec == sec
+                                            TvFocusCard(
+                                                onClick = {
+                                                    val saved = vm.saveVodSkipConfig(activeDetail, outroSec = sec)
+                                                    vodSkip = saved
+                                                    if (saved.outroSec <= 0) {
+                                                        outroSuppressedEpKey = ""
+                                                    } else if (durSec > 60 && durSec - curSec <= saved.outroSec + 2) {
+                                                        outroSuppressedEpKey = currentEpKey
+                                                    }
+                                                },
+                                                selected = sel,
+                                                cornerRadius = 999.dp,
+                                            ) { focused ->
+                                                Text(
+                                                    if (sec == 0) "关闭" else "${sec}秒",
+                                                    color = if (sel || focused) TvCinema.AccentCyan else TvCinema.TextPrimary,
+                                                    fontSize = 14.sp,
+                                                    fontWeight = if (sel || focused) FontWeight.Bold else FontWeight.Medium,
+                                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                                                )
+                                            }
+                                        }
+                                        if (vodSkip.outroSec > 0 && vodSkip.outroSec !in VodSkipPolicy.PRESETS) {
+                                            item {
+                                                TvFocusCard(
+                                                    onClick = {},
+                                                    selected = true,
+                                                    cornerRadius = 999.dp,
+                                                ) { _ ->
+                                                    Text(
+                                                        VodSkipPolicy.formatBadgeLabel(vodSkip.outroSec),
+                                                        color = TvCinema.AccentCyan,
+                                                        fontSize = 14.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        if (canMarkOutro) {
+                                            item {
+                                                TvFocusCard(
+                                                    onClick = {
+                                                        vodSkip = vm.saveVodSkipConfig(activeDetail, outroSec = remSec)
+                                                        outroSuppressedEpKey = currentEpKey
+                                                    },
+                                                    selected = false,
+                                                    cornerRadius = 999.dp,
+                                                ) { focused ->
+                                                    Text(
+                                                        "设为当前",
+                                                        color = if (focused) TvCinema.AccentCyan else TvCinema.TextPrimary,
+                                                        fontSize = 14.sp,
+                                                        fontWeight = if (focused) FontWeight.Bold else FontWeight.Medium,
+                                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                                                    )
+                                                }
                                             }
                                         }
                                     }
