@@ -4,16 +4,16 @@
     "tag": "android-v1.5.38"
   },
   "macos": {
-    "version": "1.5.37",
-    "tag": "desktop-v1.5.37"
+    "version": "1.5.38",
+    "tag": "desktop-v1.5.38"
   },
   "windows": {
-    "version": "1.5.37",
-    "tag": "desktop-v1.5.37"
+    "version": "1.5.38",
+    "tag": "desktop-v1.5.38"
   },
   "linux": {
-    "version": "1.5.37",
-    "tag": "desktop-v1.5.37"
+    "version": "1.5.38",
+    "tag": "desktop-v1.5.38"
   },
-  "web": "1.5.45"
+  "web": "1.5.46"
 }

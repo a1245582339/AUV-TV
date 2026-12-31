@@ -277,7 +277,7 @@ dependencies = [
 
 [[package]]
 name = "auv-tv"
-version = "1.5.37"
+version = "1.5.38"
 dependencies = [
  "aes",
  "aes-gcm",
