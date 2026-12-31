@@ -145,7 +145,7 @@ jobs:
             exit 1
           fi
 
-      - name: Run Android core unit tests & assemble 3 release APKs
+      - name: Run Android unit tests, bytecode safety gates & assemble 3 release APKs
         env:
           SEMVER: ${{ steps.resolve.outputs.semver }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -156,8 +156,17 @@ jobs:
           set -euo pipefail
           cd android
           chmod +x gradlew
-          ./gradlew :core-engine:testDebugUnitTest :app-mobile:assembleRelease :app-tv:assembleRelease \
+          ./gradlew :core-engine:testDebugUnitTest :app-mobile:testDebugUnitTest :app-tv:testDebugUnitTest :app-mobile:assembleRelease :app-tv:assembleRelease \
             -PversionName="${SEMVER}" --no-daemon
+
+      - name: Verify Android DEX register & instruction ceilings (prevent ART VerifyError)
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/verify-android-dex.mjs \
+            android/app-mobile/build/outputs/apk/release/app-mobile-release.apk \
+            android/app-tv/build/outputs/apk/release/app-tv-arm64-v8a-release.apk \
+            android/app-tv/build/outputs/apk/release/app-tv-armeabi-v7a-release.apk
 
       - name: Stage clearly named Android APKs & android-latest.json
         env:

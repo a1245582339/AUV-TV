@@ -224,6 +224,8 @@ import com.auv.core.SyncDriveProvider
 import com.auv.core.SyncedDeviceInfo
 import com.auv.core.TvBoxSite
 import com.auv.core.VodDetail
+import com.auv.core.VodEpisode
+import com.auv.core.StreamProbeResult
 import com.auv.core.VodItem
 import com.auv.core.cleanSiteDisplayName
 import com.auv.core.WatchHistoryItem
@@ -4521,215 +4523,323 @@ private fun MobileDetailScreen(vm: MobileViewModel, titleHint: String, onBack: (
                 follows.any { !it.deleted && it.normKey == normTitle }
             }
 
-            // Full-screen blurred poster ambient backdrop under frosted glass panels
-            if (PosterFallbackResolver.hasUsablePosterUrl(posterUrl)) {
-                AsyncImage(
-                    model = posterUrl,
-                    contentDescription = null,
+            MobileDetailContent(
+                vm = vm,
+                det = det,
+                titleHint = titleHint,
+                detailKey = detailKey,
+                safeLineIdx = safeLineIdx,
+                savedSelection = savedSelection,
+                lineProbes = lineProbes,
+                lineProbing = lineProbing,
+                isFollowed = isFollowed,
+                onSelectLine = { idx ->
+                    userManuallyPickedLine = true
+                    selectedLineIdx = idx
+                    vm.setDetailSelectedLine(detailKey, idx, true)
+                },
+                onToggleFollow = {
+                    val nowFollowed = vm.toggleFollow(det)
+                    if (nowFollowed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        val granted = ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.POST_NOTIFICATIONS,
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (!granted) {
+                            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        }
+                    }
+                },
+                onBack = onBack,
+            )
+        }
+    }
+}
+
+@Composable
+private fun MobileDetailContent(
+    vm: MobileViewModel,
+    det: VodDetail,
+    titleHint: String,
+    detailKey: String,
+    safeLineIdx: Int,
+    savedSelection: MobileViewModel.DetailSelection,
+    lineProbes: Map<Int, StreamProbeResult>,
+    lineProbing: Boolean,
+    isFollowed: Boolean,
+    onSelectLine: (Int) -> Unit,
+    onToggleFollow: () -> Unit,
+    onBack: () -> Unit,
+) {
+    val posterUrl = vm.repo.buildPosterProxyUrl(det.vodPic)
+    val detailFallbackKind = remember(det.siteKey, det.vodId, det.siteName, det.playLines) {
+        PosterFallbackResolver.resolveForDetail(det, vm.findSiteByKey(det.siteKey))
+    }
+    val ambient = Color(AmbientPalette.fallbackColorInt("${det.vodId}:${det.vodName}"))
+    val firstLineEps = det.playLines.getOrNull(safeLineIdx)?.episodes.orEmpty()
+
+    // Full-screen blurred poster ambient backdrop under frosted glass panels
+    if (PosterFallbackResolver.hasUsablePosterUrl(posterUrl)) {
+        AsyncImage(
+            model = posterUrl,
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize().blur(36.dp).alpha(0.42f),
+        )
+    }
+    Box(
+        modifier = Modifier.fillMaxSize().background(
+            Brush.verticalGradient(
+                0f to ambient.copy(alpha = 0.56f),
+                0.48f to Color(0xDB0B0F19),
+                1f to CinemaTheme.BgCanvas,
+            ),
+        ),
+    )
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        MobileDetailHeroHeader(
+            det = det,
+            titleHint = titleHint,
+            posterUrl = posterUrl,
+            fallbackKind = detailFallbackKind,
+            safeLineIdx = safeLineIdx,
+            firstLineEps = firstLineEps,
+            savedSelection = savedSelection,
+            isFollowed = isFollowed,
+            onPlay = { playIdx -> vm.openPlayer(det, safeLineIdx, playIdx) },
+            onToggleFollow = onToggleFollow,
+            onBack = onBack,
+        )
+        Spacer(Modifier.height(12.dp))
+        MobileDetailLinesAndEpisodes(
+            vm = vm,
+            det = det,
+            detailKey = detailKey,
+            safeLineIdx = safeLineIdx,
+            firstLineEps = firstLineEps,
+            savedSelection = savedSelection,
+            lineProbes = lineProbes,
+            lineProbing = lineProbing,
+            onSelectLine = onSelectLine,
+            modifier = Modifier.fillMaxWidth().weight(1f),
+        )
+    }
+}
+
+@Composable
+private fun MobileDetailHeroHeader(
+    det: VodDetail,
+    titleHint: String,
+    posterUrl: String,
+    fallbackKind: PosterFallbackKind,
+    safeLineIdx: Int,
+    firstLineEps: List<VodEpisode>,
+    savedSelection: MobileViewModel.DetailSelection,
+    isFollowed: Boolean,
+    onPlay: (Int) -> Unit,
+    onToggleFollow: () -> Unit,
+    onBack: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .statusBarsPadding()
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+    ) {
+        CircularBackButton(onBack)
+        Spacer(Modifier.height(14.dp))
+        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
+            val detailPosterShape = RoundedCornerShape(14.dp)
+            Box(
+                modifier = Modifier
+                    .width(106.dp)
+                    .height(154.dp)
+                    .shadow(18.dp, detailPosterShape)
+                    .clip(detailPosterShape)
+                    .background(PosterCanvasBg),
+            ) {
+                CinemaPosterImage(
+                    posterUrl = posterUrl,
+                    contentDescription = det.vodName,
+                    fallbackKind = fallbackKind,
                     contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize().blur(36.dp).alpha(0.42f),
+                    modifier = Modifier.fillMaxSize(),
+                )
+                Box(
+                    modifier = Modifier
+                        .matchParentSize()
+                        .border(0.85.dp, CinemaTheme.GlassBorderBrush, detailPosterShape),
                 )
             }
-            Box(
-                modifier = Modifier.fillMaxSize().background(
-                    Brush.verticalGradient(
-                        0f to ambient.copy(alpha = 0.56f),
-                        0.48f to Color(0xDB0B0F19),
-                        1f to CinemaTheme.BgCanvas,
-                    ),
-                ),
-            )
-
-            Column(modifier = Modifier.fillMaxSize()) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .statusBarsPadding()
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
-                ) {
-                    CircularBackButton(onBack)
-                    Spacer(Modifier.height(14.dp))
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
-                        val detailPosterShape = RoundedCornerShape(14.dp)
-                        Box(
-                            modifier = Modifier
-                                .width(106.dp)
-                                .height(154.dp)
-                                .shadow(18.dp, detailPosterShape)
-                                .clip(detailPosterShape)
-                                .background(PosterCanvasBg),
-                        ) {
-                            CinemaPosterImage(
-                                posterUrl = posterUrl,
-                                contentDescription = det.vodName,
-                                fallbackKind = detailFallbackKind,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .matchParentSize()
-                                    .border(0.85.dp, CinemaTheme.GlassBorderBrush, detailPosterShape),
-                            )
-                        }
-                        Spacer(Modifier.width(14.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(det.vodName.ifBlank { titleHint }, color = CinemaTheme.TextPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 20.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            Spacer(Modifier.height(6.dp))
-                            val detailScore = det.vodScore?.takeIf { it.isNotBlank() && it != "0" && it != "0.0" }
-                            val metaTags = listOfNotNull(
-                                det.vodYear?.takeIf { it.isNotBlank() },
-                                det.vodArea?.takeIf { it.isNotBlank() },
-                                det.siteName.takeIf { it.isNotBlank() },
-                            )
-                            if (detailScore != null || metaTags.isNotEmpty()) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    if (detailScore != null) {
-                                        Row(
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(6.dp))
-                                                .background(CinemaTheme.WarmBadgeBg)
-                                                .border(0.6.dp, CinemaTheme.WarmBadgeBorder, RoundedCornerShape(6.dp))
-                                                .padding(horizontal = 6.dp, vertical = 2.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                        ) {
-                                            Icon(Icons.Rounded.Star, null, tint = CinemaTheme.WarmBadgeText, modifier = Modifier.size(11.dp))
-                                            Spacer(Modifier.width(2.dp))
-                                            Text(detailScore, color = CinemaTheme.WarmBadgeText, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                                        }
-                                    }
-                                    if (metaTags.isNotEmpty()) {
-                                        Text(
-                                            metaTags.joinToString(" · "),
-                                            color = CinemaTheme.IceCrystal,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                }
-                            }
-                            det.vodRemarks?.takeIf { it.isNotBlank() }?.let {
-                                Spacer(Modifier.height(4.dp))
-                                Text(it, color = CinemaTheme.TextSecondary, fontSize = 11.5.sp, maxLines = 1)
-                            }
-                            Spacer(Modifier.height(12.dp))
-                            val activeSelectedEpIdx = savedSelection.episodeIdx
-                                ?.takeIf { savedSelection.lineIdx == safeLineIdx && it in firstLineEps.indices }
+            Spacer(Modifier.width(14.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    det.vodName.ifBlank { titleHint },
+                    color = CinemaTheme.TextPrimary,
+                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = 20.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(6.dp))
+                val detailScore = det.vodScore?.takeIf { it.isNotBlank() && it != "0" && it != "0.0" }
+                val metaTags = listOfNotNull(
+                    det.vodYear?.takeIf { it.isNotBlank() },
+                    det.vodArea?.takeIf { it.isNotBlank() },
+                    det.siteName.takeIf { it.isNotBlank() },
+                )
+                if (detailScore != null || metaTags.isNotEmpty()) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (detailScore != null) {
                             Row(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(CinemaTheme.WarmBadgeBg)
+                                    .border(0.6.dp, CinemaTheme.WarmBadgeBorder, RoundedCornerShape(6.dp))
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                if (firstLineEps.isNotEmpty()) {
-                                    val playIdx = activeSelectedEpIdx ?: 0
-                                    val playLabel = if (activeSelectedEpIdx != null) {
-                                        "继续播放 · ${firstLineEps[playIdx].name}"
-                                    } else {
-                                        "立即播放"
-                                    }
-                                    WhitePrimaryPill(playLabel, icon = Icons.Rounded.PlayArrow) {
-                                        vm.openPlayer(det, safeLineIdx, playIdx)
-                                    }
-                                }
-                                CinemaFollowButton(
-                                    isFollowed = isFollowed,
-                                    onClick = {
-                                        val nowFollowed = vm.toggleFollow(det)
-                                        if (nowFollowed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                            val granted = ContextCompat.checkSelfPermission(
-                                                context,
-                                                Manifest.permission.POST_NOTIFICATIONS,
-                                            ) == PackageManager.PERMISSION_GRANTED
-                                            if (!granted) {
-                                                notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                                            }
-                                        }
-                                    },
-                                )
+                                Icon(Icons.Rounded.Star, null, tint = CinemaTheme.WarmBadgeText, modifier = Modifier.size(11.dp))
+                                Spacer(Modifier.width(2.dp))
+                                Text(detailScore, color = CinemaTheme.WarmBadgeText, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                             }
+                        }
+                        if (metaTags.isNotEmpty()) {
+                            Text(
+                                metaTags.joinToString(" · "),
+                                color = CinemaTheme.IceCrystal,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
                 }
-
+                det.vodRemarks?.takeIf { it.isNotBlank() }?.let {
+                    Spacer(Modifier.height(4.dp))
+                    Text(it, color = CinemaTheme.TextSecondary, fontSize = 11.5.sp, maxLines = 1)
+                }
                 Spacer(Modifier.height(12.dp))
+                val activeSelectedEpIdx = savedSelection.episodeIdx
+                    ?.takeIf { savedSelection.lineIdx == safeLineIdx && it in firstLineEps.indices }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (firstLineEps.isNotEmpty()) {
+                        val playIdx = activeSelectedEpIdx ?: 0
+                        val playLabel = if (activeSelectedEpIdx != null) {
+                            "继续播放 · ${firstLineEps[playIdx].name}"
+                        } else {
+                            "立即播放"
+                        }
+                        WhitePrimaryPill(playLabel, icon = Icons.Rounded.PlayArrow) {
+                            onPlay(playIdx)
+                        }
+                    }
+                    CinemaFollowButton(
+                        isFollowed = isFollowed,
+                        onClick = onToggleFollow,
+                    )
+                }
+            }
+        }
+    }
+}
 
-                Column(modifier = Modifier.fillMaxWidth().weight(1f).navigationBarsPadding().padding(horizontal = 16.dp)) {
-                    det.vodContent?.takeIf { it.isNotBlank() }?.let { desc ->
-                        Text(desc.replace(Regex("<[^>]+>"), "").trim(), color = CinemaTheme.TextSecondary, fontSize = 12.5.sp, lineHeight = 18.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
-                        Spacer(Modifier.height(12.dp))
+@Composable
+private fun MobileDetailLinesAndEpisodes(
+    vm: MobileViewModel,
+    det: VodDetail,
+    detailKey: String,
+    safeLineIdx: Int,
+    firstLineEps: List<VodEpisode>,
+    savedSelection: MobileViewModel.DetailSelection,
+    lineProbes: Map<Int, StreamProbeResult>,
+    lineProbing: Boolean,
+    onSelectLine: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(modifier = modifier.navigationBarsPadding().padding(horizontal = 16.dp)) {
+        det.vodContent?.takeIf { it.isNotBlank() }?.let { desc ->
+            Text(
+                desc.replace(Regex("<[^>]+>"), "").trim(),
+                color = CinemaTheme.TextSecondary,
+                fontSize = 12.5.sp,
+                lineHeight = 18.sp,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(12.dp))
+        }
+        if (det.playLines.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text("该资源暂无可播选集，请切换其他片源", color = CinemaTheme.TextMuted, fontSize = 13.5.sp)
+            }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("播放线路", color = CinemaTheme.TextSecondary, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                if (lineProbing) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(color = CinemaTheme.AccentCyan, strokeWidth = 1.6.dp, modifier = Modifier.size(11.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("测速中...", color = CinemaTheme.AccentCyan, fontSize = 11.sp)
                     }
-                    if (det.playLines.isEmpty()) {
-                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            Text("该资源暂无可播选集，请切换其他片源", color = CinemaTheme.TextMuted, fontSize = 13.5.sp)
-                        }
-                    } else {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text("播放线路", color = CinemaTheme.TextSecondary, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
-                            if (lineProbing) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    CircularProgressIndicator(color = CinemaTheme.AccentCyan, strokeWidth = 1.6.dp, modifier = Modifier.size(11.dp))
-                                    Spacer(Modifier.width(5.dp))
-                                    Text("测速中...", color = CinemaTheme.AccentCyan, fontSize = 11.sp)
-                                }
-                            }
-                        }
-                        Spacer(Modifier.height(8.dp))
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            itemsIndexed(det.playLines) { idx, line ->
-                                val probe = lineProbes[idx]
-                                val isDead = AuvMediaPlayer.shouldShowLineUnavailable(probe)
-                                val pillText = AuvMediaPlayer.formatLinePillLabel(
-                                    lineName = line.name,
-                                    probe = probe,
-                                    isProbing = lineProbing,
-                                )
-                                Box(modifier = Modifier.alpha(if (isDead) 0.55f else 1f)) {
-                                    CinemaFilterPill(pillText, idx == safeLineIdx) {
-                                        userManuallyPickedLine = true
-                                        selectedLineIdx = idx
-                                        vm.setDetailSelectedLine(detailKey, idx, true)
-                                    }
-                                }
-                            }
-                        }
-                        Spacer(Modifier.height(12.dp))
-                        val detailLineScope = "$detailKey::$safeLineIdx"
-                        val expandedDetailEps = remember(detailLineScope) { mutableStateMapOf<Int, Boolean>() }
-                        LazyColumn(
-                            state = vm.getDetailEpisodeListState(detailLineScope),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                            contentPadding = PaddingValues(bottom = 20.dp),
-                            modifier = Modifier.fillMaxWidth().weight(1f),
-                        ) {
-                            itemsIndexed(
-                                items = firstLineEps,
-                                key = { epIdx, ep -> "${detailLineScope}_${epIdx}_${ep.url.hashCode()}" },
-                            ) { epIdx, ep ->
-                                val isSelectedEp =
-                                    savedSelection.episodeIdx != null &&
-                                        savedSelection.lineIdx == safeLineIdx &&
-                                        epIdx == savedSelection.episodeIdx
-                                MobileEpisodeRow(
-                                    name = ep.name,
-                                    subLabel = ep.subLabel,
-                                    selected = isSelectedEp,
-                                    expanded = expandedDetailEps[epIdx] == true,
-                                    onToggleExpand = {
-                                        expandedDetailEps[epIdx] = !(expandedDetailEps[epIdx] == true)
-                                    },
-                                    onClick = { vm.openPlayer(det, safeLineIdx, epIdx) },
-                                )
-                            }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                itemsIndexed(det.playLines) { idx, line ->
+                    val probe = lineProbes[idx]
+                    val isDead = AuvMediaPlayer.shouldShowLineUnavailable(probe)
+                    val pillText = AuvMediaPlayer.formatLinePillLabel(
+                        lineName = line.name,
+                        probe = probe,
+                        isProbing = lineProbing,
+                    )
+                    Box(modifier = Modifier.alpha(if (isDead) 0.55f else 1f)) {
+                        CinemaFilterPill(pillText, idx == safeLineIdx) {
+                            onSelectLine(idx)
                         }
                     }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            val detailLineScope = "$detailKey::$safeLineIdx"
+            val expandedDetailEps = remember(detailLineScope) { mutableStateMapOf<Int, Boolean>() }
+            LazyColumn(
+                state = vm.getDetailEpisodeListState(detailLineScope),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(bottom = 20.dp),
+                modifier = Modifier.fillMaxWidth().weight(1f),
+            ) {
+                itemsIndexed(
+                    items = firstLineEps,
+                    key = { epIdx, ep -> "${detailLineScope}_${epIdx}_${ep.url.hashCode()}" },
+                ) { epIdx, ep ->
+                    val isSelectedEp =
+                        savedSelection.episodeIdx != null &&
+                            savedSelection.lineIdx == safeLineIdx &&
+                            epIdx == savedSelection.episodeIdx
+                    MobileEpisodeRow(
+                        name = ep.name,
+                        subLabel = ep.subLabel,
+                        selected = isSelectedEp,
+                        expanded = expandedDetailEps[epIdx] == true,
+                        onToggleExpand = {
+                            expandedDetailEps[epIdx] = !(expandedDetailEps[epIdx] == true)
+                        },
+                        onClick = { vm.openPlayer(det, safeLineIdx, epIdx) },
+                    )
                 }
             }
         }
