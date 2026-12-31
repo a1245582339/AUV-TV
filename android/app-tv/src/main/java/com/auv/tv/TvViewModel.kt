@@ -12,7 +12,6 @@ import com.auv.core.AuvAnalytics
 import com.auv.core.AuvRepository
 import com.auv.core.NetdiskSyncErrorFormatter
 import com.auv.core.AvailableApkUpdate
-import com.auv.core.CategoryCatalog
 import com.auv.core.ClaimPairingOutcome
 import com.auv.core.CloudCredentials
 import com.auv.core.CloudFileItem
@@ -72,7 +71,6 @@ import uniffi.auv_core_ffi.NativeProxyProfile
 
 enum class TvTab(val label: String) {
     HOME("首页"),
-    CATEGORY("分类"),
     LIVE("直播"),
     SEARCH("搜索"),
     HISTORY("历史"),
@@ -189,40 +187,6 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
             outroSec = outroSec,
         )
 
-    // --- Dedicated "分类" (Category Hub) State ---
-    private val _categorySiteKey = MutableStateFlow("")
-    val categorySiteKey: StateFlow<String> = _categorySiteKey.asStateFlow()
-
-    private val _categoryList = MutableStateFlow<List<VodCategory>>(emptyList())
-    val categoryList: StateFlow<List<VodCategory>> = _categoryList.asStateFlow()
-
-    private val _categoryRecommendFallback = MutableStateFlow<List<VodItem>>(emptyList())
-
-    private val _categorySelectedId = MutableStateFlow<String?>(null)
-    val categorySelectedId: StateFlow<String?> = _categorySelectedId.asStateFlow()
-
-    private val _categoryGridItems = MutableStateFlow<List<VodItem>>(emptyList())
-    val categoryGridItems: StateFlow<List<VodItem>> = _categoryGridItems.asStateFlow()
-
-    private val _categoryPage = MutableStateFlow(1)
-    private val _categoryPageCount = MutableStateFlow(1)
-
-    private val _categoryHasMore = MutableStateFlow(false)
-    val categoryHasMore: StateFlow<Boolean> = _categoryHasMore.asStateFlow()
-
-    private val _categoryLoading = MutableStateFlow(false)
-    val categoryLoading: StateFlow<Boolean> = _categoryLoading.asStateFlow()
-
-    private val _categoryLoadingMore = MutableStateFlow(false)
-    val categoryLoadingMore: StateFlow<Boolean> = _categoryLoadingMore.asStateFlow()
-
-    private val _categoryError = MutableStateFlow<String?>(null)
-    val categoryError: StateFlow<String?> = _categoryError.asStateFlow()
-
-    private var categoryHubJob: Job? = null
-    private var categoryLoadMoreJob: Job? = null
-    private var categoryReqSeq: Long = 0L
-
     // --- Persistent Scroll States (preserved across tab switches, overlays & config changes) ---
     private val homeListStates = LinkedHashMap<String, LazyListState>()
     val homeContinueRowState = LazyListState()
@@ -230,10 +194,6 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     val homeSpotlightRowState = LazyListState()
     val homeCategoriesRowState = LazyListState()
     var homeHeroCarouselIdx: Int = 0
-
-    val categorySiteRowState = LazyListState()
-    val categoryRailState = LazyListState()
-    private val categoryWallStates = LinkedHashMap<String, LazyListState>()
 
     private val searchListStates = LinkedHashMap<String, LazyListState>()
     val searchFilterRowState = LazyListState()
@@ -256,16 +216,6 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
         return homeListStates.getOrPut(key) {
             if (homeListStates.size >= 24) {
                 homeListStates.entries.firstOrNull()?.let { homeListStates.remove(it.key) }
-            }
-            LazyListState()
-        }
-    }
-
-    fun getCategoryWallState(siteKey: String, categoryId: String?): LazyListState {
-        val key = "$siteKey::${categoryId ?: "__first__"}"
-        return categoryWallStates.getOrPut(key) {
-            if (categoryWallStates.size >= 32) {
-                categoryWallStates.entries.firstOrNull()?.let { categoryWallStates.remove(it.key) }
             }
             LazyListState()
         }
@@ -676,9 +626,6 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         _activeTab.value = tab
-        if (tab == TvTab.CATEGORY) {
-            ensureCategoryLoaded(forceRefresh = false)
-        }
         if (tab == TvTab.SEARCH) {
             refreshHotSearch(forceRefresh = false)
         }
@@ -894,295 +841,6 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    // --- Dedicated "分类" (Category Hub) Actions ---
-
-    fun resolveCategorySiteOptions(): List<CategoryCatalog.CategorySiteOption> {
-        val allConfigured = _subscription.value?.sites.orEmpty()
-        return CategoryCatalog.buildSiteOptions(_healthySites.value, allConfigured)
-    }
-
-    fun ensureCategoryLoaded(forceRefresh: Boolean = false) {
-        val options = resolveCategorySiteOptions()
-        val chosenSiteKey = CategoryCatalog.pickDefaultSiteKey(
-            options = options,
-            preferredSiteKey = _categorySiteKey.value.ifBlank { null },
-            homeSiteKey = _activeSiteKey.value,
-        )
-        if (
-            !forceRefresh &&
-            chosenSiteKey == _categorySiteKey.value &&
-            _categoryList.value.isNotEmpty() &&
-            (_categoryGridItems.value.isNotEmpty() || _categoryLoading.value)
-        ) {
-            return
-        }
-        loadCategorySiteHome(
-            siteKey = chosenSiteKey,
-            preferredTypeId = if (chosenSiteKey == _categorySiteKey.value) _categorySelectedId.value else null,
-            forceRefresh = forceRefresh,
-        )
-    }
-
-    fun selectCategorySite(siteKey: String) {
-        val cleanKey = siteKey.ifBlank { CategoryCatalog.DOUBAN_SITE_KEY }
-        if (cleanKey == _categorySiteKey.value && _categoryList.value.isNotEmpty()) return
-        categoryRailState.requestScrollToItem(0)
-        loadCategorySiteHome(siteKey = cleanKey, preferredTypeId = null, forceRefresh = false)
-    }
-
-    private fun loadCategorySiteHome(
-        siteKey: String,
-        preferredTypeId: String?,
-        forceRefresh: Boolean,
-    ) {
-        categoryHubJob?.cancel()
-        categoryLoadMoreJob?.cancel()
-        val reqSeq = ++categoryReqSeq
-
-        _categorySiteKey.value = siteKey
-        _categoryError.value = null
-        _categoryLoadingMore.value = false
-
-        var paintedCache = false
-        if (!forceRefresh) {
-            val cachedHome = repo.peekCachedHome(siteKey)
-            if (cachedHome != null) {
-                val normCats = CategoryCatalog.normalizeCategories(
-                    cachedHome.categories,
-                    cachedHome.recommend.isNotEmpty(),
-                )
-                if (normCats.isNotEmpty()) {
-                    _categoryList.value = normCats
-                    _categoryRecommendFallback.value = cachedHome.recommend
-                    val initTid = CategoryCatalog.pickInitialCategoryId(normCats, preferredTypeId)
-                    _categorySelectedId.value = initTid
-                    if (initTid == CategoryCatalog.FALLBACK_RECOMMEND_ID) {
-                        _categoryGridItems.value = cachedHome.recommend
-                        _categoryPage.value = 1
-                        _categoryPageCount.value = 1
-                        _categoryHasMore.value = false
-                        paintedCache = cachedHome.recommend.isNotEmpty()
-                    } else if (initTid != null) {
-                        val cachedPage = repo.peekCachedCategory(siteKey, initTid)
-                        if (cachedPage != null && cachedPage.list.isNotEmpty()) {
-                            _categoryGridItems.value = cachedPage.list
-                            _categoryPage.value = cachedPage.page
-                            _categoryPageCount.value = cachedPage.pageCount
-                            _categoryHasMore.value = cachedPage.page < cachedPage.pageCount
-                            paintedCache = true
-                        } else {
-                            _categoryGridItems.value = emptyList()
-                            _categoryHasMore.value = false
-                        }
-                    }
-                }
-            } else {
-                _categoryList.value = emptyList()
-                _categorySelectedId.value = null
-                _categoryGridItems.value = emptyList()
-                _categoryHasMore.value = false
-            }
-        }
-
-        _categoryLoading.value = !paintedCache
-        categoryHubJob = viewModelScope.launch {
-            runCatching { repo.vodHome(siteKey, forceRefresh) }
-                .onSuccess { home ->
-                    if (categoryReqSeq != reqSeq) return@onSuccess
-                    val normCats = CategoryCatalog.normalizeCategories(
-                        home.categories,
-                        home.recommend.isNotEmpty(),
-                    )
-                    _categoryList.value = normCats
-                    _categoryRecommendFallback.value = home.recommend
-                    refreshHealthySiteFlows()
-
-                    val targetTid = CategoryCatalog.pickInitialCategoryId(
-                        normCats,
-                        preferredTypeId ?: _categorySelectedId.value,
-                    )
-                    _categorySelectedId.value = targetTid
-                    if (targetTid == null) {
-                        _categoryGridItems.value = emptyList()
-                        _categoryPage.value = 1
-                        _categoryPageCount.value = 1
-                        _categoryHasMore.value = false
-                        _categoryLoading.value = false
-                        return@onSuccess
-                    }
-
-                    if (targetTid == CategoryCatalog.FALLBACK_RECOMMEND_ID) {
-                        _categoryGridItems.value = home.recommend
-                        _categoryPage.value = 1
-                        _categoryPageCount.value = 1
-                        _categoryHasMore.value = false
-                        _categoryLoading.value = false
-                        return@onSuccess
-                    }
-
-                    runCatching { repo.vodCategory(siteKey, targetTid, 1, forceRefresh) }
-                        .onSuccess { page ->
-                            if (categoryReqSeq != reqSeq) return@onSuccess
-                            _categoryGridItems.value = page.list
-                            _categoryPage.value = page.page
-                            _categoryPageCount.value = page.pageCount
-                            _categoryHasMore.value = page.page < page.pageCount && page.list.isNotEmpty()
-                            _categoryError.value = null
-                            _cacheCount.value = repo.store.getPageCacheEntryCount()
-                        }
-                        .onFailure { err ->
-                            if (categoryReqSeq != reqSeq) return@onFailure
-                            if (!paintedCache) {
-                                _categoryError.value = friendlyError(err, "分类内容加载失败")
-                            }
-                        }
-                    if (categoryReqSeq == reqSeq) {
-                        _categoryLoading.value = false
-                    }
-                }
-                .onFailure { err ->
-                    if (categoryReqSeq != reqSeq) return@onFailure
-                    refreshHealthySiteFlows()
-                    if (!paintedCache) {
-                        _categoryError.value = friendlyError(err, "获取站点分类失败")
-                    }
-                    _categoryLoading.value = false
-                }
-        }
-    }
-
-    fun selectCategoryTab(typeId: String, forceRefresh: Boolean = false) {
-        val siteKey = _categorySiteKey.value.ifBlank { CategoryCatalog.DOUBAN_SITE_KEY }
-        categoryHubJob?.cancel()
-        categoryLoadMoreJob?.cancel()
-        val reqSeq = ++categoryReqSeq
-
-        _categorySelectedId.value = typeId
-        _categoryError.value = null
-        _categoryLoadingMore.value = false
-
-        if (typeId == CategoryCatalog.FALLBACK_RECOMMEND_ID) {
-            if (!forceRefresh && _categoryRecommendFallback.value.isNotEmpty()) {
-                _categoryGridItems.value = _categoryRecommendFallback.value
-                _categoryPage.value = 1
-                _categoryPageCount.value = 1
-                _categoryHasMore.value = false
-                _categoryLoading.value = false
-                return
-            }
-            loadCategorySiteHome(siteKey, typeId, forceRefresh = true)
-            return
-        }
-
-        var paintedCache = false
-        if (!forceRefresh) {
-            val cached = repo.peekCachedCategory(siteKey, typeId)
-            if (cached != null && cached.list.isNotEmpty()) {
-                _categoryGridItems.value = cached.list
-                _categoryPage.value = cached.page
-                _categoryPageCount.value = cached.pageCount
-                _categoryHasMore.value = cached.page < cached.pageCount
-                paintedCache = true
-            } else {
-                _categoryGridItems.value = emptyList()
-                _categoryPage.value = 1
-                _categoryPageCount.value = 1
-                _categoryHasMore.value = false
-            }
-        }
-
-        _categoryLoading.value = !paintedCache
-        categoryHubJob = viewModelScope.launch {
-            runCatching { repo.vodCategory(siteKey, typeId, 1, forceRefresh) }
-                .onSuccess { page ->
-                    if (categoryReqSeq != reqSeq) return@onSuccess
-                    _categoryGridItems.value = page.list
-                    _categoryPage.value = page.page
-                    _categoryPageCount.value = page.pageCount
-                    _categoryHasMore.value = page.page < page.pageCount && page.list.isNotEmpty()
-                    _categoryError.value = null
-                    _cacheCount.value = repo.store.getPageCacheEntryCount()
-                }
-                .onFailure { err ->
-                    if (categoryReqSeq != reqSeq) return@onFailure
-                    val msg = friendlyError(err, "分类加载失败")
-                    if (!paintedCache) _categoryError.value = msg else showBanner(msg)
-                }
-            if (categoryReqSeq == reqSeq) {
-                _categoryLoading.value = false
-            }
-        }
-    }
-
-    fun loadMoreCategoryItems() {
-        val siteKey = _categorySiteKey.value.ifBlank { CategoryCatalog.DOUBAN_SITE_KEY }
-        val typeId = _categorySelectedId.value ?: return
-        if (typeId == CategoryCatalog.FALLBACK_RECOMMEND_ID) return
-        if (_categoryLoading.value || _categoryLoadingMore.value || !_categoryHasMore.value) return
-
-        val reqSeq = categoryReqSeq
-        val nextPage = _categoryPage.value + 1
-        _categoryLoadingMore.value = true
-        categoryLoadMoreJob?.cancel()
-        categoryLoadMoreJob = viewModelScope.launch {
-            runCatching { repo.vodCategory(siteKey, typeId, nextPage, forceRefresh = true) }
-                .onSuccess { page ->
-                    if (categoryReqSeq != reqSeq) return@onSuccess
-                    if (page.list.isNotEmpty()) {
-                        _categoryGridItems.value = CategoryCatalog.appendPageItems(
-                            _categoryGridItems.value,
-                            page.list,
-                        )
-                        _categoryPage.value = nextPage
-                        _categoryPageCount.value = page.pageCount
-                        _categoryHasMore.value = nextPage < page.pageCount
-                    } else {
-                        _categoryHasMore.value = false
-                    }
-                }
-                .onFailure {
-                    if (categoryReqSeq == reqSeq) {
-                        showBanner(friendlyError(it, "加载更多失败"))
-                    }
-                }
-            if (categoryReqSeq == reqSeq) {
-                _categoryLoadingMore.value = false
-            }
-        }
-    }
-
-    fun refreshCategoryHub() {
-        val activeTid = _categorySelectedId.value
-        if (activeTid.isNullOrBlank() || activeTid == CategoryCatalog.FALLBACK_RECOMMEND_ID || _categoryList.value.isEmpty()) {
-            ensureCategoryLoaded(forceRefresh = true)
-        } else {
-            selectCategoryTab(activeTid, forceRefresh = true)
-        }
-    }
-
-    private fun resetCategoryHubForSubscriptionChange() {
-        categoryHubJob?.cancel()
-        categoryLoadMoreJob?.cancel()
-        categoryReqSeq += 1
-        categoryWallStates.clear()
-        categorySiteRowState.requestScrollToItem(0)
-        categoryRailState.requestScrollToItem(0)
-        _categorySiteKey.value = ""
-        _categoryList.value = emptyList()
-        _categoryRecommendFallback.value = emptyList()
-        _categorySelectedId.value = null
-        _categoryGridItems.value = emptyList()
-        _categoryPage.value = 1
-        _categoryPageCount.value = 1
-        _categoryHasMore.value = false
-        _categoryError.value = null
-        _categoryLoading.value = false
-        _categoryLoadingMore.value = false
-        if (_activeTab.value == TvTab.CATEGORY) {
-            ensureCategoryLoaded(forceRefresh = false)
-        }
-    }
-
     fun applyVodSubscription(
         rawUrl: String,
         fromSync: Boolean = false,
@@ -1211,7 +869,6 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
             }
             refreshHealthySiteFlows()
             selectSite("__douban__")
-            resetCategoryHubForSubscriptionChange()
             refreshHotSearch(forceRefresh = true)
             showBanner("已清空点播订阅源")
             return
@@ -1239,7 +896,6 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
                         val first = _healthySites.value.firstOrNull()?.site
                             ?: sub.sites.firstOrNull { it.capability != "config" && it.capability != "notice" }
                         selectSite(first?.key ?: "__douban__")
-                        resetCategoryHubForSubscriptionChange()
                         refreshHotSearch(forceRefresh = true)
                         if (!fromSync) {
                             AuvAnalytics.track(

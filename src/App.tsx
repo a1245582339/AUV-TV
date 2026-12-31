@@ -14,7 +14,6 @@ import {
 import { AdminBackdoorView } from './components/AdminBackdoorView';
 import { AggregatePanView } from './components/AggregatePanView';
 import { AppDownloadGateModal } from './components/AppDownloadGateModal';
-import { CategoryHubView } from './components/CategoryHubView';
 import { CloudSettingsView } from './components/CloudSettingsView';
 import { ConfigModal } from './components/ConfigModal';
 import {
@@ -48,14 +47,6 @@ import {
   checkFollowedSeriesUpdates,
   type FollowUpdateNotice,
 } from './engine/followChecker';
-import {
-  appendCategoryPageItems,
-  buildCategorySiteEntries,
-  CATEGORY_FALLBACK_RECOMMEND_ID,
-  normalizeSiteCategories,
-  pickDefaultCategorySite,
-  pickInitialCategoryId,
-} from './engine/categoryCatalog';
 import {
   buildOfflinePlaybackDetail,
   desktopOfflineCacheManager,
@@ -370,8 +361,6 @@ export const App: React.FC = () => {
     (() => void) | null
   >(null);
   const [sourcePickerOpen, setSourcePickerOpen] = useState(false);
-  const [sourcePickerTarget, setSourcePickerTarget] = useState<'vod' | 'category'>('vod');
-  const [siteHealthVersion, setSiteHealthVersion] = useState(0);
   const [qrLoginReq, setQrLoginReq] = useState<QrLoginRequestState | null>(null);
   const [playerAuthRetryNonce, setPlayerAuthRetryNonce] = useState(0);
 
@@ -392,24 +381,6 @@ export const App: React.FC = () => {
   const lastHandledHomeRefreshRef = useRef(0);
   const categoryReqSeqRef = useRef(0);
   const mainViewportRef = useRef<HTMLElement | null>(null);
-
-  // Dedicated "分类" (Category Hub) state — independent from Home's hero/recommend state
-  const [catSiteKey, setCatSiteKey] = useState<string>('');
-  const [catCategories, setCatCategories] = useState<VodCategory[]>([]);
-  const [catRecommendCache, setCatRecommendCache] = useState<VodItem[]>([]);
-  const [catActiveId, setCatActiveId] = useState<string>('');
-  const [catItems, setCatItems] = useState<VodItem[]>([]);
-  const [catPage, setCatPage] = useState(1);
-  const [catPageCount, setCatPageCount] = useState(1);
-  const [catLoading, setCatLoading] = useState(false);
-  const [catRefreshing, setCatRefreshing] = useState(false);
-  const [catLoadingMore, setCatLoadingMore] = useState(false);
-  const [catError, setCatError] = useState<string | null>(null);
-  const [catRefreshNonce, setCatRefreshNonce] = useState(0);
-  const lastHandledCatRefreshRef = useRef(0);
-  const catActiveIdRef = useRef('');
-  catActiveIdRef.current = catActiveId;
-  const catHubReqSeqRef = useRef(0);
 
   const [activeDetail, setActiveDetail] = useState<VodDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -447,33 +418,6 @@ export const App: React.FC = () => {
   const availableSiteKeys = useMemo(
     () => new Set((subscription?.sites || []).map((s) => s.key)),
     [subscription?.sites]
-  );
-
-  useEffect(() => {
-    const onHealthUpdated = () => setSiteHealthVersion((v) => v + 1);
-    window.addEventListener('tvbox-site-health-updated', onHealthUpdated);
-    return () => window.removeEventListener('tvbox-site-health-updated', onHealthUpdated);
-  }, []);
-
-  const categorySiteCatalog = useMemo(
-    () =>
-      buildCategorySiteEntries(subscription?.sites || [], DEFAULT_DOUBAN_HOME_SITE, {
-        canUseNetdisk: webAccess.canUseWebNetdisk,
-      }),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [subscription?.sites, webAccess.canUseWebNetdisk, siteHealthVersion]
-  );
-
-  const activeCategorySite = useMemo(
-    () =>
-      pickDefaultCategorySite({
-        orderedSites: categorySiteCatalog.sites,
-        preferredSiteKey: catSiteKey,
-        homeSiteKey: currentSite?.key,
-        canUseNetdisk: webAccess.canUseWebNetdisk,
-        fallbackDoubanSite: DEFAULT_DOUBAN_HOME_SITE,
-      }),
-    [categorySiteCatalog.sites, catSiteKey, currentSite?.key, webAccess.canUseWebNetdisk]
   );
 
   const openVodConfigModal = useCallback((hint?: string) => {
@@ -536,10 +480,6 @@ export const App: React.FC = () => {
         });
       } else {
         setCurrentSite(nextSite);
-        setCatSiteKey('');
-        setCatActiveId('');
-        setCatCategories([]);
-        setCatItems([]);
       }
       if (nextSite.key !== DEFAULT_DOUBAN_HOME_SITE.key) {
         setActiveSiteKey(nextSite.key);
@@ -1516,295 +1456,6 @@ export const App: React.FC = () => {
     }
   };
 
-  // Dedicated "分类" (Category Hub) SWR loading lifecycle
-  useEffect(() => {
-    if (route.view !== 'category') return;
-    const targetSite = activeCategorySite;
-    if (!targetSite) return;
-
-    if (targetSite.capability === 'netdisk') {
-      if (!webAccess.loaded && !webAccess.isDesktopClient) return;
-      if (!webAccess.canUseWebNetdisk) {
-        setCatLoading(false);
-        setCatRefreshing(false);
-        setCatError(null);
-        setCatCategories([]);
-        setCatItems([]);
-        return;
-      }
-    }
-
-    const forceRefresh = catRefreshNonce > lastHandledCatRefreshRef.current;
-    const cachedHome = readSiteHomeCache(subCacheScope, targetSite.key);
-    const cachedCats = cachedHome
-      ? normalizeSiteCategories(cachedHome.data.categories, cachedHome.data.recommend.length > 0)
-      : [];
-    const preferredTid =
-      catActiveIdRef.current && cachedCats.some((c) => c.type_id === catActiveIdRef.current)
-        ? catActiveIdRef.current
-        : cachedHome?.data.activeCategoryId &&
-            cachedHome.data.activeCategoryId !== '__recommend__' &&
-            cachedCats.some((c) => c.type_id === cachedHome.data.activeCategoryId)
-          ? cachedHome.data.activeCategoryId
-          : pickInitialCategoryId(cachedCats);
-
-    const cachedCatPage =
-      preferredTid && preferredTid !== CATEGORY_FALLBACK_RECOMMEND_ID
-        ? readSiteCategoryCache(subCacheScope, targetSite.key, preferredTid)
-        : null;
-
-    let hasPaintedCache = false;
-    if (cachedHome && cachedCats.length > 0) {
-      setCatCategories(cachedCats);
-      setCatRecommendCache(cachedHome.data.recommend);
-      setCatError(null);
-      if (preferredTid === CATEGORY_FALLBACK_RECOMMEND_ID) {
-        setCatActiveId(preferredTid);
-        setCatItems(cachedHome.data.recommend);
-        setCatPage(1);
-        setCatPageCount(1);
-        hasPaintedCache = cachedHome.data.recommend.length > 0;
-      } else if (preferredTid) {
-        setCatActiveId(preferredTid);
-        if (cachedCatPage && cachedCatPage.data.list.length > 0) {
-          setCatItems(cachedCatPage.data.list);
-          setCatPage(cachedCatPage.data.page);
-          setCatPageCount(cachedCatPage.data.pageCount);
-          hasPaintedCache = true;
-        } else {
-          setCatItems([]);
-          setCatPage(1);
-          setCatPageCount(1);
-        }
-      }
-      if (hasPaintedCache) {
-        setCatLoading(false);
-      }
-    }
-
-    const catIsFresh =
-      preferredTid === CATEGORY_FALLBACK_RECOMMEND_ID || Boolean(cachedCatPage?.isFresh);
-    if (hasPaintedCache && cachedHome?.isFresh && catIsFresh && !forceRefresh) {
-      setCatRefreshing(false);
-      return;
-    }
-
-    if (!runtimeReady) {
-      return;
-    }
-
-    if (forceRefresh) {
-      lastHandledCatRefreshRef.current = catRefreshNonce;
-    }
-
-    let cancelled = false;
-    const reqSeq = ++catHubReqSeqRef.current;
-
-    if (hasPaintedCache) {
-      setCatRefreshing(true);
-    } else {
-      setCatLoading(true);
-      setCatError(null);
-      if (cachedCats.length === 0) {
-        setCatCategories([]);
-        setCatActiveId('');
-        setCatItems([]);
-        setCatPage(1);
-        setCatPageCount(1);
-      }
-    }
-
-    fetchSiteHome(targetSite)
-      .then(async (payload) => {
-        if (cancelled || catHubReqSeqRef.current !== reqSeq) return;
-        const normalized = normalizeSiteCategories(
-          payload.categories,
-          payload.recommend.length > 0
-        );
-        setCatCategories(normalized);
-        setCatRecommendCache(payload.recommend);
-
-        const nextTid = pickInitialCategoryId(normalized, preferredTid || catActiveIdRef.current);
-        setCatActiveId(nextTid);
-
-        writeSiteHomeCache(subCacheScope, targetSite.key, {
-          categories: payload.categories,
-          recommend: payload.recommend,
-          activeCategoryId:
-            nextTid && nextTid !== CATEGORY_FALLBACK_RECOMMEND_ID
-              ? nextTid
-              : '__recommend__',
-        });
-
-        if (!nextTid) {
-          setCatItems([]);
-          setCatPage(1);
-          setCatPageCount(1);
-          setCatLoading(false);
-          setCatRefreshing(false);
-          return;
-        }
-
-        if (nextTid === CATEGORY_FALLBACK_RECOMMEND_ID) {
-          setCatItems(payload.recommend);
-          setCatPage(1);
-          setCatPageCount(1);
-          setCatLoading(false);
-          setCatRefreshing(false);
-          return;
-        }
-
-        const pageData = await fetchSiteCategory(targetSite, nextTid, 1);
-        if (cancelled || catHubReqSeqRef.current !== reqSeq) return;
-        setCatItems(pageData.list);
-        setCatPage(pageData.page);
-        setCatPageCount(pageData.pageCount);
-        writeSiteCategoryCache(subCacheScope, targetSite.key, nextTid, pageData);
-        setCatLoading(false);
-        setCatRefreshing(false);
-      })
-      .catch((err) => {
-        if (cancelled || catHubReqSeqRef.current !== reqSeq) return;
-        setCatLoading(false);
-        setCatRefreshing(false);
-        if (!hasPaintedCache) {
-          setCatError(toError(err, '分类加载失败').message);
-        }
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    activeCategorySite,
-    catRefreshNonce,
-    route.view,
-    runtimeReady,
-    subCacheScope,
-    webAccess.canUseWebNetdisk,
-    webAccess.isDesktopClient,
-    webAccess.loaded,
-  ]);
-
-  const handleSelectCatHubSite = (site: TvBoxSite) => {
-    if (!webAccess.canUseWebNetdisk && !webAccess.isDesktopClient && site.capability === 'netdisk') {
-      openAppDownloadGate(site.name);
-      return;
-    }
-    if (site.key === activeCategorySite.key) return;
-    catHubReqSeqRef.current += 1;
-    setCatSiteKey(site.key);
-    setCatActiveId('');
-    setCatError(null);
-    setCatLoadingMore(false);
-  };
-
-  const handleSelectCatHubCategory = async (catId: string, forceRefresh = false) => {
-    const targetSite = activeCategorySite;
-    if (!targetSite || !catId) return;
-    const reqSeq = ++catHubReqSeqRef.current;
-    setCatActiveId(catId);
-    setCatError(null);
-    setCatLoadingMore(false);
-
-    if (catId === CATEGORY_FALLBACK_RECOMMEND_ID) {
-      if (catRecommendCache.length > 0 && !forceRefresh) {
-        setCatItems(catRecommendCache);
-        setCatPage(1);
-        setCatPageCount(1);
-        setCatLoading(false);
-        setCatRefreshing(false);
-        return;
-      }
-      setCatRefreshNonce((n) => n + 1);
-      return;
-    }
-
-    const cachedCat = readSiteCategoryCache(subCacheScope, targetSite.key, catId);
-    const hasCached = Boolean(cachedCat && cachedCat.data.list.length > 0);
-    if (hasCached && cachedCat) {
-      setCatItems(cachedCat.data.list);
-      setCatPage(cachedCat.data.page);
-      setCatPageCount(cachedCat.data.pageCount);
-      setCatLoading(false);
-      if (cachedCat.isFresh && !forceRefresh) {
-        setCatRefreshing(false);
-        return;
-      }
-      setCatRefreshing(true);
-    } else {
-      setCatItems([]);
-      setCatPage(1);
-      setCatPageCount(1);
-      setCatLoading(true);
-      setCatRefreshing(false);
-    }
-
-    try {
-      const pageData = await fetchSiteCategory(targetSite, catId, 1);
-      if (catHubReqSeqRef.current !== reqSeq) return;
-      setCatItems(pageData.list);
-      setCatPage(pageData.page);
-      setCatPageCount(pageData.pageCount);
-      writeSiteCategoryCache(subCacheScope, targetSite.key, catId, pageData);
-    } catch (err) {
-      if (catHubReqSeqRef.current !== reqSeq) return;
-      if (!hasCached) {
-        setCatError(toError(err, '分类加载失败').message);
-      }
-    } finally {
-      if (catHubReqSeqRef.current === reqSeq) {
-        setCatLoading(false);
-        setCatRefreshing(false);
-      }
-    }
-  };
-
-  const handleForceRefreshCatHub = () => {
-    if (!activeCategorySite) return;
-    if (!catActiveId || catActiveId === CATEGORY_FALLBACK_RECOMMEND_ID || catCategories.length === 0) {
-      setCatRefreshNonce((n) => n + 1);
-    } else {
-      void handleSelectCatHubCategory(catActiveId, true);
-    }
-  };
-
-  const handleLoadMoreCatHub = async () => {
-    const targetSite = activeCategorySite;
-    if (
-      !targetSite ||
-      !catActiveId ||
-      catActiveId === CATEGORY_FALLBACK_RECOMMEND_ID ||
-      catLoadingMore
-    ) {
-      return;
-    }
-    const reqSeq = catHubReqSeqRef.current;
-    const nextPg = catPage + 1;
-    setCatLoadingMore(true);
-    try {
-      const pageData = await fetchSiteCategory(targetSite, catActiveId, nextPg);
-      if (catHubReqSeqRef.current !== reqSeq) return;
-      if (pageData.list.length > 0) {
-        setCatItems((prev) => {
-          const merged = appendCategoryPageItems(prev, pageData.list);
-          writeSiteCategoryCache(subCacheScope, targetSite.key, catActiveId, {
-            list: merged,
-            page: nextPg,
-            pageCount: pageData.pageCount,
-          });
-          return merged;
-        });
-        setCatPage(nextPg);
-        setCatPageCount(pageData.pageCount);
-      } else {
-        setCatPageCount(catPage);
-      }
-    } finally {
-      setCatLoadingMore(false);
-    }
-  };
-
   useEffect(() => {
     if (route.view !== 'detail' && route.view !== 'play') {
       return;
@@ -1819,10 +1470,9 @@ export const App: React.FC = () => {
         route.titleHint || vodId.slice('msearch::'.length)
       );
       if (kw) addSearchKeyword(kw);
-      const originTab: TvTab = route.tab === 'category' ? 'category' : 'vod';
       navigate(
         { view: 'search', searchQuery: kw },
-        { replace: true, fromTab: originTab, searchOriginTab: originTab }
+        { replace: true, fromTab: 'vod', searchOriginTab: 'vod' }
       );
       return;
     }
@@ -2018,41 +1668,6 @@ export const App: React.FC = () => {
     );
   };
 
-  const handleSelectCategoryPoster = (item: VodItem) => {
-    if (item.vod_id.startsWith('msearch::')) {
-      const cleanKw = cleanTitleForAggregateSearch(item.vod_name);
-      if (!cleanKw) return;
-      if (!subscription) {
-        openVodConfigModal(`配置点播源后即可全站搜索并播放「${cleanKw}」`);
-        return;
-      }
-      addSearchKeyword(cleanKw);
-      navigate(
-        { view: 'search', searchQuery: cleanKw },
-        { fromTab: 'category', searchOriginTab: 'category' }
-      );
-      return;
-    }
-    if (
-      item.vod_id.startsWith('ndpan::') ||
-      item.vod_tag === 'folder' ||
-      isAggregatePanSite(activeCategorySite)
-    ) {
-      const cleanKw = cleanTitleForAggregateSearch(item.vod_name);
-      const panKw = parseAggregatePanFolderId(item.vod_id) || cleanKw;
-      if (!panKw) return;
-      openAggregatePanFolder(
-        item.siteKey || activeCategorySite.key,
-        panKw,
-        'category',
-        item.vod_name,
-        item.vod_pic
-      );
-      return;
-    }
-    handleOpenVodDetail(item);
-  };
-
   const handleOpenVodDetail = (item: VodItem) => {
     if (item.vod_id.startsWith('msearch::')) {
       handleSelectHomePoster(item);
@@ -2169,10 +1784,8 @@ export const App: React.FC = () => {
     };
     for (const item of recommendCache) addTitle(item.vod_name);
     for (const item of vodItems) addTitle(item.vod_name);
-    for (const item of catRecommendCache) addTitle(item.vod_name);
-    for (const item of catItems) addTitle(item.vod_name);
     return out.slice(0, 24);
-  }, [recommendCache, vodItems, catRecommendCache, catItems]);
+  }, [recommendCache, vodItems]);
 
   const wallpaperBg = subscription?.wallpaper ? formatPosterUrl(subscription.wallpaper) : '';
   const routeDetailCompoundKey =
@@ -2198,8 +1811,6 @@ export const App: React.FC = () => {
     switch (route.view) {
       case 'vod':
         return `vod::${currentSite?.key || ''}::${activeCategoryId}`;
-      case 'category':
-        return `category::${activeCategorySite.key}::${catActiveId}`;
       case 'search':
         return `search::${route.searchQuery || ''}`;
       case 'pan':
@@ -2213,8 +1824,6 @@ export const App: React.FC = () => {
     }
   }, [
     activeCategoryId,
-    activeCategorySite.key,
-    catActiveId,
     currentSite?.key,
     route.panProvider,
     route.searchQuery,
@@ -2273,10 +1882,9 @@ export const App: React.FC = () => {
           }
           navigate({ view: tab }, { fromTab: tab });
         }}
-        currentSite={route.view === 'category' ? activeCategorySite : currentSite}
+        currentSite={currentSite}
         totalSites={subscription?.sites.length || 0}
         onOpenSourcePicker={() => {
-          setSourcePickerTarget(route.view === 'category' ? 'category' : 'vod');
           setSourcePickerOpen(true);
         }}
         onOpenConfigModal={() => openVodConfigModal()}
@@ -2359,7 +1967,6 @@ export const App: React.FC = () => {
             onOpenConfig={() => openVodConfigModal()}
             onOpenLiveConfig={() => openLiveConfigModal()}
             onOpenSourcePicker={() => {
-              setSourcePickerTarget('vod');
               setSourcePickerOpen(true);
             }}
             onOpenCloudConfig={() => {
@@ -2367,38 +1974,6 @@ export const App: React.FC = () => {
               navigate({ view: 'settings' }, { fromTab: 'settings' });
             }}
             onOpenQrLogin={(provider) => openOnDemandQrLogin(provider)}
-          />
-        )}
-
-        {route.view === 'category' && (
-          <CategoryHubView
-            site={activeCategorySite}
-            siteOptions={categorySiteCatalog.sites}
-            hiddenDeadCount={categorySiteCatalog.hiddenDeadCount}
-            hasSubscription={Boolean(subscription)}
-            categories={catCategories}
-            activeCategoryId={catActiveId}
-            items={catItems}
-            loading={catLoading}
-            refreshing={catRefreshing}
-            loadingMore={catLoadingMore}
-            hasMore={
-              Boolean(catActiveId) &&
-              catActiveId !== CATEGORY_FALLBACK_RECOMMEND_ID &&
-              catPage < catPageCount
-            }
-            errorMsg={catError}
-            webAccess={webAccess}
-            onSelectSite={handleSelectCatHubSite}
-            onSelectCategory={(id) => void handleSelectCatHubCategory(id)}
-            onRefresh={handleForceRefreshCatHub}
-            onLoadMore={() => void handleLoadMoreCatHub()}
-            onSelectVod={handleSelectCategoryPoster}
-            onOpenSourcePicker={() => {
-              setSourcePickerTarget('category');
-              setSourcePickerOpen(true);
-            }}
-            onOpenConfig={() => openVodConfigModal()}
           />
         )}
 
@@ -2650,21 +2225,10 @@ export const App: React.FC = () => {
       {sourcePickerOpen && subscription && (
         <SourcePickerModal
           sites={subscription.sites}
-          activeSiteKey={
-            sourcePickerTarget === 'category'
-              ? activeCategorySite.key
-              : currentSite?.key || ''
-          }
+          activeSiteKey={currentSite?.key || ''}
           canUseNetdisk={webAccess.canUseWebNetdisk}
           onSelectSite={(site) => {
             setSourcePickerOpen(false);
-            if (sourcePickerTarget === 'category') {
-              handleSelectCatHubSite(site);
-              if (route.view !== 'category') {
-                navigate({ view: 'category' }, { fromTab: 'category' });
-              }
-              return;
-            }
             setHomeRefreshNonce(0);
             setCurrentSite(site);
             setActiveSiteKey(site.key);

@@ -1,5 +1,6 @@
 package com.auv.core
 
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -123,8 +124,8 @@ class SearchAndHotSearchTest {
     fun hotSearchProviderPrefersSubscriptionThenDoubanWithCacheAndNoHardcodedFallback() = runBlocking {
         val cache = LinkedHashMap<String, String>()
         var clock = 1_000_000L
-        var doubanCalls = 0
-        var homeCalls = 0
+        val doubanCalls = AtomicInteger(0)
+        val homeCalls = AtomicInteger(0)
 
         val provider = HotSearchProvider(
             readCache = { cache[it] },
@@ -132,7 +133,7 @@ class SearchAndHotSearchTest {
             nowMs = { clock },
             cacheTtlMs = 4 * 60 * 60 * 1000L,
             fetchDoubanJson = { mediaType ->
-                doubanCalls += 1
+                doubanCalls.incrementAndGet()
                 if (mediaType == "tv") {
                     """{"subjects":[{"title":"豆瓣剧A"},{"title":"豆瓣剧B"}]}"""
                 } else {
@@ -155,7 +156,7 @@ class SearchAndHotSearchTest {
             subscription = subWithHome,
             peekSiteHome = { null },
             fetchSiteHome = { key ->
-                homeCalls += 1
+                homeCalls.incrementAndGet()
                 assertEquals("hot_site", key)
                 HomePayload(
                     recommend = listOf(
@@ -168,8 +169,8 @@ class SearchAndHotSearchTest {
             },
         )
         assertEquals(listOf("订阅剧一", "订阅剧二", "订阅剧三", "订阅剧四"), fromSub)
-        assertEquals(1, homeCalls)
-        assertEquals(0, doubanCalls)
+        assertEquals(1, homeCalls.get())
+        assertEquals(0, doubanCalls.get())
 
         // 2. Within TTL, cache hit avoids all network fetches
         clock += 60 * 60 * 1000L // +1h (< 4h TTL)
@@ -177,13 +178,13 @@ class SearchAndHotSearchTest {
             subscription = subWithHome,
             peekSiteHome = { null },
             fetchSiteHome = {
-                homeCalls += 1
+                homeCalls.incrementAndGet()
                 null
             },
         )
         assertEquals(fromSub, fromCache)
-        assertEquals(1, homeCalls)
-        assertEquals(0, doubanCalls)
+        assertEquals(1, homeCalls.get())
+        assertEquals(0, doubanCalls.get())
 
         // 3. After TTL expires and subscription returns empty, falls back to Douban TV + Movie merge
         clock += 4 * 60 * 60 * 1000L // expired
@@ -193,7 +194,7 @@ class SearchAndHotSearchTest {
             fetchSiteHome = { HomePayload() },
         )
         assertEquals(listOf("豆瓣剧A", "豆瓣电影A", "豆瓣剧B", "豆瓣电影B"), fromDouban)
-        assertEquals(2, doubanCalls)
+        assertEquals(2, doubanCalls.get())
 
         // 4. Subscription URL change invalidates cache and refreshes for the new source
         val otherSub = TvBoxSubscription(

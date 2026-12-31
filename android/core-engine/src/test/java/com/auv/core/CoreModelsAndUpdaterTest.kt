@@ -918,68 +918,6 @@ class CoreModelsAndUpdaterTest {
     }
 
     @Test
-    fun categoryCatalogOrdersSubscriptionSitesPicksDefaultAndNormalizesCategories() {
-        val douban = TvBoxSite(key = "douban", name = "豆瓣热播", api = "csp_DouDouGuard", capability = "ready")
-        val cfg = TvBoxSite(key = "cfg", name = "配置中心", api = "csp_Config", capability = "config")
-        val wogg = TvBoxSite(key = "wogg", name = "玩偶哥哥", api = "csp_WoGG", capability = "netdisk")
-        val agg = TvBoxSite(key = "pan", name = "聚剧┃四盘", api = "csp_PanSou", capability = "netdisk")
-        val cz = TvBoxSite(key = "cz", name = "📔厂长┃不卡", api = "https://cz.example/api", capability = "ready")
-
-        val options = CategoryCatalog.buildSiteOptions(
-            healthySites = listOf(
-                SiteWithHealth(site = douban, alive = true),
-                SiteWithHealth(site = cfg, alive = true),
-                SiteWithHealth(site = agg, alive = true),
-                SiteWithHealth(site = wogg, alive = true),
-                SiteWithHealth(site = cz, alive = true, avgLatencyMs = 120L),
-            ),
-            allConfiguredSites = listOf(douban, cfg, agg, wogg, cz),
-        )
-        assertEquals(listOf("cz", "wogg", "pan", "douban"), options.map { it.siteKey })
-
-        // Even when Home is on Douban, Category hub defaults to first real VOD subscription site
-        assertEquals(
-            "cz",
-            CategoryCatalog.pickDefaultSiteKey(options, preferredSiteKey = null, homeSiteKey = "douban"),
-        )
-        assertEquals(
-            "wogg",
-            CategoryCatalog.pickDefaultSiteKey(options, preferredSiteKey = "wogg", homeSiteKey = "douban"),
-        )
-
-        // Empty subscription falls back cleanly to Douban
-        val emptyOpts = CategoryCatalog.buildSiteOptions(emptyList(), emptyList())
-        assertEquals(listOf(CategoryCatalog.DOUBAN_SITE_KEY), emptyOpts.map { it.siteKey })
-        assertEquals(CategoryCatalog.DOUBAN_SITE_KEY, CategoryCatalog.pickDefaultSiteKey(emptyOpts))
-
-        // Normalize categories & deduplicate paginated items
-        val normalized = CategoryCatalog.normalizeCategories(
-            listOf(
-                VodCategory(" 1 ", " 电影 "),
-                VodCategory("2", "电视剧"),
-                VodCategory("1", "重复"),
-                VodCategory("", "空ID"),
-            ),
-            hasRecommend = true,
-        )
-        assertEquals(listOf("1" to "电影", "2" to "电视剧"), normalized.map { it.typeId to it.typeName })
-        assertEquals("2", CategoryCatalog.pickInitialCategoryId(normalized, "2"))
-        assertEquals("1", CategoryCatalog.pickInitialCategoryId(normalized, "missing"))
-
-        val fallbackOnly = CategoryCatalog.normalizeCategories(emptyList(), hasRecommend = true)
-        assertEquals(listOf(CategoryCatalog.FALLBACK_RECOMMEND_ID), fallbackOnly.map { it.typeId })
-
-        val merged = CategoryCatalog.appendPageItems(
-            listOf(VodItem(vodId = "a", vodName = "片A", siteKey = "cz")),
-            listOf(
-                VodItem(vodId = "a", vodName = "片A", siteKey = "cz"),
-                VodItem(vodId = "b", vodName = "片B", siteKey = "cz"),
-            ),
-        )
-        assertEquals(listOf("a", "b"), merged.map { it.vodId })
-    }
-
-    @Test
     fun watchHistorySanitizerEliminatesDuplicateIdsAndFollowKeys() {
         fun sampleHistory(
             id: String,

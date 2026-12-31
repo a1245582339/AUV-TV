@@ -229,14 +229,11 @@ describe('Search history, live Douban/subscription hot search, and Home→Search
     container.remove();
   });
 
-  it('Home→Search and Category→Search preserve searchOriginTab and return straight to origin in 1 Back step', async () => {
+  it('Home→Search preserves searchOriginTab and returns straight to origin in 1 Back step', async () => {
     // 1) parseLocationToRoute behavior
     expect(parseLocationToRoute('/search', '?q=沙尘暴', { fromTab: 'vod' }).searchOriginTab).toBe(
       'vod'
     );
-    expect(
-      parseLocationToRoute('/search', '?q=沙尘暴', { fromTab: 'category' }).searchOriginTab
-    ).toBe('category');
     expect(
       parseLocationToRoute('/search', '', { fromTab: 'search' }).searchOriginTab
     ).toBeUndefined();
@@ -289,28 +286,6 @@ describe('Search history, live Douban/subscription hot search, and Home→Search
     await flushAsync(4);
     expect(latestRouter.route.view).toBe('vod');
     expect(window.location.pathname).toBe('/');
-
-    // Also verify Category -> Search -> single Back -> Category
-    act(() => {
-      latestRouter.navigate({ view: 'category' }, { fromTab: 'category' });
-    });
-    expect(latestRouter.route.view).toBe('category');
-
-    act(() => {
-      latestRouter.navigate(
-        { view: 'search', searchQuery: '藏海传' },
-        { fromTab: 'category', searchOriginTab: 'category' }
-      );
-    });
-    expect(latestRouter.route.view).toBe('search');
-    expect(latestRouter.route.searchOriginTab).toBe('category');
-
-    act(() => {
-      latestRouter.goBack(latestRouter.route.searchOriginTab || 'vod');
-    });
-    await flushAsync(4);
-    expect(latestRouter.route.view).toBe('category');
-    expect(window.location.pathname).toBe('/category');
 
     // Verify SearchView renders `← 返回` button when canGoBack=true and calls onBack in 1 click
     const onBack = vi.fn();

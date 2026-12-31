@@ -29,7 +29,6 @@ const VALID_PAN_PROVIDERS = new Set<NetdiskCloudType>([
 
 const VALID_TABS = new Set<TvTab>([
   'vod',
-  'category',
   'live',
   'search',
   'history',

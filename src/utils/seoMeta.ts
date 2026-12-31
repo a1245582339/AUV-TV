@@ -12,7 +12,6 @@ export interface DocumentTitleOptions {
 
 const VIEW_TITLES: Record<AppRouteView, string> = {
   vod: DEFAULT_DOCUMENT_TITLE,
-  category: `影视分类 — ${SITE_BRAND_NAME}`,
   live: `电视直播 — ${SITE_BRAND_NAME}`,
   search: `全站搜索 — ${SITE_BRAND_NAME}`,
   history: `观看历史 — ${SITE_BRAND_NAME}`,

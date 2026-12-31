@@ -10,7 +10,6 @@ import {
   Globe,
   History,
   Home,
-  LayoutGrid,
   Search,
   Settings,
   Tv,
@@ -28,7 +27,7 @@ import type { TvBoxSite } from '../types/tvbox';
 import { openExternalUrl } from '../updater/desktopUpdater';
 import { cleanSiteDisplayName } from '../utils/displayClean';
 
-export type TvTab = 'vod' | 'category' | 'live' | 'search' | 'history' | 'settings';
+export type TvTab = 'vod' | 'live' | 'search' | 'history' | 'settings';
 
 export const DOCS_SITE_URL = 'https://docs.auvtv.ccwu.cc';
 export const CLIENT_DOWNLOAD_URL = `${DOCS_SITE_URL}/download`;
@@ -84,7 +83,6 @@ interface TopNavBarProps {
 
 const NAV_ITEMS: Array<{ key: TvTab; label: string; Icon: LucideIcon }> = [
   { key: 'vod', label: '首页', Icon: Home },
-  { key: 'category', label: '分类', Icon: LayoutGrid },
   { key: 'live', label: '直播', Icon: Tv },
   { key: 'search', label: '搜索', Icon: Search },
   { key: 'history', label: '历史', Icon: History },
