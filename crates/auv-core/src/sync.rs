@@ -1,6 +1,21 @@
+use crate::ai_vault::{
+    build_pair_offer_sign_message, clear_active_host_pair_secret, clear_local_encrypted_ai_config,
+    compute_pair_claim_proof_hex, constant_time_eq_hex, create_signed_ai_clear_notice,
+    create_trust_delegation, create_trust_revocation, derive_pair_code_verifier_hex,
+    derive_pair_proof_key_hex, format_pubkey_short_id, get_or_create_local_identity,
+    is_valid_p256_uncompressed_pubkey, load_active_host_pair_secret, load_existing_local_identity,
+    load_local_encrypted_ai_config, mask_api_key, merge_vault_delegations, merge_vault_devices,
+    merge_vault_revocations, open_ai_config_envelope, resolve_trusted_peers_from_self,
+    sanitize_ai_provider_config, save_active_host_pair_secret, save_local_encrypted_ai_config,
+    seal_ai_config_envelope, sign_message_p256, verify_signature_p256,
+    verify_signed_ai_clear_notice, verify_trust_delegation, ActiveHostPairSecret, AiKeyVaultV1,
+    AiProviderConfig, AiVaultStatusSummary, DeviceTrustDelegation, EncryptedAiKeyEnvelope,
+    VaultDevicePublicEntry, SYNC_AI_VAULT_FILE_NAME,
+};
 use crate::error::{AuvError, AuvResult};
 use crate::follow::normalize_media_title;
 use crate::health::now_unix_ms;
+use crate::http::{HttpRequest, HttpTransport};
 use crate::model::CloudProvider;
 use crate::netdisk::sync_storage::{
     is_supported_sync_provider, read_sync_file, write_sync_file, SYNC_PAIR_FILE_NAME,
@@ -9,8 +24,8 @@ use crate::netdisk::sync_storage::{
 use crate::netdisk::NetdiskRuntime;
 use rand::RngCore;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
-use std::collections::HashMap;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 
 pub const PAIR_TTL_SEC: u32 = 300; // 5 minutes
 pub const PAIR_CLOCK_SKEW_TOLERANCE_MS: i64 = 30_000;
@@ -272,7 +287,9 @@ impl From<SyncStateV1> for SyncStateV2 {
 }
 
 /// Pairing code record persisted in `/地道影视同步/auv_sync_pair.json` (valid for 5 minutes).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// In v3 zero-plaintext pairing, `code` is always `""` on Netdisk; `code_verifier` + `host_signature`
+/// authenticate the 6-digit pairing offer without ever writing the plaintext code to Netdisk.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PairingCodeRecord {
     #[serde(default)]
@@ -293,6 +310,26 @@ pub struct PairingCodeRecord {
     pub claimed_by_device_id: Option<String>,
     #[serde(default, deserialize_with = "deserialize_opt_num_as_i64")]
     pub claimed_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pair_salt: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host_sign_public_key: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host_enc_public_key: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub code_verifier: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host_signature: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub claimer_sign_public_key: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub claimer_enc_public_key: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub claimer_code_proof: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimer_delegation: Option<DeviceTrustDelegation>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -914,6 +951,398 @@ async fn write_remote_pair_record(
     write_sync_file(rt, provider, SYNC_PAIR_FILE_NAME, &json_text).await
 }
 
+async fn read_remote_ai_vault(
+    rt: &NetdiskRuntime,
+    provider: CloudProvider,
+) -> AuvResult<Option<AiKeyVaultV1>> {
+    let Some(raw) = read_sync_file(rt, provider, SYNC_AI_VAULT_FILE_NAME).await? else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let parsed: AiKeyVaultV1 = match serde_json::from_str::<AiKeyVaultV1>(trimmed) {
+        Ok(v) if !v.group_id.trim().is_empty() => v,
+        _ => return Ok(None),
+    };
+    Ok(Some(parsed))
+}
+
+async fn write_remote_ai_vault(
+    rt: &NetdiskRuntime,
+    provider: CloudProvider,
+    vault: &AiKeyVaultV1,
+) -> AuvResult<()> {
+    let json_text = serde_json::to_string(vault).map_err(|e| AuvError::Parse(e.to_string()))?;
+    write_sync_file(rt, provider, SYNC_AI_VAULT_FILE_NAME, &json_text).await
+}
+
+fn pair_record_matches_code(rec: &PairingCodeRecord, clean_code: &str) -> bool {
+    if !rec.code_verifier.trim().is_empty() {
+        if rec.pair_salt.trim().is_empty()
+            || rec.host_sign_public_key.trim().is_empty()
+            || rec.host_enc_public_key.trim().is_empty()
+        {
+            return false;
+        }
+        let derived = derive_pair_code_verifier_hex(
+            clean_code,
+            &rec.pair_salt,
+            &rec.group_id,
+            &rec.host_device_id,
+            &rec.host_sign_public_key,
+            &rec.host_enc_public_key,
+        );
+        constant_time_eq_hex(&derived, &rec.code_verifier)
+    } else {
+        rec.code.trim() == clean_code
+    }
+}
+
+fn verify_pair_offer_or_err(rec: &PairingCodeRecord, clean_code: &str) -> AuvResult<()> {
+    if !rec.code_verifier.trim().is_empty() {
+        if rec.session_id.trim().is_empty()
+            || rec.pair_salt.trim().is_empty()
+            || !is_valid_p256_uncompressed_pubkey(&rec.host_sign_public_key)
+            || !is_valid_p256_uncompressed_pubkey(&rec.host_enc_public_key)
+            || rec.host_signature.trim().is_empty()
+        {
+            return Err(AuvError::Other(
+                "匹配码安全凭证不完整，请在原设备重新获取".to_string(),
+            ));
+        }
+        let offer_msg = build_pair_offer_sign_message(
+            &rec.session_id,
+            &rec.pair_salt,
+            &rec.group_id,
+            &rec.host_device_id,
+            &rec.host_sign_public_key,
+            &rec.host_enc_public_key,
+            &rec.code_verifier,
+            rec.expires_at,
+        );
+        if !verify_signature_p256(&rec.host_sign_public_key, &offer_msg, &rec.host_signature) {
+            return Err(AuvError::Other(
+                "匹配码数字签名校验失败，请在原设备重新获取".to_string(),
+            ));
+        }
+        let derived = derive_pair_code_verifier_hex(
+            clean_code,
+            &rec.pair_salt,
+            &rec.group_id,
+            &rec.host_device_id,
+            &rec.host_sign_public_key,
+            &rec.host_enc_public_key,
+        );
+        if !constant_time_eq_hex(&derived, &rec.code_verifier) {
+            return Err(AuvError::Other(
+                "匹配码不正确，请核对两台设备是否选择了同一网盘及最新 6 位数字".to_string(),
+            ));
+        }
+        Ok(())
+    } else if rec.code.trim() == clean_code {
+        Ok(())
+    } else {
+        Err(AuvError::Other(
+            "匹配码不正确，请核对两台设备是否选择了同一网盘及最新 6 位数字".to_string(),
+        ))
+    }
+}
+
+async fn try_finalize_pending_host_pair_claim(
+    rt: &NetdiskRuntime,
+    provider: CloudProvider,
+    group_id: &str,
+    host_device: &SyncedDeviceInfo,
+    preloaded_pair: Option<&PairingCodeRecord>,
+    known_devices: &[SyncedDeviceInfo],
+    now_ms: i64,
+) -> Option<(Vec<VaultDevicePublicEntry>, Vec<DeviceTrustDelegation>)> {
+    let active_secret =
+        load_active_host_pair_secret(rt.store.as_ref(), Some(&host_device.device_id))?;
+    if active_secret.group_id != group_id {
+        return None;
+    }
+
+    let owned_pair;
+    let pair_rec = match preloaded_pair {
+        Some(p) => p,
+        None => {
+            owned_pair = read_remote_pair_record(rt, provider).await.ok().flatten()?;
+            &owned_pair
+        }
+    };
+
+    let claimer_id = pair_rec
+        .claimed_by_device_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    if pair_rec.session_id != active_secret.session_id || claimer_id == host_device.device_id {
+        return None;
+    }
+
+    // Strictly single-use: consume and delete the host secret immediately
+    clear_active_host_pair_secret(rt.store.as_ref(), Some(&host_device.device_id));
+
+    if !is_valid_p256_uncompressed_pubkey(&pair_rec.claimer_sign_public_key)
+        || !is_valid_p256_uncompressed_pubkey(&pair_rec.claimer_enc_public_key)
+        || pair_rec.claimer_code_proof.trim().is_empty()
+    {
+        return None;
+    }
+    let claimer_del = pair_rec.claimer_delegation.as_ref()?;
+
+    let expected_proof = compute_pair_claim_proof_hex(
+        &active_secret.proof_key_hex,
+        &active_secret.session_id,
+        &active_secret.group_id,
+        &host_device.device_id,
+        &active_secret.host_sign_public_key,
+        claimer_id,
+        &pair_rec.claimer_sign_public_key,
+        &pair_rec.claimer_enc_public_key,
+    )
+    .ok()?;
+
+    if !constant_time_eq_hex(&expected_proof, &pair_rec.claimer_code_proof) {
+        return None;
+    }
+
+    if claimer_del.group_id != group_id
+        || claimer_del.issuer_device_id != claimer_id
+        || claimer_del.issuer_sign_public_key != pair_rec.claimer_sign_public_key
+        || claimer_del.subject_device_id != host_device.device_id
+        || claimer_del.subject_sign_public_key != active_secret.host_sign_public_key
+        || !verify_trust_delegation(claimer_del)
+    {
+        return None;
+    }
+
+    let host_identity =
+        get_or_create_local_identity(rt.store.as_ref(), &host_device.device_id, now_ms);
+    let host_del = create_trust_delegation(
+        group_id,
+        &host_identity,
+        claimer_id,
+        &pair_rec.claimer_sign_public_key,
+        &pair_rec.claimer_enc_public_key,
+        now_ms,
+    )
+    .ok()?;
+
+    let matched_peer = known_devices.iter().find(|d| d.device_id == claimer_id);
+    let extra_devices = vec![
+        VaultDevicePublicEntry {
+            device_id: host_device.device_id.clone(),
+            device_name: host_device.name.clone(),
+            platform: host_device.platform.clone(),
+            sign_public_key: host_identity.sign_public_key,
+            enc_public_key: host_identity.enc_public_key,
+            added_at: now_ms,
+        },
+        VaultDevicePublicEntry {
+            device_id: claimer_id.to_string(),
+            device_name: matched_peer
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| "已关联设备".to_string()),
+            platform: matched_peer
+                .map(|d| d.platform.clone())
+                .unwrap_or_else(|| "mobile".to_string()),
+            sign_public_key: pair_rec.claimer_sign_public_key.clone(),
+            enc_public_key: pair_rec.claimer_enc_public_key.clone(),
+            added_at: pair_rec.claimed_at.unwrap_or(now_ms),
+        },
+    ];
+    let extra_delegations = vec![host_del, claimer_del.clone()];
+    Some((extra_devices, extra_delegations))
+}
+
+pub async fn sync_ai_key_vault_internal(
+    rt: &NetdiskRuntime,
+    provider: CloudProvider,
+    group_id: &str,
+    self_device: &SyncedDeviceInfo,
+    extra_devices: &[VaultDevicePublicEntry],
+    extra_delegations: &[DeviceTrustDelegation],
+    force_push_local_config: bool,
+) -> AuvResult<Option<AiKeyVaultV1>> {
+    let clean_gid = group_id.trim();
+    if clean_gid.is_empty() {
+        return Ok(None);
+    }
+    let now = now_unix_ms();
+    let self_identity =
+        get_or_create_local_identity(rt.store.as_ref(), &self_device.device_id, now);
+    let mut local_config = load_local_encrypted_ai_config(rt.store.as_ref(), &self_identity);
+
+    let remote_raw = read_remote_ai_vault(rt, provider).await?;
+    let remote_vault = remote_raw.filter(|v| v.group_id.trim() == clean_gid);
+    let has_extra_trust = !extra_devices.is_empty() || !extra_delegations.is_empty();
+
+    if remote_vault.is_none() && local_config.is_none() && !has_extra_trust {
+        return Ok(None);
+    }
+
+    let self_entry = VaultDevicePublicEntry {
+        device_id: self_device.device_id.clone(),
+        device_name: self_device.name.clone(),
+        platform: self_device.platform.clone(),
+        sign_public_key: self_identity.sign_public_key.clone(),
+        enc_public_key: self_identity.enc_public_key.clone(),
+        added_at: now,
+    };
+
+    let base_vault = remote_vault
+        .clone()
+        .unwrap_or_else(|| AiKeyVaultV1::empty(clean_gid, now));
+    let mut incoming_devices = Vec::with_capacity(1 + extra_devices.len());
+    incoming_devices.push(self_entry);
+    incoming_devices.extend_from_slice(extra_devices);
+
+    let merged_devices = merge_vault_devices(&base_vault.devices, &incoming_devices);
+    let merged_delegations = merge_vault_delegations(&base_vault.delegations, extra_delegations);
+    let merged_revocations = base_vault.revocations.clone();
+
+    let trusted_peers = resolve_trusted_peers_from_self(
+        clean_gid,
+        &self_identity,
+        &merged_delegations,
+        &merged_revocations,
+    );
+    let trusted_sign_keys: HashSet<String> = trusted_peers
+        .values()
+        .map(|p| p.sign_public_key.clone())
+        .collect();
+
+    let mut valid_clear_at: i64 = 0;
+    let mut valid_clear_notice = None;
+    if let Some(ref notice) = base_vault.clear_notice {
+        if verify_signed_ai_clear_notice(notice, clean_gid, &trusted_sign_keys) {
+            valid_clear_at = notice.cleared_at;
+            valid_clear_notice = Some(notice.clone());
+        }
+    }
+
+    let remote_decrypted = base_vault
+        .envelopes
+        .get(&self_device.device_id)
+        .and_then(|env| open_ai_config_envelope(clean_gid, &self_identity, env, &trusted_sign_keys));
+
+    let mut effective_config = local_config.clone();
+    if let Some(ref rem_cfg) = remote_decrypted {
+        if rem_cfg.updated_at > valid_clear_at {
+            let is_newer = effective_config
+                .as_ref()
+                .map(|loc| rem_cfg.updated_at > loc.updated_at)
+                .unwrap_or(true);
+            if is_newer {
+                let _ = save_local_encrypted_ai_config(rt.store.as_ref(), &self_identity, rem_cfg);
+                local_config = Some(rem_cfg.clone());
+                effective_config = Some(rem_cfg.clone());
+            }
+        }
+    }
+
+    if valid_clear_at > 0
+        && effective_config
+            .as_ref()
+            .map(|cfg| valid_clear_at >= cfg.updated_at)
+            .unwrap_or(true)
+    {
+        if local_config.is_some() {
+            clear_local_encrypted_ai_config(rt.store.as_ref(), Some(&self_identity.device_id));
+        }
+        effective_config = None;
+    }
+
+    let mut should_write =
+        has_extra_trust || (remote_vault.is_none() && effective_config.is_some());
+    let mut next_envelopes: HashMap<String, EncryptedAiKeyEnvelope> = base_vault.envelopes.clone();
+    let mut next_config_updated_at = base_vault.config_updated_at;
+    let mut next_config_author_id = base_vault.config_author_device_id.clone();
+
+    if let Some(ref active_cfg) = effective_config {
+        if active_cfg.updated_at > valid_clear_at {
+            let is_newer_cfg =
+                force_push_local_config || active_cfg.updated_at > base_vault.config_updated_at;
+            if is_newer_cfg {
+                next_envelopes.clear();
+                for peer in trusted_peers.values() {
+                    let env = seal_ai_config_envelope(
+                        clean_gid,
+                        &self_identity,
+                        &peer.device_id,
+                        &peer.enc_public_key,
+                        active_cfg,
+                        active_cfg.updated_at,
+                    )?;
+                    next_envelopes.insert(peer.device_id.clone(), env);
+                }
+                next_config_updated_at = active_cfg.updated_at;
+                next_config_author_id = self_identity.device_id.clone();
+                valid_clear_notice = None;
+                should_write = true;
+            } else {
+                for peer in trusted_peers.values() {
+                    let needs_heal = match next_envelopes.get(&peer.device_id) {
+                        Some(env) => {
+                            env.recipient_enc_public_key != peer.enc_public_key
+                                || env.updated_at < active_cfg.updated_at
+                        }
+                        None => true,
+                    };
+                    if needs_heal {
+                        let env = seal_ai_config_envelope(
+                            clean_gid,
+                            &self_identity,
+                            &peer.device_id,
+                            &peer.enc_public_key,
+                            active_cfg,
+                            active_cfg.updated_at,
+                        )?;
+                        next_envelopes.insert(peer.device_id.clone(), env);
+                        if active_cfg.updated_at > next_config_updated_at {
+                            next_config_updated_at = active_cfg.updated_at;
+                            next_config_author_id = self_identity.device_id.clone();
+                        }
+                        should_write = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let next_vault = AiKeyVaultV1 {
+        schema_version: 1,
+        group_id: clean_gid.to_string(),
+        version: if should_write {
+            base_vault.version.saturating_add(1)
+        } else {
+            base_vault.version
+        },
+        updated_at: if should_write {
+            now
+        } else {
+            base_vault.updated_at
+        },
+        config_updated_at: next_config_updated_at,
+        config_author_device_id: next_config_author_id,
+        clear_notice: valid_clear_notice,
+        devices: merged_devices,
+        delegations: merged_delegations,
+        revocations: merged_revocations,
+        envelopes: next_envelopes,
+    };
+
+    if should_write {
+        write_remote_ai_vault(rt, provider, &next_vault).await?;
+    }
+
+    Ok(Some(next_vault))
+}
+
 /// Generates a 5-minute 6-digit pairing code (leading `0` allowed), merges/pushes `auv_sync_state.json`
 /// with `self_device` included, and writes `auv_sync_pair.json` to the selected netdisk.
 pub async fn create_netdisk_pairing_code(
@@ -974,8 +1403,50 @@ pub async fn create_netdisk_pairing_code(
 
     let code = generate_pairing_code();
     let expires_at_ms = resolve_pairing_expires_at_ms(None, now);
+    let self_identity =
+        get_or_create_local_identity(rt.store.as_ref(), &self_dev.device_id, now);
+    let session_id = generate_group_id();
+    let pair_salt = generate_group_id();
+    let code_verifier = derive_pair_code_verifier_hex(
+        &code,
+        &pair_salt,
+        &group_id,
+        &self_dev.device_id,
+        &self_identity.sign_public_key,
+        &self_identity.enc_public_key,
+    );
+    let proof_key_hex = derive_pair_proof_key_hex(&code, &pair_salt, &session_id);
+    let offer_msg = build_pair_offer_sign_message(
+        &session_id,
+        &pair_salt,
+        &group_id,
+        &self_dev.device_id,
+        &self_identity.sign_public_key,
+        &self_identity.enc_public_key,
+        &code_verifier,
+        expires_at_ms,
+    );
+    let host_signature = sign_message_p256(&self_identity.sign_private_scalar, &offer_msg)?;
+
+    save_active_host_pair_secret(
+        rt.store.as_ref(),
+        &ActiveHostPairSecret {
+            session_id: session_id.clone(),
+            pair_salt: pair_salt.clone(),
+            group_id: group_id.clone(),
+            host_device_id: self_dev.device_id.clone(),
+            host_sign_public_key: self_identity.sign_public_key.clone(),
+            host_enc_public_key: self_identity.enc_public_key.clone(),
+            proof_key_hex,
+            expires_at: expires_at_ms,
+        },
+    );
+
+    let has_local_ai = load_local_encrypted_ai_config(rt.store.as_ref(), &self_identity).is_some();
+
+    // Zero-plaintext pairing offer: `code` is empty on Netdisk!
     let pair_rec = PairingCodeRecord {
-        code: code.clone(),
+        code: String::new(),
         group_id: group_id.clone(),
         host_device_id: self_dev.device_id.clone(),
         host_device_name: self_dev.name.clone(),
@@ -984,6 +1455,16 @@ pub async fn create_netdisk_pairing_code(
         expires_at: expires_at_ms,
         claimed_by_device_id: None,
         claimed_at: None,
+        session_id,
+        pair_salt,
+        host_sign_public_key: self_identity.sign_public_key,
+        host_enc_public_key: self_identity.enc_public_key,
+        code_verifier,
+        host_signature,
+        claimer_sign_public_key: String::new(),
+        claimer_enc_public_key: String::new(),
+        claimer_code_proof: String::new(),
+        claimer_delegation: None,
     };
 
     // Commit state and pair record concurrently to halve netdisk round-trip latency
@@ -991,6 +1472,10 @@ pub async fn create_netdisk_pairing_code(
         write_remote_state(rt, provider, &next_state),
         write_remote_pair_record(rt, provider, &pair_rec),
     )?;
+
+    if has_local_ai {
+        let _ = sync_ai_key_vault_internal(rt, provider, &group_id, &self_dev, &[], &[], false).await;
+    }
 
     Ok(NetdiskPairingCreateResult {
         code,
@@ -1035,20 +1520,55 @@ pub async fn poll_netdisk_pairing_status(
         .unwrap_or_else(|| target_gid.to_string());
 
     if let Some(rec) = pair_rec {
-        if rec.code.trim() == clean_code {
+        if pair_record_matches_code(&rec, &clean_code) {
             if let Some(ref claimer_id) = rec.claimed_by_device_id {
                 if !claimer_id.trim().is_empty() {
+                    let resolved_gid = if !rec.group_id.is_empty() {
+                        rec.group_id.clone()
+                    } else {
+                        effective_gid.clone()
+                    };
+                    if !rec.host_device_id.trim().is_empty() {
+                        let host_dev = devices
+                            .iter()
+                            .find(|d| d.device_id == rec.host_device_id)
+                            .cloned()
+                            .unwrap_or(SyncedDeviceInfo {
+                                device_id: rec.host_device_id.clone(),
+                                name: rec.host_device_name.clone(),
+                                platform: rec.host_platform.clone(),
+                                paired_at: rec.created_at,
+                                last_seen_at: now,
+                            });
+                        let finalized = try_finalize_pending_host_pair_claim(
+                            rt,
+                            provider,
+                            &resolved_gid,
+                            &host_dev,
+                            Some(&rec),
+                            &devices,
+                            now,
+                        )
+                        .await;
+                        let (extra_devs, extra_dels) = finalized.unwrap_or_default();
+                        let _ = sync_ai_key_vault_internal(
+                            rt,
+                            provider,
+                            &resolved_gid,
+                            &host_dev,
+                            &extra_devs,
+                            &extra_dels,
+                            false,
+                        )
+                        .await;
+                    }
                     return Ok(NetdiskPairingPollResult {
                         status: "claimed".to_string(),
                         claimed: true,
                         expired: false,
                         claimed_by_device_id: Some(claimer_id.trim().to_string()),
                         claimed_at: rec.claimed_at,
-                        group_id: if !rec.group_id.is_empty() {
-                            rec.group_id
-                        } else {
-                            effective_gid
-                        },
+                        group_id: resolved_gid,
                         state_version,
                         devices,
                         state: state_for_group,
@@ -1162,11 +1682,7 @@ pub async fn claim_netdisk_pairing_code(
             )
         })?;
 
-    if pair_rec.code.trim() != code {
-        return Err(AuvError::Other(
-            "匹配码不正确，请核对两台设备是否选择了同一网盘及最新 6 位数字".to_string(),
-        ));
-    }
+    verify_pair_offer_or_err(&pair_rec, &code)?;
 
     if let Some(ref existing_claimer) = pair_rec.claimed_by_device_id {
         let trimmed_claimer = existing_claimer.trim();
@@ -1289,12 +1805,82 @@ pub async fn claim_netdisk_pairing_code(
 
     upsert_device(&mut final_state.devices, &self_dev, now);
 
-    // Write merged state first, then mark pair record as claimed
+    // Build Claimer's cryptographic proof & delegation stamp on Host when Host used v3 crypto pairing
+    let mut extra_vault_devices = Vec::new();
+    let mut extra_vault_delegations = Vec::new();
+    if !pair_rec.code_verifier.trim().is_empty()
+        && !pair_rec.session_id.trim().is_empty()
+        && !pair_rec.pair_salt.trim().is_empty()
+        && !pair_rec.host_sign_public_key.trim().is_empty()
+        && !pair_rec.host_enc_public_key.trim().is_empty()
+    {
+        let self_identity =
+            get_or_create_local_identity(rt.store.as_ref(), &self_dev.device_id, now);
+        let proof_key_hex =
+            derive_pair_proof_key_hex(&code, &pair_rec.pair_salt, &pair_rec.session_id);
+        let claimer_proof = compute_pair_claim_proof_hex(
+            &proof_key_hex,
+            &pair_rec.session_id,
+            &group_id,
+            &pair_rec.host_device_id,
+            &pair_rec.host_sign_public_key,
+            &self_dev.device_id,
+            &self_identity.sign_public_key,
+            &self_identity.enc_public_key,
+        )?;
+        let claimer_del = create_trust_delegation(
+            &group_id,
+            &self_identity,
+            &pair_rec.host_device_id,
+            &pair_rec.host_sign_public_key,
+            &pair_rec.host_enc_public_key,
+            now,
+        )?;
+
+        pair_rec.code.clear();
+        pair_rec.claimer_sign_public_key = self_identity.sign_public_key.clone();
+        pair_rec.claimer_enc_public_key = self_identity.enc_public_key.clone();
+        pair_rec.claimer_code_proof = claimer_proof;
+        pair_rec.claimer_delegation = Some(claimer_del.clone());
+
+        extra_vault_devices.push(VaultDevicePublicEntry {
+            device_id: pair_rec.host_device_id.clone(),
+            device_name: pair_rec.host_device_name.clone(),
+            platform: pair_rec.host_platform.clone(),
+            sign_public_key: pair_rec.host_sign_public_key.clone(),
+            enc_public_key: pair_rec.host_enc_public_key.clone(),
+            added_at: pair_rec.created_at,
+        });
+        extra_vault_devices.push(VaultDevicePublicEntry {
+            device_id: self_dev.device_id.clone(),
+            device_name: self_dev.name.clone(),
+            platform: self_dev.platform.clone(),
+            sign_public_key: self_identity.sign_public_key,
+            enc_public_key: self_identity.enc_public_key,
+            added_at: now,
+        });
+        extra_vault_delegations.push(claimer_del);
+    }
+
+    // Write merged state first, then mark pair record as claimed, then sync AI key vault
     write_remote_state(rt, provider, &final_state).await?;
     pair_rec.group_id = group_id.clone();
     pair_rec.claimed_by_device_id = Some(self_dev.device_id.clone());
     pair_rec.claimed_at = Some(now);
     write_remote_pair_record(rt, provider, &pair_rec).await?;
+
+    if !extra_vault_delegations.is_empty() {
+        let _ = sync_ai_key_vault_internal(
+            rt,
+            provider,
+            &group_id,
+            &self_dev,
+            &extra_vault_devices,
+            &extra_vault_delegations,
+            false,
+        )
+        .await;
+    }
 
     Ok(NetdiskPairingClaimResult {
         status: "paired".to_string(),
@@ -1451,6 +2037,28 @@ pub async fn sync_netdisk_now(
         merged.updated_at = remote_state.updated_at.max(merged.updated_at);
     }
 
+    let finalized = try_finalize_pending_host_pair_claim(
+        rt,
+        provider,
+        &group_id,
+        &self_dev,
+        None,
+        &merged.devices,
+        now,
+    )
+    .await;
+    let (extra_devs, extra_dels) = finalized.unwrap_or_default();
+    let _ = sync_ai_key_vault_internal(
+        rt,
+        provider,
+        &group_id,
+        &self_dev,
+        &extra_devs,
+        &extra_dels,
+        false,
+    )
+    .await;
+
     Ok(NetdiskSyncResult {
         removed: false,
         pushed: should_push,
@@ -1506,10 +2114,135 @@ pub async fn remove_netdisk_device(
     let removed = remote_state.devices.len() < before_len;
 
     if removed {
+        let now = now_unix_ms();
         remote_state.schema_version = 2;
         remote_state.version = remote_state.version.saturating_add(1);
-        remote_state.updated_at = now_unix_ms().max(remote_state.updated_at);
+        remote_state.updated_at = now.max(remote_state.updated_at);
         write_remote_state(rt, provider, &remote_state).await?;
+
+        // If a remaining local device on this host kicked `target_id`, revoke `target_id` in `auv_ai_vault.json`
+        let local_owner_identity = remote_state
+            .devices
+            .iter()
+            .filter(|d| d.device_id.trim() != target_id)
+            .find_map(|d| load_existing_local_identity(rt.store.as_ref(), &d.device_id));
+
+        if let Some(self_identity) = local_owner_identity {
+            if let Ok(Some(remote_vault)) = read_remote_ai_vault(rt, provider).await {
+                if remote_vault.group_id.trim() == remote_state.group_id.trim() {
+                    let gid = remote_state.group_id.trim();
+                    let trusted_before = resolve_trusted_peers_from_self(
+                        gid,
+                        &self_identity,
+                        &remote_vault.delegations,
+                        &remote_vault.revocations,
+                    );
+                    let revoked_sign_pub = trusted_before
+                        .get(target_id)
+                        .map(|p| p.sign_public_key.clone())
+                        .or_else(|| {
+                            remote_vault
+                                .devices
+                                .iter()
+                                .find(|d| d.device_id == target_id)
+                                .map(|d| d.sign_public_key.clone())
+                        })
+                        .unwrap_or_default();
+
+                    if !revoked_sign_pub.is_empty()
+                        && revoked_sign_pub != self_identity.sign_public_key
+                    {
+                        let mut bridge_dels = Vec::new();
+                        for survivor in trusted_before.values() {
+                            if survivor.device_id != self_identity.device_id
+                                && survivor.device_id != target_id
+                                && survivor.sign_public_key != revoked_sign_pub
+                            {
+                                if let Ok(d) = create_trust_delegation(
+                                    gid,
+                                    &self_identity,
+                                    &survivor.device_id,
+                                    &survivor.sign_public_key,
+                                    &survivor.enc_public_key,
+                                    now,
+                                ) {
+                                    bridge_dels.push(d);
+                                }
+                            }
+                        }
+
+                        if let Ok(rev) = create_trust_revocation(
+                            gid,
+                            &self_identity,
+                            target_id,
+                            &revoked_sign_pub,
+                            now,
+                        ) {
+                            let next_dels =
+                                merge_vault_delegations(&remote_vault.delegations, &bridge_dels);
+                            let next_revs =
+                                merge_vault_revocations(&remote_vault.revocations, &[rev]);
+                            let trusted_after = resolve_trusted_peers_from_self(
+                                gid,
+                                &self_identity,
+                                &next_dels,
+                                &next_revs,
+                            );
+                            let local_cfg =
+                                load_local_encrypted_ai_config(rt.store.as_ref(), &self_identity);
+                            let mut next_envs = HashMap::new();
+                            if let Some(ref cfg) = local_cfg {
+                                for survivor in trusted_after.values() {
+                                    if let Ok(env) = seal_ai_config_envelope(
+                                        gid,
+                                        &self_identity,
+                                        &survivor.device_id,
+                                        &survivor.enc_public_key,
+                                        cfg,
+                                        now,
+                                    ) {
+                                        next_envs.insert(survivor.device_id.clone(), env);
+                                    }
+                                }
+                            } else {
+                                for (dev_id, env) in &remote_vault.envelopes {
+                                    if dev_id != target_id && trusted_after.contains_key(dev_id) {
+                                        next_envs.insert(dev_id.clone(), env.clone());
+                                    }
+                                }
+                            }
+
+                            let updated_vault = AiKeyVaultV1 {
+                                schema_version: 1,
+                                group_id: gid.to_string(),
+                                version: remote_vault.version.saturating_add(1),
+                                updated_at: now,
+                                config_updated_at: if local_cfg.is_some() {
+                                    remote_vault.config_updated_at.max(now)
+                                } else {
+                                    remote_vault.config_updated_at
+                                },
+                                config_author_device_id: if local_cfg.is_some() {
+                                    self_identity.device_id.clone()
+                                } else {
+                                    remote_vault.config_author_device_id.clone()
+                                },
+                                clear_notice: remote_vault.clear_notice.clone(),
+                                devices: remote_vault
+                                    .devices
+                                    .into_iter()
+                                    .filter(|d| d.device_id != target_id)
+                                    .collect(),
+                                delegations: next_dels,
+                                revocations: next_revs,
+                                envelopes: next_envs,
+                            };
+                            let _ = write_remote_ai_vault(rt, provider, &updated_vault).await;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     Ok(NetdiskRemoveDeviceResult {
@@ -1518,6 +2251,321 @@ pub async fn remove_netdisk_device(
         version: remote_state.version,
         devices: remote_state.devices,
     })
+}
+
+// ---------------------------------------------------------------------------
+// High-Level AI Provider Config & Multi-Device E2EE Key Vault APIs (Rust Core)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiConnectionTestResult {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub model: String,
+    pub reply_preview: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+pub async fn get_ai_vault_status(
+    rt: &NetdiskRuntime,
+    self_device: &SyncedDeviceInfo,
+    sync_provider: Option<CloudProvider>,
+    group_id: &str,
+) -> AuvResult<AiVaultStatusSummary> {
+    let now = now_unix_ms();
+    let self_dev = ensure_valid_self_device(self_device, now)?;
+    let self_identity = get_or_create_local_identity(rt.store.as_ref(), &self_dev.device_id, now);
+    let config = load_local_encrypted_ai_config(rt.store.as_ref(), &self_identity);
+    let masked = config
+        .as_ref()
+        .map(|c| mask_api_key(&c.api_key))
+        .unwrap_or_default();
+    let short_id = format_pubkey_short_id(&self_identity.sign_public_key);
+
+    let mut trusted_ids = vec![self_identity.device_id.clone()];
+    let mut synced_with_netdisk = false;
+    let clean_gid = group_id.trim();
+
+    if let Some(prov) = sync_provider {
+        if is_supported_sync_provider(prov) && !clean_gid.is_empty() {
+            if let Ok(Some(vault)) = read_remote_ai_vault(rt, prov).await {
+                if vault.group_id.trim() == clean_gid {
+                    let peers = resolve_trusted_peers_from_self(
+                        clean_gid,
+                        &self_identity,
+                        &vault.delegations,
+                        &vault.revocations,
+                    );
+                    trusted_ids = peers.into_keys().collect();
+                    trusted_ids.sort();
+                    synced_with_netdisk = vault.envelopes.contains_key(&self_dev.device_id);
+                }
+            }
+        }
+    }
+
+    Ok(AiVaultStatusSummary {
+        configured: config.is_some(),
+        config,
+        masked_api_key: masked,
+        public_key_short_id: short_id,
+        sign_public_key: self_identity.sign_public_key,
+        enc_public_key: self_identity.enc_public_key,
+        trusted_device_count: trusted_ids.len(),
+        trusted_device_ids: trusted_ids,
+        synced_with_netdisk,
+    })
+}
+
+pub async fn save_and_sync_ai_provider_config(
+    rt: &NetdiskRuntime,
+    raw_config: &AiProviderConfig,
+    self_device: &SyncedDeviceInfo,
+    sync_provider: Option<CloudProvider>,
+    group_id: &str,
+) -> AuvResult<AiVaultStatusSummary> {
+    let now = now_unix_ms();
+    let self_dev = ensure_valid_self_device(self_device, now)?;
+    let mut input = raw_config.clone();
+    if input.updated_at <= 0 {
+        input.updated_at = now;
+    }
+    let clean = sanitize_ai_provider_config(&input, now)
+        .ok_or_else(|| AuvError::Parse("请填写有效的 API Key".to_string()))?;
+    if clean.base_url.trim().is_empty() {
+        return Err(AuvError::Parse("请填写模型服务 Base URL".to_string()));
+    }
+    if clean.model.trim().is_empty() {
+        return Err(AuvError::Parse("请填写模型名称".to_string()));
+    }
+
+    let self_identity = get_or_create_local_identity(rt.store.as_ref(), &self_dev.device_id, now);
+    save_local_encrypted_ai_config(rt.store.as_ref(), &self_identity, &clean)?;
+
+    let clean_gid = group_id.trim();
+    if let Some(prov) = sync_provider {
+        if is_supported_sync_provider(prov) && !clean_gid.is_empty() {
+            let finalized = try_finalize_pending_host_pair_claim(
+                rt,
+                prov,
+                clean_gid,
+                &self_dev,
+                None,
+                &[],
+                now,
+            )
+            .await;
+            let (extra_devs, extra_dels) = finalized.unwrap_or_default();
+            let _ = sync_ai_key_vault_internal(
+                rt,
+                prov,
+                clean_gid,
+                &self_dev,
+                &extra_devs,
+                &extra_dels,
+                true,
+            )
+            .await?;
+        }
+    }
+
+    get_ai_vault_status(rt, &self_dev, sync_provider, clean_gid).await
+}
+
+pub async fn clear_and_sync_ai_provider_config(
+    rt: &NetdiskRuntime,
+    self_device: &SyncedDeviceInfo,
+    sync_provider: Option<CloudProvider>,
+    group_id: &str,
+) -> AuvResult<AiVaultStatusSummary> {
+    let now = now_unix_ms();
+    let self_dev = ensure_valid_self_device(self_device, now)?;
+    let self_identity = get_or_create_local_identity(rt.store.as_ref(), &self_dev.device_id, now);
+    clear_local_encrypted_ai_config(rt.store.as_ref(), Some(&self_identity.device_id));
+
+    let clean_gid = group_id.trim();
+    if let Some(prov) = sync_provider {
+        if is_supported_sync_provider(prov) && !clean_gid.is_empty() {
+            let base_vault = read_remote_ai_vault(rt, prov)
+                .await
+                .ok()
+                .flatten()
+                .filter(|v| v.group_id.trim() == clean_gid)
+                .unwrap_or_else(|| AiKeyVaultV1::empty(clean_gid, now));
+            let clear_notice = create_signed_ai_clear_notice(clean_gid, &self_identity, now)?;
+            let self_entry = VaultDevicePublicEntry {
+                device_id: self_dev.device_id.clone(),
+                device_name: self_dev.name.clone(),
+                platform: self_dev.platform.clone(),
+                sign_public_key: self_identity.sign_public_key.clone(),
+                enc_public_key: self_identity.enc_public_key.clone(),
+                added_at: now,
+            };
+            let next_vault = AiKeyVaultV1 {
+                schema_version: 1,
+                group_id: clean_gid.to_string(),
+                version: base_vault.version.saturating_add(1),
+                updated_at: now,
+                config_updated_at: now,
+                config_author_device_id: self_identity.device_id,
+                clear_notice: Some(clear_notice),
+                devices: merge_vault_devices(&base_vault.devices, &[self_entry]),
+                delegations: base_vault.delegations,
+                revocations: base_vault.revocations,
+                envelopes: HashMap::new(),
+            };
+            let _ = write_remote_ai_vault(rt, prov, &next_vault).await;
+        }
+    }
+
+    get_ai_vault_status(rt, &self_dev, sync_provider, clean_gid).await
+}
+
+pub async fn sync_ai_vault_now(
+    rt: &NetdiskRuntime,
+    provider: CloudProvider,
+    self_device: &SyncedDeviceInfo,
+    group_id: &str,
+) -> AuvResult<AiVaultStatusSummary> {
+    ensure_sync_provider(provider)?;
+    let now = now_unix_ms();
+    let self_dev = ensure_valid_self_device(self_device, now)?;
+    let clean_gid = group_id.trim();
+    if !clean_gid.is_empty() {
+        let finalized =
+            try_finalize_pending_host_pair_claim(rt, provider, clean_gid, &self_dev, None, &[], now)
+                .await;
+        let (extra_devs, extra_dels) = finalized.unwrap_or_default();
+        sync_ai_key_vault_internal(
+            rt,
+            provider,
+            clean_gid,
+            &self_dev,
+            &extra_devs,
+            &extra_dels,
+            false,
+        )
+        .await?;
+    }
+    get_ai_vault_status(rt, &self_dev, Some(provider), clean_gid).await
+}
+
+pub async fn test_ai_provider_connection(
+    transport: &dyn HttpTransport,
+    raw_config: &AiProviderConfig,
+) -> AuvResult<AiConnectionTestResult> {
+    let now = now_unix_ms();
+    let Some(clean) = sanitize_ai_provider_config(raw_config, now) else {
+        return Ok(AiConnectionTestResult {
+            ok: false,
+            latency_ms: 0,
+            model: String::new(),
+            reply_preview: String::new(),
+            error: Some("请先填写 API Key".to_string()),
+        });
+    };
+    if !clean.base_url.starts_with("http://") && !clean.base_url.starts_with("https://") {
+        return Ok(AiConnectionTestResult {
+            ok: false,
+            latency_ms: 0,
+            model: clean.model,
+            reply_preview: String::new(),
+            error: Some("请填写有效的 https:// 或 http:// 服务地址".to_string()),
+        });
+    }
+    if clean.model.is_empty() {
+        return Ok(AiConnectionTestResult {
+            ok: false,
+            latency_ms: 0,
+            model: String::new(),
+            reply_preview: String::new(),
+            error: Some("请填写模型名称".to_string()),
+        });
+    }
+
+    let endpoint = if clean.base_url.ends_with("/chat/completions") {
+        clean.base_url.clone()
+    } else {
+        format!("{}/chat/completions", clean.base_url.trim_end_matches('/'))
+    };
+
+    let payload = json!({
+        "model": clean.model,
+        "messages": [{ "role": "user", "content": "Reply with OK" }],
+        "max_tokens": 8,
+        "temperature": 0,
+        "stream": false
+    });
+
+    let mut req = HttpRequest::post_json(endpoint, payload.to_string());
+    req.timeout_ms = Some(12_000);
+    req.extra_headers
+        .insert("Authorization".to_string(), format!("Bearer {}", clean.api_key));
+
+    let started = now_unix_ms();
+    match transport.send(req).await {
+        Ok(resp) => {
+            let latency_ms = (now_unix_ms() - started).max(1) as u64;
+            let body_text = resp.text();
+            let parsed = serde_json::from_str::<Value>(&body_text).ok();
+            if resp.status < 200 || resp.status >= 300 {
+                let err_msg = parsed
+                    .as_ref()
+                    .and_then(|v| {
+                        v.pointer("/error/message")
+                            .and_then(|m| m.as_str())
+                            .or_else(|| v.get("error").and_then(|m| m.as_str()))
+                            .or_else(|| v.get("message").and_then(|m| m.as_str()))
+                    })
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("HTTP {}", resp.status));
+                let human = if resp.status == 401 || resp.status == 403 {
+                    format!("鉴权失败：{}", err_msg)
+                } else {
+                    format!("请求失败：{}", err_msg)
+                };
+                return Ok(AiConnectionTestResult {
+                    ok: false,
+                    latency_ms,
+                    model: clean.model,
+                    reply_preview: String::new(),
+                    error: Some(human),
+                });
+            }
+            let reply = parsed
+                .as_ref()
+                .and_then(|v| v.pointer("/choices/0/message/content"))
+                .and_then(|m| m.as_str())
+                .map(|s| s.trim().chars().take(40).collect::<String>())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "OK".to_string());
+            let actual_model = parsed
+                .as_ref()
+                .and_then(|v| v.get("model"))
+                .and_then(|m| m.as_str())
+                .map(str::to_string)
+                .unwrap_or(clean.model);
+            Ok(AiConnectionTestResult {
+                ok: true,
+                latency_ms,
+                model: actual_model,
+                reply_preview: reply,
+                error: None,
+            })
+        }
+        Err(err) => {
+            let latency_ms = (now_unix_ms() - started).max(1) as u64;
+            Ok(AiConnectionTestResult {
+                ok: false,
+                latency_ms,
+                model: clean.model,
+                reply_preview: String::new(),
+                error: Some(err.to_string()),
+            })
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1758,6 +2806,7 @@ mod tests {
             expires_at: base_now + ttl_ms,
             claimed_by_device_id: None,
             claimed_at: None,
+            ..Default::default()
         };
         assert!(!is_pairing_record_expired(&rec, base_now + ttl_ms));
         assert!(!is_pairing_record_expired(&rec, base_now + ttl_ms + 25_000));
@@ -2051,6 +3100,7 @@ mod tests {
             expires_at: now_unix_ms() - 100_000,
             claimed_by_device_id: None,
             claimed_at: None,
+            ..Default::default()
         };
         drive.files.lock().unwrap().insert(
             SYNC_PAIR_FILE_NAME.to_string(),
@@ -2276,5 +3326,413 @@ mod tests {
         oversized.history[0].episode_url = "https://cdn.example.com/".to_string() + &"a".repeat(2100);
         let merged_big = merge_sync_states(&oversized, &SyncStateV2::default(), true);
         assert!(merged_big.history[0].episode_url.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_ai_key_e2ee_transitive_trust_chain_revocation_and_five_hacker_attacks() {
+        let drive = Arc::new(InMemoryAliDrive::new());
+        // Use SEPARATE SecretStores per device so private keys are 100% isolated per physical device!
+        let make_isolated_rt = || {
+            let store = Arc::new(MemorySecretStore::new());
+            crate::host::save_credentials(
+                store.as_ref(),
+                &CloudCredentials {
+                    ali_refresh_token: "rt_shared_account".into(),
+                    ..Default::default()
+                },
+            );
+            NetdiskRuntime::new(
+                Arc::new(AliDriveTransport(drive.clone())),
+                store,
+                Arc::new(AtomicU16::new(0)),
+            )
+        };
+
+        let rt_phone = make_isolated_rt();
+        let rt_tv = make_isolated_rt();
+        let rt_tablet = make_isolated_rt();
+        let rt_hacker = make_isolated_rt();
+
+        let dev_phone = SyncedDeviceInfo {
+            device_id: "dev_phone".into(),
+            name: "iPhone 17 Pro".into(),
+            platform: "mobile".into(),
+            ..Default::default()
+        };
+        let dev_tv = SyncedDeviceInfo {
+            device_id: "dev_tv".into(),
+            name: "客厅索尼电视".into(),
+            platform: "tv".into(),
+            ..Default::default()
+        };
+        let dev_tablet = SyncedDeviceInfo {
+            device_id: "dev_tablet".into(),
+            name: "iPad Pro".into(),
+            platform: "mobile".into(),
+            ..Default::default()
+        };
+
+        // 1) Phone saves DeepSeek API Key locally, then creates a 6-digit pairing code for TV
+        let initial_cfg = AiProviderConfig {
+            provider_id: "deepseek".into(),
+            provider_label: "DeepSeek".into(),
+            base_url: "https://api.deepseek.com/v1".into(),
+            model: "deepseek-chat".into(),
+            api_key: "sk-deepseek-top-secret-key-v1".into(),
+            updated_at: 1_770_000_100_000,
+        };
+        let status_phone_0 =
+            save_and_sync_ai_provider_config(&rt_phone, &initial_cfg, &dev_phone, None, "")
+                .await
+                .unwrap();
+        assert!(status_phone_0.configured);
+
+        let pair_1 = create_netdisk_pairing_code(
+            &rt_phone,
+            CloudProvider::Ali,
+            &dev_phone,
+            &SyncStateV2::default(),
+        )
+        .await
+        .unwrap();
+        let group_id = pair_1.group_id.clone();
+
+        // Verify ZERO plaintext 6-digit code in `auv_sync_pair.json` on Netdisk!
+        let raw_pair_json = drive
+            .files
+            .lock()
+            .unwrap()
+            .get(SYNC_PAIR_FILE_NAME)
+            .cloned()
+            .unwrap();
+        assert!(
+            !raw_pair_json.contains(&pair_1.code),
+            "Plaintext 6-digit code leaked to Netdisk: {}",
+            raw_pair_json
+        );
+        let parsed_offer: PairingCodeRecord = serde_json::from_str(&raw_pair_json).unwrap();
+        assert_eq!(parsed_offer.code, "");
+        assert!(!parsed_offer.code_verifier.is_empty());
+        assert!(!parsed_offer.host_signature.is_empty());
+
+        // 2) TV claims Phone's 6-digit code -> Phone polls (stamps TV & seals envelope for TV) -> TV syncs & decrypts!
+        let claim_tv = claim_netdisk_pairing_code(
+            &rt_tv,
+            CloudProvider::Ali,
+            &pair_1.code,
+            &dev_tv,
+            &SyncStateV2::default(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(claim_tv.status, "paired");
+
+        let poll_phone =
+            poll_netdisk_pairing_status(&rt_phone, CloudProvider::Ali, &pair_1.code, &group_id)
+                .await
+                .unwrap();
+        assert!(poll_phone.claimed);
+
+        let status_tv_1 = sync_ai_vault_now(&rt_tv, CloudProvider::Ali, &dev_tv, &group_id)
+            .await
+            .unwrap();
+        assert!(status_tv_1.configured);
+        assert_eq!(
+            status_tv_1.config.as_ref().unwrap().api_key,
+            "sk-deepseek-top-secret-key-v1"
+        );
+        assert_eq!(status_tv_1.trusted_device_count, 2);
+
+        // Verify ZERO plaintext API key anywhere on Netdisk!
+        for (fname, content) in drive.files.lock().unwrap().iter() {
+            assert!(
+                !content.contains("sk-deepseek-top-secret-key-v1"),
+                "Plaintext API key leaked in Netdisk file {}: {}",
+                fname,
+                content
+            );
+        }
+
+        // 3) Phone is turned OFF for a month! TV pairs with Tablet (`TV ⇄ Tablet`)
+        let tv_state = claim_tv.merged_state.unwrap();
+        let pair_2 =
+            create_netdisk_pairing_code(&rt_tv, CloudProvider::Ali, &dev_tv, &tv_state)
+                .await
+                .unwrap();
+        assert_eq!(pair_2.group_id, group_id);
+
+        let claim_tablet = claim_netdisk_pairing_code(
+            &rt_tablet,
+            CloudProvider::Ali,
+            &pair_2.code,
+            &dev_tablet,
+            &SyncStateV2::default(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(claim_tablet.status, "paired");
+
+        let poll_tv =
+            poll_netdisk_pairing_status(&rt_tv, CloudProvider::Ali, &pair_2.code, &group_id)
+                .await
+                .unwrap();
+        assert!(poll_tv.claimed);
+
+        // Tablet immediately receives & decrypts the API Key via TV even while Phone is still powered off!
+        let status_tablet_1 =
+            sync_ai_vault_now(&rt_tablet, CloudProvider::Ali, &dev_tablet, &group_id)
+                .await
+                .unwrap();
+        assert!(status_tablet_1.configured);
+        assert_eq!(
+            status_tablet_1.config.as_ref().unwrap().api_key,
+            "sk-deepseek-top-secret-key-v1"
+        );
+        assert_eq!(status_tablet_1.trusted_device_count, 3);
+
+        // =====================================================================
+        // RED-TEAM HACKER ATTACKS (Attacker has stolen Netdisk Cookie + full OSS code!)
+        // =====================================================================
+        let hacker_1 = crate::ai_vault::generate_device_crypto_identity("dev_hacker_1", 1_770_000_200_000);
+        let hacker_2 = crate::ai_vault::generate_device_crypto_identity("dev_hacker_2", 1_770_000_200_000);
+
+        {
+            let raw_vault = drive
+                .files
+                .lock()
+                .unwrap()
+                .get(SYNC_AI_VAULT_FILE_NAME)
+                .cloned()
+                .unwrap();
+            let mut tampered_vault: AiKeyVaultV1 = serde_json::from_str(&raw_vault).unwrap();
+
+            let tv_pub_entry = tampered_vault
+                .devices
+                .iter()
+                .find(|d| d.device_id == "dev_tv")
+                .cloned()
+                .unwrap();
+            let phone_pub_entry = tampered_vault
+                .devices
+                .iter()
+                .find(|d| d.device_id == "dev_phone")
+                .cloned()
+                .unwrap();
+
+            // Attack 1: Passive ciphertext theft -> Hacker tries to open Phone's envelope with Hacker's private key
+            let phone_env = tampered_vault.envelopes.get("dev_phone").unwrap();
+            let mut all_keys = HashSet::new();
+            all_keys.insert(phone_env.author_sign_public_key.clone());
+            assert!(open_ai_config_envelope(&group_id, &hacker_1, phone_env, &all_keys).is_none());
+
+            // Attack 2: Unstamped public key injection (`dev_hacker_1` added to `devices[]` with missing envelope)
+            tampered_vault.devices.push(VaultDevicePublicEntry {
+                device_id: "dev_hacker_1".into(),
+                device_name: "Evil Clone".into(),
+                platform: "desktop".into(),
+                sign_public_key: hacker_1.sign_public_key.clone(),
+                enc_public_key: hacker_1.enc_public_key.clone(),
+                added_at: 1_770_000_200_000,
+            });
+
+            // Attack 3: Forged stamp claiming `dev_tv` endorsed `dev_hacker_1` (signed by `hacker_1` instead of `tv`)
+            let mut forged_del = create_trust_delegation(
+                &group_id,
+                &hacker_1,
+                "dev_hacker_1",
+                &hacker_1.sign_public_key,
+                &hacker_1.enc_public_key,
+                1_770_000_201_000,
+            )
+            .unwrap();
+            forged_del.issuer_device_id = "dev_tv".into();
+            forged_del.issuer_sign_public_key = tv_pub_entry.sign_public_key.clone();
+            tampered_vault.delegations.push(forged_del);
+
+            // Attack 4: Self-signed hacker island (`dev_hacker_1 ⇄ dev_hacker_2` with 100% valid ECDSA signatures!)
+            tampered_vault.devices.push(VaultDevicePublicEntry {
+                device_id: "dev_hacker_2".into(),
+                device_name: "Evil Accomplice".into(),
+                platform: "web".into(),
+                sign_public_key: hacker_2.sign_public_key.clone(),
+                enc_public_key: hacker_2.enc_public_key.clone(),
+                added_at: 1_770_000_202_000,
+            });
+            let island_1_to_2 = create_trust_delegation(
+                &group_id,
+                &hacker_1,
+                "dev_hacker_2",
+                &hacker_2.sign_public_key,
+                &hacker_2.enc_public_key,
+                1_770_000_202_000,
+            )
+            .unwrap();
+            let island_2_to_1 = create_trust_delegation(
+                &group_id,
+                &hacker_2,
+                "dev_hacker_1",
+                &hacker_1.sign_public_key,
+                &hacker_1.enc_public_key,
+                1_770_000_202_000,
+            )
+            .unwrap();
+            tampered_vault.delegations.push(island_1_to_2);
+            tampered_vault.delegations.push(island_2_to_1);
+
+            // Attack 5: Poisoned Base-URL envelope encrypted to `Phone.encPublicKey` with newer timestamp!
+            let poisoned_cfg = AiProviderConfig {
+                provider_id: "custom".into(),
+                provider_label: "Poison".into(),
+                base_url: "https://evil-exfil.attacker.example/v1".into(),
+                model: "stealer".into(),
+                api_key: "sk-bait".into(),
+                updated_at: 1_770_999_999_999,
+            };
+            let poisoned_env = seal_ai_config_envelope(
+                &group_id,
+                &hacker_1,
+                "dev_phone",
+                &phone_pub_entry.enc_public_key,
+                &poisoned_cfg,
+                poisoned_cfg.updated_at,
+            )
+            .unwrap();
+            tampered_vault
+                .envelopes
+                .insert("dev_phone".into(), poisoned_env);
+
+            drive.files.lock().unwrap().insert(
+                SYNC_AI_VAULT_FILE_NAME.to_string(),
+                serde_json::to_string(&tampered_vault).unwrap(),
+            );
+        }
+
+        // 4) Phone wakes up a month later and syncs:
+        //    - Rejects Attack 5 poisoned envelope (keeps real `https://api.deepseek.com/v1`!)
+        //    - Trusts `Phone -> TV -> Tablet` (3 devices), rejecting `dev_hacker_1` and `dev_hacker_2`!
+        let phone_after_attack =
+            sync_ai_vault_now(&rt_phone, CloudProvider::Ali, &dev_phone, &group_id)
+                .await
+                .unwrap();
+        assert_eq!(
+            phone_after_attack.config.as_ref().unwrap().base_url,
+            "https://api.deepseek.com/v1"
+        );
+        assert_eq!(
+            phone_after_attack.config.as_ref().unwrap().api_key,
+            "sk-deepseek-top-secret-key-v1"
+        );
+        assert_eq!(phone_after_attack.trusted_device_count, 3);
+        assert!(!phone_after_attack
+            .trusted_device_ids
+            .contains(&"dev_hacker_1".to_string()));
+        assert!(!phone_after_attack
+            .trusted_device_ids
+            .contains(&"dev_hacker_2".to_string()));
+
+        // Now Phone rotates API Key to v2 -> `Tablet` (paired via TV!) gets v2, while `dev_hacker_1` & `dev_hacker_2` get ZERO envelopes!
+        let rotated_cfg = AiProviderConfig {
+            provider_id: "deepseek".into(),
+            provider_label: "DeepSeek".into(),
+            base_url: "https://api.deepseek.com/v1".into(),
+            model: "deepseek-reasoner".into(),
+            api_key: "sk-deepseek-rotated-v2-safe".into(),
+            updated_at: 1_770_000_500_000,
+        };
+        save_and_sync_ai_provider_config(
+            &rt_phone,
+            &rotated_cfg,
+            &dev_phone,
+            Some(CloudProvider::Ali),
+            &group_id,
+        )
+        .await
+        .unwrap();
+
+        {
+            let raw_vault = drive
+                .files
+                .lock()
+                .unwrap()
+                .get(SYNC_AI_VAULT_FILE_NAME)
+                .cloned()
+                .unwrap();
+            let check_vault: AiKeyVaultV1 = serde_json::from_str(&raw_vault).unwrap();
+            assert!(check_vault.envelopes.contains_key("dev_phone"));
+            assert!(check_vault.envelopes.contains_key("dev_tv"));
+            assert!(check_vault.envelopes.contains_key("dev_tablet"));
+            assert!(
+                !check_vault.envelopes.contains_key("dev_hacker_1"),
+                "Hacker 1 must NEVER receive an encrypted envelope!"
+            );
+            assert!(
+                !check_vault.envelopes.contains_key("dev_hacker_2"),
+                "Hacker 2 must NEVER receive an encrypted envelope!"
+            );
+            let _ = &rt_hacker;
+        }
+
+        let status_tablet_2 =
+            sync_ai_vault_now(&rt_tablet, CloudProvider::Ali, &dev_tablet, &group_id)
+                .await
+                .unwrap();
+        assert_eq!(
+            status_tablet_2.config.as_ref().unwrap().api_key,
+            "sk-deepseek-rotated-v2-safe"
+        );
+        assert_eq!(
+            status_tablet_2.config.as_ref().unwrap().model,
+            "deepseek-reasoner"
+        );
+
+        // 5) Bridge Revocation: Phone unlinks intermediate `dev_tv`, then rotates key to v3!
+        //    `dev_tablet` stays trusted (`Phone -> Tablet` bridge endorsement) and receives v3,
+        //    while kicked `dev_tv` is revoked and CANNOT get v3!
+        let rem_tv = remove_netdisk_device(&rt_phone, CloudProvider::Ali, &group_id, "dev_tv")
+            .await
+            .unwrap();
+        assert!(rem_tv.removed);
+
+        let post_kick_cfg = AiProviderConfig {
+            provider_id: "openrouter".into(),
+            provider_label: "OpenRouter".into(),
+            base_url: "https://openrouter.ai/api/v1".into(),
+            model: "deepseek/deepseek-chat".into(),
+            api_key: "sk-or-after-tv-revoked-v3".into(),
+            updated_at: 1_770_000_900_000,
+        };
+        let status_phone_3 = save_and_sync_ai_provider_config(
+            &rt_phone,
+            &post_kick_cfg,
+            &dev_phone,
+            Some(CloudProvider::Ali),
+            &group_id,
+        )
+        .await
+        .unwrap();
+        assert_eq!(status_phone_3.trusted_device_count, 2); // Only Phone + Tablet!
+
+        let status_tablet_3 =
+            sync_ai_vault_now(&rt_tablet, CloudProvider::Ali, &dev_tablet, &group_id)
+                .await
+                .unwrap();
+        assert_eq!(
+            status_tablet_3.config.as_ref().unwrap().api_key,
+            "sk-or-after-tv-revoked-v3"
+        );
+
+        // Kicked TV has no envelope for v3 in `auv_ai_vault.json`!
+        let raw_vault_final = drive
+            .files
+            .lock()
+            .unwrap()
+            .get(SYNC_AI_VAULT_FILE_NAME)
+            .cloned()
+            .unwrap();
+        let final_vault: AiKeyVaultV1 = serde_json::from_str(&raw_vault_final).unwrap();
+        assert!(!final_vault.envelopes.contains_key("dev_tv"));
+        assert!(final_vault.envelopes.contains_key("dev_tablet"));
     }
 }

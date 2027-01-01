@@ -4682,13 +4682,17 @@ private fun TvSettingsStage(
             }
         }
 
-        // Right Column: 3. 存储与缓存 + 4. 关于与支持
+        // Right Column: 2.5 AI 模型服务 + 3. 存储与缓存 + 4. 关于与支持
         LazyColumn(
             state = vm.settingsRightListState,
             modifier = Modifier.weight(0.9f).fillMaxHeight(),
             contentPadding = PaddingValues(top = 2.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
+            item(key = "tv_ai_model_group") {
+                TvAiSettingsSection(vm = vm)
+            }
+
             item(key = "tv_storage_group") {
                 val activeOfflineCount = offlineEntries.count { it.isActive }
                 val completedOfflineCount = offlineEntries.count { it.isCompleted }

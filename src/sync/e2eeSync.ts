@@ -23,9 +23,51 @@ import {
   type WatchHistoryTombstone,
   wipeLocalHistoryAndSourcesForSyncOverwrite,
 } from '../storage/localStore';
-import { isTauriRuntime } from '../transport/proxyClient';
+import { isTauriRuntime, proxyFetch } from '../transport/proxyClient';
 import type { WatchHistoryItem } from '../types/tvbox';
 import { normalizeMediaTitle } from '../utils/mediaTitle';
+import {
+  AI_PROVIDER_PRESETS,
+  type AiKeyVaultV1,
+  type AiProviderConfig,
+  type AiProviderPreset,
+  type AiProviderPresetId,
+  buildPairOfferSignMessage,
+  clearActiveHostPairSecret,
+  clearLocalEncryptedAiConfig,
+  computePairClaimProofHex,
+  constantTimeEqualHex,
+  createEmptyAiKeyVault,
+  createSignedAiClearNotice,
+  createTrustDelegation,
+  createTrustRevocation,
+  type DeviceTrustDelegation,
+  derivePairCodeVerifierHex,
+  derivePairProofKeyHex,
+  type EncryptedAiKeyEnvelope,
+  formatPublicKeyShortId,
+  getOrCreateLocalDeviceCryptoIdentity,
+  isValidP256UncompressedPublicKey,
+  loadActiveHostPairSecret,
+  loadLocalEncryptedAiConfig,
+  maskApiKey,
+  mergeVaultDelegations,
+  mergeVaultDevices,
+  mergeVaultRevocations,
+  normalizeAiKeyVault,
+  openAiConfigEnvelope,
+  resolveTrustedPeersFromSelf,
+  sanitizeAiProviderConfig,
+  saveActiveHostPairSecret,
+  saveLocalEncryptedAiConfig,
+  sealAiConfigEnvelope,
+  signMessageP256,
+  SYNC_AI_VAULT_FILE_NAME,
+  type VaultDevicePublicEntry,
+  verifySignatureP256,
+  verifySignedAiClearNotice,
+  verifyTrustDelegation,
+} from './aiKeyVault';
 import {
   classifyNetdiskSyncError,
   type ClassifiedNetdiskSyncError,
@@ -52,11 +94,14 @@ import {
 } from './netdiskSyncStorage';
 
 export {
+  AI_PROVIDER_PRESETS,
   classifyNetdiskSyncError,
   getLoggedInSyncDrives,
   getSyncDriveLabel,
   getSyncDriveNickname,
   isSyncDriveLoggedIn,
+  maskApiKey,
+  SYNC_AI_VAULT_FILE_NAME,
   SYNC_DRIVE_PROVIDERS,
   SYNC_FOLDER_NAME,
   SYNC_FOLDER_PATH,
@@ -64,7 +109,13 @@ export {
   SYNC_README_CONTENT,
   SYNC_README_FILE_NAME,
   SYNC_STATE_FILE_NAME,
+  type AiKeyVaultV1,
+  type AiProviderConfig,
+  type AiProviderPreset,
+  type AiProviderPresetId,
   type ClassifiedNetdiskSyncError,
+  type DeviceTrustDelegation,
+  type EncryptedAiKeyEnvelope,
   type NetdiskSyncErrorKind,
   type NetdiskSyncFileAdapter,
   type SyncDriveProvider,
@@ -179,6 +230,16 @@ export interface PairingCodeRecord {
   expiresAt: number;
   claimedByDeviceId?: string | null;
   claimedAt?: number | null;
+  sessionId?: string;
+  pairSalt?: string;
+  hostSignPublicKey?: string;
+  hostEncPublicKey?: string;
+  codeVerifier?: string;
+  hostSignature?: string;
+  claimerSignPublicKey?: string;
+  claimerEncPublicKey?: string;
+  claimerCodeProof?: string;
+  claimerDelegation?: DeviceTrustDelegation | null;
 }
 
 export interface PairingCodeSession {
@@ -190,6 +251,7 @@ export interface PairingCodeSession {
   expiresAtMs: number;
   initialVersion: number;
   initialDeviceIds: string[];
+  sessionId?: string;
 }
 
 export interface PendingSyncConflictSession {
@@ -198,6 +260,7 @@ export interface PendingSyncConflictSession {
   remoteState: SyncStateV2;
   localVodUrl: string;
   remoteVodUrl: string;
+  enteredCode?: string;
 }
 
 export interface AppliedSyncDiff {
@@ -1198,11 +1261,19 @@ async function readRemotePairJson(
   if (!rawText || !rawText.trim()) return null;
   try {
     const parsed = JSON.parse(rawText) as Partial<PairingCodeRecord>;
-    if (!parsed || typeof parsed.code !== 'string' || typeof parsed.groupId !== 'string') {
+    if (!parsed || typeof parsed.groupId !== 'string') {
+      return null;
+    }
+    const rawCode = typeof parsed.code === 'string' ? parsed.code.trim() : '';
+    const codeVerifier =
+      typeof parsed.codeVerifier === 'string' && parsed.codeVerifier.trim()
+        ? parsed.codeVerifier.trim()
+        : undefined;
+    if (!rawCode && !codeVerifier) {
       return null;
     }
     return {
-      code: parsed.code.trim(),
+      code: rawCode,
       groupId: parsed.groupId.trim(),
       hostDeviceId: String(parsed.hostDeviceId || '').trim(),
       hostDeviceName: String(parsed.hostDeviceName || '').trim() || '其他设备',
@@ -1211,6 +1282,34 @@ async function readRemotePairJson(
       expiresAt: toInt(parsed.expiresAt),
       claimedByDeviceId: parsed.claimedByDeviceId ?? null,
       claimedAt: parsed.claimedAt ? toInt(parsed.claimedAt) : null,
+      ...(typeof parsed.sessionId === 'string' && parsed.sessionId.trim()
+        ? { sessionId: parsed.sessionId.trim() }
+        : {}),
+      ...(typeof parsed.pairSalt === 'string' && parsed.pairSalt.trim()
+        ? { pairSalt: parsed.pairSalt.trim() }
+        : {}),
+      ...(typeof parsed.hostSignPublicKey === 'string' && parsed.hostSignPublicKey.trim()
+        ? { hostSignPublicKey: parsed.hostSignPublicKey.trim() }
+        : {}),
+      ...(typeof parsed.hostEncPublicKey === 'string' && parsed.hostEncPublicKey.trim()
+        ? { hostEncPublicKey: parsed.hostEncPublicKey.trim() }
+        : {}),
+      ...(codeVerifier ? { codeVerifier } : {}),
+      ...(typeof parsed.hostSignature === 'string' && parsed.hostSignature.trim()
+        ? { hostSignature: parsed.hostSignature.trim() }
+        : {}),
+      ...(typeof parsed.claimerSignPublicKey === 'string' && parsed.claimerSignPublicKey.trim()
+        ? { claimerSignPublicKey: parsed.claimerSignPublicKey.trim() }
+        : {}),
+      ...(typeof parsed.claimerEncPublicKey === 'string' && parsed.claimerEncPublicKey.trim()
+        ? { claimerEncPublicKey: parsed.claimerEncPublicKey.trim() }
+        : {}),
+      ...(typeof parsed.claimerCodeProof === 'string' && parsed.claimerCodeProof.trim()
+        ? { claimerCodeProof: parsed.claimerCodeProof.trim() }
+        : {}),
+      ...(parsed.claimerDelegation && typeof parsed.claimerDelegation === 'object'
+        ? { claimerDelegation: parsed.claimerDelegation }
+        : {}),
     };
   } catch {
     return null;
@@ -1224,6 +1323,458 @@ async function writeRemotePairJson(
 ): Promise<void> {
   const adapter = getStorageAdapter(options);
   await adapter.writeJsonFile(provider, SYNC_PAIR_FILE_NAME, JSON.stringify(record), options);
+}
+
+async function readRemoteAiVaultJson(
+  provider: SyncDriveProvider,
+  options?: NetdiskSyncCallOptions
+): Promise<AiKeyVaultV1 | null> {
+  const adapter = getStorageAdapter(options);
+  const rawText = await adapter.readJsonFile(provider, SYNC_AI_VAULT_FILE_NAME, options);
+  if (!rawText || !rawText.trim()) return null;
+  try {
+    return normalizeAiKeyVault(JSON.parse(rawText));
+  } catch {
+    return null;
+  }
+}
+
+async function writeRemoteAiVaultJson(
+  provider: SyncDriveProvider,
+  vault: AiKeyVaultV1,
+  options?: NetdiskSyncCallOptions
+): Promise<void> {
+  const adapter = getStorageAdapter(options);
+  await adapter.writeJsonFile(provider, SYNC_AI_VAULT_FILE_NAME, JSON.stringify(vault), options);
+}
+
+export const AI_CONFIG_CHANGED_EVENT = 'tvbox-ai-config-changed';
+
+function dispatchAiConfigChanged(): void {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(AI_CONFIG_CHANGED_EVENT));
+  }
+}
+
+async function verifyRemotePairCodeOrThrow(
+  pairRecord: PairingCodeRecord,
+  enteredCode: string
+): Promise<'v3_crypto' | 'v2_legacy'> {
+  if (pairRecord.codeVerifier) {
+    if (
+      !pairRecord.sessionId ||
+      !pairRecord.pairSalt ||
+      !pairRecord.hostSignPublicKey ||
+      !pairRecord.hostEncPublicKey ||
+      !pairRecord.hostSignature ||
+      !isValidP256UncompressedPublicKey(pairRecord.hostSignPublicKey) ||
+      !isValidP256UncompressedPublicKey(pairRecord.hostEncPublicKey)
+    ) {
+      throw new Error('匹配码安全凭证不完整，请在另一台设备重新获取');
+    }
+    const offerMsg = buildPairOfferSignMessage({
+      sessionId: pairRecord.sessionId,
+      pairSalt: pairRecord.pairSalt,
+      groupId: pairRecord.groupId,
+      hostDeviceId: pairRecord.hostDeviceId,
+      hostSignPublicKey: pairRecord.hostSignPublicKey,
+      hostEncPublicKey: pairRecord.hostEncPublicKey,
+      codeVerifier: pairRecord.codeVerifier,
+      expiresAt: pairRecord.expiresAt,
+    });
+    const sigOk = await verifySignatureP256(
+      pairRecord.hostSignPublicKey,
+      offerMsg,
+      pairRecord.hostSignature
+    );
+    if (!sigOk) {
+      throw new Error('匹配码数字签名校验失败，请在另一台设备重新获取');
+    }
+    const derivedVerifier = await derivePairCodeVerifierHex({
+      code: enteredCode,
+      pairSalt: pairRecord.pairSalt,
+      groupId: pairRecord.groupId,
+      hostDeviceId: pairRecord.hostDeviceId,
+      hostSignPublicKey: pairRecord.hostSignPublicKey,
+      hostEncPublicKey: pairRecord.hostEncPublicKey,
+    });
+    if (!constantTimeEqualHex(derivedVerifier, pairRecord.codeVerifier)) {
+      throw new Error('匹配码不正确，请核对另一台设备显示的 6 位数字');
+    }
+    return 'v3_crypto';
+  }
+
+  if (pairRecord.code !== enteredCode) {
+    throw new Error('匹配码不正确，请核对另一台设备显示的 6 位数字');
+  }
+  return 'v2_legacy';
+}
+
+async function buildClaimerCryptoFields(
+  pairRecord: PairingCodeRecord,
+  enteredCode: string | undefined,
+  selfDevice: SyncedDeviceInfo,
+  now: number
+): Promise<{
+  claimerPatch: Partial<PairingCodeRecord>;
+  extraDevices: VaultDevicePublicEntry[];
+  extraDelegations: DeviceTrustDelegation[];
+}> {
+  if (
+    !enteredCode ||
+    !pairRecord.codeVerifier ||
+    !pairRecord.sessionId ||
+    !pairRecord.pairSalt ||
+    !pairRecord.hostSignPublicKey ||
+    !pairRecord.hostEncPublicKey
+  ) {
+    return { claimerPatch: {}, extraDevices: [], extraDelegations: [] };
+  }
+  const selfIdentity = await getOrCreateLocalDeviceCryptoIdentity(selfDevice.deviceId, now);
+  const proofKeyHex = await derivePairProofKeyHex({
+    code: enteredCode,
+    pairSalt: pairRecord.pairSalt,
+    sessionId: pairRecord.sessionId,
+  });
+  const claimerCodeProof = await computePairClaimProofHex({
+    proofKeyHex,
+    sessionId: pairRecord.sessionId,
+    groupId: pairRecord.groupId,
+    hostDeviceId: pairRecord.hostDeviceId,
+    hostSignPublicKey: pairRecord.hostSignPublicKey,
+    claimerDeviceId: selfDevice.deviceId,
+    claimerSignPublicKey: selfIdentity.signPublicKey,
+    claimerEncPublicKey: selfIdentity.encPublicKey,
+  });
+  const claimerDelegation = await createTrustDelegation({
+    groupId: pairRecord.groupId,
+    issuerIdentity: selfIdentity,
+    subjectDeviceId: pairRecord.hostDeviceId,
+    subjectSignPublicKey: pairRecord.hostSignPublicKey,
+    subjectEncPublicKey: pairRecord.hostEncPublicKey,
+    issuedAt: now,
+  });
+
+  return {
+    claimerPatch: {
+      code: '',
+      claimerSignPublicKey: selfIdentity.signPublicKey,
+      claimerEncPublicKey: selfIdentity.encPublicKey,
+      claimerCodeProof,
+      claimerDelegation,
+    },
+    extraDevices: [
+      {
+        deviceId: pairRecord.hostDeviceId,
+        deviceName: pairRecord.hostDeviceName,
+        platform: pairRecord.hostPlatform,
+        signPublicKey: pairRecord.hostSignPublicKey,
+        encPublicKey: pairRecord.hostEncPublicKey,
+        addedAt: pairRecord.createdAt || now,
+      },
+      {
+        deviceId: selfDevice.deviceId,
+        deviceName: selfDevice.name,
+        platform: selfDevice.platform,
+        signPublicKey: selfIdentity.signPublicKey,
+        encPublicKey: selfIdentity.encPublicKey,
+        addedAt: now,
+      },
+    ],
+    extraDelegations: [claimerDelegation],
+  };
+}
+
+async function tryFinalizePendingHostPairClaim(
+  provider: SyncDriveProvider,
+  groupId: string,
+  selfDevice: SyncedDeviceInfo,
+  preloadedPairRecord: PairingCodeRecord | null,
+  knownDevices: SyncedDeviceInfo[],
+  now: number,
+  options?: NetdiskSyncCallOptions
+): Promise<{
+  extraDevices: VaultDevicePublicEntry[];
+  extraDelegations: DeviceTrustDelegation[];
+} | null> {
+  const activeSecret = loadActiveHostPairSecret(selfDevice.deviceId);
+  if (!activeSecret || activeSecret.groupId !== groupId) {
+    return null;
+  }
+
+  const pairRecord =
+    preloadedPairRecord ?? (await readRemotePairJson(provider, options).catch(() => null));
+  if (
+    !pairRecord ||
+    pairRecord.sessionId !== activeSecret.sessionId ||
+    !pairRecord.claimedByDeviceId ||
+    pairRecord.claimedByDeviceId === selfDevice.deviceId
+  ) {
+    return null;
+  }
+
+  // Strictly single-use: burn the local pairing proof secret immediately upon seeing a claim
+  clearActiveHostPairSecret(selfDevice.deviceId);
+
+  if (
+    !pairRecord.claimerSignPublicKey ||
+    !pairRecord.claimerEncPublicKey ||
+    !pairRecord.claimerCodeProof ||
+    !pairRecord.claimerDelegation ||
+    !isValidP256UncompressedPublicKey(pairRecord.claimerSignPublicKey) ||
+    !isValidP256UncompressedPublicKey(pairRecord.claimerEncPublicKey)
+  ) {
+    return null;
+  }
+
+  const expectedProof = await computePairClaimProofHex({
+    proofKeyHex: activeSecret.proofKeyHex,
+    sessionId: activeSecret.sessionId,
+    groupId: activeSecret.groupId,
+    hostDeviceId: selfDevice.deviceId,
+    hostSignPublicKey: activeSecret.hostSignPublicKey,
+    claimerDeviceId: pairRecord.claimedByDeviceId,
+    claimerSignPublicKey: pairRecord.claimerSignPublicKey,
+    claimerEncPublicKey: pairRecord.claimerEncPublicKey,
+  });
+  if (!constantTimeEqualHex(expectedProof, pairRecord.claimerCodeProof)) {
+    return null;
+  }
+
+  const del = pairRecord.claimerDelegation;
+  if (
+    del.groupId !== groupId ||
+    del.issuerDeviceId !== pairRecord.claimedByDeviceId ||
+    del.issuerSignPublicKey !== pairRecord.claimerSignPublicKey ||
+    del.subjectDeviceId !== selfDevice.deviceId ||
+    del.subjectSignPublicKey !== activeSecret.hostSignPublicKey ||
+    !(await verifyTrustDelegation(del))
+  ) {
+    return null;
+  }
+
+  const selfIdentity = await getOrCreateLocalDeviceCryptoIdentity(selfDevice.deviceId, now);
+  const hostDelegation = await createTrustDelegation({
+    groupId,
+    issuerIdentity: selfIdentity,
+    subjectDeviceId: pairRecord.claimedByDeviceId,
+    subjectSignPublicKey: pairRecord.claimerSignPublicKey,
+    subjectEncPublicKey: pairRecord.claimerEncPublicKey,
+    issuedAt: now,
+  });
+
+  const matchedPeer = knownDevices.find((d) => d.deviceId === pairRecord.claimedByDeviceId);
+
+  return {
+    extraDevices: [
+      {
+        deviceId: selfDevice.deviceId,
+        deviceName: selfDevice.name,
+        platform: selfDevice.platform,
+        signPublicKey: selfIdentity.signPublicKey,
+        encPublicKey: selfIdentity.encPublicKey,
+        addedAt: now,
+      },
+      {
+        deviceId: pairRecord.claimedByDeviceId,
+        deviceName: matchedPeer?.name || '已关联设备',
+        platform: matchedPeer?.platform || 'web',
+        signPublicKey: pairRecord.claimerSignPublicKey,
+        encPublicKey: pairRecord.claimerEncPublicKey,
+        addedAt: pairRecord.claimedAt || now,
+      },
+    ],
+    extraDelegations: [hostDelegation, del],
+  };
+}
+
+async function syncAiKeyVaultInternal(
+  provider: SyncDriveProvider,
+  groupId: string,
+  selfDevice: SyncedDeviceInfo,
+  options: NetdiskSyncCallOptions & {
+    extraDevices?: VaultDevicePublicEntry[];
+    extraDelegations?: DeviceTrustDelegation[];
+    forcePushLocalConfig?: boolean;
+  } = {}
+): Promise<AiKeyVaultV1 | null> {
+  if (!groupId || options.signal?.aborted) return null;
+  const now = Date.now();
+  const selfIdentity = await getOrCreateLocalDeviceCryptoIdentity(selfDevice.deviceId, now);
+  let localConfig = await loadLocalEncryptedAiConfig(selfIdentity);
+
+  const remoteRaw = await readRemoteAiVaultJson(provider, options);
+  if (options.signal?.aborted) return null;
+
+  const remoteVault =
+    remoteRaw && remoteRaw.groupId === groupId ? remoteRaw : null;
+
+  const hasExtraTrust =
+    Boolean(options.extraDevices?.length) || Boolean(options.extraDelegations?.length);
+
+  // Fast exit: no AI vault on Netdisk, no local AI key, and no new pairing delegations to record
+  if (!remoteVault && !localConfig && !hasExtraTrust) {
+    return null;
+  }
+
+  const selfEntry: VaultDevicePublicEntry = {
+    deviceId: selfDevice.deviceId,
+    deviceName: selfDevice.name,
+    platform: selfDevice.platform,
+    signPublicKey: selfIdentity.signPublicKey,
+    encPublicKey: selfIdentity.encPublicKey,
+    addedAt: now,
+  };
+
+  const baseVault = remoteVault ?? createEmptyAiKeyVault(groupId, now);
+  const mergedDevices = mergeVaultDevices(baseVault.devices, [
+    selfEntry,
+    ...(options.extraDevices ?? []),
+  ]);
+  const mergedDelegations = mergeVaultDelegations(
+    baseVault.delegations,
+    options.extraDelegations ?? []
+  );
+  const mergedRevocations = baseVault.revocations;
+
+  const trustedPeers = await resolveTrustedPeersFromSelf({
+    groupId,
+    selfIdentity,
+    delegations: mergedDelegations,
+    revocations: mergedRevocations,
+  });
+  const trustedSignKeys = new Set<string>(
+    Array.from(trustedPeers.values()).map((p) => p.signPublicKey)
+  );
+
+  // 1. Check valid signed clearNotice from a trusted peer
+  let validClearAt = 0;
+  let validClearNotice = baseVault.clearNotice;
+  if (
+    baseVault.clearNotice &&
+    (await verifySignedAiClearNotice(baseVault.clearNotice, groupId, trustedSignKeys))
+  ) {
+    validClearAt = baseVault.clearNotice.clearedAt;
+  } else {
+    validClearNotice = null;
+  }
+
+  // 2. Check remote encrypted envelope addressed to THIS device and signed by a trusted peer
+  let remoteDecrypted: AiProviderConfig | null = null;
+  const selfRemoteEnvelope = baseVault.envelopes[selfDevice.deviceId];
+  if (selfRemoteEnvelope) {
+    remoteDecrypted = await openAiConfigEnvelope({
+      groupId,
+      recipientIdentity: selfIdentity,
+      envelope: selfRemoteEnvelope,
+      trustedSignPublicKeys: trustedSignKeys,
+    });
+  }
+
+  // 3. Reconcile local vs remote config & clearNotice by timestamp
+  let effectiveConfig: AiProviderConfig | null = localConfig;
+  let localChanged = false;
+
+  if (remoteDecrypted && remoteDecrypted.updatedAt > validClearAt) {
+    if (!effectiveConfig || remoteDecrypted.updatedAt > effectiveConfig.updatedAt) {
+      effectiveConfig = remoteDecrypted;
+      await saveLocalEncryptedAiConfig(selfIdentity, remoteDecrypted);
+      localConfig = remoteDecrypted;
+      localChanged = true;
+    }
+  }
+
+  if (validClearAt > 0 && (!effectiveConfig || validClearAt >= effectiveConfig.updatedAt)) {
+    if (localConfig) {
+      clearLocalEncryptedAiConfig(selfIdentity.deviceId);
+      localConfig = null;
+      localChanged = true;
+    }
+    effectiveConfig = null;
+  }
+
+  if (localChanged) {
+    dispatchAiConfigChanged();
+  }
+
+  // 4. Determine whether we need to seal missing/updated envelopes for verified trusted peers or write new delegations
+  let shouldWriteVault = hasExtraTrust || (!remoteVault && Boolean(effectiveConfig));
+  const nextEnvelopes: Record<string, EncryptedAiKeyEnvelope> = {
+    ...baseVault.envelopes,
+  };
+  let nextConfigUpdatedAt = baseVault.configUpdatedAt;
+  let nextConfigAuthorId = baseVault.configAuthorDeviceId;
+
+  if (effectiveConfig && effectiveConfig.updatedAt > validClearAt) {
+    const isNewerConfig =
+      Boolean(options.forcePushLocalConfig) ||
+      effectiveConfig.updatedAt > baseVault.configUpdatedAt;
+
+    if (isNewerConfig) {
+      // Strictly seal ONLY for verified trustedPeers reachable from self's signature root!
+      for (const key of Object.keys(nextEnvelopes)) {
+        delete nextEnvelopes[key];
+      }
+      for (const peer of trustedPeers.values()) {
+        nextEnvelopes[peer.deviceId] = await sealAiConfigEnvelope({
+          groupId,
+          authorIdentity: selfIdentity,
+          recipientDeviceId: peer.deviceId,
+          recipientEncPublicKey: peer.encPublicKey,
+          config: effectiveConfig,
+          now: effectiveConfig.updatedAt,
+        });
+      }
+      nextConfigUpdatedAt = effectiveConfig.updatedAt;
+      nextConfigAuthorId = selfIdentity.deviceId;
+      validClearNotice = null;
+      shouldWriteVault = true;
+    } else {
+      // Same or older config version: automatically heal any verified trusted peer (e.g. transitive Tablet) missing an up-to-date envelope!
+      for (const peer of trustedPeers.values()) {
+        const existingEnv = nextEnvelopes[peer.deviceId];
+        if (
+          !existingEnv ||
+          existingEnv.recipientEncPublicKey !== peer.encPublicKey ||
+          existingEnv.updatedAt < effectiveConfig.updatedAt
+        ) {
+          nextEnvelopes[peer.deviceId] = await sealAiConfigEnvelope({
+            groupId,
+            authorIdentity: selfIdentity,
+            recipientDeviceId: peer.deviceId,
+            recipientEncPublicKey: peer.encPublicKey,
+            config: effectiveConfig,
+            now: effectiveConfig.updatedAt,
+          });
+          if (effectiveConfig.updatedAt > nextConfigUpdatedAt) {
+            nextConfigUpdatedAt = effectiveConfig.updatedAt;
+            nextConfigAuthorId = selfIdentity.deviceId;
+          }
+          shouldWriteVault = true;
+        }
+      }
+    }
+  }
+
+  const nextVault: AiKeyVaultV1 = {
+    schemaVersion: 1,
+    groupId,
+    version: shouldWriteVault ? baseVault.version + 1 : baseVault.version,
+    updatedAt: shouldWriteVault ? now : baseVault.updatedAt,
+    configUpdatedAt: nextConfigUpdatedAt,
+    configAuthorDeviceId: nextConfigAuthorId,
+    clearNotice: validClearNotice,
+    devices: mergedDevices,
+    delegations: mergedDelegations,
+    revocations: mergedRevocations,
+    envelopes: nextEnvelopes,
+  };
+
+  if (shouldWriteVault) {
+    await writeRemoteAiVaultJson(provider, nextVault, options);
+  }
+
+  return nextVault;
 }
 
 function stateDataFingerprint(state: SyncStateV2): string {
@@ -1313,8 +1864,70 @@ export async function createPairingCode(
       : generateSixDigitPairingCode();
   const createdAt = now;
   const rawExpiresAt = createdAt + PAIR_CODE_TTL_SEC * 1000;
+
+  // Start uploading state immediately on tick 0 so AbortSignal registers synchronously and I/O overlaps with local WebCrypto
+  const stateWritePromise = writeRemoteStateJson(provider, authoritativeState, options);
+  stateWritePromise.catch(() => {});
+
+  const selfIdentity = await getOrCreateLocalDeviceCryptoIdentity(selfDevice.deviceId, now);
+  if (options.signal?.aborted) {
+    await stateWritePromise;
+    throw createSyncAbortError();
+  }
+  const sessionId = generateRandomHexId(16);
+  const pairSalt = generateRandomHexId(16);
+  const [codeVerifier, proofKeyHex, existingLocalAi] = await Promise.all([
+    derivePairCodeVerifierHex({
+      code,
+      pairSalt,
+      groupId,
+      hostDeviceId: selfDevice.deviceId,
+      hostSignPublicKey: selfIdentity.signPublicKey,
+      hostEncPublicKey: selfIdentity.encPublicKey,
+    }),
+    derivePairProofKeyHex({
+      code,
+      pairSalt,
+      sessionId,
+    }),
+    loadLocalEncryptedAiConfig(selfIdentity),
+  ]);
+  if (options.signal?.aborted) {
+    await stateWritePromise;
+    throw createSyncAbortError();
+  }
+  const hostSignature = await signMessageP256(
+    selfIdentity.signPrivateKeyPkcs8,
+    buildPairOfferSignMessage({
+      sessionId,
+      pairSalt,
+      groupId,
+      hostDeviceId: selfDevice.deviceId,
+      hostSignPublicKey: selfIdentity.signPublicKey,
+      hostEncPublicKey: selfIdentity.encPublicKey,
+      codeVerifier,
+      expiresAt: rawExpiresAt,
+    })
+  );
+  if (options.signal?.aborted) {
+    await stateWritePromise;
+    throw createSyncAbortError();
+  }
+
+  saveActiveHostPairSecret({
+    sessionId,
+    pairSalt,
+    groupId,
+    hostDeviceId: selfDevice.deviceId,
+    hostSignPublicKey: selfIdentity.signPublicKey,
+    hostEncPublicKey: selfIdentity.encPublicKey,
+    proofKeyHex,
+    expiresAt: rawExpiresAt,
+  });
+
+  // Zero-plaintext pairing offer: `code` is NEVER written in plaintext to Netdisk!
   const pairRecord: PairingCodeRecord = {
-    code,
+    code: '',
     groupId,
     hostDeviceId: selfDevice.deviceId,
     hostDeviceName: selfDevice.name,
@@ -1323,31 +1936,43 @@ export async function createPairingCode(
     expiresAt: rawExpiresAt,
     claimedByDeviceId: null,
     claimedAt: null,
+    sessionId,
+    pairSalt,
+    hostSignPublicKey: selfIdentity.signPublicKey,
+    hostEncPublicKey: selfIdentity.encPublicKey,
+    codeVerifier,
+    hostSignature,
   };
 
-  // Upload state & pair record concurrently to cut Quark/UC/Baidu round-trip time in half
   await Promise.all([
-    writeRemoteStateJson(provider, authoritativeState, options),
+    stateWritePromise,
     writeRemotePairJson(provider, pairRecord, options),
+    ...(existingLocalAi
+      ? [syncAiKeyVaultInternal(provider, groupId, selfDevice, options).catch(() => null)]
+      : []),
   ]);
   if (options.signal?.aborted) {
+    clearActiveHostPairSecret(selfDevice.deviceId);
     throw createSyncAbortError();
   }
 
   const expiresAtMs = resolvePairingExpiresAtMs(pairRecord.expiresAt, Date.now(), PAIR_CODE_TTL_SEC);
   const savedDevices = authoritativeState.devices;
 
-  saveNetdiskSyncConfig({
-    ...getNetdiskSyncConfig(),
-    syncDriveProvider: provider,
-    groupId,
-    devices: savedDevices,
-  });
-  updateSyncRuntimeMeta({
-    lastVersion: nextVersion,
-    lastSyncedAt: Date.now(),
-    dirty: false,
-  });
+  const currentCfg = getNetdiskSyncConfig();
+  if (currentCfg.deviceId === selfDevice.deviceId) {
+    saveNetdiskSyncConfig({
+      ...currentCfg,
+      syncDriveProvider: provider,
+      groupId,
+      devices: savedDevices,
+    });
+    updateSyncRuntimeMeta({
+      lastVersion: nextVersion,
+      lastSyncedAt: Date.now(),
+      dirty: false,
+    });
+  }
 
   return {
     code,
@@ -1358,6 +1983,7 @@ export async function createPairingCode(
     expiresAtMs,
     initialVersion: nextVersion,
     initialDeviceIds: savedDevices.map((d) => d.deviceId),
+    sessionId,
   };
 }
 
@@ -1391,10 +2017,33 @@ export async function pollPairingStatus(
     return { paired: false, devices: getLinkedDevices() };
   }
 
+  let pairMatchesSession = false;
+  if (pairRecord && pairRecord.groupId === session.groupId) {
+    if (session.sessionId && pairRecord.sessionId) {
+      pairMatchesSession = pairRecord.sessionId === session.sessionId;
+    } else if (
+      pairRecord.codeVerifier &&
+      pairRecord.pairSalt &&
+      pairRecord.hostSignPublicKey &&
+      pairRecord.hostEncPublicKey
+    ) {
+      const derived = await derivePairCodeVerifierHex({
+        code: session.code,
+        pairSalt: pairRecord.pairSalt,
+        groupId: pairRecord.groupId,
+        hostDeviceId: pairRecord.hostDeviceId,
+        hostSignPublicKey: pairRecord.hostSignPublicKey,
+        hostEncPublicKey: pairRecord.hostEncPublicKey,
+      }).catch(() => '');
+      pairMatchesSession = Boolean(derived) && constantTimeEqualHex(derived, pairRecord.codeVerifier);
+    } else {
+      pairMatchesSession = pairRecord.code === session.code;
+    }
+  }
+
   const pairClaimedByOther = Boolean(
-    pairRecord &&
-      pairRecord.code === session.code &&
-      pairRecord.groupId === session.groupId &&
+    pairMatchesSession &&
+      pairRecord &&
       pairRecord.claimedByDeviceId &&
       pairRecord.claimedByDeviceId !== selfDevice.deviceId
   );
@@ -1408,6 +2057,24 @@ export async function pollPairingStatus(
   if (!pairClaimedByOther && !newDeviceJoined) {
     return { paired: false, devices: getLinkedDevices() };
   }
+
+  const now = Date.now();
+  const knownDevices = remoteState?.devices ?? getLinkedDevices();
+  const finalized = await tryFinalizePendingHostPairClaim(
+    provider,
+    session.groupId,
+    selfDevice,
+    pairRecord,
+    knownDevices,
+    now,
+    options
+  ).catch(() => null);
+
+  await syncAiKeyVaultInternal(provider, session.groupId, selfDevice, {
+    ...options,
+    extraDevices: finalized?.extraDevices,
+    extraDelegations: finalized?.extraDelegations,
+  }).catch(() => null);
 
   if (remoteState && remoteState.groupId === session.groupId) {
     const meta = getSyncRuntimeMeta();
@@ -1477,9 +2144,7 @@ export async function claimPairingCode(
   if (!pairRecord) {
     throw new Error('未在网盘找到匹配码，请先在另一台设备点击「查看匹配码」');
   }
-  if (pairRecord.code !== code) {
-    throw new Error('匹配码不正确，请核对另一台设备显示的 6 位数字');
-  }
+  await verifyRemotePairCodeOrThrow(pairRecord, code);
   if (pairRecord.hostDeviceId && pairRecord.hostDeviceId === selfDevice.deviceId) {
     throw new Error('不能输入本机的匹配码，请在另一台设备上关联');
   }
@@ -1549,6 +2214,7 @@ export async function claimPairingCode(
         remoteState,
         localVodUrl: localVodUrl.trim(),
         remoteVodUrl: (remoteState.subscriptions?.vodUrl || '').trim(),
+        enteredCode: code,
       },
     };
   }
@@ -1561,6 +2227,7 @@ export async function claimPairingCode(
         remoteState,
         localVodUrl: localVodUrl.trim(),
         remoteVodUrl: (remoteState.subscriptions?.vodUrl || '').trim(),
+        enteredCode: code,
       },
       options
     );
@@ -1591,6 +2258,13 @@ export async function claimPairingCode(
     devices: finalDevices,
   };
 
+  const { claimerPatch, extraDevices, extraDelegations } = await buildClaimerCryptoFields(
+    pairRecord,
+    code,
+    selfDevice,
+    now
+  );
+
   await writeRemoteStateJson(provider, finalState, options);
   if (options.signal?.aborted) {
     throw createSyncAbortError();
@@ -1600,6 +2274,7 @@ export async function claimPairingCode(
     provider,
     {
       ...pairRecord,
+      ...claimerPatch,
       claimedByDeviceId: selfDevice.deviceId,
       claimedAt: now,
     },
@@ -1608,6 +2283,12 @@ export async function claimPairingCode(
   if (options.signal?.aborted) {
     throw createSyncAbortError();
   }
+
+  await syncAiKeyVaultInternal(provider, pairRecord.groupId, selfDevice, {
+    ...options,
+    extraDevices,
+    extraDelegations,
+  }).catch(() => null);
 
   saveNetdiskSyncConfig({
     ...getNetdiskSyncConfig(),
@@ -1681,6 +2362,13 @@ export async function confirmOverwriteWithRemoteSync(
     devices: finalDevices,
   };
 
+  const { claimerPatch, extraDevices, extraDelegations } = await buildClaimerCryptoFields(
+    conflict.pairRecord,
+    conflict.enteredCode || conflict.pairRecord.code || undefined,
+    selfDevice,
+    now
+  );
+
   await writeRemoteStateJson(provider, authoritative, options);
   if (options.signal?.aborted) {
     throw createSyncAbortError();
@@ -1690,6 +2378,7 @@ export async function confirmOverwriteWithRemoteSync(
     provider,
     {
       ...conflict.pairRecord,
+      ...claimerPatch,
       claimedByDeviceId: selfDevice.deviceId,
       claimedAt: now,
     },
@@ -1698,6 +2387,12 @@ export async function confirmOverwriteWithRemoteSync(
   if (options.signal?.aborted) {
     throw createSyncAbortError();
   }
+
+  await syncAiKeyVaultInternal(provider, conflict.pairRecord.groupId, selfDevice, {
+    ...options,
+    extraDevices,
+    extraDelegations,
+  }).catch(() => null);
 
   wipeLocalHistoryAndSourcesForSyncOverwrite();
   wipeLocalFollowsForSyncOverwrite();
@@ -1848,6 +2543,22 @@ export async function syncNow(
       await writeRemoteStateJson(provider, toPush, options);
     }
 
+    const finalized = await tryFinalizePendingHostPairClaim(
+      provider,
+      groupId,
+      selfDevice,
+      null,
+      remoteDevicesWithSelf,
+      now,
+      options
+    ).catch(() => null);
+
+    await syncAiKeyVaultInternal(provider, groupId, selfDevice, {
+      ...options,
+      extraDevices: finalized?.extraDevices,
+      extraDelegations: finalized?.extraDelegations,
+    }).catch(() => null);
+
     saveNetdiskSyncConfig({
       ...getNetdiskSyncConfig(),
       devices: remoteDevicesWithSelf,
@@ -1928,6 +2639,106 @@ export async function removeLinkedDevice(
   if (isSelf) {
     disconnectLocalSync();
     return { ok: true, devices: [] };
+  }
+
+  // Cryptographically revoke the removed peer in `auv_ai_vault.json` and re-seal envelopes strictly for surviving trusted peers
+  try {
+    const remoteVault = await readRemoteAiVaultJson(provider, options);
+    if (remoteVault && remoteVault.groupId === groupId) {
+      const selfDevice = getLocalDeviceInfo(now);
+      const selfIdentity = await getOrCreateLocalDeviceCryptoIdentity(selfDevice.deviceId, now);
+      const trustedBefore = await resolveTrustedPeersFromSelf({
+        groupId,
+        selfIdentity,
+        delegations: remoteVault.delegations,
+        revocations: remoteVault.revocations,
+      });
+
+      const targetPeer = trustedBefore.get(targetDeviceId);
+      const fallbackPub = remoteVault.devices.find(
+        (d) => d.deviceId === targetDeviceId
+      )?.signPublicKey;
+      const revokedSignPub = targetPeer?.signPublicKey || fallbackPub || '';
+
+      if (revokedSignPub && revokedSignPub !== selfIdentity.signPublicKey) {
+        // Issue direct endorsements to all surviving trusted peers before revoking an intermediate bridge node
+        const bridgeDelegations: DeviceTrustDelegation[] = [];
+        for (const survivor of trustedBefore.values()) {
+          if (
+            survivor.deviceId !== selfIdentity.deviceId &&
+            survivor.deviceId !== targetDeviceId &&
+            survivor.signPublicKey !== revokedSignPub
+          ) {
+            bridgeDelegations.push(
+              await createTrustDelegation({
+                groupId,
+                issuerIdentity: selfIdentity,
+                subjectDeviceId: survivor.deviceId,
+                subjectSignPublicKey: survivor.signPublicKey,
+                subjectEncPublicKey: survivor.encPublicKey,
+                issuedAt: now,
+              })
+            );
+          }
+        }
+
+        const revocation = await createTrustRevocation({
+          groupId,
+          issuerIdentity: selfIdentity,
+          revokedDeviceId: targetDeviceId,
+          revokedSignPublicKey: revokedSignPub,
+          revokedAt: now,
+        });
+
+        const nextDelegations = mergeVaultDelegations(remoteVault.delegations, bridgeDelegations);
+        const nextRevocations = mergeVaultRevocations(remoteVault.revocations, [revocation]);
+        const trustedAfter = await resolveTrustedPeersFromSelf({
+          groupId,
+          selfIdentity,
+          delegations: nextDelegations,
+          revocations: nextRevocations,
+        });
+
+        const localConfig = await loadLocalEncryptedAiConfig(selfIdentity);
+        const nextEnvelopes: Record<string, EncryptedAiKeyEnvelope> = {};
+        if (localConfig) {
+          for (const survivor of trustedAfter.values()) {
+            nextEnvelopes[survivor.deviceId] = await sealAiConfigEnvelope({
+              groupId,
+              authorIdentity: selfIdentity,
+              recipientDeviceId: survivor.deviceId,
+              recipientEncPublicKey: survivor.encPublicKey,
+              config: localConfig,
+              now,
+            });
+          }
+        } else {
+          for (const [devId, env] of Object.entries(remoteVault.envelopes)) {
+            if (devId !== targetDeviceId && trustedAfter.has(devId)) {
+              nextEnvelopes[devId] = env;
+            }
+          }
+        }
+
+        await writeRemoteAiVaultJson(
+          provider,
+          {
+            ...remoteVault,
+            version: remoteVault.version + 1,
+            updatedAt: now,
+            configUpdatedAt: localConfig ? Math.max(remoteVault.configUpdatedAt, now) : remoteVault.configUpdatedAt,
+            configAuthorDeviceId: localConfig ? selfIdentity.deviceId : remoteVault.configAuthorDeviceId,
+            devices: remoteVault.devices.filter((d) => d.deviceId !== targetDeviceId),
+            delegations: nextDelegations,
+            revocations: nextRevocations,
+            envelopes: nextEnvelopes,
+          },
+          options
+        );
+      }
+    }
+  } catch {
+    // Non-fatal if no AI vault exists yet
   }
 
   const latestCfg = getNetdiskSyncConfig();
@@ -2104,4 +2915,367 @@ export function installE2eeSyncLifecycle(): () => void {
     window.removeEventListener('tvbox-local-sync-mutation', onLocalMutation);
     window.removeEventListener('online', onOnline);
   };
+}
+
+// ---------------------------------------------------------------------------
+// High-Level AI Provider Config & Multi-Device E2EE Key Vault Operations
+// ---------------------------------------------------------------------------
+
+export interface AiKeyVaultStatus {
+  configured: boolean;
+  config: AiProviderConfig | null;
+  maskedApiKey: string;
+  publicKeyShortId: string;
+  signPublicKey: string;
+  encPublicKey: string;
+  trustedDeviceCount: number;
+  trustedDeviceIds: string[];
+  syncLinked: boolean;
+  syncProvider: SyncDriveProvider | null;
+}
+
+export async function getAiKeyVaultStatus(
+  options: NetdiskSyncCallOptions = {}
+): Promise<AiKeyVaultStatus> {
+  const cfg = getNetdiskSyncConfig();
+  const selfIdentity = await getOrCreateLocalDeviceCryptoIdentity(cfg.deviceId);
+  const [config, publicKeyShortId] = await Promise.all([
+    loadLocalEncryptedAiConfig(selfIdentity),
+    formatPublicKeyShortId(selfIdentity.signPublicKey),
+  ]);
+
+  let trustedDeviceIds = [selfIdentity.deviceId];
+  const provider = options.provider ?? cfg.syncDriveProvider;
+  const syncLinked = Boolean(provider && cfg.groupId && (options.adapter || isSyncDriveLoggedIn(provider)));
+
+  if (syncLinked && provider && cfg.groupId) {
+    const remoteVault = await readRemoteAiVaultJson(provider, options).catch(() => null);
+    if (remoteVault && remoteVault.groupId === cfg.groupId) {
+      const peers = await resolveTrustedPeersFromSelf({
+        groupId: cfg.groupId,
+        selfIdentity,
+        delegations: remoteVault.delegations,
+        revocations: remoteVault.revocations,
+      });
+      trustedDeviceIds = Array.from(peers.keys());
+    }
+  }
+
+  return {
+    configured: Boolean(config?.apiKey),
+    config,
+    maskedApiKey: config ? maskApiKey(config.apiKey) : '',
+    publicKeyShortId,
+    signPublicKey: selfIdentity.signPublicKey,
+    encPublicKey: selfIdentity.encPublicKey,
+    trustedDeviceCount: trustedDeviceIds.length,
+    trustedDeviceIds,
+    syncLinked,
+    syncProvider: provider ?? null,
+  };
+}
+
+export async function saveAndSyncAiProviderConfig(
+  input: Omit<AiProviderConfig, 'updatedAt'> & { updatedAt?: number },
+  options: NetdiskSyncCallOptions = {}
+): Promise<{
+  config: AiProviderConfig;
+  syncedToNetdisk: boolean;
+  trustedDeviceCount: number;
+}> {
+  const now = Date.now();
+  const clean = sanitizeAiProviderConfig({
+    ...input,
+    updatedAt: input.updatedAt && input.updatedAt > 0 ? input.updatedAt : now,
+  });
+  if (!clean) {
+    throw new Error('请填写有效的 API Key');
+  }
+  if (!clean.baseUrl) {
+    throw new Error('请填写模型服务 Base URL');
+  }
+  if (!clean.model) {
+    throw new Error('请填写模型名称');
+  }
+
+  const cfg = getNetdiskSyncConfig();
+  const selfDevice = getLocalDeviceInfo(now);
+  const selfIdentity = await getOrCreateLocalDeviceCryptoIdentity(selfDevice.deviceId, now);
+  await saveLocalEncryptedAiConfig(selfIdentity, clean);
+  dispatchAiConfigChanged();
+
+  const provider = options.provider ?? cfg.syncDriveProvider;
+  const canSync = Boolean(
+    provider && cfg.groupId && (options.adapter || isSyncDriveLoggedIn(provider))
+  );
+
+  if (canSync && provider && cfg.groupId) {
+    const finalized = await tryFinalizePendingHostPairClaim(
+      provider,
+      cfg.groupId,
+      selfDevice,
+      null,
+      cfg.devices,
+      now,
+      options
+    ).catch(() => null);
+
+    const vault = await syncAiKeyVaultInternal(provider, cfg.groupId, selfDevice, {
+      ...options,
+      extraDevices: finalized?.extraDevices,
+      extraDelegations: finalized?.extraDelegations,
+      forcePushLocalConfig: true,
+    });
+    const peers = vault
+      ? await resolveTrustedPeersFromSelf({
+          groupId: cfg.groupId,
+          selfIdentity,
+          delegations: vault.delegations,
+          revocations: vault.revocations,
+        })
+      : new Map([[selfIdentity.deviceId, selfIdentity]]);
+    return {
+      config: clean,
+      syncedToNetdisk: Boolean(vault),
+      trustedDeviceCount: peers.size,
+    };
+  }
+
+  return {
+    config: clean,
+    syncedToNetdisk: false,
+    trustedDeviceCount: 1,
+  };
+}
+
+export async function clearAndSyncAiProviderConfig(
+  options: NetdiskSyncCallOptions = {}
+): Promise<{ cleared: boolean; syncedToNetdisk: boolean }> {
+  const now = Date.now();
+  const cfg = getNetdiskSyncConfig();
+  const selfDevice = getLocalDeviceInfo(now);
+  const selfIdentity = await getOrCreateLocalDeviceCryptoIdentity(selfDevice.deviceId, now);
+
+  clearLocalEncryptedAiConfig(selfIdentity.deviceId);
+  dispatchAiConfigChanged();
+
+  const provider = options.provider ?? cfg.syncDriveProvider;
+  const canSync = Boolean(
+    provider && cfg.groupId && (options.adapter || isSyncDriveLoggedIn(provider))
+  );
+
+  if (canSync && provider && cfg.groupId) {
+    const remoteVault =
+      (await readRemoteAiVaultJson(provider, options).catch(() => null)) ??
+      createEmptyAiKeyVault(cfg.groupId, now);
+    const baseVault =
+      remoteVault.groupId === cfg.groupId
+        ? remoteVault
+        : createEmptyAiKeyVault(cfg.groupId, now);
+
+    const clearNotice = await createSignedAiClearNotice({
+      groupId: cfg.groupId,
+      authorIdentity: selfIdentity,
+      clearedAt: now,
+    });
+
+    const selfEntry: VaultDevicePublicEntry = {
+      deviceId: selfDevice.deviceId,
+      deviceName: selfDevice.name,
+      platform: selfDevice.platform,
+      signPublicKey: selfIdentity.signPublicKey,
+      encPublicKey: selfIdentity.encPublicKey,
+      addedAt: now,
+    };
+
+    await writeRemoteAiVaultJson(
+      provider,
+      {
+        ...baseVault,
+        version: baseVault.version + 1,
+        updatedAt: now,
+        configUpdatedAt: now,
+        configAuthorDeviceId: selfIdentity.deviceId,
+        clearNotice,
+        devices: mergeVaultDevices(baseVault.devices, [selfEntry]),
+        envelopes: {},
+      },
+      options
+    );
+    return { cleared: true, syncedToNetdisk: true };
+  }
+
+  return { cleared: true, syncedToNetdisk: false };
+}
+
+export async function syncAiKeyVaultNow(
+  options: NetdiskSyncCallOptions = {}
+): Promise<AiKeyVaultStatus> {
+  const cfg = getNetdiskSyncConfig();
+  const provider = options.provider ?? cfg.syncDriveProvider;
+  if (provider && cfg.groupId && (options.adapter || isSyncDriveLoggedIn(provider))) {
+    const now = Date.now();
+    const selfDevice = getLocalDeviceInfo(now);
+    const finalized = await tryFinalizePendingHostPairClaim(
+      provider,
+      cfg.groupId,
+      selfDevice,
+      null,
+      cfg.devices,
+      now,
+      options
+    ).catch(() => null);
+
+    await syncAiKeyVaultInternal(provider, cfg.groupId, selfDevice, {
+      ...options,
+      extraDevices: finalized?.extraDevices,
+      extraDelegations: finalized?.extraDelegations,
+    });
+  }
+  return getAiKeyVaultStatus(options);
+}
+
+export interface AiConnectionTestResult {
+  ok: boolean;
+  latencyMs: number;
+  model: string;
+  replyPreview: string;
+  error?: string;
+}
+
+/**
+ * Verifies AI Provider connectivity directly against `{baseUrl}/chat/completions`.
+ * Security guarantee: On Web, requests go directly from the browser to the user's configured
+ * AI provider endpoint (NEVER routed through our Cloudflare `/api/proxy`). On Tauri Desktop,
+ * local loopback proxy (`127.0.0.1`) is used only if direct `fetch` hits a CORS restriction.
+ */
+export async function testAiProviderConnection(
+  input: Pick<AiProviderConfig, 'providerId' | 'baseUrl' | 'model' | 'apiKey'>,
+  options: { signal?: AbortSignal; fetchImpl?: typeof fetch } = {}
+): Promise<AiConnectionTestResult> {
+  const clean = sanitizeAiProviderConfig(input);
+  if (!clean || !clean.apiKey) {
+    return { ok: false, latencyMs: 0, model: '', replyPreview: '', error: '请先填写 API Key' };
+  }
+  if (!clean.baseUrl || !/^https?:\/\//i.test(clean.baseUrl)) {
+    return {
+      ok: false,
+      latencyMs: 0,
+      model: clean.model,
+      replyPreview: '',
+      error: '请填写有效的 https:// 或 http:// 服务地址',
+    };
+  }
+  if (!clean.model) {
+    return { ok: false, latencyMs: 0, model: '', replyPreview: '', error: '请填写模型名称' };
+  }
+
+  const endpoint = clean.baseUrl.endsWith('/chat/completions')
+    ? clean.baseUrl
+    : `${clean.baseUrl.replace(/\/+$/, '')}/chat/completions`;
+
+  const bodyJson = JSON.stringify({
+    model: clean.model,
+    messages: [{ role: 'user', content: 'Reply with OK' }],
+    max_tokens: 8,
+    temperature: 0,
+    stream: false,
+  });
+
+  const startedAt = Date.now();
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 12_000);
+  const onExternalAbort = () => ac.abort();
+  options.signal?.addEventListener('abort', onExternalAbort, { once: true });
+
+  const parseResponse = async (resp: Response): Promise<AiConnectionTestResult> => {
+    const latencyMs = Math.max(1, Date.now() - startedAt);
+    const rawText = await resp.text();
+    let parsed: Record<string, unknown> | null = null;
+    try {
+      parsed = JSON.parse(rawText) as Record<string, unknown>;
+    } catch {
+      parsed = null;
+    }
+
+    if (!resp.ok) {
+      const errObj = parsed?.error as Record<string, unknown> | string | undefined;
+      const errMsg =
+        (typeof errObj === 'object' && errObj && typeof errObj.message === 'string'
+          ? errObj.message
+          : typeof errObj === 'string'
+            ? errObj
+            : typeof parsed?.message === 'string'
+              ? parsed.message
+              : '') || `HTTP ${resp.status}`;
+      return {
+        ok: false,
+        latencyMs,
+        model: clean.model,
+        replyPreview: '',
+        error: resp.status === 401 || resp.status === 403 ? `鉴权失败：${errMsg}` : `请求失败：${errMsg}`,
+      };
+    }
+
+    const choices = Array.isArray(parsed?.choices)
+      ? (parsed.choices as Array<Record<string, unknown>>)
+      : [];
+    const firstMsg = (choices[0]?.message as Record<string, unknown> | undefined)?.content;
+    const replyPreview = typeof firstMsg === 'string' ? firstMsg.trim().slice(0, 40) : 'OK';
+    const actualModel = typeof parsed?.model === 'string' ? parsed.model : clean.model;
+
+    return {
+      ok: true,
+      latencyMs,
+      model: actualModel,
+      replyPreview: replyPreview || 'OK',
+    };
+  };
+
+  try {
+    const doFetch = options.fetchImpl ?? globalThis.fetch;
+    try {
+      const resp = await doFetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${clean.apiKey}`,
+        },
+        body: bodyJson,
+        signal: ac.signal,
+      });
+      return await parseResponse(resp);
+    } catch (directErr) {
+      // Only on Tauri Desktop (127.0.0.1 local Rust proxy, never remote Cloudflare!), retry once if CORS blocked WebView
+      if (!options.fetchImpl && isTauriRuntime() && !ac.signal.aborted) {
+        const resp = await proxyFetch(endpoint, {
+          method: 'POST',
+          contentType: 'application/json',
+          extraHeaders: { Authorization: `Bearer ${clean.apiKey}` },
+          body: bodyJson,
+          signal: ac.signal,
+        });
+        return await parseResponse(resp);
+      }
+      throw directErr;
+    }
+  } catch (err) {
+    const latencyMs = Math.max(1, Date.now() - startedAt);
+    const msg =
+      ac.signal.aborted
+        ? '连接超时（12秒），请检查网络或服务地址'
+        : err instanceof Error
+          ? err.message
+          : String(err || '网络请求异常');
+    return {
+      ok: false,
+      latencyMs,
+      model: clean.model,
+      replyPreview: '',
+      error: msg,
+    };
+  } finally {
+    clearTimeout(timer);
+    options.signal?.removeEventListener('abort', onExternalAbort);
+  }
 }

@@ -1766,6 +1766,69 @@ class AuvRepository(
         saveCredentials(updated)
     }
 
+    // =========================================================================
+    // 5. Multi-Device E2EE AI Provider Config & Mutual Trust-Chain Vault
+    // =========================================================================
+
+    suspend fun getAiVaultStatus(): AiVaultStatusSummary = withContext(Dispatchers.IO) {
+        val status = getSyncStatus()
+        val selfJson = json.encodeToString(getSelfDeviceInfo())
+        val raw = core.aiGetVaultStatusJson(
+            selfJson,
+            status.syncDriveProvider.orEmpty(),
+            status.syncGroupId.orEmpty(),
+        )
+        json.decodeFromString(raw)
+    }
+
+    suspend fun saveAiProviderConfig(config: AiProviderConfig): AiVaultStatusSummary =
+        withContext(Dispatchers.IO) {
+            val status = getSyncStatus()
+            val selfJson = json.encodeToString(getSelfDeviceInfo())
+            val cfgJson = json.encodeToString(
+                config.copy(
+                    updatedAt = if (config.updatedAt > 0L) config.updatedAt else System.currentTimeMillis(),
+                ),
+            )
+            val raw = core.aiSaveProviderConfigJson(
+                cfgJson,
+                selfJson,
+                status.syncDriveProvider.orEmpty(),
+                status.syncGroupId.orEmpty(),
+            )
+            json.decodeFromString(raw)
+        }
+
+    suspend fun clearAiProviderConfig(): AiVaultStatusSummary = withContext(Dispatchers.IO) {
+        val status = getSyncStatus()
+        val selfJson = json.encodeToString(getSelfDeviceInfo())
+        val raw = core.aiClearProviderConfigJson(
+            selfJson,
+            status.syncDriveProvider.orEmpty(),
+            status.syncGroupId.orEmpty(),
+        )
+        json.decodeFromString(raw)
+    }
+
+    suspend fun syncAiVaultNow(): AiVaultStatusSummary = withContext(Dispatchers.IO) {
+        val status = getSyncStatus()
+        val selfJson = json.encodeToString(getSelfDeviceInfo())
+        val provider = status.syncDriveProvider
+        val groupId = status.syncGroupId
+        val raw = if (!provider.isNullOrBlank() && !groupId.isNullOrBlank()) {
+            core.aiSyncVaultNowJson(provider, selfJson, groupId)
+        } else {
+            core.aiGetVaultStatusJson(selfJson, provider.orEmpty(), groupId.orEmpty())
+        }
+        json.decodeFromString(raw)
+    }
+
+    suspend fun testAiProviderConnection(config: AiProviderConfig): AiConnectionTestResult =
+        withContext(Dispatchers.IO) {
+            val raw = core.aiTestProviderConnectionJson(json.encodeToString(config))
+            json.decodeFromString(raw)
+        }
+
     companion object {
         private const val NETDISK_PAIR_TIMEOUT_MS = 25_000L
         private const val NETDISK_POLL_TIMEOUT_MS = 12_000L

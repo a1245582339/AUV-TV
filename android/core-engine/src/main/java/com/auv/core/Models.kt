@@ -577,6 +577,105 @@ data class NetdiskRemoveDeviceResult(
     val devices: List<SyncedDeviceInfo> = emptyList(),
 )
 
+// =========================================================================
+// Multi-Device E2EE AI Provider Configuration & Trust-Chain Status
+// =========================================================================
+
+enum class AiProviderPresetOption(
+    val id: String,
+    val label: String,
+    val shortLabel: String,
+    val defaultBaseUrl: String,
+    val defaultModel: String,
+    val placeholderKey: String,
+) {
+    DEEPSEEK(
+        id = "deepseek",
+        label = "DeepSeek",
+        shortLabel = "DeepSeek",
+        defaultBaseUrl = "https://api.deepseek.com/v1",
+        defaultModel = "deepseek-chat",
+        placeholderKey = "sk-...",
+    ),
+    GEMINI(
+        id = "gemini",
+        label = "Google Gemini (OpenAI 兼容)",
+        shortLabel = "Gemini",
+        defaultBaseUrl = "https://generativelanguage.googleapis.com/v1beta/openai",
+        defaultModel = "gemini-2.5-flash",
+        placeholderKey = "AIza...",
+    ),
+    SILICONFLOW(
+        id = "siliconflow",
+        label = "硅基流动 SiliconFlow",
+        shortLabel = "硅基流动",
+        defaultBaseUrl = "https://api.siliconflow.cn/v1",
+        defaultModel = "deepseek-ai/DeepSeek-V3",
+        placeholderKey = "sk-...",
+    ),
+    OPENROUTER(
+        id = "openrouter",
+        label = "OpenRouter",
+        shortLabel = "OpenRouter",
+        defaultBaseUrl = "https://openrouter.ai/api/v1",
+        defaultModel = "deepseek/deepseek-chat",
+        placeholderKey = "sk-or-...",
+    ),
+    OPENAI(
+        id = "openai",
+        label = "OpenAI",
+        shortLabel = "OpenAI",
+        defaultBaseUrl = "https://api.openai.com/v1",
+        defaultModel = "gpt-4o-mini",
+        placeholderKey = "sk-proj-...",
+    ),
+    CUSTOM(
+        id = "custom",
+        label = "自定义 (OpenAI 兼容)",
+        shortLabel = "自定义",
+        defaultBaseUrl = "",
+        defaultModel = "",
+        placeholderKey = "sk-...",
+    );
+
+    companion object {
+        fun fromId(raw: String?): AiProviderPresetOption =
+            entries.firstOrNull { it.id.equals(raw?.trim(), ignoreCase = true) } ?: DEEPSEEK
+    }
+}
+
+@Serializable
+data class AiProviderConfig(
+    val providerId: String = "deepseek",
+    val providerLabel: String = "DeepSeek",
+    val baseUrl: String = "https://api.deepseek.com/v1",
+    val model: String = "deepseek-chat",
+    val apiKey: String = "",
+    val updatedAt: Long = 0L,
+)
+
+@Serializable
+data class AiVaultStatusSummary(
+    val configured: Boolean = false,
+    val config: AiProviderConfig? = null,
+    val maskedApiKey: String = "",
+    val publicKeyShortId: String = "",
+    val signPublicKey: String = "",
+    val encPublicKey: String = "",
+    val trustedDeviceCount: Int = 1,
+    val trustedDeviceIds: List<String> = emptyList(),
+    val syncedWithNetdisk: Boolean = false,
+)
+
+@Serializable
+data class AiConnectionTestResult(
+    val ok: Boolean = false,
+    val latencyMs: Long = 0L,
+    val model: String = "",
+    val replyPreview: String = "",
+    val error: String? = null,
+)
+
 @Serializable
 data class SyncedSubscriptions(
     val vodUrl: String = "",

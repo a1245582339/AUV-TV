@@ -12,6 +12,7 @@ base64 = "0.22"
 futures-util = "0.3"
 hex = "0.4"
 hmac = "0.12"
+p256 = { version = "0.13", features = ["ecdh", "ecdsa"] }
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 percent-encoding = "2.3"
 rand = "0.8"

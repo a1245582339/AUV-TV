@@ -38,6 +38,17 @@ const DOC_ROUTES = [
     includeOgImage: false,
   },
   {
+    route: '/guide/ai-key-sync',
+    src: 'docs/guide/ai-key-sync.md',
+    distMd: 'guide/ai-key-sync.md',
+    title: 'AI 模型服务配置与多端非对称加密同步原理',
+    summary:
+      '支持配置 OpenAI 兼容 AI 模型服务商与 API Key，基于每设备独立 NIST P-256 公私钥、零明文 6 位匹配码与双向 ECDSA 签名信任链实现跨端安全同步。',
+    priority: '0.8',
+    changefreq: 'monthly',
+    includeOgImage: false,
+  },
+  {
     route: '/download',
     src: 'docs/download.md',
     distMd: 'download.md',

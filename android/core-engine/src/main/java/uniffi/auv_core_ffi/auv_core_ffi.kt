@@ -882,6 +882,16 @@ internal open class UniffiVTableCallbackInterfaceNativeSpiderCallback(
 
 
 
+
+
+
+
+
+
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -913,6 +923,16 @@ internal interface UniffiLib : Library {
     fun uniffi_auv_core_ffi_fn_method_auvnativecore_aggregate_pan_drives_json(`ptr`: Pointer,`keyword`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_auv_core_ffi_fn_method_auvnativecore_aggregate_pan_share_detail_json(`ptr`: Pointer,`provider`: RustBuffer.ByValue,`shareUrl`: RustBuffer.ByValue,`title`: RustBuffer.ByValue,`siteKey`: RustBuffer.ByValue,`siteName`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_auv_core_ffi_fn_method_auvnativecore_ai_clear_provider_config_json(`ptr`: Pointer,`deviceJson`: RustBuffer.ByValue,`syncProvider`: RustBuffer.ByValue,`groupId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_auv_core_ffi_fn_method_auvnativecore_ai_get_vault_status_json(`ptr`: Pointer,`deviceJson`: RustBuffer.ByValue,`syncProvider`: RustBuffer.ByValue,`groupId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_auv_core_ffi_fn_method_auvnativecore_ai_save_provider_config_json(`ptr`: Pointer,`configJson`: RustBuffer.ByValue,`deviceJson`: RustBuffer.ByValue,`syncProvider`: RustBuffer.ByValue,`groupId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_auv_core_ffi_fn_method_auvnativecore_ai_sync_vault_now_json(`ptr`: Pointer,`provider`: RustBuffer.ByValue,`deviceJson`: RustBuffer.ByValue,`groupId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_auv_core_ffi_fn_method_auvnativecore_ai_test_provider_connection_json(`ptr`: Pointer,`configJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_auv_core_ffi_fn_method_auvnativecore_build_media_proxy_url(`ptr`: Pointer,`rawUrl`: RustBuffer.ByValue,`ua`: RustBuffer.ByValue,`referer`: RustBuffer.ByValue,`cookie`: RustBuffer.ByValue,`isLive`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1114,6 +1134,16 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_auv_core_ffi_checksum_method_auvnativecore_aggregate_pan_share_detail_json(
     ): Short
+    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_ai_clear_provider_config_json(
+    ): Short
+    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_ai_get_vault_status_json(
+    ): Short
+    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_ai_save_provider_config_json(
+    ): Short
+    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_ai_sync_vault_now_json(
+    ): Short
+    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_ai_test_provider_connection_json(
+    ): Short
     fun uniffi_auv_core_ffi_checksum_method_auvnativecore_build_media_proxy_url(
     ): Short
     fun uniffi_auv_core_ffi_checksum_method_auvnativecore_check_followed_updates_json(
@@ -1227,6 +1257,21 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_aggregate_pan_share_detail_json() != 7381.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_ai_clear_provider_config_json() != 37899.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_ai_get_vault_status_json() != 386.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_ai_save_provider_config_json() != 38601.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_ai_sync_vault_now_json() != 49636.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_ai_test_provider_connection_json() != 6822.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_build_media_proxy_url() != 28651.toShort()) {
@@ -1731,6 +1776,16 @@ public interface AuvNativeCoreInterface {
     
     fun `aggregatePanShareDetailJson`(`provider`: kotlin.String, `shareUrl`: kotlin.String, `title`: kotlin.String, `siteKey`: kotlin.String, `siteName`: kotlin.String): kotlin.String
     
+    fun `aiClearProviderConfigJson`(`deviceJson`: kotlin.String, `syncProvider`: kotlin.String, `groupId`: kotlin.String): kotlin.String
+    
+    fun `aiGetVaultStatusJson`(`deviceJson`: kotlin.String, `syncProvider`: kotlin.String, `groupId`: kotlin.String): kotlin.String
+    
+    fun `aiSaveProviderConfigJson`(`configJson`: kotlin.String, `deviceJson`: kotlin.String, `syncProvider`: kotlin.String, `groupId`: kotlin.String): kotlin.String
+    
+    fun `aiSyncVaultNowJson`(`provider`: kotlin.String, `deviceJson`: kotlin.String, `groupId`: kotlin.String): kotlin.String
+    
+    fun `aiTestProviderConnectionJson`(`configJson`: kotlin.String): kotlin.String
+    
     fun `buildMediaProxyUrl`(`rawUrl`: kotlin.String, `ua`: kotlin.String?, `referer`: kotlin.String?, `cookie`: kotlin.String?, `isLive`: kotlin.Boolean): kotlin.String
     
     fun `checkFollowedUpdatesJson`(`followsJson`: kotlin.String, `maxSitesPerItem`: kotlin.UInt): kotlin.String
@@ -1920,6 +1975,71 @@ open class AuvNativeCore: Disposable, AutoCloseable, AuvNativeCoreInterface {
     uniffiRustCallWithError(NativeCoreException) { _status ->
     UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_aggregate_pan_share_detail_json(
         it, FfiConverterString.lower(`provider`),FfiConverterString.lower(`shareUrl`),FfiConverterString.lower(`title`),FfiConverterString.lower(`siteKey`),FfiConverterString.lower(`siteName`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(NativeCoreException::class)override fun `aiClearProviderConfigJson`(`deviceJson`: kotlin.String, `syncProvider`: kotlin.String, `groupId`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeCoreException) { _status ->
+    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_ai_clear_provider_config_json(
+        it, FfiConverterString.lower(`deviceJson`),FfiConverterString.lower(`syncProvider`),FfiConverterString.lower(`groupId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(NativeCoreException::class)override fun `aiGetVaultStatusJson`(`deviceJson`: kotlin.String, `syncProvider`: kotlin.String, `groupId`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeCoreException) { _status ->
+    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_ai_get_vault_status_json(
+        it, FfiConverterString.lower(`deviceJson`),FfiConverterString.lower(`syncProvider`),FfiConverterString.lower(`groupId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(NativeCoreException::class)override fun `aiSaveProviderConfigJson`(`configJson`: kotlin.String, `deviceJson`: kotlin.String, `syncProvider`: kotlin.String, `groupId`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeCoreException) { _status ->
+    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_ai_save_provider_config_json(
+        it, FfiConverterString.lower(`configJson`),FfiConverterString.lower(`deviceJson`),FfiConverterString.lower(`syncProvider`),FfiConverterString.lower(`groupId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(NativeCoreException::class)override fun `aiSyncVaultNowJson`(`provider`: kotlin.String, `deviceJson`: kotlin.String, `groupId`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeCoreException) { _status ->
+    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_ai_sync_vault_now_json(
+        it, FfiConverterString.lower(`provider`),FfiConverterString.lower(`deviceJson`),FfiConverterString.lower(`groupId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(NativeCoreException::class)override fun `aiTestProviderConnectionJson`(`configJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeCoreException) { _status ->
+    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_ai_test_provider_connection_json(
+        it, FfiConverterString.lower(`configJson`),_status)
 }
     }
     )

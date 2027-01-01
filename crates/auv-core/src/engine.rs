@@ -1,3 +1,4 @@
+use crate::ai_vault::{AiProviderConfig, AiVaultStatusSummary};
 use crate::cloud_auth;
 use crate::config_loader::load_subscription_from_url;
 use crate::douban::{build_douban_meta_placeholder_detail, douban_category, douban_home};
@@ -33,10 +34,12 @@ use crate::probe::{
 };
 use crate::search::filter_and_rank_vod_items;
 use crate::sync::{
-    claim_netdisk_pairing_code, create_netdisk_pairing_code, poll_netdisk_pairing_status,
-    remove_netdisk_device, sync_netdisk_now, NetdiskPairingClaimResult, NetdiskPairingCreateResult,
-    NetdiskPairingPollResult, NetdiskRemoveDeviceResult, NetdiskSyncResult, SyncStateV2,
-    SyncedDeviceInfo,
+    claim_netdisk_pairing_code, clear_and_sync_ai_provider_config, create_netdisk_pairing_code,
+    get_ai_vault_status, poll_netdisk_pairing_status, remove_netdisk_device,
+    save_and_sync_ai_provider_config, sync_ai_vault_now, sync_netdisk_now,
+    test_ai_provider_connection, AiConnectionTestResult, NetdiskPairingClaimResult,
+    NetdiskPairingCreateResult, NetdiskPairingPollResult, NetdiskRemoveDeviceResult,
+    NetdiskSyncResult, SyncStateV2, SyncedDeviceInfo,
 };
 use auv_proxy::{
     build_proxied_url_with_extra, spawn_lan_config_push,
@@ -2108,6 +2111,55 @@ impl AuvEngine {
         target_device_id: &str,
     ) -> AuvResult<NetdiskRemoveDeviceResult> {
         remove_netdisk_device(&self.netdisk, provider, group_id, target_device_id).await
+    }
+
+    // =========================================================================
+    // 4. Multi-Device E2EE AI Provider Key Vault & Connectivity Verification
+    // =========================================================================
+
+    pub async fn ai_get_vault_status(
+        &self,
+        self_device: &SyncedDeviceInfo,
+        sync_provider: Option<CloudProvider>,
+        group_id: &str,
+    ) -> AuvResult<AiVaultStatusSummary> {
+        get_ai_vault_status(&self.netdisk, self_device, sync_provider, group_id).await
+    }
+
+    pub async fn ai_save_provider_config(
+        &self,
+        config: &AiProviderConfig,
+        self_device: &SyncedDeviceInfo,
+        sync_provider: Option<CloudProvider>,
+        group_id: &str,
+    ) -> AuvResult<AiVaultStatusSummary> {
+        save_and_sync_ai_provider_config(&self.netdisk, config, self_device, sync_provider, group_id)
+            .await
+    }
+
+    pub async fn ai_clear_provider_config(
+        &self,
+        self_device: &SyncedDeviceInfo,
+        sync_provider: Option<CloudProvider>,
+        group_id: &str,
+    ) -> AuvResult<AiVaultStatusSummary> {
+        clear_and_sync_ai_provider_config(&self.netdisk, self_device, sync_provider, group_id).await
+    }
+
+    pub async fn ai_sync_vault_now(
+        &self,
+        provider: CloudProvider,
+        self_device: &SyncedDeviceInfo,
+        group_id: &str,
+    ) -> AuvResult<AiVaultStatusSummary> {
+        sync_ai_vault_now(&self.netdisk, provider, self_device, group_id).await
+    }
+
+    pub async fn ai_test_provider_connection(
+        &self,
+        config: &AiProviderConfig,
+    ) -> AuvResult<AiConnectionTestResult> {
+        test_ai_provider_connection(self.transport.as_ref(), config).await
     }
 }
 

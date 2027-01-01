@@ -17,6 +17,7 @@ use url::Url;
 pub const SYNC_DIR_NAME: &str = "地道影视同步";
 pub const SYNC_STATE_FILE_NAME: &str = "auv_sync_state.json";
 pub const SYNC_PAIR_FILE_NAME: &str = "auv_sync_pair.json";
+pub const SYNC_AI_VAULT_FILE_NAME: &str = "auv_ai_vault.json";
 pub const SYNC_README_FILE_NAME: &str = "请勿删除-地道影视同步说明.txt";
 pub const SYNC_README_CONTENT: &str = "\
 地道影视 · AUV 多端同步说明
@@ -25,7 +26,8 @@ pub const SYNC_README_CONTENT: &str = "\
 【这个文件夹和里面的文件是做什么的？】
 本文件夹由「地道影视 · AUV」的「多端同步（我的设备）」功能自动创建，用于在你自己的个人网盘里保存以下同步数据：
 - auv_sync_state.json：已关联设备列表、观看历史、追更记录以及订阅源配置；
-- auv_sync_pair.json：关联新设备时临时生成的 6 位数字匹配码（5 分钟内有效）。
+- auv_sync_pair.json：关联新设备时临时生成的 5 分钟防篡改配对凭证（不含明文匹配码）；
+- auv_ai_vault.json：经各设备本地非对称公私钥加密并双向签名校验的 AI 模型配置密文信封。
 
 借助这些文件，你可以在手机、电视、电脑和网页端之间自动同步观看进度与追更列表。
 

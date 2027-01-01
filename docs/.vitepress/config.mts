@@ -42,6 +42,7 @@ export default defineConfig({
         text: '使用指南',
         items: [
           { text: '新手 3 步上手', link: '/guide/getting-started' },
+          { text: 'AI 模型服务与加密同步', link: '/guide/ai-key-sync' },
           { text: '网页版与各端客户端怎么选', link: '/guide/web-vs-desktop' },
           { text: '与其他播放器对比', link: '/guide/comparison' },
           { text: '常见问题 FAQ', link: '/guide/faq' },

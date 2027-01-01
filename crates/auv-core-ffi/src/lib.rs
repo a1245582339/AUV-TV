@@ -1,9 +1,9 @@
 use auv_core::{
     count_real_episodes as core_count_real_episodes, merge_sync_states,
-    normalize_media_title as core_normalize_media_title, AuvEngine, AuvError, CloudCredentials,
-    CloudProvider, CloudQrSession, FollowSeriesRecord, PlayCandidateInput, ProxyProfile,
-    SecretStore, SiteHealthLedger, SpiderHost, SyncStateV2, SyncedDeviceInfo, TvBoxLiveSource,
-    TvBoxSubscription,
+    normalize_media_title as core_normalize_media_title, AiProviderConfig, AuvEngine, AuvError,
+    CloudCredentials, CloudProvider, CloudQrSession, FollowSeriesRecord, PlayCandidateInput,
+    ProxyProfile, SecretStore, SiteHealthLedger, SpiderHost, SyncStateV2, SyncedDeviceInfo,
+    TvBoxLiveSource, TvBoxSubscription,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -652,6 +652,112 @@ impl AuvNativeCore {
                 &episode_url,
             ),
         )?;
+        to_json(&res)
+    }
+
+    // =========================================================================
+    // 4. Multi-Device E2EE AI Key Vault & Connectivity Verification
+    // =========================================================================
+
+    pub fn ai_get_vault_status_json(
+        &self,
+        device_json: String,
+        sync_provider: String,
+        group_id: String,
+    ) -> Result<String, NativeCoreError> {
+        let device: SyncedDeviceInfo =
+            serde_json::from_str(&device_json).map_err(|e| NativeCoreError::Failure {
+                reason: e.to_string(),
+            })?;
+        let prov = if sync_provider.trim().is_empty() {
+            None
+        } else {
+            CloudProvider::from_key(sync_provider.trim())
+        };
+        let res = self
+            .runtime
+            .block_on(self.engine.ai_get_vault_status(&device, prov, &group_id))?;
+        to_json(&res)
+    }
+
+    pub fn ai_save_provider_config_json(
+        &self,
+        config_json: String,
+        device_json: String,
+        sync_provider: String,
+        group_id: String,
+    ) -> Result<String, NativeCoreError> {
+        let config: AiProviderConfig =
+            serde_json::from_str(&config_json).map_err(|e| NativeCoreError::Failure {
+                reason: e.to_string(),
+            })?;
+        let device: SyncedDeviceInfo =
+            serde_json::from_str(&device_json).map_err(|e| NativeCoreError::Failure {
+                reason: e.to_string(),
+            })?;
+        let prov = if sync_provider.trim().is_empty() {
+            None
+        } else {
+            CloudProvider::from_key(sync_provider.trim())
+        };
+        let res = self.runtime.block_on(self.engine.ai_save_provider_config(
+            &config,
+            &device,
+            prov,
+            &group_id,
+        ))?;
+        to_json(&res)
+    }
+
+    pub fn ai_clear_provider_config_json(
+        &self,
+        device_json: String,
+        sync_provider: String,
+        group_id: String,
+    ) -> Result<String, NativeCoreError> {
+        let device: SyncedDeviceInfo =
+            serde_json::from_str(&device_json).map_err(|e| NativeCoreError::Failure {
+                reason: e.to_string(),
+            })?;
+        let prov = if sync_provider.trim().is_empty() {
+            None
+        } else {
+            CloudProvider::from_key(sync_provider.trim())
+        };
+        let res = self
+            .runtime
+            .block_on(self.engine.ai_clear_provider_config(&device, prov, &group_id))?;
+        to_json(&res)
+    }
+
+    pub fn ai_sync_vault_now_json(
+        &self,
+        provider: String,
+        device_json: String,
+        group_id: String,
+    ) -> Result<String, NativeCoreError> {
+        let p = parse_provider(&provider)?;
+        let device: SyncedDeviceInfo =
+            serde_json::from_str(&device_json).map_err(|e| NativeCoreError::Failure {
+                reason: e.to_string(),
+            })?;
+        let res = self
+            .runtime
+            .block_on(self.engine.ai_sync_vault_now(p, &device, &group_id))?;
+        to_json(&res)
+    }
+
+    pub fn ai_test_provider_connection_json(
+        &self,
+        config_json: String,
+    ) -> Result<String, NativeCoreError> {
+        let config: AiProviderConfig =
+            serde_json::from_str(&config_json).map_err(|e| NativeCoreError::Failure {
+                reason: e.to_string(),
+            })?;
+        let res = self
+            .runtime
+            .block_on(self.engine.ai_test_provider_connection(&config))?;
         to_json(&res)
     }
 }

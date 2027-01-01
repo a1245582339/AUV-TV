@@ -18,6 +18,8 @@ export const PAGE_KEYWORDS: Record<string, string> = {
   '/': 'TVBox,TVBox网页版,TVBox电脑版,TVBox电视版,TVBox手机版,地道影视,AUV影视,离线缓存视频,原生弹幕,多音轨外挂字幕,个人网盘多端同步,电视直播,网盘4K播放,Mac TVBox,Windows TVBox,Android TV',
   '/guide/getting-started':
     'TVBox网页版怎么用,TVBox点播源配置,电视直播源M3U,加密离线缓存,原生弹幕开关,多音轨外挂字幕,个人网盘6位匹配码同步,追更提醒,地道影视新手教程,TVBox手机电视观看',
+  '/guide/ai-key-sync':
+    '地道影视AI配置,DeepSeek API Key同步,非对称加密同步,P-256公私钥加密,ECDH端到端加密,个人网盘零明文同步,多设备信任链',
   '/guide/web-vs-desktop':
     'TVBox网页版和客户端区别,TVBox电脑版,TVBox安卓手机版,TVBox电视版APK,离线缓存断网看,夸克网盘4K播放,百度网盘4K播放,阿里云盘4K播放,个人网盘多端同步',
   '/download':
@@ -43,6 +45,7 @@ const PRODUCT_INTENT_PATHS = new Set<string>([
 
 const BREADCRUMB_LABELS: Record<string, string> = {
   '/guide/getting-started': '新手 3 步上手',
+  '/guide/ai-key-sync': 'AI 模型服务与加密同步',
   '/guide/web-vs-desktop': '网页版与各端客户端怎么选',
   '/guide/comparison': '与其他播放器对比',
   '/guide/faq': '常见问题 FAQ',

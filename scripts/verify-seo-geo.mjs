@@ -63,6 +63,14 @@ const DOCS_PAGES = [
     minFaqCount: 0,
   },
   {
+    file: 'guide/ai-key-sync.html',
+    mdFile: 'guide/ai-key-sync.md',
+    canonical: `${DOCS_CANONICAL}/guide/ai-key-sync`,
+    productIntent: false,
+    subpage: true,
+    minFaqCount: 0,
+  },
+  {
     file: 'guide/web-vs-desktop.html',
     mdFile: 'guide/web-vs-desktop.md',
     canonical: `${DOCS_CANONICAL}/guide/web-vs-desktop`,

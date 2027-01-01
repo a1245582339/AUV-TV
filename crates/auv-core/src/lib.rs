@@ -1,3 +1,4 @@
+pub mod ai_vault;
 pub mod cloud_auth;
 pub mod config_loader;
 pub mod douban;
@@ -15,6 +16,11 @@ pub mod probe;
 pub mod search;
 pub mod sync;
 
+pub use ai_vault::{
+    AiKeyVaultV1, AiProviderConfig, AiVaultStatusSummary, DeviceTrustDelegation,
+    DeviceTrustRevocation, EncryptedAiKeyEnvelope, LocalDeviceCryptoIdentity, SignedAiClearNotice,
+    TrustedPeerNode, VaultDevicePublicEntry, SYNC_AI_VAULT_FILE_NAME,
+};
 pub use auv_proxy::{LanPushPayload, ProxyProfile, ProxyStats};
 pub use engine::AuvEngine;
 pub use error::{AuvError, AuvResult};
@@ -34,15 +40,18 @@ pub use netdisk::sync_storage::{
 };
 pub use probe::{format_speed_label, PlayCandidateInput, StreamProbeResult};
 pub use sync::{
-    claim_netdisk_pairing_code, classify_pairing_source_conflict, create_netdisk_pairing_code,
-    generate_group_id, generate_pairing_code, is_acceptable_pairing_code,
+    claim_netdisk_pairing_code, classify_pairing_source_conflict,
+    clear_and_sync_ai_provider_config, create_netdisk_pairing_code, generate_group_id,
+    generate_pairing_code, get_ai_vault_status, is_acceptable_pairing_code,
     is_pairing_record_expired, merge_sync_states, normalize_sync_source_url,
     poll_netdisk_pairing_status, remove_netdisk_device, resolve_pairing_expires_at_ms,
-    sanitize_pairing_code, sync_netdisk_now, upsert_device, NetdiskPairingClaimResult,
-    NetdiskPairingCreateResult, NetdiskPairingPollResult, NetdiskRemoveDeviceResult,
-    NetdiskSyncResult, PairingCodeRecord, PairingSourceResolution, SiteHealthEntry, SyncStateV1,
-    SyncStateV2, SyncedDeviceInfo, SyncedFollowItem, SyncedHistoryItem, SyncedSiteHealth,
-    SyncedSubscriptions, PAIR_CLOCK_SKEW_TOLERANCE_MS, PAIR_TTL_SEC,
+    sanitize_pairing_code, save_and_sync_ai_provider_config, sync_ai_key_vault_internal,
+    sync_ai_vault_now, sync_netdisk_now, test_ai_provider_connection, upsert_device,
+    AiConnectionTestResult, NetdiskPairingClaimResult, NetdiskPairingCreateResult,
+    NetdiskPairingPollResult, NetdiskRemoveDeviceResult, NetdiskSyncResult, PairingCodeRecord,
+    PairingSourceResolution, SiteHealthEntry, SyncStateV1, SyncStateV2, SyncedDeviceInfo,
+    SyncedFollowItem, SyncedHistoryItem, SyncedSiteHealth, SyncedSubscriptions,
+    PAIR_CLOCK_SKEW_TOLERANCE_MS, PAIR_TTL_SEC,
 };
 
 #[cfg(test)]

@@ -64,6 +64,7 @@ import {
   type DesktopUpdaterState,
 } from '../updater/desktopUpdater';
 import { AppDownloadGateCard } from './AppDownloadGateModal';
+import { AiModelSettingsCard } from './AiModelSettingsCard';
 import { InAppDocWebViewModal, type InAppDocWebViewTarget } from './InAppDocWebViewModal';
 import { MultiDeviceSyncCard } from './MultiDeviceSyncCard';
 import { NetdiskBrandIcon } from './NetdiskBrandIcon';
@@ -1011,6 +1012,9 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
           embedded
         />
       </div>
+
+      {/* 2.5 AI 模型服务 */}
+      <AiModelSettingsCard onToast={showToast} />
 
       {/* 3. 播放偏好 */}
       <div className="tv-settings-card tv-settings-section-gap" data-testid="settings-playback-card">

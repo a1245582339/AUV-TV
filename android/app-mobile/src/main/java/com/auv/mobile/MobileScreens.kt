@@ -4740,6 +4740,9 @@ private fun MobileSettingsScreen(
             )
         }
 
+        // 2.5 AI 模型服务
+        MobileAiSettingsSection(vm = vm)
+
         // 3. 存储与记录
         SettingsGroupSection(title = "存储与记录") {
             val activeOfflineCount = offlineEntries.count { it.isActive }

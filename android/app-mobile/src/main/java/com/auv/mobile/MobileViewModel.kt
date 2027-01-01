@@ -7,6 +7,10 @@ import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.auv.core.TvBoxSite
+import com.auv.core.AiConnectionTestResult
+import com.auv.core.AiProviderConfig
+import com.auv.core.AiProviderPresetOption
+import com.auv.core.AiVaultStatusSummary
 import com.auv.core.AggregatePanDriveGroup
 import com.auv.core.ApkUpdater
 import com.auv.core.AuvAnalytics
@@ -493,6 +497,19 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     private val _cacheCount = MutableStateFlow(repo.store.getPageCacheEntryCount())
     val cacheCount: StateFlow<Int> = _cacheCount.asStateFlow()
 
+    // --- Multi-Device E2EE AI Provider Vault ---
+    private val _aiVaultStatus = MutableStateFlow(AiVaultStatusSummary())
+    val aiVaultStatus: StateFlow<AiVaultStatusSummary> = _aiVaultStatus.asStateFlow()
+
+    private val _aiBusy = MutableStateFlow(false)
+    val aiBusy: StateFlow<Boolean> = _aiBusy.asStateFlow()
+
+    private val _aiTesting = MutableStateFlow(false)
+    val aiTesting: StateFlow<Boolean> = _aiTesting.asStateFlow()
+
+    private val _aiTestResult = MutableStateFlow<AiConnectionTestResult?>(null)
+    val aiTestResult: StateFlow<AiConnectionTestResult?> = _aiTestResult.asStateFlow()
+
     // --- Offline Encrypted Video Cache ---
     val offlineCacheEntries: StateFlow<List<OfflineCacheEntry>> = OfflineCacheController.entries
     val offlineVaultUsedBytes: StateFlow<Long> = OfflineCacheController.vaultUsedBytes
@@ -605,6 +622,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         _credentials.value = repo.getCredentials()
         _loggedInSyncDrives.value = repo.loggedInSyncDrives()
         _syncStatus.value = repo.getSyncStatus()
+        refreshAiVaultStatus()
     }
 
     fun showToast(msg: String) {
@@ -2690,5 +2708,119 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
 
     fun dismissUpdate() {
         _availableUpdate.value = null
+    }
+
+    // --- AI Provider Configuration & E2EE Sync ---
+
+    fun refreshAiVaultStatus() {
+        viewModelScope.launch {
+            runCatching { repo.getAiVaultStatus() }
+                .onSuccess { _aiVaultStatus.value = it }
+        }
+    }
+
+    fun clearAiTestResult() {
+        _aiTestResult.value = null
+    }
+
+    fun saveAiProviderConfig(
+        preset: AiProviderPresetOption,
+        baseUrl: String,
+        model: String,
+        apiKey: String,
+    ) {
+        if (_aiBusy.value) return
+        viewModelScope.launch {
+            _aiBusy.value = true
+            _aiTestResult.value = null
+            try {
+                val next = repo.saveAiProviderConfig(
+                    AiProviderConfig(
+                        providerId = preset.id,
+                        providerLabel = preset.label,
+                        baseUrl = baseUrl.trim(),
+                        model = model.trim(),
+                        apiKey = apiKey.trim(),
+                    ),
+                )
+                _aiVaultStatus.value = next
+                showToast(
+                    if (next.syncedWithNetdisk && next.trustedDeviceCount > 1) {
+                        "已保存并同步至 ${next.trustedDeviceCount} 台设备"
+                    } else {
+                        "已保存 AI 模型配置"
+                    },
+                )
+            } catch (e: Throwable) {
+                showToast(friendlyError(e, "保存 AI 配置失败"))
+            } finally {
+                _aiBusy.value = false
+            }
+        }
+    }
+
+    fun clearAiProviderConfig() {
+        if (_aiBusy.value) return
+        viewModelScope.launch {
+            _aiBusy.value = true
+            _aiTestResult.value = null
+            try {
+                val next = repo.clearAiProviderConfig()
+                _aiVaultStatus.value = next
+                showToast("已清除 AI 模型配置")
+            } catch (e: Throwable) {
+                showToast(friendlyError(e, "清除失败"))
+            } finally {
+                _aiBusy.value = false
+            }
+        }
+    }
+
+    fun syncAiVaultNow() {
+        if (_aiBusy.value) return
+        viewModelScope.launch {
+            _aiBusy.value = true
+            try {
+                val next = repo.syncAiVaultNow()
+                _aiVaultStatus.value = next
+                showToast(if (next.configured) "已同步最新 AI 模型配置" else "已完成设备密钥同步")
+            } catch (e: Throwable) {
+                showToast(friendlyError(e, "同步密钥失败"))
+            } finally {
+                _aiBusy.value = false
+            }
+        }
+    }
+
+    fun testAiProviderConnection(
+        preset: AiProviderPresetOption,
+        baseUrl: String,
+        model: String,
+        apiKey: String,
+    ) {
+        if (_aiTesting.value) return
+        viewModelScope.launch {
+            _aiTesting.value = true
+            _aiTestResult.value = null
+            try {
+                val res = repo.testAiProviderConnection(
+                    AiProviderConfig(
+                        providerId = preset.id,
+                        providerLabel = preset.label,
+                        baseUrl = baseUrl.trim(),
+                        model = model.trim(),
+                        apiKey = apiKey.trim(),
+                    ),
+                )
+                _aiTestResult.value = res
+                if (!res.ok && !res.error.isNullOrBlank()) {
+                    showToast(res.error!!)
+                }
+            } catch (e: Throwable) {
+                showToast(friendlyError(e, "连接测试失败"))
+            } finally {
+                _aiTesting.value = false
+            }
+        }
     }
 }

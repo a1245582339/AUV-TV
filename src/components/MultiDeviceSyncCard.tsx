@@ -794,8 +794,8 @@ export const ShowPairingCodeModal: React.FC<ShowPairingCodeModalProps> = ({
   };
 
   const isExpired = Boolean(session && !creating && remainingMs <= 0);
-  const activeCode = session?.code || optimisticCode;
-  const digits = activeCode.padEnd(6, ' ').slice(0, 6).split('');
+  const activeCode = !creating && session ? session.code : '';
+  const digits = activeCode ? activeCode.padEnd(6, ' ').slice(0, 6).split('') : ['·', '·', '·', '·', '·', '·'];
 
   const modalNode = (
     <div
