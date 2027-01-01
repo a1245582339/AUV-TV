@@ -1,8 +1,14 @@
+pub mod fast_updater;
 pub mod java_spider;
 pub mod local_proxy;
 pub mod mpv_ffi;
 pub mod mpv_player;
 pub mod offline_vault;
+
+use fast_updater::{
+    desktop_cancel_update, desktop_check_update, desktop_download_and_install_update,
+    FastUpdaterState,
+};
 
 use java_spider::{JavaSpiderInvokeRequest, JavaSpiderState, JavaSpiderStatus};
 use mpv_player::{MpvAvailability, MpvExternalSubtitle, MpvPlaybackState, MpvState};
@@ -491,6 +497,7 @@ pub fn run() {
         .manage(MpvState::default())
         .manage(JavaSpiderState::default())
         .manage(OfflineVaultState::default())
+        .manage(FastUpdaterState::default())
         .setup(|app| {
             let proxy_state = app.state::<LocalProxyState>().inner().clone();
             tauri::async_runtime::spawn(async move {
@@ -585,7 +592,10 @@ pub fn run() {
             offline_cache_save_danmaku,
             offline_cache_load_danmaku,
             offline_cache_update_progress,
-            offline_cache_get_playback
+            offline_cache_get_playback,
+            desktop_check_update,
+            desktop_download_and_install_update,
+            desktop_cancel_update
         ])
         .run(tauri::generate_context!())
         .expect("error while running AUV desktop application");

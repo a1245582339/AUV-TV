@@ -470,6 +470,53 @@ export function createDefaultDesktopUpdaterTransport(): DesktopUpdaterTransport 
     },
 
     async checkForUpdate(): Promise<DesktopUpdateHandle | null> {
+      // Prefer native Rust multi-mirror parallel Range downloader (8 workers + Minisign verification).
+      if (isTauriRuntime()) {
+        try {
+          const { invoke } = await import('@tauri-apps/api/core');
+          const pending = await invoke<{
+            version: string;
+            currentVersion: string;
+            date?: string | null;
+            body?: string | null;
+          } | null>('desktop_check_update');
+          if (!pending) return null;
+          return {
+            version: normalizeVersion(pending.version),
+            currentVersion: normalizeVersion(pending.currentVersion),
+            date: pending.date ?? undefined,
+            body: pending.body ?? undefined,
+            downloadAndInstall: async (onEvent) => {
+              const { listen } = await import('@tauri-apps/api/event');
+              const unlisten = await listen<DesktopUpdateDownloadEvent>(
+                'desktop-update-progress',
+                (ev) => {
+                  onEvent?.(ev.payload);
+                }
+              );
+              try {
+                await invoke('desktop_download_and_install_update');
+              } finally {
+                unlisten();
+              }
+            },
+            close: async () => {
+              try {
+                await invoke('desktop_cancel_update');
+              } catch {
+                // ignore
+              }
+            },
+          };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err || '');
+          // Only fall back to JS updater if the custom Rust command is unavailable.
+          if (!/command .* not found|unknown command/i.test(msg)) {
+            throw err;
+          }
+        }
+      }
+
       const { check } = await import('@tauri-apps/plugin-updater');
       const update = await check();
       if (!update) return null;

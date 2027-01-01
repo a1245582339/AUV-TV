@@ -484,7 +484,7 @@ describe('Cloudflare Pages Desktop Updater Feed (/api/desktop/latest.json)', () 
       'https://auvtv.bbroot.com/api/desktop/download/android-v1.5.6/AUV-v1.5.6-Android-Phone-Tablet-arm64.apk'
     );
     expect(androidBody.android['mobile-arm64'].mirrors[0]).toBe(
-      'https://ghproxy.io/https://github.com/a1245582339/AUV-TV/releases/download/android-v1.5.6/AUV-v1.5.6-Android-Phone-Tablet-arm64.apk'
+      'https://wget.la/https://github.com/a1245582339/AUV-TV/releases/download/android-v1.5.6/AUV-v1.5.6-Android-Phone-Tablet-arm64.apk'
     );
 
     // 2. Legacy Android client (no ?target=, OkHttp UA) auto-routes to android channel
@@ -881,11 +881,16 @@ describe('Cloudflare Pages Desktop Release Proxy (/api/desktop/download/[tag]/[a
     expect(Array.from(new Uint8Array(await apkRes.arrayBuffer()))).toEqual(Array.from(apkBytes));
   });
 
-  it('populates Android mirror list in latest.json, redirects full GET downloads to healthy fast mirror, and honors ?proxy=1', async () => {
-    const apkBytes = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0xaa, 0xbb]);
+  it('populates refreshed mirror list + mirror_prefixes in latest.json, races Tier-1 mirrors by Range speed, rejects HTML pages, and honors ?proxy=1', async () => {
+    const apkBytes = new Uint8Array(64 * 1024);
+    apkBytes.set([0x50, 0x4b, 0x03, 0x04, 0xaa, 0xbb], 0);
     const ghAssetUrl =
       'https://github.com/a1245582339/AUV-TV/releases/download/v1.5.3/AUV-v1.5.3-Android-Phone-Tablet-arm64.apk';
-    const expectedMirrorUrl = `https://ghproxy.io/${ghAssetUrl}`;
+    const wgetMirrorUrl = `https://wget.la/${ghAssetUrl}`;
+    const edgeoneMirrorUrl = `https://edgeone.gh-proxy.org/${ghAssetUrl}`;
+    const hkMirrorUrl = `https://hk.gh-proxy.org/${ghAssetUrl}`;
+    const ghProxyOrgUrl = `https://gh-proxy.org/${ghAssetUrl}`;
+    const ghProxyIoUrl = `https://ghproxy.io/${ghAssetUrl}`;
 
     installFetchMock(async (input, init) => {
       const url = String(input);
@@ -907,19 +912,31 @@ describe('Cloudflare Pages Desktop Release Proxy (/api/desktop/download/[tag]/[a
           { status: 200 }
         );
       }
-      if (url === expectedMirrorUrl && init?.method === 'HEAD') {
-        return new Response(null, {
+      // Simulate wget.la returning an HTML interstitial (must be rejected despite HTTP 200!)
+      if (url === wgetMirrorUrl && getHeader(init, 'Range')) {
+        return new Response('<!DOCTYPE html><html>blocked</html>', {
           status: 200,
+          headers: { 'Content-Type': 'text/html' },
+        });
+      }
+      // Simulate edgeone.gh-proxy.org returning fast valid APK 206 Range sample
+      if (url === edgeoneMirrorUrl && getHeader(init, 'Range')) {
+        return new Response(apkBytes, {
+          status: 206,
           headers: {
             'Content-Type': 'application/vnd.android.package-archive',
-            'Content-Length': '22307140',
+            'Content-Length': String(apkBytes.byteLength),
+            'Content-Range': `bytes 0-${apkBytes.byteLength - 1}/22307140`,
           },
         });
       }
+      if (url === hkMirrorUrl || url === ghProxyOrgUrl || url === ghProxyIoUrl) {
+        return new Response('Upstream Timeout', { status: 504 });
+      }
       if (url === ghAssetUrl) {
-        return new Response(apkBytes, {
+        return new Response(apkBytes.subarray(0, 6), {
           status: 200,
-          headers: { 'Content-Length': String(apkBytes.byteLength) },
+          headers: { 'Content-Length': '6' },
         });
       }
       throw new Error(`Unexpected URL: ${url}`);
@@ -930,7 +947,10 @@ describe('Cloudflare Pages Desktop Release Proxy (/api/desktop/download/[tag]/[a
       env: {},
     });
     const manifest = await feedRes.json();
-    expect(manifest.android['mobile-arm64'].mirrors).toContain(expectedMirrorUrl);
+    expect(manifest.mirror_prefixes[0]).toBe('https://wget.la/');
+    expect(manifest.android['mobile-arm64'].mirrors[0]).toBe(wgetMirrorUrl);
+    expect(manifest.android['mobile-arm64'].mirrors).toContain(edgeoneMirrorUrl);
+    expect(manifest.android['mobile-arm64'].mirrors).toContain(ghProxyIoUrl);
     expect(manifest.android['mobile-arm64'].mirrors).toContain(ghAssetUrl);
     expect(manifest.android['mobile-arm64'].mirrors.at(-1)).toBe(
       'https://auvtv.bbroot.com/api/desktop/download/v1.5.3/AUV-v1.5.3-Android-Phone-Tablet-arm64.apk?proxy=1'
@@ -944,7 +964,7 @@ describe('Cloudflare Pages Desktop Release Proxy (/api/desktop/download/[tag]/[a
       env: {},
     });
     expect(redirectRes.status).toBe(302);
-    expect(redirectRes.headers.get('Location')).toBe(expectedMirrorUrl);
+    expect(redirectRes.headers.get('Location')).toBe(edgeoneMirrorUrl);
     expect(redirectRes.headers.get('X-Download-Mode')).toBe('mirror-redirect');
 
     // Explicit ?proxy=1 must bypass redirect and stream bytes directly
@@ -956,6 +976,8 @@ describe('Cloudflare Pages Desktop Release Proxy (/api/desktop/download/[tag]/[a
       env: {},
     });
     expect(forcedProxyRes.status).toBe(200);
-    expect(Array.from(new Uint8Array(await forcedProxyRes.arrayBuffer()))).toEqual(Array.from(apkBytes));
+    expect(Array.from(new Uint8Array(await forcedProxyRes.arrayBuffer()))).toEqual([
+      0x50, 0x4b, 0x03, 0x04, 0xaa, 0xbb,
+    ]);
   });
 });

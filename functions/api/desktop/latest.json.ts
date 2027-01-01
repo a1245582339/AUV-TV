@@ -159,11 +159,11 @@ export function resolveUpdaterTarget(requestUrl: URL, userAgent: string | null):
 }
 
 export const CHINA_GITHUB_MIRROR_PREFIXES: readonly string[] = [
-  'https://ghproxy.io/',
-  'https://ghfast.top/',
+  'https://wget.la/',
   'https://edgeone.gh-proxy.org/',
   'https://hk.gh-proxy.org/',
-  'https://ghproxy.net/',
+  'https://gh-proxy.org/',
+  'https://ghproxy.io/',
 ];
 
 function buildProxiedDownloadUrl(requestHost: string, tag: string, assetName: string): string {
@@ -554,6 +554,7 @@ export function validateAndRewriteManifest(
     ...(Object.keys(rewrittenAndroid).length > 0 ? { android: rewrittenAndroid } : {}),
     ...(Object.keys(downloads).length > 0 ? { downloads } : {}),
     ...(options.versionsIndex ? { releases: options.versionsIndex } : {}),
+    mirror_prefixes: [...CHINA_GITHUB_MIRROR_PREFIXES],
   };
 }
 

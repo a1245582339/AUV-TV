@@ -161,12 +161,12 @@ internal class TransferSpeedMeter(
 object ApkUpdater {
     const val AUTO_UPDATE_CHECK_INTERVAL_MS: Long = 2L * 24 * 60 * 60 * 1000L // 48 hours (2 days)
     private const val DEFAULT_GITHUB_REPO = "a1245582339/AUV-TV"
-    private const val PROBE_SAMPLE_BYTES = 64 * 1024L
-    private const val RANGE_CHUNK_BYTES = 1_536 * 1024L // 1.5 MB dynamic chunks
-    private const val MAX_PARALLEL_WORKERS = 4
-    private const val MAX_CONNS_PER_MIRROR = 3
-    private const val MIN_ACCEPTABLE_CHUNK_BPS = 35 * 1024L
-    private const val SLOW_CHUNK_GRACE_MS = 4_000L
+    private const val PROBE_SAMPLE_BYTES = 256 * 1024L // 256 KB body sample (reused as initial APK bytes)
+    private const val RANGE_CHUNK_BYTES = 2_048 * 1024L // 2 MB chunks minimize per-request GitHub redirect TTFB while enabling 2.5s slow-chunk failover
+    private const val MAX_PARALLEL_WORKERS = 8
+    private const val MAX_CONNS_PER_MIRROR = 4
+    private const val MIN_ACCEPTABLE_CHUNK_BPS = 90 * 1024L
+    private const val SLOW_CHUNK_GRACE_MS = 2_500L
 
     fun shouldRunScheduledAutoCheck(
         autoCheckEnabled: Boolean,
@@ -180,7 +180,7 @@ object ApkUpdater {
     }
 
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
-    private val sharedPool = ConnectionPool(12, 5, TimeUnit.MINUTES)
+    private val sharedPool = ConnectionPool(18, 5, TimeUnit.MINUTES)
 
     private val checkHttp = OkHttpClient.Builder()
         .dns(Ipv4FirstDns)
@@ -195,8 +195,8 @@ object ApkUpdater {
         .dns(Ipv4FirstDns)
         .connectionPool(sharedPool)
         .connectTimeout(3, TimeUnit.SECONDS)
-        .readTimeout(4, TimeUnit.SECONDS)
-        .callTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .callTimeout(6, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
 
@@ -205,7 +205,7 @@ object ApkUpdater {
         .connectionPool(sharedPool)
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(8, TimeUnit.SECONDS)
-        .callTimeout(28, TimeUnit.SECONDS)
+        .callTimeout(30, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
 
@@ -225,11 +225,11 @@ object ApkUpdater {
     )
 
     internal val chinaMirrorPrefixes = listOf(
-        "https://ghproxy.io/",
-        "https://ghfast.top/",
+        "https://wget.la/",
         "https://edgeone.gh-proxy.org/",
         "https://hk.gh-proxy.org/",
-        "https://ghproxy.net/",
+        "https://gh-proxy.org/",
+        "https://ghproxy.io/",
     )
 
     @Volatile
@@ -405,8 +405,9 @@ object ApkUpdater {
         val refreshSuffix = if (forceRefresh) "&refresh=1" else ""
         val proxyEndpoints = orderedProxyHosts().map { "https://$it/api/desktop/latest.json?target=android$refreshSuffix" }
         val mirrorTargets = listOf(
-            "mirror://https://ghproxy.io/",
+            "mirror://https://wget.la/",
             "mirror://https://edgeone.gh-proxy.org/",
+            "mirror://https://ghproxy.io/",
         )
         val endpoints = proxyEndpoints + mirrorTargets
         val activeCalls = CopyOnWriteArrayList<Call>()
@@ -613,11 +614,22 @@ object ApkUpdater {
         }
     }
 
+    internal fun computeBlendedProbeScore(
+        bytesRead: Long,
+        totalElapsedMs: Long,
+        bodyElapsedMs: Long,
+    ): Long {
+        if (bytesRead <= 0L) return 0L
+        val bodyBps = (bytesRead * 1_000L) / max(30L, bodyElapsedMs)
+        val totalBps = (bytesRead * 1_000L) / max(50L, totalElapsedMs)
+        return ((bodyBps * 7L) + (totalBps * 3L)) / 10L
+    }
+
     private suspend fun probeFastestMirrors(
         candidates: List<String>,
     ): List<MirrorProbeResult> = supervisorScope {
         if (candidates.isEmpty()) return@supervisorScope emptyList()
-        val probeTargets = candidates.take(8)
+        val probeTargets = candidates.take(10)
         val results = CopyOnWriteArrayList<MirrorProbeResult>()
         val activeCalls = CopyOnWriteArrayList<Call>()
         val aborted = AtomicBoolean(false)
@@ -660,6 +672,7 @@ object ApkUpdater {
                         } else {
                             body.contentLength().takeIf { it > 0L } ?: -1L
                         }
+                        val bodyStartNs = System.nanoTime()
                         val sample = ByteArray(PROBE_SAMPLE_BYTES.toInt())
                         var readTotal = 0
                         body.byteStream().use { input ->
@@ -674,8 +687,10 @@ object ApkUpdater {
                         }
                         if (aborted.get() || !isActive) return@use
                         if (readTotal < 4 || !isZipMagic(sample, readTotal)) return@use
-                        val elapsedMs = max(50L, (System.nanoTime() - startNs) / 1_000_000L)
-                        val bps = (readTotal.toLong() * 1_000L) / elapsedMs
+                        val endNs = System.nanoTime()
+                        val totalElapsedMs = max(50L, (endNs - startNs) / 1_000_000L)
+                        val bodyElapsedMs = max(30L, (endNs - bodyStartNs) / 1_000_000L)
+                        val bps = computeBlendedProbeScore(readTotal.toLong(), totalElapsedMs, bodyElapsedMs)
                         val trimmedSample = if (readTotal == sample.size) sample else sample.copyOf(readTotal)
                         results.add(
                             MirrorProbeResult(
@@ -687,7 +702,7 @@ object ApkUpdater {
                             ),
                         )
                         firstWinnerAt.compareAndSet(0L, System.currentTimeMillis())
-                        val fastWinners = results.count { it.supportsRange && it.totalBytes > 0L && it.speedBytesPerSec >= 180_000L }
+                        val fastWinners = results.count { it.supportsRange && it.totalBytes > 0L && it.speedBytesPerSec >= 600_000L }
                         if (fastWinners >= 2) {
                             doneSignal.complete(Unit)
                         }
@@ -704,13 +719,13 @@ object ApkUpdater {
             }
         }
 
-        // Wait until 2 fast winners arrive, or 1.1s after first winner, or 4.5s max probe window.
+        // Wait until 2 fast winners (>= 600 KB/s) arrive, or 1.4s after first winner, or 5.5s max probe window.
         val watchdog = launch {
-            val deadline = System.currentTimeMillis() + 4_500L
+            val deadline = System.currentTimeMillis() + 5_500L
             while (isActive && !aborted.get() && !doneSignal.isCompleted) {
                 val now = System.currentTimeMillis()
                 val first = firstWinnerAt.get()
-                if (first > 0L && now - first >= 1_100L) {
+                if (first > 0L && now - first >= 1_400L) {
                     doneSignal.complete(Unit)
                     break
                 }
@@ -822,9 +837,24 @@ object ApkUpdater {
                 val now = System.currentTimeMillis()
                 val ready = mirrorList.filter { it.isAvailable(now) && it.url !in exclude }
                     .sortedByDescending { it.scoreBps }
-                if (ready.isNotEmpty()) return ready.first()
+                if (ready.isNotEmpty()) {
+                    val top = ready.first()
+                    // Aggregate bandwidth across multiple fast mirrors instead of queueing all workers behind 1 mirror.
+                    val idleFast = ready.firstOrNull {
+                        it.semaphore.availablePermits > 0 &&
+                            (it === top || it.scoreBps >= max(250_000L, (top.scoreBps * 35L) / 100L))
+                    }
+                    return idleFast ?: top
+                }
                 val anyAvailable = mirrorList.filter { it.isAvailable(now) }.sortedByDescending { it.scoreBps }
-                if (anyAvailable.isNotEmpty()) return anyAvailable.first()
+                if (anyAvailable.isNotEmpty()) {
+                    val top = anyAvailable.first()
+                    val idleFast = anyAvailable.firstOrNull {
+                        it.semaphore.availablePermits > 0 &&
+                            (it === top || it.scoreBps >= max(250_000L, (top.scoreBps * 35L) / 100L))
+                    }
+                    return idleFast ?: top
+                }
                 return mirrorList.minByOrNull { it.cooldownUntilMs.get() }
             }
 
@@ -887,8 +917,13 @@ object ApkUpdater {
                                         hadError = true
                                         return@use
                                     }
-                                    val hasFasterAlternative = mirrorList.any {
-                                        it !== slot && it.isAvailable(System.currentTimeMillis()) && it.scoreBps >= MIN_ACCEPTABLE_CHUNK_BPS * 2
+                                    val bestAlternativeBps = mirrorList
+                                        .filter { it !== slot && it.isAvailable(System.currentTimeMillis()) }
+                                        .maxOfOrNull { it.scoreBps } ?: 0L
+                                    val slowThresholdBps = if (bestAlternativeBps >= MIN_ACCEPTABLE_CHUNK_BPS) {
+                                        max(MIN_ACCEPTABLE_CHUNK_BPS, bestAlternativeBps / 3L)
+                                    } else {
+                                        0L
                                     }
 
                                     body.byteStream().use { input ->
@@ -912,12 +947,12 @@ object ApkUpdater {
                                                 downloaded.addAndGet(n.toLong())
                                                 speedMeter.record(n.toLong())
 
-                                                if (hasFasterAlternative) {
+                                                if (slowThresholdBps > 0L) {
                                                     val elapsed = System.currentTimeMillis() - chunkStartMs
                                                     if (elapsed >= SLOW_CHUNK_GRACE_MS) {
                                                         val avgBps = (attemptWritten * 1_000L) / elapsed
-                                                        if (avgBps < MIN_ACCEPTABLE_CHUNK_BPS) {
-                                                            slot.penalize(cooldownMs = 12_000L, severe = false)
+                                                        if (avgBps < slowThresholdBps) {
+                                                            slot.penalize(cooldownMs = 15_000L, severe = false)
                                                             call?.cancel()
                                                             break
                                                         }

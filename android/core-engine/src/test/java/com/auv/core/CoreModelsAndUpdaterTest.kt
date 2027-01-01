@@ -652,9 +652,16 @@ class CoreModelsAndUpdaterTest {
         val directGhIdx = urls.indexOfFirst { it.startsWith("https://github.com/") }
         val firstCfProxyIdx = urls.indexOfFirst { it.contains("auvtv.bbroot.com") }
         assertTrue("ghproxy.io mirror must be present", firstMirrorIdx >= 0)
+        assertTrue("wget.la mirror must be present ahead of CF fallback", urls.any { it.startsWith("https://wget.la/") })
+        assertEquals("https://wget.la/", ApkUpdater.chinaMirrorPrefixes.first())
         assertTrue("direct GitHub fallback must be present", directGhIdx > firstMirrorIdx)
         assertTrue("CF proxy fallback must come after fast mirrors", firstCfProxyIdx > directGhIdx)
         assertTrue(urls.any { it.contains("?proxy=1") })
+
+        // Blended probe score must reward sustained body bandwidth over low-TTFB throttled proxies
+        val fastMirrorScore = ApkUpdater.computeBlendedProbeScore(bytesRead = 256 * 1024L, totalElapsedMs = 860L, bodyElapsedMs = 60L)
+        val slowMirrorScore = ApkUpdater.computeBlendedProbeScore(bytesRead = 256 * 1024L, totalElapsedMs = 4_120L, bodyElapsedMs = 4_000L)
+        assertTrue("Fast high-bandwidth mirror ($fastMirrorScore) must outrank slow low-TTFB mirror ($slowMirrorScore)", fastMirrorScore > slowMirrorScore * 20)
 
         assertEquals(22307140L, ApkUpdater.parseContentRangeTotal("bytes 0-65535/22307140"))
         assertEquals(-1L, ApkUpdater.parseContentRangeTotal("bytes 0-65535/*"))

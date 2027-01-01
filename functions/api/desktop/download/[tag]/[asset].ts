@@ -45,12 +45,32 @@ const UPDATER_USER_AGENT = 'AUV-Desktop-Updater';
 const GITHUB_API_VERSION = '2022-11-28';
 const REPO_SLUG_REGEX = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 const MAX_REDIRECT_HOPS = 5;
-const MIRROR_PROBE_TIMEOUT_MS = 2_500;
-const MIRROR_CACHE_TTL_MS = 5 * 60 * 1000;
+const MIRROR_PROBE_TIMEOUT_MS = 2_000;
+const MIRROR_PROBE_SAMPLE_BYTES = 16 * 1024;
+const MIRROR_CACHE_TTL_MS = 3 * 60 * 1000;
+
+/**
+ * Tier 1: Asia / China-optimized CDN & direct BGP mirrors raced in parallel by real
+ * 16 KB Range GET delivery (rejects HTML pages & dead mirrors; returns immediately
+ * upon the first valid binary responder with a hard wall-clock cap).
+ */
+export const TIER1_CHINA_MIRROR_PREFIXES: readonly string[] = [
+  'https://wget.la/',
+  'https://edgeone.gh-proxy.org/',
+  'https://hk.gh-proxy.org/',
+  'https://gh-proxy.org/',
+];
+
+/**
+ * Tier 2: Overseas fallback mirrors only probed if every Tier-1 mirror is unhealthy.
+ */
+export const TIER2_FALLBACK_MIRROR_PREFIXES: readonly string[] = [
+  'https://ghproxy.io/',
+];
 
 export const FAST_REDIRECT_MIRROR_PREFIXES: readonly string[] = [
-  'https://ghproxy.io/',
-  'https://edgeone.gh-proxy.org/',
+  ...TIER1_CHINA_MIRROR_PREFIXES,
+  ...TIER2_FALLBACK_MIRROR_PREFIXES,
 ];
 
 interface CachedMirrorHit {
@@ -64,11 +84,149 @@ export function resetDownloadMirrorCacheForTests(): void {
   healthyMirrorCache.clear();
 }
 
-function createProbeTimeoutSignal(ms: number): AbortSignal | undefined {
-  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
-    return AbortSignal.timeout(ms);
+function matchesExpectedBinaryMagic(asset: string, sample: Uint8Array): boolean {
+  if (sample.byteLength < 2) return false;
+  // Reject obvious HTML/text error pages returned with HTTP 200/206
+  if (
+    sample[0] === 0x3c && // '<'
+    (sample[1] === 0x21 || sample[1] === 0x68 || sample[1] === 0x48)
+  ) {
+    return false;
   }
-  return undefined;
+  if (asset.endsWith('.apk')) {
+    return (
+      sample.byteLength >= 4 &&
+      sample[0] === 0x50 &&
+      sample[1] === 0x4b &&
+      sample[2] === 0x03 &&
+      sample[3] === 0x04
+    );
+  }
+  if (asset.endsWith('.tar.gz')) {
+    return sample[0] === 0x1f && sample[1] === 0x8b;
+  }
+  if (asset.endsWith('.exe')) {
+    return sample[0] === 0x4d && sample[1] === 0x5a; // 'MZ'
+  }
+  return true;
+}
+
+async function probeMirrorCandidate(
+  candidate: string,
+  asset: string,
+  controller: AbortController
+): Promise<string | null> {
+  try {
+    const res = await fetch(candidate, {
+      method: 'GET',
+      headers: {
+        'User-Agent': UPDATER_USER_AGENT,
+        Range: `bytes=0-${MIRROR_PROBE_SAMPLE_BYTES - 1}`,
+        'Accept-Encoding': 'identity',
+      },
+      redirect: 'follow',
+      signal: controller.signal,
+    });
+
+    if (res.status !== 206 && res.status !== 200) {
+      await res.body?.cancel?.().catch(() => {});
+      return null;
+    }
+
+    const contentType = (res.headers.get('Content-Type') || '').toLowerCase();
+    if (contentType.includes('text/html') || contentType.includes('application/json')) {
+      await res.body?.cancel?.().catch(() => {});
+      return null;
+    }
+
+    const contentRange = res.headers.get('Content-Range') || '';
+    const contentLen = Number(res.headers.get('Content-Length') || '0');
+    if (res.status === 200 && contentLen > 0 && contentLen <= 1024) {
+      await res.body?.cancel?.().catch(() => {});
+      return null;
+    }
+    if (res.status === 206 && contentRange) {
+      const totalMatch = contentRange.match(/\/(\d+)$/);
+      if (totalMatch && Number(totalMatch[1]) <= 1024) {
+        await res.body?.cancel?.().catch(() => {});
+        return null;
+      }
+    }
+
+    const collected = new Uint8Array(MIRROR_PROBE_SAMPLE_BYTES);
+    let readBytes = 0;
+
+    if (res.body && typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader();
+      try {
+        while (readBytes < MIRROR_PROBE_SAMPLE_BYTES) {
+          const { done, value } = await reader.read();
+          if (done || !value) break;
+          const take = Math.min(value.byteLength, MIRROR_PROBE_SAMPLE_BYTES - readBytes);
+          collected.set(value.subarray(0, take), readBytes);
+          readBytes += take;
+        }
+      } finally {
+        await reader.cancel().catch(() => {});
+      }
+    } else {
+      const buf = new Uint8Array(await res.arrayBuffer());
+      readBytes = Math.min(buf.byteLength, MIRROR_PROBE_SAMPLE_BYTES);
+      collected.set(buf.subarray(0, readBytes), 0);
+    }
+
+    if (readBytes < 4 || !matchesExpectedBinaryMagic(asset, collected.subarray(0, readBytes))) {
+      return null;
+    }
+
+    return candidate;
+  } catch {
+    return null;
+  }
+}
+
+async function raceMirrorTier(
+  prefixes: readonly string[],
+  githubUrl: string,
+  asset: string
+): Promise<string | null> {
+  if (prefixes.length === 0) return null;
+
+  return new Promise<string | null>((resolve) => {
+    let settled = false;
+    let remaining = prefixes.length;
+    const controllers = prefixes.map(() => new AbortController());
+
+    const finish = (winner: string | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      for (const ctrl of controllers) {
+        try {
+          ctrl.abort();
+        } catch {
+          // ignore
+        }
+      }
+      resolve(winner);
+    };
+
+    const timer = setTimeout(() => finish(null), MIRROR_PROBE_TIMEOUT_MS);
+
+    prefixes.forEach((prefix, idx) => {
+      const candidate = `${prefix}${githubUrl}`;
+      void probeMirrorCandidate(candidate, asset, controllers[idx]).then((hit) => {
+        if (hit) {
+          finish(hit);
+          return;
+        }
+        remaining -= 1;
+        if (remaining <= 0) {
+          finish(null);
+        }
+      });
+    });
+  });
 }
 
 async function resolveFastMirrorRedirect(
@@ -87,26 +245,16 @@ async function resolveFastMirrorRedirect(
       ? `https://github.com/${repo}/releases/latest/download/${encodeURIComponent(asset)}`
       : `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(asset)}`;
 
-  for (const prefix of FAST_REDIRECT_MIRROR_PREFIXES) {
-    const candidate = `${prefix}${githubUrl}`;
-    try {
-      const res = await fetch(candidate, {
-        method: 'HEAD',
-        headers: { 'User-Agent': UPDATER_USER_AGENT },
-        redirect: 'follow',
-        signal: createProbeTimeoutSignal(MIRROR_PROBE_TIMEOUT_MS),
-      });
-      await res.body?.cancel?.();
-      const contentLen = Number(res.headers.get('Content-Length') || '0');
-      const contentType = (res.headers.get('Content-Type') || '').toLowerCase();
-      const looksLikeHtml = contentType.includes('text/html');
-      if (res.ok && !looksLikeHtml && (contentLen === 0 || contentLen > 1024)) {
-        healthyMirrorCache.set(cacheKey, { url: candidate, cachedAt: Date.now() });
-        return candidate;
-      }
-    } catch {
-      // Mirror unreachable or timed out; try next mirror or fall back to CF proxy stream.
-    }
+  const tier1Winner = await raceMirrorTier(TIER1_CHINA_MIRROR_PREFIXES, githubUrl, asset);
+  if (tier1Winner) {
+    healthyMirrorCache.set(cacheKey, { url: tier1Winner, cachedAt: Date.now() });
+    return tier1Winner;
+  }
+
+  const tier2Winner = await raceMirrorTier(TIER2_FALLBACK_MIRROR_PREFIXES, githubUrl, asset);
+  if (tier2Winner) {
+    healthyMirrorCache.set(cacheKey, { url: tier2Winner, cachedAt: Date.now() });
+    return tier2Winner;
   }
 
   return null;
