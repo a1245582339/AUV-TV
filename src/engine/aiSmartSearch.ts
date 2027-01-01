@@ -1,6 +1,10 @@
-import { getLocalAiProviderConfig } from '../sync/e2eeSync';
+import {
+  getLocalAiProviderConfig,
+  invokeDesktopStrictAiChat,
+  resolveStrictAiChatEndpoint,
+} from '../sync/e2eeSync';
 import { type AiProviderConfig, sanitizeAiProviderConfig } from '../sync/aiKeyVault';
-import { isTauriRuntime, proxyFetch } from '../transport/proxyClient';
+import { isTauriRuntime } from '../transport/proxyClient';
 
 export interface AiSmartSearchCandidate {
   title: string;
@@ -306,9 +310,11 @@ function extractChatCompletionContent(parsed: Record<string, unknown> | null): s
 
 /**
  * Resolves a natural-language film/series description into structured VOD candidate titles.
- * Security guarantee: On Web, requests go directly from the browser to the user's configured
- * AI endpoint (never routed through Cloudflare `/api/proxy`). On Tauri Desktop, local loopback
- * proxy (`127.0.0.1`) is used only if direct `fetch` encounters a WebView CORS restriction.
+ * Security guarantee:
+ * - Disabled on pure Web browsers (zero WebView/browser `fetch`, zero `/api/proxy`).
+ * - On Tauri Desktop, executes exclusively through native Rust IPC (`desktop_ai_chat_completions`)
+ *   backed by `StrictAiHttpClient` (`rustls` + compiled-in `webpki-roots` ONLY, rejecting
+ *   OS/user self-signed MITM proxy certificates and enforcing `https://` for public hosts).
  */
 export async function runAiSmartSearch(
   userPrompt: string,
@@ -323,21 +329,20 @@ export async function runAiSmartSearch(
     throw new Error('请输入想找的影片剧情、角色特征或类型描述');
   }
 
+  if (!options.fetchImpl && !isTauriRuntime()) {
+    throw new Error('AI 搜索仅在客户端 App 内提供');
+  }
+
   const rawCfg = options.configOverride ?? (await getLocalAiProviderConfig());
   const clean = rawCfg ? sanitizeAiProviderConfig(rawCfg) : null;
   if (!clean || !clean.apiKey) {
     throw new Error('请先在「设置」中配置 AI 模型与 API Key');
   }
-  if (!clean.baseUrl || !/^https?:\/\//i.test(clean.baseUrl)) {
-    throw new Error('AI 模型服务地址无效，请在「设置」中检查 Base URL');
-  }
   if (!clean.model) {
     throw new Error('AI 模型名称未填写，请在「设置」中检查');
   }
 
-  const endpoint = clean.baseUrl.endsWith('/chat/completions')
-    ? clean.baseUrl
-    : `${clean.baseUrl.replace(/\/+$/, '')}/chat/completions`;
+  const endpoint = resolveStrictAiChatEndpoint(clean.baseUrl);
 
   const reasoning = isReasoningModelName(clean.model);
   const requestPayload: Record<string, unknown> = {
@@ -368,9 +373,8 @@ export async function runAiSmartSearch(
   }
   options.signal?.addEventListener('abort', onExternalAbort, { once: true });
 
-  const handleResponse = async (resp: Response): Promise<AiSmartSearchResult> => {
+  const parseRawResult = (status: number, rawText: string): AiSmartSearchResult => {
     const latencyMs = Math.max(1, Date.now() - startedAt);
-    const rawText = await resp.text();
     let parsed: Record<string, unknown> | null = null;
     try {
       parsed = JSON.parse(rawText) as Record<string, unknown>;
@@ -378,7 +382,7 @@ export async function runAiSmartSearch(
       parsed = null;
     }
 
-    if (!resp.ok) {
+    if (status < 200 || status >= 300) {
       const errObj = parsed?.error as Record<string, unknown> | string | undefined;
       const errMsg =
         (typeof errObj === 'object' && errObj && typeof errObj.message === 'string'
@@ -387,9 +391,9 @@ export async function runAiSmartSearch(
             ? errObj
             : typeof parsed?.message === 'string'
               ? parsed.message
-              : '') || `HTTP ${resp.status}`;
+              : '') || `HTTP ${status}`;
       throw new Error(
-        resp.status === 401 || resp.status === 403
+        status === 401 || status === 403
           ? `AI 模型鉴权失败：${errMsg}`
           : `AI 模型请求失败：${errMsg}`
       );
@@ -412,9 +416,8 @@ export async function runAiSmartSearch(
   };
 
   try {
-    const doFetch = options.fetchImpl ?? globalThis.fetch;
-    try {
-      const resp = await doFetch(endpoint, {
+    if (options.fetchImpl) {
+      const resp = await options.fetchImpl(endpoint, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -423,23 +426,19 @@ export async function runAiSmartSearch(
         body: bodyJson,
         signal: ac.signal,
       });
-      return await handleResponse(resp);
-    } catch (directErr) {
-      if (options.signal?.aborted) {
-        throw new DOMException('Aborted', 'AbortError');
-      }
-      if (!options.fetchImpl && isTauriRuntime() && !ac.signal.aborted) {
-        const resp = await proxyFetch(endpoint, {
-          method: 'POST',
-          contentType: 'application/json',
-          extraHeaders: { Authorization: `Bearer ${clean.apiKey}` },
-          body: bodyJson,
-          signal: ac.signal,
-        });
-        return await handleResponse(resp);
-      }
-      throw directErr;
+      return parseRawResult(resp.status, await resp.text());
     }
+
+    const ipcResp = await invokeDesktopStrictAiChat(
+      clean.baseUrl,
+      clean.apiKey,
+      bodyJson,
+      35_000
+    );
+    if (options.signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    return parseRawResult(ipcResp.status, ipcResp.body);
   } catch (err) {
     if (options.signal?.aborted) {
       throw new DOMException('Aborted', 'AbortError');

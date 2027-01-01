@@ -14,7 +14,7 @@ use crate::health::{
     SiteWithHealth,
 };
 use crate::host::{load_credentials, save_credentials, SecretStore, SpiderHost};
-use crate::http::{HttpRequest, HttpTransport, ReqwestTransport};
+use crate::http::{HttpRequest, HttpTransport, ReqwestTransport, StrictAiTransport};
 use crate::live::{load_live_source_groups, order_live_sources_for_default, resolve_custom_live_url};
 use crate::maccms::{
     decode_spider_flag_url, detect_netdisk_provider_from_text, extract_stream_hostname,
@@ -61,6 +61,7 @@ use tokio::sync::Semaphore;
 
 pub struct AuvEngine {
     pub transport: Arc<dyn HttpTransport>,
+    pub ai_transport: Arc<dyn HttpTransport>,
     pub spider_host: Arc<dyn SpiderHost>,
     pub store: Arc<dyn SecretStore>,
     pub netdisk: NetdiskRuntime,
@@ -79,11 +80,27 @@ impl AuvEngine {
         store: Arc<dyn SecretStore>,
     ) -> AuvResult<Arc<Self>> {
         let transport: Arc<dyn HttpTransport> = Arc::new(ReqwestTransport::new()?);
-        Ok(Self::with_transport(transport, spider_host, store))
+        let ai_transport: Arc<dyn HttpTransport> = Arc::new(StrictAiTransport::new()?);
+        Ok(Self::with_transports(
+            transport,
+            ai_transport,
+            spider_host,
+            store,
+        ))
     }
 
     pub fn with_transport(
         transport: Arc<dyn HttpTransport>,
+        spider_host: Arc<dyn SpiderHost>,
+        store: Arc<dyn SecretStore>,
+    ) -> Arc<Self> {
+        let ai_transport = transport.clone();
+        Self::with_transports(transport, ai_transport, spider_host, store)
+    }
+
+    pub fn with_transports(
+        transport: Arc<dyn HttpTransport>,
+        ai_transport: Arc<dyn HttpTransport>,
         spider_host: Arc<dyn SpiderHost>,
         store: Arc<dyn SecretStore>,
     ) -> Arc<Self> {
@@ -92,6 +109,7 @@ impl AuvEngine {
         let initial_ledger = load_health_ledger(store.as_ref());
         Arc::new(Self {
             transport,
+            ai_transport,
             spider_host,
             store,
             netdisk,
@@ -2196,7 +2214,7 @@ impl AuvEngine {
         &self,
         config: &AiProviderConfig,
     ) -> AuvResult<AiConnectionTestResult> {
-        test_ai_provider_connection(self.transport.as_ref(), config).await
+        test_ai_provider_connection(self.ai_transport.as_ref(), config).await
     }
 
     pub fn ai_has_local_config(&self, self_device: &SyncedDeviceInfo) -> bool {
@@ -2209,7 +2227,7 @@ impl AuvEngine {
         user_prompt: &str,
     ) -> AuvResult<AiSmartSearchResult> {
         ai_smart_search(
-            self.transport.as_ref(),
+            self.ai_transport.as_ref(),
             self.store.as_ref(),
             self_device,
             user_prompt,

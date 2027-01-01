@@ -2328,7 +2328,13 @@ pub async fn save_and_sync_ai_provider_config(
 ) -> AuvResult<AiVaultStatusSummary> {
     let now = now_unix_ms();
     let self_dev = ensure_valid_self_device(self_device, now)?;
+    let self_identity = get_or_create_local_identity(rt.store.as_ref(), &self_dev.device_id, now);
     let mut input = raw_config.clone();
+    if input.api_key.trim().is_empty() {
+        if let Some(existing) = load_local_encrypted_ai_config(rt.store.as_ref(), &self_identity) {
+            input.api_key = existing.api_key;
+        }
+    }
     if input.updated_at <= 0 {
         input.updated_at = now;
     }
@@ -2337,11 +2343,11 @@ pub async fn save_and_sync_ai_provider_config(
     if clean.base_url.trim().is_empty() {
         return Err(AuvError::Parse("请填写模型服务 Base URL".to_string()));
     }
+    auv_proxy::resolve_strict_ai_chat_endpoint(&clean.base_url).map_err(AuvError::Parse)?;
     if clean.model.trim().is_empty() {
         return Err(AuvError::Parse("请填写模型名称".to_string()));
     }
 
-    let self_identity = get_or_create_local_identity(rt.store.as_ref(), &self_dev.device_id, now);
     save_local_encrypted_ai_config(rt.store.as_ref(), &self_identity, &clean)?;
 
     let clean_gid = group_id.trim();
@@ -2466,15 +2472,6 @@ pub async fn test_ai_provider_connection(
             error: Some("请先填写 API Key".to_string()),
         });
     };
-    if !clean.base_url.starts_with("http://") && !clean.base_url.starts_with("https://") {
-        return Ok(AiConnectionTestResult {
-            ok: false,
-            latency_ms: 0,
-            model: clean.model,
-            reply_preview: String::new(),
-            error: Some("请填写有效的 https:// 或 http:// 服务地址".to_string()),
-        });
-    }
     if clean.model.is_empty() {
         return Ok(AiConnectionTestResult {
             ok: false,
@@ -2485,10 +2482,17 @@ pub async fn test_ai_provider_connection(
         });
     }
 
-    let endpoint = if clean.base_url.ends_with("/chat/completions") {
-        clean.base_url.clone()
-    } else {
-        format!("{}/chat/completions", clean.base_url.trim_end_matches('/'))
+    let endpoint = match auv_proxy::resolve_strict_ai_chat_endpoint(&clean.base_url) {
+        Ok(url) => url,
+        Err(msg) => {
+            return Ok(AiConnectionTestResult {
+                ok: false,
+                latency_ms: 0,
+                model: clean.model,
+                reply_preview: String::new(),
+                error: Some(msg),
+            });
+        }
     };
 
     let payload = json!({

@@ -473,22 +473,14 @@ pub async fn ai_smart_search(
     let clean = load_local_ai_provider_config(store, self_device).ok_or_else(|| {
         AuvError::Parse("请先在「设置」中配置 AI 模型与 API Key".to_string())
     })?;
-    if !clean.base_url.starts_with("http://") && !clean.base_url.starts_with("https://") {
-        return Err(AuvError::Parse(
-            "AI 模型服务地址无效，请在「设置」中检查 Base URL".to_string(),
-        ));
-    }
     if clean.model.is_empty() {
         return Err(AuvError::Parse(
             "AI 模型名称未填写，请在「设置」中检查".to_string(),
         ));
     }
 
-    let endpoint = if clean.base_url.ends_with("/chat/completions") {
-        clean.base_url.clone()
-    } else {
-        format!("{}/chat/completions", clean.base_url.trim_end_matches('/'))
-    };
+    let endpoint =
+        auv_proxy::resolve_strict_ai_chat_endpoint(&clean.base_url).map_err(AuvError::Parse)?;
 
     let truncated_prompt: String = prompt.chars().take(600).collect();
     let reasoning = is_reasoning_model_name(&clean.model);

@@ -23,7 +23,7 @@ import {
   type WatchHistoryTombstone,
   wipeLocalHistoryAndSourcesForSyncOverwrite,
 } from '../storage/localStore';
-import { isTauriRuntime, proxyFetch } from '../transport/proxyClient';
+import { isTauriRuntime } from '../transport/proxyClient';
 import type { WatchHistoryItem } from '../types/tvbox';
 import { normalizeMediaTitle } from '../utils/mediaTitle';
 import {
@@ -2988,6 +2988,67 @@ export async function getAiKeyVaultStatus(
   };
 }
 
+export function isLocalOrPrivateLanHost(rawHost: string): boolean {
+  const h = rawHost.trim().replace(/^\[|\]$/g, '').toLowerCase();
+  if (!h) return false;
+  if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local')) {
+    return true;
+  }
+  if (h === '::1' || h.startsWith('fc') || h.startsWith('fd') || h.startsWith('fe80:')) {
+    return true;
+  }
+  const m = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!m) return false;
+  const [a, b, c, d] = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+  if ([a, b, c, d].some((n) => n > 255)) return false;
+  if (a === 127 || a === 10) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 169 && b === 254) return true;
+  return false;
+}
+
+export function resolveStrictAiChatEndpoint(rawBaseUrl: string): string {
+  const trimmed = rawBaseUrl.trim();
+  if (!trimmed) {
+    throw new Error('请填写模型服务接口地址');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('请填写有效的 https:// 模型服务接口地址');
+  }
+  if (parsed.protocol === 'https:') {
+    // Allowed
+  } else if (parsed.protocol === 'http:') {
+    if (!isLocalOrPrivateLanHost(parsed.hostname)) {
+      throw new Error(
+        '为保护 API Key 不被明文抓包，公网模型接口必须使用 https:// 加密地址（仅本机或局域网服务可使用 http://）'
+      );
+    }
+  } else {
+    throw new Error('模型服务接口仅支持 https:// 协议（或本机局域网 http://）');
+  }
+  const clean = trimmed.replace(/\/+$/, '');
+  return clean.endsWith('/chat/completions') ? clean : `${clean}/chat/completions`;
+}
+
+export async function invokeDesktopStrictAiChat(
+  baseUrl: string,
+  apiKey: string,
+  bodyJson: string,
+  timeoutMs = 35_000
+): Promise<{ status: number; body: string }> {
+  const { invoke } = await import('@tauri-apps/api/core');
+  return invoke<{ status: number; body: string }>('desktop_ai_chat_completions', {
+    baseUrl,
+    apiKey,
+    bodyJson,
+    timeoutMs,
+  });
+}
+
 export async function saveAndSyncAiProviderConfig(
   input: Omit<AiProviderConfig, 'updatedAt'> & { updatedAt?: number },
   options: NetdiskSyncCallOptions = {}
@@ -2997,8 +3058,16 @@ export async function saveAndSyncAiProviderConfig(
   trustedDeviceCount: number;
 }> {
   const now = Date.now();
+  let effectiveKey = (input.apiKey || '').trim();
+  if (!effectiveKey) {
+    const existing = await getLocalAiProviderConfig();
+    if (existing?.apiKey) {
+      effectiveKey = existing.apiKey;
+    }
+  }
   const clean = sanitizeAiProviderConfig({
     ...input,
+    apiKey: effectiveKey,
     updatedAt: input.updatedAt && input.updatedAt > 0 ? input.updatedAt : now,
   });
   if (!clean) {
@@ -3007,6 +3076,7 @@ export async function saveAndSyncAiProviderConfig(
   if (!clean.baseUrl) {
     throw new Error('请填写模型服务 Base URL');
   }
+  resolveStrictAiChatEndpoint(clean.baseUrl);
   if (!clean.model) {
     throw new Error('请填写模型名称');
   }
@@ -3157,35 +3227,57 @@ export interface AiConnectionTestResult {
 }
 
 /**
- * Verifies AI Provider connectivity directly against `{baseUrl}/chat/completions`.
- * Security guarantee: On Web, requests go directly from the browser to the user's configured
- * AI provider endpoint (NEVER routed through our Cloudflare `/api/proxy`). On Tauri Desktop,
- * local loopback proxy (`127.0.0.1`) is used only if direct `fetch` hits a CORS restriction.
+ * Verifies AI Provider connectivity against `{baseUrl}/chat/completions`.
+ * Security guarantee:
+ * - Disabled on pure Web browsers (no browser `fetch`, no `/api/proxy`).
+ * - On Tauri Desktop, executes exclusively through native Rust IPC (`desktop_ai_chat_completions`)
+ *   backed by `StrictAiHttpClient` (`rustls` + compiled-in `webpki-roots` ONLY, rejecting
+ *   OS/user self-signed MITM certificates and enforcing `https://` for public hosts).
  */
 export async function testAiProviderConnection(
   input: Pick<AiProviderConfig, 'providerId' | 'baseUrl' | 'model' | 'apiKey'>,
   options: { signal?: AbortSignal; fetchImpl?: typeof fetch } = {}
 ): Promise<AiConnectionTestResult> {
-  const clean = sanitizeAiProviderConfig(input);
+  let effectiveKey = (input.apiKey || '').trim();
+  if (!effectiveKey) {
+    const existing = await getLocalAiProviderConfig();
+    if (existing?.apiKey) {
+      effectiveKey = existing.apiKey;
+    }
+  }
+  const clean = sanitizeAiProviderConfig({
+    ...input,
+    apiKey: effectiveKey,
+  });
   if (!clean || !clean.apiKey) {
     return { ok: false, latencyMs: 0, model: '', replyPreview: '', error: '请先填写 API Key' };
-  }
-  if (!clean.baseUrl || !/^https?:\/\//i.test(clean.baseUrl)) {
-    return {
-      ok: false,
-      latencyMs: 0,
-      model: clean.model,
-      replyPreview: '',
-      error: '请填写有效的 https:// 或 http:// 服务地址',
-    };
   }
   if (!clean.model) {
     return { ok: false, latencyMs: 0, model: '', replyPreview: '', error: '请填写模型名称' };
   }
 
-  const endpoint = clean.baseUrl.endsWith('/chat/completions')
-    ? clean.baseUrl
-    : `${clean.baseUrl.replace(/\/+$/, '')}/chat/completions`;
+  let endpoint: string;
+  try {
+    endpoint = resolveStrictAiChatEndpoint(clean.baseUrl);
+  } catch (urlErr) {
+    return {
+      ok: false,
+      latencyMs: 0,
+      model: clean.model,
+      replyPreview: '',
+      error: urlErr instanceof Error ? urlErr.message : '请填写有效的 https:// 服务地址',
+    };
+  }
+
+  if (!options.fetchImpl && !isTauriRuntime()) {
+    return {
+      ok: false,
+      latencyMs: 0,
+      model: clean.model,
+      replyPreview: '',
+      error: 'AI 模型能力仅在客户端 App 内提供',
+    };
+  }
 
   const bodyJson = JSON.stringify({
     model: clean.model,
@@ -3201,9 +3293,8 @@ export async function testAiProviderConnection(
   const onExternalAbort = () => ac.abort();
   options.signal?.addEventListener('abort', onExternalAbort, { once: true });
 
-  const parseResponse = async (resp: Response): Promise<AiConnectionTestResult> => {
+  const parseRawResult = (status: number, rawText: string): AiConnectionTestResult => {
     const latencyMs = Math.max(1, Date.now() - startedAt);
-    const rawText = await resp.text();
     let parsed: Record<string, unknown> | null = null;
     try {
       parsed = JSON.parse(rawText) as Record<string, unknown>;
@@ -3211,7 +3302,7 @@ export async function testAiProviderConnection(
       parsed = null;
     }
 
-    if (!resp.ok) {
+    if (status < 200 || status >= 300) {
       const errObj = parsed?.error as Record<string, unknown> | string | undefined;
       const errMsg =
         (typeof errObj === 'object' && errObj && typeof errObj.message === 'string'
@@ -3220,13 +3311,13 @@ export async function testAiProviderConnection(
             ? errObj
             : typeof parsed?.message === 'string'
               ? parsed.message
-              : '') || `HTTP ${resp.status}`;
+              : '') || `HTTP ${status}`;
       return {
         ok: false,
         latencyMs,
         model: clean.model,
         replyPreview: '',
-        error: resp.status === 401 || resp.status === 403 ? `鉴权失败：${errMsg}` : `请求失败：${errMsg}`,
+        error: status === 401 || status === 403 ? `鉴权失败：${errMsg}` : `请求失败：${errMsg}`,
       };
     }
 
@@ -3246,9 +3337,8 @@ export async function testAiProviderConnection(
   };
 
   try {
-    const doFetch = options.fetchImpl ?? globalThis.fetch;
-    try {
-      const resp = await doFetch(endpoint, {
+    if (options.fetchImpl) {
+      const resp = await options.fetchImpl(endpoint, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -3257,29 +3347,23 @@ export async function testAiProviderConnection(
         body: bodyJson,
         signal: ac.signal,
       });
-      return await parseResponse(resp);
-    } catch (directErr) {
-      // Only on Tauri Desktop (127.0.0.1 local Rust proxy, never remote Cloudflare!), retry once if CORS blocked WebView
-      if (!options.fetchImpl && isTauriRuntime() && !ac.signal.aborted) {
-        const resp = await proxyFetch(endpoint, {
-          method: 'POST',
-          contentType: 'application/json',
-          extraHeaders: { Authorization: `Bearer ${clean.apiKey}` },
-          body: bodyJson,
-          signal: ac.signal,
-        });
-        return await parseResponse(resp);
-      }
-      throw directErr;
+      return parseRawResult(resp.status, await resp.text());
     }
+
+    const ipcResp = await invokeDesktopStrictAiChat(
+      clean.baseUrl,
+      clean.apiKey,
+      bodyJson,
+      12_000
+    );
+    return parseRawResult(ipcResp.status, ipcResp.body);
   } catch (err) {
     const latencyMs = Math.max(1, Date.now() - startedAt);
-    const msg =
-      ac.signal.aborted
-        ? '连接超时（12秒），请检查网络或服务地址'
-        : err instanceof Error
-          ? err.message
-          : String(err || '网络请求异常');
+    const msg = ac.signal.aborted
+      ? '连接超时（12秒），请检查网络或服务地址'
+      : err instanceof Error
+        ? err.message
+        : String(err || '网络请求异常');
     return {
       ok: false,
       latencyMs,

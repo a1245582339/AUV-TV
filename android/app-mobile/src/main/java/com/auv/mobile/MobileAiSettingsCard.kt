@@ -65,10 +65,11 @@ internal fun MobileAiSettingsSection(vm: MobileViewModel) {
     var modelName by remember(savedCfg?.model, savedCfg?.updatedAt) {
         mutableStateOf(savedCfg?.model ?: AiProviderPresetOption.DEEPSEEK.defaultModel)
     }
-    var apiKey by remember(savedCfg?.apiKey, savedCfg?.updatedAt) {
-        mutableStateOf(savedCfg?.apiKey.orEmpty())
+    // Never echo saved plaintext API key back into UI text state
+    var apiKey by remember(savedCfg?.updatedAt, status.configured) {
+        mutableStateOf("")
     }
-    var showKey by remember { mutableStateOf(false) }
+    var showKey by remember(savedCfg?.updatedAt, status.configured) { mutableStateOf(false) }
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
@@ -243,10 +244,16 @@ internal fun MobileAiSettingsSection(vm: MobileViewModel) {
                     Box(modifier = Modifier.weight(1f)) {
                         if (apiKey.isEmpty()) {
                             Text(
-                                text = selectedPreset.placeholderKey,
+                                text = if (status.configured && status.maskedApiKey.isNotBlank()) {
+                                    "已加密保存 (${status.maskedApiKey})，留空保持不变"
+                                } else {
+                                    selectedPreset.placeholderKey
+                                },
                                 color = CinemaTheme.TextSubtle,
                                 fontSize = 13.sp,
                                 fontFamily = FontFamily.Monospace,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                         BasicTextField(
@@ -339,18 +346,19 @@ internal fun MobileAiSettingsSection(vm: MobileViewModel) {
                     Spacer(Modifier.width(1.dp))
                 }
 
+                val canSubmit = apiKey.isNotBlank() || status.configured
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Box(
                         modifier = Modifier
                             .frostedGlass(RoundedCornerShape(999.dp))
-                            .clickable(enabled = !testing && !busy && apiKey.isNotBlank()) {
+                            .clickable(enabled = !testing && !busy && canSubmit) {
                                 vm.testAiProviderConnection(selectedPreset, baseUrl, modelName, apiKey)
                             }
                             .padding(horizontal = 12.dp, vertical = 7.dp),
                     ) {
                         Text(
                             text = if (testing) "测试中…" else "测试连接",
-                            color = if (apiKey.isNotBlank()) CinemaTheme.TextPrimary else CinemaTheme.TextSubtle,
+                            color = if (canSubmit) CinemaTheme.TextPrimary else CinemaTheme.TextSubtle,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
                         )
@@ -376,17 +384,19 @@ internal fun MobileAiSettingsSection(vm: MobileViewModel) {
                         modifier = Modifier
                             .clip(RoundedCornerShape(999.dp))
                             .background(
-                                if (apiKey.isNotBlank() && !busy) CinemaTheme.PrimaryCtaBrush
+                                if (canSubmit && !busy) CinemaTheme.PrimaryCtaBrush
                                 else CinemaTheme.GlassElevatedBrush,
                             )
-                            .clickable(enabled = !busy && apiKey.isNotBlank()) {
+                            .clickable(enabled = !busy && canSubmit) {
                                 vm.saveAiProviderConfig(selectedPreset, baseUrl, modelName, apiKey)
+                                apiKey = ""
+                                showKey = false
                             }
                             .padding(horizontal = 15.dp, vertical = 7.dp),
                     ) {
                         Text(
                             text = if (busy) "保存中…" else "保存",
-                            color = if (apiKey.isNotBlank() && !busy) CinemaTheme.PureWhite else CinemaTheme.TextSubtle,
+                            color = if (canSubmit && !busy) CinemaTheme.PureWhite else CinemaTheme.TextSubtle,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                         )

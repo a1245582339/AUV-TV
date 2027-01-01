@@ -15,6 +15,7 @@ import { clearDoubanHotKeywordsCache } from '../../src/engine/douban';
 import { clearAllPageCaches } from '../../src/storage/pageCache';
 import {
   clearAndSyncAiProviderConfig,
+  resolveStrictAiChatEndpoint,
   saveAndSyncAiProviderConfig,
 } from '../../src/sync/e2eeSync';
 import type { TvBoxSite, VodItem } from '../../src/types/tvbox';
@@ -22,9 +23,14 @@ import type { TvBoxSite, VodItem } from '../../src/types/tvbox';
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const aggregateSearchMock = vi.fn();
+const tauriInvokeMock = vi.fn();
 
 vi.mock('../../src/engine/spiderRouter', () => ({
   aggregateSearchAcrossSites: (...args: unknown[]) => aggregateSearchMock(...args),
+}));
+
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: (...args: unknown[]) => tauriInvokeMock(...args),
 }));
 
 const SITES: TvBoxSite[] = [
@@ -65,9 +71,12 @@ describe('AI Smart Media Search (aiSmartSearch + SearchView mode integration)', 
     resetSearchViewMemorySnapshot();
     resetAiSearchMemorySnapshot();
     aggregateSearchMock.mockReset();
+    tauriInvokeMock.mockReset();
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
   });
 
   afterEach(() => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -122,7 +131,17 @@ describe('AI Smart Media Search (aiSmartSearch + SearchView mode integration)', 
     ]);
   });
 
-  it('calls configured OpenAI-compatible endpoint directly (never /api/proxy) and adapts parameters for reasoning models', async () => {
+  it('enforces https:// on public endpoints while allowing loopback/LAN http:// and routes desktop AI search over Tauri native IPC', async () => {
+    expect(() => resolveStrictAiChatEndpoint('http://llm-api.example.com/v1')).toThrow(/https:\/\//);
+    expect(resolveStrictAiChatEndpoint('https://llm-api.example.com/v1')).toBe(
+      'https://llm-api.example.com/v1/chat/completions'
+    );
+    expect(resolveStrictAiChatEndpoint('http://127.0.0.1:11434/v1')).toBe(
+      'http://127.0.0.1:11434/v1/chat/completions'
+    );
+
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+
     await saveAndSyncAiProviderConfig({
       providerId: 'deepseek',
       providerLabel: 'DeepSeek',
@@ -131,12 +150,11 @@ describe('AI Smart Media Search (aiSmartSearch + SearchView mode integration)', 
       apiKey: 'sk-unit-test-9999',
     });
 
-    const seenCalls: Array<{ url: string; init?: RequestInit }> = [];
-    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      seenCalls.push({ url, init });
-      return new Response(
-        JSON.stringify({
+    tauriInvokeMock.mockImplementation(async (cmd: string, args: Record<string, unknown>) => {
+      expect(cmd).toBe('desktop_ai_chat_completions');
+      return {
+        status: 200,
+        body: JSON.stringify({
           model: 'deepseek-reasoner',
           choices: [
             {
@@ -147,34 +165,39 @@ describe('AI Smart Media Search (aiSmartSearch + SearchView mode integration)', 
             },
           ],
         }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } }
-      );
-    }) as unknown as typeof fetch;
-
-    const res = await runAiSmartSearch('诺兰拍的多层梦境潜入电影', {
-      fetchImpl: mockFetch,
+      };
     });
+
+    const browserFetchSpy = vi.fn();
+    vi.stubGlobal('fetch', browserFetchSpy);
+
+    const res = await runAiSmartSearch('诺兰拍的多层梦境潜入电影');
 
     expect(res.model).toBe('deepseek-reasoner');
     expect(res.candidates).toHaveLength(1);
     expect(res.candidates[0].title).toBe('盗梦空间');
 
-    expect(seenCalls).toHaveLength(1);
-    expect(seenCalls[0].url).toBe('https://llm-api.example.com/v1/chat/completions');
-    expect(seenCalls[0].url).not.toContain('/api/proxy');
-    const headers = seenCalls[0].init?.headers as Record<string, string>;
-    expect(headers.Authorization).toBe('Bearer sk-unit-test-9999');
-    const body = JSON.parse(String(seenCalls[0].init?.body)) as Record<string, unknown>;
+    // Verified: Desktop uses Tauri native Rust IPC exclusively, zero WebView fetch calls!
+    expect(browserFetchSpy).not.toHaveBeenCalled();
+    expect(tauriInvokeMock).toHaveBeenCalledTimes(1);
+    const [cmd, payload] = tauriInvokeMock.mock.calls[0] as [string, Record<string, unknown>];
+    expect(cmd).toBe('desktop_ai_chat_completions');
+    expect(payload.baseUrl).toBe('https://llm-api.example.com/v1');
+    expect(payload.apiKey).toBe('sk-unit-test-9999');
+    const body = JSON.parse(String(payload.bodyJson)) as Record<string, unknown>;
     expect(body.temperature).toBeUndefined();
     expect(body.max_tokens).toBe(1600);
   });
 
-  it('reveals AI 搜索 selector in SearchView only when AI model is configured and aggregates playable VOD sources', async () => {
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url.endsWith('/chat/completions')) {
-        return new Response(
-          JSON.stringify({
+  it('reveals AI 搜索 selector in Desktop SearchView once AI model is configured and aggregates playable VOD sources via Tauri IPC', async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')));
+
+    tauriInvokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'desktop_ai_chat_completions') {
+        return {
+          status: 200,
+          body: JSON.stringify({
             model: 'deepseek-chat',
             choices: [
               {
@@ -200,12 +223,10 @@ describe('AI Smart Media Search (aiSmartSearch + SearchView mode integration)', 
               },
             ],
           }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } }
-        );
+        };
       }
-      throw new Error('offline');
+      throw new Error(`unexpected cmd: ${cmd}`);
     });
-    vi.stubGlobal('fetch', fetchMock);
 
     aggregateSearchMock.mockImplementation(
       async (

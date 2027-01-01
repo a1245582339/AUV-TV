@@ -268,16 +268,18 @@ dependencies = [
  "futures-util",
  "libc",
  "reqwest 0.12.28",
+ "rustls",
  "serde",
  "serde_json",
  "tokio",
  "tvbox-core",
  "url",
+ "webpki-roots",
 ]
 
 [[package]]
 name = "auv-tv"
-version = "1.5.40"
+version = "1.5.41"
 dependencies = [
  "aes",
  "aes-gcm",

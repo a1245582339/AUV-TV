@@ -76,6 +76,7 @@ import {
 } from '../engine/desktopOfflineCache';
 import { getJavaSpiderStatus, type JavaSpiderStatus } from '../engine/javaSpiderBridge';
 import { checkNativeMpvAvailability, type MpvAvailability } from '../player/nativeMpvBridge';
+import { isTauriRuntime } from '../transport/proxyClient';
 
 interface CloudSettingsViewProps {
   mode?: 'settings';
@@ -1013,8 +1014,10 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
         />
       </div>
 
-      {/* 2.5 AI 模型服务 */}
-      <AiModelSettingsCard onToast={showToast} />
+      {/* 2.5 AI 模型服务（仅原生桌面客户端开放） */}
+      {(webAccess.isDesktopClient || isTauriRuntime()) && (
+        <AiModelSettingsCard onToast={showToast} />
+      )}
 
       {/* 3. 播放偏好 */}
       <div className="tv-settings-card tv-settings-section-gap" data-testid="settings-playback-card">

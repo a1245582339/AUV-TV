@@ -1826,7 +1826,14 @@ class AuvRepository(
 
     suspend fun testAiProviderConnection(config: AiProviderConfig): AiConnectionTestResult =
         withContext(Dispatchers.IO) {
-            val raw = core.aiTestProviderConnectionJson(json.encodeToString(config))
+            val effective = if (config.apiKey.isBlank()) {
+                val storedKey = runCatching { getAiVaultStatus().config?.apiKey.orEmpty() }
+                    .getOrDefault("")
+                config.copy(apiKey = storedKey)
+            } else {
+                config
+            }
+            val raw = core.aiTestProviderConnectionJson(json.encodeToString(effective))
             json.decodeFromString(raw)
         }
 

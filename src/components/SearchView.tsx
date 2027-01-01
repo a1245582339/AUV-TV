@@ -5,6 +5,7 @@ import {
   AI_CONFIG_CHANGED_EVENT,
   getLocalAiProviderConfig,
 } from '../sync/e2eeSync';
+import { isTauriRuntime } from '../transport/proxyClient';
 import { AiSearchPanel } from './AiSearchPanel';
 import {
   buildLiveHotSearchKeywords,
@@ -503,6 +504,11 @@ export const SearchView: React.FC<SearchViewProps> = ({
   useEffect(() => {
     let alive = true;
     const checkAiStatus = () => {
+      if (!isTauriRuntime()) {
+        setAiConfigured(false);
+        setSearchMode('keyword');
+        return;
+      }
       void getLocalAiProviderConfig()
         .then((cfg) => {
           if (!alive) return;

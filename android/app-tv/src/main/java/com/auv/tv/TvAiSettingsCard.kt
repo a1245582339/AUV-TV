@@ -290,6 +290,7 @@ internal fun TvAiSettingsSection(vm: TvViewModel) {
     if (editDialogOpen) {
         TvAiConfigEditDialog(
             initialConfig = status.config,
+            maskedApiKey = status.maskedApiKey,
             busy = busy,
             onDismiss = { editDialogOpen = false },
             onSave = { preset, base, mdl, key ->
@@ -311,6 +312,7 @@ internal fun TvAiSettingsSection(vm: TvViewModel) {
 @Composable
 private fun TvAiConfigEditDialog(
     initialConfig: AiProviderConfig?,
+    maskedApiKey: String,
     busy: Boolean,
     onDismiss: () -> Unit,
     onSave: (AiProviderPresetOption, String, String, String) -> Unit,
@@ -325,8 +327,9 @@ private fun TvAiConfigEditDialog(
     var model by remember(initialConfig) {
         mutableStateOf(initialConfig?.model ?: AiProviderPresetOption.DEEPSEEK.defaultModel)
     }
+    // Never echo saved plaintext API key back into UI input state
     var apiKey by remember(initialConfig) {
-        mutableStateOf(initialConfig?.apiKey.orEmpty())
+        mutableStateOf("")
     }
 
     val fieldColors = OutlinedTextFieldDefaults.colors(
@@ -395,6 +398,15 @@ private fun TvAiConfigEditDialog(
                     value = apiKey,
                     onValueChange = { apiKey = it },
                     label = { Text("API Key") },
+                    placeholder = {
+                        Text(
+                            if (initialConfig != null && maskedApiKey.isNotBlank()) {
+                                "已加密保存 ($maskedApiKey)，留空保持不变"
+                            } else {
+                                preset.placeholderKey
+                            },
+                        )
+                    },
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
                     colors = fieldColors,
@@ -431,7 +443,7 @@ private fun TvAiConfigEditDialog(
 
                 TvFocusCard(
                     onClick = {
-                        if (!busy && apiKey.isNotBlank()) {
+                        if (!busy && (apiKey.isNotBlank() || initialConfig != null)) {
                             onSave(preset, baseUrl, model, apiKey)
                         }
                     },

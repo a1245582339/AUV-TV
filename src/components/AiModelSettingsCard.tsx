@@ -37,7 +37,9 @@ export const AiModelSettingsCard: React.FC<AiModelSettingsCardProps> = ({ onToas
       setProviderId(next.config.providerId || 'deepseek');
       setBaseUrl(next.config.baseUrl || '');
       setModel(next.config.model || '');
-      setApiKey(next.config.apiKey || '');
+      // Never echo saved plaintext API Key back into DOM input state
+      setApiKey('');
+      setShowKey(false);
       if (forceFormReset) dirtyRef.current = false;
     } else if (!next.config && forceFormReset) {
       const def = AI_PROVIDER_PRESETS[0];
@@ -45,6 +47,7 @@ export const AiModelSettingsCard: React.FC<AiModelSettingsCardProps> = ({ onToas
       setBaseUrl(def.baseUrl);
       setModel(def.defaultModel);
       setApiKey('');
+      setShowKey(false);
       dirtyRef.current = false;
     }
   }, []);
@@ -273,7 +276,11 @@ export const AiModelSettingsCard: React.FC<AiModelSettingsCardProps> = ({ onToas
               data-testid="ai-api-key-input"
               autoComplete="off"
               spellCheck={false}
-              placeholder={activePreset.placeholderKey}
+              placeholder={
+                status?.configured && status.maskedApiKey
+                  ? `已加密保存 (${status.maskedApiKey})，留空保持不变`
+                  : activePreset.placeholderKey
+              }
               value={apiKey}
               onChange={(e) => {
                 setApiKey(e.target.value);
@@ -329,7 +336,7 @@ export const AiModelSettingsCard: React.FC<AiModelSettingsCardProps> = ({ onToas
               type="button"
               className="tv-pill-btn is-subtle tv-icon-label-btn"
               data-testid="ai-test-connection-btn"
-              disabled={testing || saving || !apiKey.trim()}
+              disabled={testing || saving || (!apiKey.trim() && !status?.configured)}
               onClick={() => void handleTestConnection()}
             >
               <Zap size={13} aria-hidden="true" />
@@ -353,7 +360,7 @@ export const AiModelSettingsCard: React.FC<AiModelSettingsCardProps> = ({ onToas
               type="submit"
               className="tv-pill-btn is-primary"
               data-testid="ai-save-config-btn"
-              disabled={saving || !apiKey.trim()}
+              disabled={saving || (!apiKey.trim() && !status?.configured)}
             >
               {saving ? '保存中…' : '保存'}
             </button>

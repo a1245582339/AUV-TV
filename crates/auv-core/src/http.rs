@@ -498,3 +498,105 @@ impl HttpTransport for ReqwestTransport {
         ))
     }
 }
+
+/// Hardened HTTP transport dedicated exclusively to AI model calls.
+/// Enforces `rustls` with compiled-in `webpki_roots` ONLY (rejecting OS/user self-signed MITM CAs)
+/// and blocks cleartext `http://` to public hosts.
+pub struct StrictAiTransport {
+    inner: auv_proxy::StrictAiHttpClient,
+}
+
+impl StrictAiTransport {
+    pub fn new() -> AuvResult<Self> {
+        let inner = auv_proxy::StrictAiHttpClient::new().map_err(AuvError::Network)?;
+        Ok(Self { inner })
+    }
+}
+
+#[async_trait]
+impl HttpTransport for StrictAiTransport {
+    async fn send(&self, req: HttpRequest) -> AuvResult<HttpResponse> {
+        let endpoint =
+            auv_proxy::resolve_strict_ai_chat_endpoint(&req.url).map_err(AuvError::Network)?;
+        let method = match req.method.to_ascii_uppercase().as_str() {
+            "POST" => reqwest::Method::POST,
+            "GET" => reqwest::Method::GET,
+            _ => {
+                return Err(AuvError::Network(
+                    "AI 安全通道仅支持 POST/GET 请求".to_string(),
+                ))
+            }
+        };
+        let timeout_ms = req.timeout_ms.unwrap_or(35_000).clamp(3_000, 60_000);
+        let mut builder = self
+            .inner
+            .raw_client()
+            .request(method, &endpoint)
+            .timeout(Duration::from_millis(timeout_ms));
+
+        if let Some(ref ct) = req.content_type {
+            if !ct.trim().is_empty() {
+                builder = builder.header("Content-Type", ct.trim());
+            }
+        }
+        for (k, v) in &req.extra_headers {
+            builder = builder.header(k.as_str(), v.as_str());
+        }
+        if let Some(body) = req.body {
+            builder = builder.body(body);
+        }
+
+        let resp = builder.send().await.map_err(|e| {
+            if e.is_timeout() {
+                return AuvError::Network(
+                    "AI 模型连接超时，请检查网络或切换响应更快的模型".to_string(),
+                );
+            }
+            let mut chain = e.to_string();
+            let mut src = std::error::Error::source(&e);
+            while let Some(s) = src {
+                chain.push_str(" | ");
+                chain.push_str(&s.to_string());
+                src = s.source();
+            }
+            let lower = chain.to_ascii_lowercase();
+            if lower.contains("certificate")
+                || lower.contains("unknownissuer")
+                || lower.contains("invalid peer certificate")
+                || lower.contains("certnotvalidforname")
+                || lower.contains("bad signature")
+                || lower.contains("tls")
+                || lower.contains("handshake")
+            {
+                AuvError::Network(
+                    "检测到不受信任的 TLS 证书（可能开启了 HTTPS 解密抓包代理或存在网络劫持），已阻断连接以保护 API Key"
+                        .to_string(),
+                )
+            } else {
+                AuvError::Network(format!("AI 模型网络连接失败：{}", e))
+            }
+        })?;
+
+        let status = resp.status().as_u16();
+        let final_url = resp.url().to_string();
+        let mut headers = HashMap::new();
+        for (k, v) in resp.headers().iter() {
+            if let Ok(s) = v.to_str() {
+                headers.insert(k.as_str().to_ascii_lowercase(), s.to_string());
+            }
+        }
+        let body = resp
+            .bytes()
+            .await
+            .map_err(|e| AuvError::Network(format!("读取 AI 模型响应失败: {}", e)))?
+            .to_vec();
+
+        Ok(HttpResponse {
+            status,
+            final_url,
+            headers,
+            set_cookies: String::new(),
+            body,
+        })
+    }
+}

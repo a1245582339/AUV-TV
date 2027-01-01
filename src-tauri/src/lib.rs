@@ -29,6 +29,41 @@ pub struct LocalProxyState {
     port: Arc<AtomicU16>,
 }
 
+#[derive(Clone)]
+pub struct DesktopAiClientState {
+    client: Result<auv_proxy::StrictAiHttpClient, String>,
+}
+
+impl Default for DesktopAiClientState {
+    fn default() -> Self {
+        Self {
+            client: auv_proxy::StrictAiHttpClient::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopAiHttpResponse {
+    pub status: u16,
+    pub body: String,
+}
+
+#[tauri::command]
+async fn desktop_ai_chat_completions(
+    state: tauri::State<'_, DesktopAiClientState>,
+    base_url: String,
+    api_key: String,
+    body_json: String,
+    timeout_ms: Option<u64>,
+) -> Result<DesktopAiHttpResponse, String> {
+    let client = state.client.as_ref().map_err(|e| e.clone())?;
+    let (status, body) = client
+        .post_chat_completions(&base_url, &api_key, &body_json, timeout_ms.unwrap_or(35_000))
+        .await?;
+    Ok(DesktopAiHttpResponse { status, body })
+}
+
 impl LocalProxyState {
     pub fn port(&self) -> u16 {
         self.port.load(Ordering::Relaxed)
@@ -498,6 +533,7 @@ pub fn run() {
         .manage(JavaSpiderState::default())
         .manage(OfflineVaultState::default())
         .manage(FastUpdaterState::default())
+        .manage(DesktopAiClientState::default())
         .setup(|app| {
             let proxy_state = app.state::<LocalProxyState>().inner().clone();
             tauri::async_runtime::spawn(async move {
@@ -595,7 +631,8 @@ pub fn run() {
             offline_cache_get_playback,
             desktop_check_update,
             desktop_download_and_install_update,
-            desktop_cancel_update
+            desktop_cancel_update,
+            desktop_ai_chat_completions
         ])
         .run(tauri::generate_context!())
         .expect("error while running AUV desktop application");

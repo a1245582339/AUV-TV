@@ -243,11 +243,13 @@ dependencies = [
  "futures-util",
  "libc",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "tokio",
  "tvbox-core",
  "url",
+ "webpki-roots",
 ]
 
 [[package]]
