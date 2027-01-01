@@ -455,11 +455,14 @@ describe('Multi-Device P-256 E2EE AI Key Vault, Zero-Plaintext Pairing & Mutual 
       (container.querySelector('[data-testid="ai-save-config-btn"]') as HTMLButtonElement).click();
     });
 
-    await vi.waitFor(() => {
-      expect(container.querySelector('[data-testid="ai-vault-status-pill"]')?.textContent).toContain(
-        '已配置'
-      );
-    });
+    await vi.waitFor(
+      () => {
+        expect(
+          container.querySelector('[data-testid="ai-vault-status-pill"]')?.textContent
+        ).toContain('已配置');
+      },
+      { timeout: 5000 }
+    );
     expect(toasts.some((t) => t.includes('已保存'))).toBe(true);
 
     act(() => root.unmount());

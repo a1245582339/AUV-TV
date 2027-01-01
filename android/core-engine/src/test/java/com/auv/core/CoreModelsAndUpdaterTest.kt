@@ -1320,4 +1320,53 @@ class CoreModelsAndUpdaterTest {
 
         assertEquals("新片", CoverflowMath.cleanCaptionRemark("豆瓣 8.9 · 新片", "8.9"))
     }
+
+    @Test
+    fun decodesAiSmartSearchResultAndLanAiSearchStatusFromRustJson() {
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+        val aiPayload = """
+            {
+              "summary": "为你匹配到时间循环悬疑剧",
+              "model": "deepseek-chat",
+              "latencyMs": 640,
+              "candidates": [
+                {
+                  "title": "开端",
+                  "year": "2022",
+                  "category": "剧集",
+                  "reason": "公交车爆炸时间循环"
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsed = json.decodeFromString<AiSmartSearchResult>(aiPayload)
+        assertEquals("deepseek-chat", parsed.model)
+        assertEquals(1, parsed.candidates.size)
+        assertEquals("开端", parsed.candidates.first().title)
+        assertEquals("2022", parsed.candidates.first().year)
+
+        val lanStatus = LanAiSearchStatus(
+            seq = 2L,
+            phase = "ready",
+            prompt = "公交车循环剧",
+            summary = parsed.summary,
+            selectedTitle = "开端",
+            candidates = listOf(
+                LanAiSearchCandidateView(
+                    title = "开端",
+                    year = "2022",
+                    category = "剧集",
+                    reason = "公交车爆炸时间循环",
+                ),
+            ),
+        )
+        val roundTrip = json.decodeFromString(
+            LanAiSearchStatus.serializer(),
+            json.encodeToString(LanAiSearchStatus.serializer(), lanStatus),
+        )
+        assertEquals(2L, roundTrip.seq)
+        assertEquals("ready", roundTrip.phase)
+        assertEquals("开端", roundTrip.selectedTitle)
+        assertEquals(1, roundTrip.candidates.size)
+    }
 }

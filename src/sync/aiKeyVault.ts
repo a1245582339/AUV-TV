@@ -413,11 +413,13 @@ function activePairSecretStorageKey(hostDeviceId: string): string {
   return `${LOCAL_ACTIVE_PAIR_SECRET_KEY}.${hostDeviceId.trim()}`;
 }
 
-export async function getOrCreateLocalDeviceCryptoIdentity(
-  deviceId: string,
-  now = Date.now()
-): Promise<LocalDeviceCryptoIdentity> {
+const pendingIdentityGenerations = new Map<string, Promise<LocalDeviceCryptoIdentity>>();
+
+export function readExistingLocalDeviceCryptoIdentity(
+  deviceId: string
+): LocalDeviceCryptoIdentity | null {
   const cleanId = deviceId.trim();
+  if (!cleanId) return null;
   const key = identityStorageKey(cleanId);
   try {
     const raw = localStorage.getItem(key) ?? localStorage.getItem(LOCAL_IDENTITY_STORAGE_KEY);
@@ -440,21 +442,54 @@ export async function getOrCreateLocalDeviceCryptoIdentity(
           signPrivateKeyPkcs8: parsed.signPrivateKeyPkcs8,
           encPublicKey: parsed.encPublicKey,
           encPrivateKeyPkcs8: parsed.encPrivateKeyPkcs8,
-          createdAt: Number(parsed.createdAt) || Math.round(now),
+          createdAt: Number(parsed.createdAt) || Date.now(),
         };
       }
     }
   } catch {
     // Regenerate cleanly if corrupted
   }
+  return null;
+}
 
-  const fresh = await generateDeviceCryptoIdentity(cleanId, now);
-  try {
-    localStorage.setItem(key, JSON.stringify(fresh));
-  } catch {
-    // Ignore storage errors in restricted contexts
+export async function getOrCreateLocalDeviceCryptoIdentity(
+  deviceId: string,
+  now = Date.now()
+): Promise<LocalDeviceCryptoIdentity> {
+  const cleanId = deviceId.trim();
+  const existing = readExistingLocalDeviceCryptoIdentity(cleanId);
+  if (existing) {
+    return existing;
   }
-  return fresh;
+
+  const inflight = pendingIdentityGenerations.get(cleanId);
+  if (inflight) {
+    return inflight;
+  }
+
+  const key = identityStorageKey(cleanId);
+  const task = (async () => {
+    const fresh = await generateDeviceCryptoIdentity(cleanId, now);
+    const raceWinner = readExistingLocalDeviceCryptoIdentity(cleanId);
+    if (raceWinner) {
+      return raceWinner;
+    }
+    try {
+      localStorage.setItem(key, JSON.stringify(fresh));
+    } catch {
+      // Ignore storage errors in restricted contexts
+    }
+    return fresh;
+  })();
+
+  pendingIdentityGenerations.set(cleanId, task);
+  try {
+    return await task;
+  } finally {
+    if (pendingIdentityGenerations.get(cleanId) === task) {
+      pendingIdentityGenerations.delete(cleanId);
+    }
+  }
 }
 
 export async function signMessageP256(
@@ -1339,6 +1374,7 @@ export function clearActiveHostPairSecret(hostDeviceId?: string): void {
 }
 
 export function resetLocalAiCryptoStorageForTests(): void {
+  pendingIdentityGenerations.clear();
   try {
     const keysToRemove: string[] = [];
     for (let i = 0; i < localStorage.length; i += 1) {

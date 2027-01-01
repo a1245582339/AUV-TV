@@ -2,7 +2,9 @@ pub mod lan_push;
 pub mod proxy;
 
 pub use lan_push::{
-    detect_lan_ipv4, spawn_lan_config_push, LanConfigPushHandle, LanPushCallback, LanPushPayload,
+    detect_lan_ipv4, spawn_lan_ai_search_push, spawn_lan_config_push, LanAiSearchCallback,
+    LanAiSearchCandidateView, LanAiSearchEvent, LanAiSearchHandle, LanAiSearchStatus,
+    LanConfigPushHandle, LanPushCallback, LanPushPayload,
 };
 pub use proxy::{
     build_proxied_url, build_proxied_url_with_extra, create_proxy_router,

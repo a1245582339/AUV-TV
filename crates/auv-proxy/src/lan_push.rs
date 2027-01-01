@@ -8,7 +8,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use std::{
     net::{IpAddr, SocketAddr, UdpSocket},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 use tokio::{net::TcpListener, sync::oneshot};
 
@@ -303,10 +303,536 @@ async function pushCfg() {
 </html>
 "#;
 
+// ---------------------------------------------------------------------------
+// Android TV LAN Phone-Scan AI Smart Search Server (`/`, `/api/ai-search/*`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LanAiSearchCandidateView {
+    pub title: String,
+    #[serde(default)]
+    pub year: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LanAiSearchStatus {
+    #[serde(default)]
+    pub seq: u64,
+    #[serde(default = "default_idle_phase")]
+    pub phase: String, // "idle" | "thinking" | "ready" | "error"
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub selected_title: Option<String>,
+    #[serde(default)]
+    pub candidates: Vec<LanAiSearchCandidateView>,
+}
+
+fn default_idle_phase() -> String {
+    "idle".to_string()
+}
+
+impl Default for LanAiSearchStatus {
+    fn default() -> Self {
+        Self {
+            seq: 0,
+            phase: "idle".to_string(),
+            prompt: String::new(),
+            summary: String::new(),
+            error: None,
+            selected_title: None,
+            candidates: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LanAiSearchEvent {
+    PromptSubmitted { seq: u64, prompt: String },
+    CandidateSelected { title: Option<String> },
+}
+
+pub type LanAiSearchCallback = Arc<dyn Fn(LanAiSearchEvent) + Send + Sync>;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LanAiSearchPromptReq {
+    #[serde(default)]
+    prompt: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LanAiSearchSelectReq {
+    #[serde(default)]
+    title: Option<String>,
+}
+
+#[derive(Clone)]
+struct LanAiSearchState {
+    callback: LanAiSearchCallback,
+    device_name: String,
+    status: Arc<Mutex<LanAiSearchStatus>>,
+}
+
+pub struct LanAiSearchHandle {
+    pub url: String,
+    pub ip: String,
+    pub port: u16,
+    status: Arc<Mutex<LanAiSearchStatus>>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+}
+
+impl LanAiSearchHandle {
+    pub fn update_status(&self, mut next: LanAiSearchStatus) {
+        if let Ok(mut guard) = self.status.lock() {
+            if next.seq == 0 {
+                next.seq = guard.seq;
+            }
+            if next.seq >= guard.seq {
+                *guard = next;
+            }
+        }
+    }
+
+    pub fn get_status(&self) -> LanAiSearchStatus {
+        self.status
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn shutdown(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl Drop for LanAiSearchHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+async fn ai_search_index_handler(State(state): State<LanAiSearchState>) -> Html<String> {
+    let safe_device = state
+        .device_name
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    Html(LAN_AI_SEARCH_HTML_TEMPLATE.replace("{{DEVICE_NAME}}", &safe_device))
+}
+
+async fn ai_search_status_handler(State(state): State<LanAiSearchState>) -> Response {
+    let mut headers = cors_headers();
+    headers.insert("content-type", HeaderValue::from_static("application/json"));
+    headers.insert("cache-control", HeaderValue::from_static("no-store"));
+    let snap = state
+        .status
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let body = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string());
+    (StatusCode::OK, headers, body).into_response()
+}
+
+async fn ai_search_submit_handler(
+    State(state): State<LanAiSearchState>,
+    Json(req): Json<LanAiSearchPromptReq>,
+) -> Response {
+    let mut headers = cors_headers();
+    headers.insert("content-type", HeaderValue::from_static("application/json"));
+    let clean: String = req.prompt.trim().chars().take(600).collect();
+    if clean.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            headers,
+            r#"{"ok":false,"message":"请输入你想找的剧情描述或类型"}"#,
+        )
+            .into_response();
+    }
+
+    let next_seq = {
+        let mut guard = state.status.lock().unwrap();
+        let seq = guard.seq.saturating_add(1);
+        *guard = LanAiSearchStatus {
+            seq,
+            phase: "thinking".to_string(),
+            prompt: clean.clone(),
+            summary: String::new(),
+            error: None,
+            selected_title: None,
+            candidates: Vec::new(),
+        };
+        seq
+    };
+
+    (state.callback)(LanAiSearchEvent::PromptSubmitted {
+        seq: next_seq,
+        prompt: clean,
+    });
+
+    let body = format!(
+        r#"{{"ok":true,"seq":{},"message":"已同步到电视，正在用 AI 匹配片源"}}"#,
+        next_seq
+    );
+    (StatusCode::OK, headers, body).into_response()
+}
+
+async fn ai_search_select_handler(
+    State(state): State<LanAiSearchState>,
+    Json(req): Json<LanAiSearchSelectReq>,
+) -> Response {
+    let mut headers = cors_headers();
+    headers.insert("content-type", HeaderValue::from_static("application/json"));
+    let normalized = req
+        .title
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+
+    if let Ok(mut guard) = state.status.lock() {
+        guard.selected_title = normalized.clone();
+    }
+    (state.callback)(LanAiSearchEvent::CandidateSelected { title: normalized });
+
+    (
+        StatusCode::OK,
+        headers,
+        r#"{"ok":true,"message":"已在电视切换片源筛选"}"#,
+    )
+        .into_response()
+}
+
+pub async fn spawn_lan_ai_search_push(
+    device_name: impl Into<String>,
+    callback: LanAiSearchCallback,
+) -> Result<LanAiSearchHandle, String> {
+    let status = Arc::new(Mutex::new(LanAiSearchStatus::default()));
+    let state = LanAiSearchState {
+        callback,
+        device_name: device_name.into(),
+        status: status.clone(),
+    };
+
+    let app = Router::new()
+        .route("/", get(ai_search_index_handler))
+        .route("/api/ai-search", post(ai_search_submit_handler))
+        .route("/api/ai-search/status", get(ai_search_status_handler))
+        .route("/api/ai-search/select", post(ai_search_select_handler))
+        .with_state(state);
+
+    let listener = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], 0)))
+        .await
+        .map_err(|e| format!("Failed to bind LAN AI search server: {}", e))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| e.to_string())?
+        .port();
+    let ip = detect_lan_ipv4();
+    let url = format!("http://{}:{}", ip, port);
+
+    let (tx, rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = rx.await;
+            })
+            .await;
+    });
+
+    Ok(LanAiSearchHandle {
+        url,
+        ip,
+        port,
+        status,
+        shutdown_tx: Some(tx),
+    })
+}
+
+const LAN_AI_SEARCH_HTML_TEMPLATE: &str = r#"<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
+<title>地道影视 · AI 智能搜片</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 20px 16px 44px;
+    background: radial-gradient(circle at 50% 0%, #132232 0%, #090c12 58%);
+    color: #eef4fb;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", sans-serif;
+    min-height: 100vh;
+  }
+  .wrap { max-width: 520px; margin: 0 auto; }
+  .brand {
+    display: flex; align-items: center; gap: 12px; margin-bottom: 18px;
+  }
+  .badge {
+    width: 38px; height: 38px; border-radius: 12px;
+    background: linear-gradient(135deg, #38bdf8, #0ea5e9);
+    color: #06131f; font-weight: 800; font-size: 16px;
+    display: grid; place-items: center;
+    box-shadow: 0 8px 22px rgba(14,165,233,0.28);
+  }
+  h1 { margin: 0; font-size: 19px; color: #f8fbff; letter-spacing: 0.2px; }
+  .sub { font-size: 12.5px; color: #8ea3ba; margin-top: 3px; }
+  .card {
+    background: rgba(17, 24, 36, 0.86);
+    border: 1px solid rgba(56, 189, 248, 0.22);
+    border-radius: 18px; padding: 16px; margin-bottom: 14px;
+    backdrop-filter: blur(14px);
+  }
+  .prompt-wrap { position: relative; }
+  textarea {
+    width: 100%; min-height: 106px; resize: vertical;
+    background: rgba(8, 12, 19, 0.9); color: #f1f7fe;
+    border: 1px solid rgba(148, 163, 184, 0.24); border-radius: 13px;
+    padding: 12px 13px; font-size: 15px; line-height: 1.5; outline: none;
+    font-family: inherit;
+  }
+  textarea:focus { border-color: #38bdf8; box-shadow: 0 0 0 3px rgba(56,189,248,0.14); }
+  .chips-title { font-size: 12px; color: #869ab1; margin: 12px 0 8px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; }
+  .chip {
+    background: rgba(30, 41, 59, 0.72); color: #cbd9e8;
+    border: 1px solid rgba(148, 163, 184, 0.2); border-radius: 999px;
+    padding: 7px 12px; font-size: 12.5px; cursor: pointer;
+    text-align: left; line-height: 1.35;
+  }
+  .chip:active { background: rgba(56, 189, 248, 0.2); border-color: #38bdf8; }
+  .submit-btn {
+    width: 100%; padding: 13px 16px; border: 0; border-radius: 13px;
+    background: linear-gradient(135deg, #fb7185 0%, #f97316 100%);
+    color: #ffffff; font-weight: 700; font-size: 15px; cursor: pointer;
+    margin-top: 14px;
+    box-shadow: 0 8px 22px rgba(249, 115, 22, 0.28);
+  }
+  .submit-btn:disabled { opacity: 0.55; cursor: default; }
+  .status-box {
+    margin-top: 12px; font-size: 13px; text-align: center; min-height: 20px;
+    color: #93c5fd;
+  }
+  .status-box.ok { color: #6ee7b7; }
+  .status-box.err { color: #fda4af; }
+  .result-card { display: none; }
+  .result-card.visible { display: block; }
+  .result-head { font-size: 13.5px; color: #bae6fd; font-weight: 600; margin-bottom: 10px; }
+  .cand-list { display: flex; flex-direction: column; gap: 8px; }
+  .cand-item {
+    background: rgba(15, 23, 36, 0.9);
+    border: 1px solid rgba(148, 163, 184, 0.2);
+    border-radius: 12px; padding: 10px 12px; cursor: pointer;
+    text-align: left; width: 100%; color: #eef4fb;
+  }
+  .cand-item.active {
+    border-color: #38bdf8;
+    background: rgba(14, 165, 233, 0.16);
+  }
+  .cand-top { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 14px; }
+  .cand-tag {
+    font-size: 11px; color: #7dd3fc; background: rgba(56,189,248,0.14);
+    padding: 2px 7px; border-radius: 999px; font-weight: 500;
+  }
+  .cand-reason { font-size: 12px; color: #94a7bd; margin-top: 4px; line-height: 1.4; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="brand">
+    <div class="badge">AI</div>
+    <div>
+      <h1>地道影视 · AI 搜片</h1>
+      <div class="sub">已连接 {{DEVICE_NAME}} · 输入剧情或特征同步到电视</div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="prompt-wrap">
+      <textarea id="promptInput" placeholder="描述你想找的影片剧情、名场面、角色特征或想看的类型…"></textarea>
+    </div>
+    <div class="chips-title">试试这样描述</div>
+    <div class="chips">
+      <button type="button" class="chip" onclick="fillExample('主角在公交车上反复经历爆炸时间循环的国产剧')">公交车时间循环的国产剧</button>
+      <button type="button" class="chip" onclick="fillExample('男主独自被困火星靠种土豆求生的硬核科幻片')">被困火星种土豆求生的科幻片</button>
+      <button type="button" class="chip" onclick="fillExample('适合周末深夜看的高分烧脑反转悬疑电影')">高分烧脑反转悬疑电影</button>
+      <button type="button" class="chip" onclick="fillExample('画面治愈、节奏温柔的高分日本动画电影')">治愈系高分日本动画电影</button>
+    </div>
+    <button id="sendBtn" type="button" class="submit-btn" onclick="submitPrompt()">发送到电视 AI 搜片</button>
+    <div id="statusBox" class="status-box"></div>
+  </div>
+
+  <div id="resultCard" class="card result-card">
+    <div id="resultSummary" class="result-head"></div>
+    <div id="candList" class="cand-list"></div>
+  </div>
+</div>
+
+<script>
+let pollTimer = null;
+
+function fillExample(text) {
+  const el = document.getElementById('promptInput');
+  el.value = text;
+  el.focus();
+}
+
+function escapeHtml(s) {
+  return String(s || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+async function selectOnTv(title) {
+  try {
+    await fetch('/api/ai-search/select', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: title || null }),
+    });
+    await refreshStatus();
+  } catch (_) {}
+}
+
+function renderStatus(data) {
+  const st = document.getElementById('statusBox');
+  const card = document.getElementById('resultCard');
+  const sum = document.getElementById('resultSummary');
+  const list = document.getElementById('candList');
+  if (!data || data.phase === 'idle') {
+    card.className = 'card result-card';
+    return;
+  }
+  if (data.phase === 'thinking') {
+    st.className = 'status-box';
+    st.textContent = '电视正在用 AI 分析片单并检索片源…';
+    card.className = 'card result-card';
+    return;
+  }
+  if (data.phase === 'error') {
+    st.className = 'status-box err';
+    st.textContent = data.error || '电视 AI 搜片失败，请重试';
+    card.className = 'card result-card';
+    stopPolling();
+    return;
+  }
+  if (data.phase === 'ready') {
+    st.className = 'status-box ok';
+    st.textContent = '已在电视展示片源，点击下方片名可在电视切换筛选';
+    const cands = Array.isArray(data.candidates) ? data.candidates : [];
+    if (cands.length === 0) {
+      card.className = 'card result-card';
+      stopPolling();
+      return;
+    }
+    card.className = 'card result-card visible';
+    sum.textContent = data.summary || ('匹配到 ' + cands.length + ' 部影片');
+    const selected = data.selectedTitle || '';
+    let html = '';
+    if (cands.length > 1) {
+      html += '<button type="button" class="cand-item ' + (!selected ? 'active' : '') + '" data-title="">' +
+        '<div class="cand-top"><span>全部匹配影片</span><span class="cand-tag">' + cands.length + ' 部</span></div>' +
+        '</button>';
+    }
+    for (const c of cands) {
+      const isAct = selected === c.title || (cands.length === 1 && !selected);
+      const meta = [c.year, c.category].filter(Boolean).join(' · ');
+      html += '<button type="button" class="cand-item ' + (isAct ? 'active' : '') + '" data-title="' + escapeHtml(c.title) + '">' +
+        '<div class="cand-top"><span>' + escapeHtml(c.title) + '</span>' +
+        (meta ? '<span class="cand-tag">' + escapeHtml(meta) + '</span>' : '') +
+        '</div>' +
+        (c.reason ? '<div class="cand-reason">' + escapeHtml(c.reason) + '</div>' : '') +
+        '</button>';
+    }
+    list.innerHTML = html;
+    list.querySelectorAll('.cand-item').forEach((btn) => {
+      btn.addEventListener('click', () => selectOnTv(btn.getAttribute('data-title') || ''));
+    });
+    stopPolling();
+  }
+}
+
+async function refreshStatus() {
+  try {
+    const res = await fetch('/api/ai-search/status', { cache: 'no-store' });
+    if (!res.ok) return;
+    const data = await res.json();
+    renderStatus(data);
+  } catch (_) {}
+}
+
+function startPolling() {
+  stopPolling();
+  pollTimer = setInterval(refreshStatus, 1100);
+}
+
+function stopPolling() {
+  if (pollTimer) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+}
+
+async function submitPrompt() {
+  const input = document.getElementById('promptInput');
+  const btn = document.getElementById('sendBtn');
+  const st = document.getElementById('statusBox');
+  const prompt = input.value.trim();
+  if (!prompt) {
+    st.className = 'status-box err';
+    st.textContent = '请先输入剧情描述或想看的影片特征';
+    return;
+  }
+  btn.disabled = true;
+  st.className = 'status-box';
+  st.textContent = '正在同步到电视…';
+  try {
+    const res = await fetch('/api/ai-search', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt }),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      st.className = 'status-box err';
+      st.textContent = data.message || '发送失败，请重试';
+      return;
+    }
+    st.className = 'status-box';
+    st.textContent = '已同步到电视，AI 正在分析片单…';
+    startPolling();
+    await refreshStatus();
+  } catch (e) {
+    st.className = 'status-box err';
+    st.textContent = '连接电视失败，请确认手机与电视处于同一 Wi-Fi';
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+refreshStatus();
+</script>
+</body>
+</html>
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
 
     #[tokio::test]
     async fn test_lan_config_push_serves_html_and_delivers_payload() {
@@ -358,6 +884,110 @@ mod tests {
             Some("https://example.com/tv.json")
         );
         assert_eq!(items[0].quark_cookie.as_deref(), Some("__pus=a; __puus=b"));
+
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn test_lan_ai_search_serves_html_syncs_prompt_and_status() {
+        let events = Arc::new(Mutex::new(Vec::<LanAiSearchEvent>::new()));
+        let events_c = events.clone();
+        let mut handle = spawn_lan_ai_search_push(
+            "客厅索尼电视",
+            Arc::new(move |ev| {
+                events_c.lock().unwrap().push(ev);
+            }),
+        )
+        .await
+        .unwrap();
+
+        let client = reqwest::Client::new();
+        let base = format!("http://127.0.0.1:{}", handle.port);
+
+        let html = client.get(&base).send().await.unwrap().text().await.unwrap();
+        assert!(html.contains("地道影视 · AI 搜片"));
+        assert!(html.contains("客厅索尼电视"));
+
+        // Blank prompt returns 400
+        let bad = client
+            .post(format!("{}/api/ai-search", base))
+            .json(&serde_json::json!({ "prompt": "   " }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+        // Valid prompt triggers PromptSubmitted and enters thinking state
+        let ok = client
+            .post(format!("{}/api/ai-search", base))
+            .json(&serde_json::json!({ "prompt": "公交车爆炸时间循环的国产剧" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+
+        let st1: LanAiSearchStatus = client
+            .get(format!("{}/api/ai-search/status", base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(st1.seq, 1);
+        assert_eq!(st1.phase, "thinking");
+        assert_eq!(st1.prompt, "公交车爆炸时间循环的国产剧");
+
+        // TV finishes AI inference and updates status
+        handle.update_status(LanAiSearchStatus {
+            seq: 1,
+            phase: "ready".to_string(),
+            prompt: "公交车爆炸时间循环的国产剧".to_string(),
+            summary: "匹配到时间循环悬疑剧".to_string(),
+            error: None,
+            selected_title: None,
+            candidates: vec![LanAiSearchCandidateView {
+                title: "开端".to_string(),
+                year: "2022".to_string(),
+                category: "剧集".to_string(),
+                reason: "公交车爆炸无限循环".to_string(),
+            }],
+        });
+
+        let st2: LanAiSearchStatus = client
+            .get(format!("{}/api/ai-search/status", base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(st2.phase, "ready");
+        assert_eq!(st2.candidates.len(), 1);
+        assert_eq!(st2.candidates[0].title, "开端");
+
+        // Selecting a candidate from phone triggers CandidateSelected event
+        let sel = client
+            .post(format!("{}/api/ai-search/select", base))
+            .json(&serde_json::json!({ "title": "开端" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sel.status(), StatusCode::OK);
+
+        let recorded = events.lock().unwrap();
+        assert_eq!(
+            recorded.as_slice(),
+            &[
+                LanAiSearchEvent::PromptSubmitted {
+                    seq: 1,
+                    prompt: "公交车爆炸时间循环的国产剧".to_string()
+                },
+                LanAiSearchEvent::CandidateSelected {
+                    title: Some("开端".to_string())
+                }
+            ]
+        );
 
         handle.shutdown();
     }

@@ -1,3 +1,4 @@
+pub mod ai_search;
 pub mod ai_vault;
 pub mod cloud_auth;
 pub mod config_loader;
@@ -16,12 +17,19 @@ pub mod probe;
 pub mod search;
 pub mod sync;
 
+pub use ai_search::{
+    ai_smart_search, has_local_ai_provider_config, load_local_ai_provider_config,
+    parse_ai_smart_search_output, AiSmartSearchCandidate, AiSmartSearchResult,
+};
 pub use ai_vault::{
     AiKeyVaultV1, AiProviderConfig, AiVaultStatusSummary, DeviceTrustDelegation,
     DeviceTrustRevocation, EncryptedAiKeyEnvelope, LocalDeviceCryptoIdentity, SignedAiClearNotice,
     TrustedPeerNode, VaultDevicePublicEntry, SYNC_AI_VAULT_FILE_NAME,
 };
-pub use auv_proxy::{LanPushPayload, ProxyProfile, ProxyStats};
+pub use auv_proxy::{
+    LanAiSearchCandidateView, LanAiSearchEvent, LanAiSearchStatus, LanPushPayload, ProxyProfile,
+    ProxyStats,
+};
 pub use engine::AuvEngine;
 pub use error::{AuvError, AuvResult};
 pub use follow::{

@@ -485,8 +485,10 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     private val _checkingUpdate = MutableStateFlow(false)
     val checkingUpdate: StateFlow<Boolean> = _checkingUpdate.asStateFlow()
 
-    // --- Multi-Device E2EE AI Provider Vault ---
-    private val _aiVaultStatus = MutableStateFlow(AiVaultStatusSummary())
+    // --- Multi-Device E2EE AI Provider Vault & AI Smart Search ---
+    private val _aiVaultStatus = MutableStateFlow(
+        AiVaultStatusSummary(configured = repo.hasLocalAiConfig()),
+    )
     val aiVaultStatus: StateFlow<AiVaultStatusSummary> = _aiVaultStatus.asStateFlow()
 
     private val _aiBusy = MutableStateFlow(false)
@@ -497,6 +499,49 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _aiTestResult = MutableStateFlow<AiConnectionTestResult?>(null)
     val aiTestResult: StateFlow<AiConnectionTestResult?> = _aiTestResult.asStateFlow()
+
+    private val _searchMode = MutableStateFlow("keyword") // "keyword" | "ai"
+    val searchMode: StateFlow<String> = _searchMode.asStateFlow()
+
+    private val _lanAiSearchInfo = MutableStateFlow<NativeLanPushInfo?>(null)
+    val lanAiSearchInfo: StateFlow<NativeLanPushInfo?> = _lanAiSearchInfo.asStateFlow()
+
+    private val _lanAiSearchStatusText = MutableStateFlow("")
+    val lanAiSearchStatusText: StateFlow<String> = _lanAiSearchStatusText.asStateFlow()
+
+    private val _aiSearchPrompt = MutableStateFlow("")
+    val aiSearchPrompt: StateFlow<String> = _aiSearchPrompt.asStateFlow()
+
+    private val _aiSearchThinking = MutableStateFlow(false)
+    val aiSearchThinking: StateFlow<Boolean> = _aiSearchThinking.asStateFlow()
+
+    private val _aiSearchVodLoading = MutableStateFlow(false)
+    val aiSearchVodLoading: StateFlow<Boolean> = _aiSearchVodLoading.asStateFlow()
+
+    private val _aiSearchError = MutableStateFlow<String?>(null)
+    val aiSearchError: StateFlow<String?> = _aiSearchError.asStateFlow()
+
+    private val _aiSearchSummary = MutableStateFlow("")
+    val aiSearchSummary: StateFlow<String> = _aiSearchSummary.asStateFlow()
+
+    private val _aiSearchModel = MutableStateFlow("")
+    val aiSearchModel: StateFlow<String> = _aiSearchModel.asStateFlow()
+
+    private val _aiSearchCandidates = MutableStateFlow<List<com.auv.core.AiSmartSearchCandidate>>(emptyList())
+    val aiSearchCandidates: StateFlow<List<com.auv.core.AiSmartSearchCandidate>> = _aiSearchCandidates.asStateFlow()
+
+    private val _aiSelectedCandidate = MutableStateFlow("__all__")
+    val aiSelectedCandidate: StateFlow<String> = _aiSelectedCandidate.asStateFlow()
+
+    private val _aiResultsByTitle = MutableStateFlow<Map<String, List<VodItem>>>(emptyMap())
+    val aiResultsByTitle: StateFlow<Map<String, List<VodItem>>> = _aiResultsByTitle.asStateFlow()
+
+    private val _aiSearchSiteFilter = MutableStateFlow(SearchSiteCandidatePlanner.ALL_SITES_KEY)
+    val aiSearchSiteFilter: StateFlow<String> = _aiSearchSiteFilter.asStateFlow()
+
+    private val aiSearchedTitles = HashSet<String>()
+    private var aiSearchJob: Job? = null
+    private var activeAiLanSeq: Long = 0L
 
     private var qrJob: Job? = null
     private var qrAutoSelectForRefresh: Boolean = false
@@ -593,6 +638,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
         releaseNetdiskTempForActiveEpisode()
         cancelPairingOperations()
         repo.stopLanConfigPush()
+        repo.stopLanAiSearchPush()
         super.onCleared()
     }
 
@@ -646,6 +692,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
         _activeTab.value = tab
         if (tab == TvTab.SEARCH) {
             refreshHotSearch(forceRefresh = false)
+            refreshAiVaultStatus()
         }
         if (tab == TvTab.LIVE && _liveGroups.value.isEmpty() && _liveSources.value.isNotEmpty() && !_liveLoading.value) {
             loadLiveSource(0, allowFallback = true)
@@ -1275,6 +1322,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun jumpToSearchFromCurrentTab(keyword: String) {
+        _searchMode.value = "keyword"
         val prevTab = _activeTab.value
         if (prevTab != TvTab.SEARCH) {
             if (tabBackStack.lastOrNull() != prevTab) {
@@ -2712,7 +2760,12 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     fun refreshAiVaultStatus() {
         viewModelScope.launch {
             runCatching { repo.getAiVaultStatus() }
-                .onSuccess { _aiVaultStatus.value = it }
+                .onSuccess {
+                    _aiVaultStatus.value = it
+                    if (!it.configured) {
+                        _searchMode.value = "keyword"
+                    }
+                }
         }
     }
 
@@ -2764,6 +2817,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 val next = repo.clearAiProviderConfig()
                 _aiVaultStatus.value = next
+                _searchMode.value = "keyword"
                 showBanner("已清除 AI 模型配置")
             } catch (e: Throwable) {
                 showBanner(friendlyError(e, "清除失败"))
@@ -2807,6 +2861,230 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
                 showBanner(friendlyError(e, "连接测试失败"))
             } finally {
                 _aiTesting.value = false
+            }
+        }
+    }
+
+    // --- TV AI Smart Search & Phone QR Web Input Sync ---
+
+    fun setSearchMode(mode: String) {
+        val target = if (mode == "ai" && _aiVaultStatus.value.configured) "ai" else "keyword"
+        _searchMode.value = target
+    }
+
+    fun selectAiSearchSiteFilter(siteKey: String) {
+        _aiSearchSiteFilter.value = siteKey.ifBlank { SearchSiteCandidatePlanner.ALL_SITES_KEY }
+    }
+
+    fun startLanAiSearchPush() {
+        viewModelScope.launch {
+            _lanAiSearchStatusText.value = "正在启动手机扫码输入页..."
+            runCatching {
+                repo.startLanAiSearchPush(
+                    deviceName = Build.MODEL.ifBlank { "地道影视 TV" },
+                    onPromptSubmitted = { seq, prompt ->
+                        viewModelScope.launch {
+                            runTvAiSmartSearch(prompt, lanSeq = seq, fromPhone = true)
+                        }
+                    },
+                    onCandidateSelected = { title ->
+                        viewModelScope.launch {
+                            selectTvAiCandidate(title ?: "__all__", fromPhone = true)
+                        }
+                    },
+                )
+            }.onSuccess { info ->
+                _lanAiSearchInfo.value = info
+                _lanAiSearchStatusText.value = "手机扫码打开网页，输入剧情描述或特征即可同步到电视搜片"
+                syncCurrentStateToLanAiPage()
+            }.onFailure {
+                _lanAiSearchStatusText.value = friendlyError(it, "启动扫码服务失败")
+            }
+        }
+    }
+
+    fun stopLanAiSearchPush() {
+        repo.stopLanAiSearchPush()
+        _lanAiSearchInfo.value = null
+        _lanAiSearchStatusText.value = ""
+    }
+
+    private fun syncCurrentStateToLanAiPage() {
+        val cands = _aiSearchCandidates.value
+        val prompt = _aiSearchPrompt.value
+        val err = _aiSearchError.value
+        val thinking = _aiSearchThinking.value
+        val phase = when {
+            thinking -> "thinking"
+            err != null -> "error"
+            cands.isNotEmpty() -> "ready"
+            else -> "idle"
+        }
+        if (phase == "idle") return
+        repo.updateLanAiSearchStatus(
+            com.auv.core.LanAiSearchStatus(
+                seq = activeAiLanSeq,
+                phase = phase,
+                prompt = prompt,
+                summary = _aiSearchSummary.value,
+                error = err,
+                selectedTitle = _aiSelectedCandidate.value.takeIf { it != "__all__" },
+                candidates = cands.map {
+                    com.auv.core.LanAiSearchCandidateView(
+                        title = it.title,
+                        year = it.year,
+                        category = it.category,
+                        reason = it.reason,
+                    )
+                },
+            ),
+        )
+    }
+
+    fun clearAiSearch() {
+        aiSearchJob?.cancel()
+        aiSearchJob = null
+        aiSearchedTitles.clear()
+        _aiSearchPrompt.value = ""
+        _aiSearchThinking.value = false
+        _aiSearchVodLoading.value = false
+        _aiSearchError.value = null
+        _aiSearchSummary.value = ""
+        _aiSearchModel.value = ""
+        _aiSearchCandidates.value = emptyList()
+        _aiSelectedCandidate.value = "__all__"
+        _aiResultsByTitle.value = emptyMap()
+        _aiSearchSiteFilter.value = SearchSiteCandidatePlanner.ALL_SITES_KEY
+        activeAiLanSeq += 1L
+        repo.updateLanAiSearchStatus(
+            com.auv.core.LanAiSearchStatus(seq = activeAiLanSeq, phase = "idle"),
+        )
+    }
+
+    fun runTvAiSmartSearch(rawPrompt: String, lanSeq: Long = 0L, fromPhone: Boolean = false) {
+        val clean = rawPrompt.trim()
+        if (clean.isEmpty()) return
+        if (_subscription.value?.sites.isNullOrEmpty()) {
+            val msg = "请先在「设置」配置点播订阅源"
+            showBanner(msg)
+            repo.updateLanAiSearchStatus(
+                com.auv.core.LanAiSearchStatus(
+                    seq = lanSeq.coerceAtLeast(activeAiLanSeq + 1L),
+                    phase = "error",
+                    prompt = clean,
+                    error = msg,
+                ),
+            )
+            return
+        }
+
+        val seq = if (lanSeq > 0L) lanSeq else (activeAiLanSeq + 1L)
+        activeAiLanSeq = seq
+
+        aiSearchJob?.cancel()
+        aiSearchedTitles.clear()
+        _aiSearchPrompt.value = clean
+        _aiSearchThinking.value = true
+        _aiSearchVodLoading.value = false
+        _aiSearchError.value = null
+        _aiSearchSummary.value = ""
+        _aiSearchModel.value = ""
+        _aiSearchCandidates.value = emptyList()
+        _aiSelectedCandidate.value = "__all__"
+        _aiResultsByTitle.value = emptyMap()
+        _aiSearchSiteFilter.value = SearchSiteCandidatePlanner.ALL_SITES_KEY
+
+        if (fromPhone) {
+            showBanner("已收到手机 AI 搜片请求")
+        }
+        AuvAnalytics.track(
+            "ai_search_submitted",
+            mapOf("prompt_length" to clean.length, "via" to if (fromPhone) "phone_qr" else "tv_remote"),
+        )
+
+        repo.updateLanAiSearchStatus(
+            com.auv.core.LanAiSearchStatus(
+                seq = seq,
+                phase = "thinking",
+                prompt = clean,
+            ),
+        )
+
+        aiSearchJob = viewModelScope.launch {
+            try {
+                val aiRes = repo.aiSmartSearch(clean)
+                val defaultSel = if (aiRes.candidates.size == 1) {
+                    aiRes.candidates.first().title
+                } else {
+                    "__all__"
+                }
+                _aiSearchSummary.value = aiRes.summary
+                _aiSearchModel.value = aiRes.model
+                _aiSearchCandidates.value = aiRes.candidates
+                _aiSelectedCandidate.value = defaultSel
+                _aiSearchThinking.value = false
+
+                syncCurrentStateToLanAiPage()
+
+                if (aiRes.candidates.isEmpty()) return@launch
+
+                _aiSearchVodLoading.value = true
+                val topList = aiRes.candidates.take(3)
+                for ((idx, cand) in topList.withIndex()) {
+                    val title = cand.title.trim()
+                    if (title.isEmpty()) continue
+                    repo.vodSearchStreaming(
+                        keyword = title,
+                        maxSites = if (idx == 0) 20 else 14,
+                        concurrency = 8,
+                    ) { update ->
+                        _aiResultsByTitle.value = _aiResultsByTitle.value + (title to update.results)
+                    }
+                    aiSearchedTitles.add(title)
+                }
+                refreshHealthySiteFlows()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Throwable) {
+                val errMsg = friendlyError(e, "AI 搜片失败")
+                _aiSearchError.value = errMsg
+                syncCurrentStateToLanAiPage()
+            } finally {
+                _aiSearchThinking.value = false
+                _aiSearchVodLoading.value = false
+            }
+        }
+    }
+
+    fun selectTvAiCandidate(targetTitle: String, fromPhone: Boolean = false) {
+        val next = targetTitle.ifBlank { "__all__" }
+        _aiSelectedCandidate.value = next
+        _aiSearchSiteFilter.value = SearchSiteCandidatePlanner.ALL_SITES_KEY
+        syncCurrentStateToLanAiPage()
+        if (fromPhone) {
+            val label = if (next == "__all__") "全部匹配影片" else next
+            showBanner("已切换至：$label")
+        }
+        if (next != "__all__" && next !in aiSearchedTitles && !_subscription.value?.sites.isNullOrEmpty()) {
+            aiSearchJob?.cancel()
+            aiSearchJob = viewModelScope.launch {
+                _aiSearchVodLoading.value = true
+                try {
+                    repo.vodSearchStreaming(
+                        keyword = next,
+                        maxSites = 22,
+                        concurrency = 8,
+                    ) { update ->
+                        _aiResultsByTitle.value = _aiResultsByTitle.value + (next to update.results)
+                    }
+                    aiSearchedTitles.add(next)
+                    refreshHealthySiteFlows()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                } finally {
+                    _aiSearchVodLoading.value = false
+                }
             }
         }
     }

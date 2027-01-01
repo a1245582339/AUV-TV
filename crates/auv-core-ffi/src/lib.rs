@@ -1,9 +1,9 @@
 use auv_core::{
     count_real_episodes as core_count_real_episodes, merge_sync_states,
     normalize_media_title as core_normalize_media_title, AiProviderConfig, AuvEngine, AuvError,
-    CloudCredentials, CloudProvider, CloudQrSession, FollowSeriesRecord, PlayCandidateInput,
-    ProxyProfile, SecretStore, SiteHealthLedger, SpiderHost, SyncStateV2, SyncedDeviceInfo,
-    TvBoxLiveSource, TvBoxSubscription,
+    CloudCredentials, CloudProvider, CloudQrSession, FollowSeriesRecord, LanAiSearchEvent,
+    LanAiSearchStatus, PlayCandidateInput, ProxyProfile, SecretStore, SiteHealthLedger, SpiderHost,
+    SyncStateV2, SyncedDeviceInfo, TvBoxLiveSource, TvBoxSubscription,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -97,6 +97,12 @@ pub trait NativeSecretStoreCallback: Send + Sync {
 #[uniffi::export(callback_interface)]
 pub trait NativeLanPushCallback: Send + Sync {
     fn on_config_pushed(&self, payload_json: String);
+}
+
+#[uniffi::export(callback_interface)]
+pub trait NativeLanAiSearchCallback: Send + Sync {
+    fn on_ai_prompt_submitted(&self, seq: u64, prompt: String);
+    fn on_ai_candidate_selected(&self, title: String);
 }
 
 struct BridgedSpiderHost {
@@ -230,6 +236,44 @@ impl AuvNativeCore {
 
     pub fn stop_lan_config_push(&self) {
         self.engine.stop_lan_config_push();
+    }
+
+    pub fn start_lan_ai_search_push(
+        &self,
+        device_name: String,
+        listener: Box<dyn NativeLanAiSearchCallback>,
+    ) -> Result<NativeLanPushInfo, NativeCoreError> {
+        let cb_arc = Arc::new(listener);
+        let (url, ip, port) = self
+            .runtime
+            .block_on(self.engine.start_lan_ai_search_push(
+                device_name,
+                Arc::new(move |event| match event {
+                    LanAiSearchEvent::PromptSubmitted { seq, prompt } => {
+                        cb_arc.on_ai_prompt_submitted(seq, prompt);
+                    }
+                    LanAiSearchEvent::CandidateSelected { title } => {
+                        cb_arc.on_ai_candidate_selected(title.unwrap_or_default());
+                    }
+                }),
+            ))?;
+        Ok(NativeLanPushInfo { url, ip, port })
+    }
+
+    pub fn update_lan_ai_search_status_json(
+        &self,
+        status_json: String,
+    ) -> Result<(), NativeCoreError> {
+        let status: LanAiSearchStatus =
+            serde_json::from_str(&status_json).map_err(|e| NativeCoreError::Failure {
+                reason: e.to_string(),
+            })?;
+        self.engine.update_lan_ai_search_status(status);
+        Ok(())
+    }
+
+    pub fn stop_lan_ai_search_push(&self) {
+        self.engine.stop_lan_ai_search_push();
     }
 
     pub fn get_credentials_json(&self) -> Result<String, NativeCoreError> {
@@ -758,6 +802,28 @@ impl AuvNativeCore {
         let res = self
             .runtime
             .block_on(self.engine.ai_test_provider_connection(&config))?;
+        to_json(&res)
+    }
+
+    pub fn ai_has_local_config(&self, device_json: String) -> bool {
+        let Ok(device) = serde_json::from_str::<SyncedDeviceInfo>(&device_json) else {
+            return false;
+        };
+        self.engine.ai_has_local_config(&device)
+    }
+
+    pub fn ai_smart_search_json(
+        &self,
+        device_json: String,
+        prompt: String,
+    ) -> Result<String, NativeCoreError> {
+        let device: SyncedDeviceInfo =
+            serde_json::from_str(&device_json).map_err(|e| NativeCoreError::Failure {
+                reason: e.to_string(),
+            })?;
+        let res = self
+            .runtime
+            .block_on(self.engine.ai_smart_search(&device, &prompt))?;
         to_json(&res)
     }
 }

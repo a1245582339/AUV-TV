@@ -2913,7 +2913,7 @@ private fun TvCoverflowHeroStage(
 }
 
 @Composable
-private fun TvCategoryPill(
+internal fun TvCategoryPill(
     label: String,
     selected: Boolean,
     onClick: () -> Unit,
@@ -2940,7 +2940,7 @@ private fun TvCategoryPill(
 }
 
 @Composable
-private fun TvPosterTile(
+internal fun TvPosterTile(
     item: VodItem,
     posterUrl: String,
     fallbackKind: PosterFallbackKind = PosterFallbackResolver.resolveForVod(item),
@@ -3772,6 +3772,8 @@ private fun TvSearchStage(vm: TvViewModel) {
     val siteFilter by vm.searchSiteFilter.collectAsState()
     val progress by vm.searchProgress.collectAsState()
     val loading by vm.searchLoading.collectAsState()
+    val aiStatus by vm.aiVaultStatus.collectAsState()
+    val searchMode by vm.searchMode.collectAsState()
     var input by remember(query) { mutableStateOf(query) }
     val hasSubscription = !sub?.sites.isNullOrEmpty()
 
@@ -3810,9 +3812,16 @@ private fun TvSearchStage(vm: TvViewModel) {
         return
     }
 
+    if (aiStatus.configured && searchMode == "ai") {
+        TvAiSearchStageSection(vm)
+        return
+    }
+
     Column(modifier = Modifier.fillMaxSize()) {
         TvSearchInputHeader(
             input = input,
+            showAiModeSwitch = aiStatus.configured,
+            onSelectMode = vm::setSearchMode,
             onInputChange = {
                 input = it
                 vm.updateSearchSuggestions(it)
@@ -3926,11 +3935,25 @@ private fun TvSearchNoSubscriptionState(onOpenSettings: () -> Unit) {
 @Composable
 private fun TvSearchInputHeader(
     input: String,
+    showAiModeSwitch: Boolean = false,
+    onSelectMode: (String) -> Unit = {},
     onInputChange: (String) -> Unit,
     onSubmit: () -> Unit,
 ) {
     Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 44.dp)) {
-        Text("全网聚合搜索", color = TvCinema.TextPrimary, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text("全网聚合搜索", color = TvCinema.TextPrimary, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+            if (showAiModeSwitch) {
+                TvSearchModePills(
+                    selectedMode = "keyword",
+                    onSelectMode = onSelectMode,
+                )
+            }
+        }
         Spacer(Modifier.height(14.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(

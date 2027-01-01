@@ -677,6 +677,41 @@ data class AiConnectionTestResult(
 )
 
 @Serializable
+data class AiSmartSearchCandidate(
+    val title: String = "",
+    val year: String = "",
+    val category: String = "",
+    val reason: String = "",
+)
+
+@Serializable
+data class AiSmartSearchResult(
+    val summary: String = "",
+    val candidates: List<AiSmartSearchCandidate> = emptyList(),
+    val model: String = "",
+    val latencyMs: Long = 0L,
+)
+
+@Serializable
+data class LanAiSearchCandidateView(
+    val title: String = "",
+    val year: String = "",
+    val category: String = "",
+    val reason: String = "",
+)
+
+@Serializable
+data class LanAiSearchStatus(
+    val seq: Long = 0L,
+    val phase: String = "idle", // "idle" | "thinking" | "ready" | "error"
+    val prompt: String = "",
+    val summary: String = "",
+    val error: String? = null,
+    val selectedTitle: String? = null,
+    val candidates: List<LanAiSearchCandidateView> = emptyList(),
+)
+
+@Serializable
 data class SyncedSubscriptions(
     val vodUrl: String = "",
     val liveUrl: String = "",

@@ -654,6 +654,12 @@ internal open class UniffiForeignFutureStructVoid(
 internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
     fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructVoid.UniffiByValue,)
 }
+internal interface UniffiCallbackInterfaceNativeLanAiSearchCallbackMethod0 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`seq`: Long,`prompt`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+internal interface UniffiCallbackInterfaceNativeLanAiSearchCallbackMethod1 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`title`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
 internal interface UniffiCallbackInterfaceNativeLanPushCallbackMethod0 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`payloadJson`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
@@ -671,6 +677,25 @@ internal interface UniffiCallbackInterfaceNativeSpiderCallbackMethod0 : com.sun.
 }
 internal interface UniffiCallbackInterfaceNativeSpiderCallbackMethod1 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`jarUrl`: RustBuffer.ByValue,`apiClass`: RustBuffer.ByValue,`siteKey`: RustBuffer.ByValue,`ext`: RustBuffer.ByValue,`action`: RustBuffer.ByValue,`argsJson`: RustBuffer.ByValue,`uniffiOutReturn`: RustBuffer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+@Structure.FieldOrder("onAiPromptSubmitted", "onAiCandidateSelected", "uniffiFree")
+internal open class UniffiVTableCallbackInterfaceNativeLanAiSearchCallback(
+    @JvmField internal var `onAiPromptSubmitted`: UniffiCallbackInterfaceNativeLanAiSearchCallbackMethod0? = null,
+    @JvmField internal var `onAiCandidateSelected`: UniffiCallbackInterfaceNativeLanAiSearchCallbackMethod1? = null,
+    @JvmField internal var `uniffiFree`: UniffiCallbackInterfaceFree? = null,
+) : Structure() {
+    class UniffiByValue(
+        `onAiPromptSubmitted`: UniffiCallbackInterfaceNativeLanAiSearchCallbackMethod0? = null,
+        `onAiCandidateSelected`: UniffiCallbackInterfaceNativeLanAiSearchCallbackMethod1? = null,
+        `uniffiFree`: UniffiCallbackInterfaceFree? = null,
+    ): UniffiVTableCallbackInterfaceNativeLanAiSearchCallback(`onAiPromptSubmitted`,`onAiCandidateSelected`,`uniffiFree`,), Structure.ByValue
+
+   internal fun uniffiSetValue(other: UniffiVTableCallbackInterfaceNativeLanAiSearchCallback) {
+        `onAiPromptSubmitted` = other.`onAiPromptSubmitted`
+        `onAiCandidateSelected` = other.`onAiCandidateSelected`
+        `uniffiFree` = other.`uniffiFree`
+    }
+
 }
 @Structure.FieldOrder("onConfigPushed", "uniffiFree")
 internal open class UniffiVTableCallbackInterfaceNativeLanPushCallback(
@@ -892,6 +917,19 @@ internal open class UniffiVTableCallbackInterfaceNativeSpiderCallback(
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -902,6 +940,7 @@ internal interface UniffiLib : Library {
             .also { lib: UniffiLib ->
                 uniffiCheckContractApiVersion(lib)
                 uniffiCheckApiChecksums(lib)
+                uniffiCallbackInterfaceNativeLanAiSearchCallback.register(lib)
                 uniffiCallbackInterfaceNativeLanPushCallback.register(lib)
                 uniffiCallbackInterfaceNativeSecretStoreCallback.register(lib)
                 uniffiCallbackInterfaceNativeSpiderCallback.register(lib)
@@ -928,7 +967,11 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_auv_core_ffi_fn_method_auvnativecore_ai_get_vault_status_json(`ptr`: Pointer,`deviceJson`: RustBuffer.ByValue,`syncProvider`: RustBuffer.ByValue,`groupId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_auv_core_ffi_fn_method_auvnativecore_ai_has_local_config(`ptr`: Pointer,`deviceJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Byte
     fun uniffi_auv_core_ffi_fn_method_auvnativecore_ai_save_provider_config_json(`ptr`: Pointer,`configJson`: RustBuffer.ByValue,`deviceJson`: RustBuffer.ByValue,`syncProvider`: RustBuffer.ByValue,`groupId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_auv_core_ffi_fn_method_auvnativecore_ai_smart_search_json(`ptr`: Pointer,`deviceJson`: RustBuffer.ByValue,`prompt`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_auv_core_ffi_fn_method_auvnativecore_ai_sync_vault_now_json(`ptr`: Pointer,`provider`: RustBuffer.ByValue,`deviceJson`: RustBuffer.ByValue,`groupId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -986,10 +1029,14 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_auv_core_ffi_fn_method_auvnativecore_set_credentials_json(`ptr`: Pointer,`credsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    fun uniffi_auv_core_ffi_fn_method_auvnativecore_start_lan_ai_search_push(`ptr`: Pointer,`deviceName`: RustBuffer.ByValue,`listener`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_auv_core_ffi_fn_method_auvnativecore_start_lan_config_push(`ptr`: Pointer,`deviceName`: RustBuffer.ByValue,`listener`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_auv_core_ffi_fn_method_auvnativecore_start_local_proxy(`ptr`: Pointer,`profile`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Short
+    fun uniffi_auv_core_ffi_fn_method_auvnativecore_stop_lan_ai_search_push(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     fun uniffi_auv_core_ffi_fn_method_auvnativecore_stop_lan_config_push(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_auv_core_ffi_fn_method_auvnativecore_sync_claim_netdisk_pairing_json(`ptr`: Pointer,`provider`: RustBuffer.ByValue,`code`: RustBuffer.ByValue,`deviceJson`: RustBuffer.ByValue,`localStateJson`: RustBuffer.ByValue,`overwriteSourceConflict`: Byte,uniffi_out_err: UniffiRustCallStatus, 
@@ -1004,6 +1051,8 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_auv_core_ffi_fn_method_auvnativecore_sync_remove_netdisk_device_json(`ptr`: Pointer,`provider`: RustBuffer.ByValue,`groupId`: RustBuffer.ByValue,`targetDeviceId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_auv_core_ffi_fn_method_auvnativecore_update_lan_ai_search_status_json(`ptr`: Pointer,`statusJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     fun uniffi_auv_core_ffi_fn_method_auvnativecore_vod_category_json(`ptr`: Pointer,`siteKey`: RustBuffer.ByValue,`typeId`: RustBuffer.ByValue,`page`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_auv_core_ffi_fn_method_auvnativecore_vod_detail_json(`ptr`: Pointer,`siteKey`: RustBuffer.ByValue,`vodId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1012,6 +1061,8 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_auv_core_ffi_fn_method_auvnativecore_vod_search_json(`ptr`: Pointer,`keyword`: RustBuffer.ByValue,`siteKeys`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_auv_core_ffi_fn_init_callback_vtable_nativelanaisearchcallback(`vtable`: UniffiVTableCallbackInterfaceNativeLanAiSearchCallback,
+    ): Unit
     fun uniffi_auv_core_ffi_fn_init_callback_vtable_nativelanpushcallback(`vtable`: UniffiVTableCallbackInterfaceNativeLanPushCallback,
     ): Unit
     fun uniffi_auv_core_ffi_fn_init_callback_vtable_nativesecretstorecallback(`vtable`: UniffiVTableCallbackInterfaceNativeSecretStoreCallback,
@@ -1138,7 +1189,11 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_auv_core_ffi_checksum_method_auvnativecore_ai_get_vault_status_json(
     ): Short
+    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_ai_has_local_config(
+    ): Short
     fun uniffi_auv_core_ffi_checksum_method_auvnativecore_ai_save_provider_config_json(
+    ): Short
+    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_ai_smart_search_json(
     ): Short
     fun uniffi_auv_core_ffi_checksum_method_auvnativecore_ai_sync_vault_now_json(
     ): Short
@@ -1196,9 +1251,13 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_auv_core_ffi_checksum_method_auvnativecore_set_credentials_json(
     ): Short
+    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_start_lan_ai_search_push(
+    ): Short
     fun uniffi_auv_core_ffi_checksum_method_auvnativecore_start_lan_config_push(
     ): Short
     fun uniffi_auv_core_ffi_checksum_method_auvnativecore_start_local_proxy(
+    ): Short
+    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_stop_lan_ai_search_push(
     ): Short
     fun uniffi_auv_core_ffi_checksum_method_auvnativecore_stop_lan_config_push(
     ): Short
@@ -1214,6 +1273,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_remove_netdisk_device_json(
     ): Short
+    fun uniffi_auv_core_ffi_checksum_method_auvnativecore_update_lan_ai_search_status_json(
+    ): Short
     fun uniffi_auv_core_ffi_checksum_method_auvnativecore_vod_category_json(
     ): Short
     fun uniffi_auv_core_ffi_checksum_method_auvnativecore_vod_detail_json(
@@ -1223,6 +1284,10 @@ internal interface UniffiLib : Library {
     fun uniffi_auv_core_ffi_checksum_method_auvnativecore_vod_search_json(
     ): Short
     fun uniffi_auv_core_ffi_checksum_constructor_auvnativecore_new(
+    ): Short
+    fun uniffi_auv_core_ffi_checksum_method_nativelanaisearchcallback_on_ai_prompt_submitted(
+    ): Short
+    fun uniffi_auv_core_ffi_checksum_method_nativelanaisearchcallback_on_ai_candidate_selected(
     ): Short
     fun uniffi_auv_core_ffi_checksum_method_nativelanpushcallback_on_config_pushed(
     ): Short
@@ -1265,7 +1330,13 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_ai_get_vault_status_json() != 386.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_ai_has_local_config() != 30073.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_ai_save_provider_config_json() != 38601.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_ai_smart_search_json() != 37409.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_ai_sync_vault_now_json() != 49636.toShort()) {
@@ -1352,10 +1423,16 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_set_credentials_json() != 9713.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_start_lan_ai_search_push() != 1450.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_start_lan_config_push() != 40020.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_start_local_proxy() != 58119.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_stop_lan_ai_search_push() != 45192.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_stop_lan_config_push() != 30888.toShort()) {
@@ -1379,6 +1456,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_sync_remove_netdisk_device_json() != 13749.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_update_lan_ai_search_status_json() != 55633.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_vod_category_json() != 6274.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1392,6 +1472,12 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_auv_core_ffi_checksum_constructor_auvnativecore_new() != 50186.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_auv_core_ffi_checksum_method_nativelanaisearchcallback_on_ai_prompt_submitted() != 57472.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_auv_core_ffi_checksum_method_nativelanaisearchcallback_on_ai_candidate_selected() != 21726.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_auv_core_ffi_checksum_method_nativelanpushcallback_on_config_pushed() != 47944.toShort()) {
@@ -1780,7 +1866,11 @@ public interface AuvNativeCoreInterface {
     
     fun `aiGetVaultStatusJson`(`deviceJson`: kotlin.String, `syncProvider`: kotlin.String, `groupId`: kotlin.String): kotlin.String
     
+    fun `aiHasLocalConfig`(`deviceJson`: kotlin.String): kotlin.Boolean
+    
     fun `aiSaveProviderConfigJson`(`configJson`: kotlin.String, `deviceJson`: kotlin.String, `syncProvider`: kotlin.String, `groupId`: kotlin.String): kotlin.String
+    
+    fun `aiSmartSearchJson`(`deviceJson`: kotlin.String, `prompt`: kotlin.String): kotlin.String
     
     fun `aiSyncVaultNowJson`(`provider`: kotlin.String, `deviceJson`: kotlin.String, `groupId`: kotlin.String): kotlin.String
     
@@ -1838,9 +1928,13 @@ public interface AuvNativeCoreInterface {
     
     fun `setCredentialsJson`(`credsJson`: kotlin.String)
     
+    fun `startLanAiSearchPush`(`deviceName`: kotlin.String, `listener`: NativeLanAiSearchCallback): NativeLanPushInfo
+    
     fun `startLanConfigPush`(`deviceName`: kotlin.String, `listener`: NativeLanPushCallback): NativeLanPushInfo
     
     fun `startLocalProxy`(`profile`: NativeProxyProfile): kotlin.UShort
+    
+    fun `stopLanAiSearchPush`()
     
     fun `stopLanConfigPush`()
     
@@ -1855,6 +1949,8 @@ public interface AuvNativeCoreInterface {
     fun `syncPollNetdiskPairingJson`(`provider`: kotlin.String, `code`: kotlin.String, `groupId`: kotlin.String): kotlin.String
     
     fun `syncRemoveNetdiskDeviceJson`(`provider`: kotlin.String, `groupId`: kotlin.String, `targetDeviceId`: kotlin.String): kotlin.String
+    
+    fun `updateLanAiSearchStatusJson`(`statusJson`: kotlin.String)
     
     fun `vodCategoryJson`(`siteKey`: kotlin.String, `typeId`: kotlin.String, `page`: kotlin.UInt): kotlin.String
     
@@ -2007,6 +2103,18 @@ open class AuvNativeCore: Disposable, AutoCloseable, AuvNativeCoreInterface {
     }
     
 
+    override fun `aiHasLocalConfig`(`deviceJson`: kotlin.String): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_ai_has_local_config(
+        it, FfiConverterString.lower(`deviceJson`),_status)
+}
+    }
+    )
+    }
+    
+
     
     @Throws(NativeCoreException::class)override fun `aiSaveProviderConfigJson`(`configJson`: kotlin.String, `deviceJson`: kotlin.String, `syncProvider`: kotlin.String, `groupId`: kotlin.String): kotlin.String {
             return FfiConverterString.lift(
@@ -2014,6 +2122,19 @@ open class AuvNativeCore: Disposable, AutoCloseable, AuvNativeCoreInterface {
     uniffiRustCallWithError(NativeCoreException) { _status ->
     UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_ai_save_provider_config_json(
         it, FfiConverterString.lower(`configJson`),FfiConverterString.lower(`deviceJson`),FfiConverterString.lower(`syncProvider`),FfiConverterString.lower(`groupId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(NativeCoreException::class)override fun `aiSmartSearchJson`(`deviceJson`: kotlin.String, `prompt`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeCoreException) { _status ->
+    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_ai_smart_search_json(
+        it, FfiConverterString.lower(`deviceJson`),FfiConverterString.lower(`prompt`),_status)
 }
     }
     )
@@ -2376,6 +2497,19 @@ open class AuvNativeCore: Disposable, AutoCloseable, AuvNativeCoreInterface {
     
 
     
+    @Throws(NativeCoreException::class)override fun `startLanAiSearchPush`(`deviceName`: kotlin.String, `listener`: NativeLanAiSearchCallback): NativeLanPushInfo {
+            return FfiConverterTypeNativeLanPushInfo.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeCoreException) { _status ->
+    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_start_lan_ai_search_push(
+        it, FfiConverterString.lower(`deviceName`),FfiConverterTypeNativeLanAiSearchCallback.lower(`listener`),_status)
+}
+    }
+    )
+    }
+    
+
+    
     @Throws(NativeCoreException::class)override fun `startLanConfigPush`(`deviceName`: kotlin.String, `listener`: NativeLanPushCallback): NativeLanPushInfo {
             return FfiConverterTypeNativeLanPushInfo.lift(
     callWithPointer {
@@ -2399,6 +2533,17 @@ open class AuvNativeCore: Disposable, AutoCloseable, AuvNativeCoreInterface {
     }
     )
     }
+    
+
+    override fun `stopLanAiSearchPush`()
+        = 
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_stop_lan_ai_search_push(
+        it, _status)
+}
+    }
+    
     
 
     override fun `stopLanConfigPush`()
@@ -2488,6 +2633,18 @@ open class AuvNativeCore: Disposable, AutoCloseable, AuvNativeCoreInterface {
     }
     )
     }
+    
+
+    
+    @Throws(NativeCoreException::class)override fun `updateLanAiSearchStatusJson`(`statusJson`: kotlin.String)
+        = 
+    callWithPointer {
+    uniffiRustCallWithError(NativeCoreException) { _status ->
+    UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_update_lan_ai_search_status_json(
+        it, FfiConverterString.lower(`statusJson`),_status)
+}
+    }
+    
     
 
     
@@ -2819,9 +2976,11 @@ public object FfiConverterTypeNativeProxyProfile: FfiConverterRustBuffer<NativeP
 
 
 
-public interface NativeLanPushCallback {
+public interface NativeLanAiSearchCallback {
     
-    fun `onConfigPushed`(`payloadJson`: kotlin.String)
+    fun `onAiPromptSubmitted`(`seq`: kotlin.ULong, `prompt`: kotlin.String)
+    
+    fun `onAiCandidateSelected`(`title`: kotlin.String)
     
     companion object
 }
@@ -2858,6 +3017,73 @@ public abstract class FfiConverterCallbackInterface<CallbackInterface: Any>: Ffi
         buf.putLong(lower(value))
     }
 }
+
+// Put the implementation in an object so we don't pollute the top-level namespace
+internal object uniffiCallbackInterfaceNativeLanAiSearchCallback {
+    internal object `onAiPromptSubmitted`: UniffiCallbackInterfaceNativeLanAiSearchCallbackMethod0 {
+        override fun callback(`uniffiHandle`: Long,`seq`: Long,`prompt`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeNativeLanAiSearchCallback.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onAiPromptSubmitted`(
+                    FfiConverterULong.lift(`seq`),
+                    FfiConverterString.lift(`prompt`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+    internal object `onAiCandidateSelected`: UniffiCallbackInterfaceNativeLanAiSearchCallbackMethod1 {
+        override fun callback(`uniffiHandle`: Long,`title`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeNativeLanAiSearchCallback.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onAiCandidateSelected`(
+                    FfiConverterString.lift(`title`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+
+    internal object uniffiFree: UniffiCallbackInterfaceFree {
+        override fun callback(handle: Long) {
+            FfiConverterTypeNativeLanAiSearchCallback.handleMap.remove(handle)
+        }
+    }
+
+    internal var vtable = UniffiVTableCallbackInterfaceNativeLanAiSearchCallback.UniffiByValue(
+        `onAiPromptSubmitted`,
+        `onAiCandidateSelected`,
+        uniffiFree,
+    )
+
+    // Registers the foreign callback with the Rust side.
+    // This method is generated for each callback interface.
+    internal fun register(lib: UniffiLib) {
+        lib.uniffi_auv_core_ffi_fn_init_callback_vtable_nativelanaisearchcallback(vtable)
+    }
+}
+
+/**
+ * The ffiConverter which transforms the Callbacks in to handles to pass to Rust.
+ *
+ * @suppress
+ */
+public object FfiConverterTypeNativeLanAiSearchCallback: FfiConverterCallbackInterface<NativeLanAiSearchCallback>()
+
+
+
+
+
+public interface NativeLanPushCallback {
+    
+    fun `onConfigPushed`(`payloadJson`: kotlin.String)
+    
+    companion object
+}
+
+
 
 // Put the implementation in an object so we don't pollute the top-level namespace
 internal object uniffiCallbackInterfaceNativeLanPushCallback {

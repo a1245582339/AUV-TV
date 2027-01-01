@@ -56,6 +56,7 @@ import {
   mergeVaultRevocations,
   normalizeAiKeyVault,
   openAiConfigEnvelope,
+  readExistingLocalDeviceCryptoIdentity,
   resolveTrustedPeersFromSelf,
   sanitizeAiProviderConfig,
   saveActiveHostPairSecret,
@@ -2932,6 +2933,18 @@ export interface AiKeyVaultStatus {
   trustedDeviceIds: string[];
   syncLinked: boolean;
   syncProvider: SyncDriveProvider | null;
+}
+
+/**
+ * Fast local-only lookup of the device's decrypted AI provider configuration (zero network I/O).
+ */
+export async function getLocalAiProviderConfig(): Promise<AiProviderConfig | null> {
+  const cfg = getNetdiskSyncConfig();
+  const existingIdentity = readExistingLocalDeviceCryptoIdentity(cfg.deviceId);
+  if (!existingIdentity) {
+    return null;
+  }
+  return loadLocalEncryptedAiConfig(existingIdentity);
 }
 
 export async function getAiKeyVaultStatus(

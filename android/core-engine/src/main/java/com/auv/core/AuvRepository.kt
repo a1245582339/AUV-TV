@@ -27,6 +27,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import uniffi.auv_core_ffi.AuvNativeCore
+import uniffi.auv_core_ffi.NativeLanAiSearchCallback
 import uniffi.auv_core_ffi.NativeLanPushCallback
 import uniffi.auv_core_ffi.NativeLanPushInfo
 import uniffi.auv_core_ffi.NativeProxyProfile
@@ -1828,6 +1829,46 @@ class AuvRepository(
             val raw = core.aiTestProviderConnectionJson(json.encodeToString(config))
             json.decodeFromString(raw)
         }
+
+    fun hasLocalAiConfig(): Boolean =
+        runCatching { core.aiHasLocalConfig(json.encodeToString(getSelfDeviceInfo())) }
+            .getOrDefault(false)
+
+    suspend fun aiSmartSearch(prompt: String): AiSmartSearchResult =
+        withContext(Dispatchers.IO) {
+            val selfJson = json.encodeToString(getSelfDeviceInfo())
+            val raw = core.aiSmartSearchJson(selfJson, prompt)
+            json.decodeFromString(raw)
+        }
+
+    suspend fun startLanAiSearchPush(
+        deviceName: String,
+        onPromptSubmitted: (seq: Long, prompt: String) -> Unit,
+        onCandidateSelected: (title: String?) -> Unit,
+    ): NativeLanPushInfo = withContext(Dispatchers.IO) {
+        core.startLanAiSearchPush(
+            deviceName,
+            object : NativeLanAiSearchCallback {
+                override fun onAiPromptSubmitted(seq: ULong, prompt: String) {
+                    onPromptSubmitted(seq.toLong(), prompt)
+                }
+
+                override fun onAiCandidateSelected(title: String) {
+                    onCandidateSelected(title.trim().takeIf { it.isNotEmpty() })
+                }
+            },
+        )
+    }
+
+    fun updateLanAiSearchStatus(status: LanAiSearchStatus) {
+        runCatching {
+            core.updateLanAiSearchStatusJson(json.encodeToString(status))
+        }
+    }
+
+    fun stopLanAiSearchPush() {
+        runCatching { core.stopLanAiSearchPush() }
+    }
 
     companion object {
         private const val NETDISK_PAIR_TIMEOUT_MS = 25_000L

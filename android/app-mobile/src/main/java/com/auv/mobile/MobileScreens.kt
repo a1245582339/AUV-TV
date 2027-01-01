@@ -2862,7 +2862,7 @@ private fun FollowedSeriesShelf(
 }
 
 @Composable
-private fun CinemaPosterCard(
+internal fun CinemaPosterCard(
     item: VodItem,
     posterUrl: String,
     fallbackKind: PosterFallbackKind = PosterFallbackResolver.resolveForVod(item),
@@ -3282,6 +3282,8 @@ private fun MobileSearchScreen(vm: MobileViewModel) {
     val siteFilter by vm.searchSiteFilter.collectAsState()
     val progress by vm.searchProgress.collectAsState()
     val loading by vm.searchLoading.collectAsState()
+    val aiStatus by vm.aiVaultStatus.collectAsState()
+    val searchMode by vm.searchMode.collectAsState()
     var input by remember(query) { mutableStateOf(query) }
     var searchFocused by remember { mutableStateOf(false) }
     val hasSubscription = !sub?.sites.isNullOrEmpty()
@@ -3353,6 +3355,18 @@ private fun MobileSearchScreen(vm: MobileViewModel) {
                 }
             }
             return
+        }
+
+        if (aiStatus.configured) {
+            MobileSearchModeToggle(
+                selectedMode = searchMode,
+                onSelectMode = vm::setSearchMode,
+            )
+            Spacer(Modifier.height(10.dp))
+            if (searchMode == "ai") {
+                MobileAiSearchSection(vm)
+                return
+            }
         }
 
         val searchShape = RoundedCornerShape(999.dp)

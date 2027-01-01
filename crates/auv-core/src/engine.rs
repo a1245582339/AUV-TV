@@ -1,3 +1,6 @@
+use crate::ai_search::{
+    ai_smart_search, has_local_ai_provider_config, AiSmartSearchResult,
+};
 use crate::ai_vault::{AiProviderConfig, AiVaultStatusSummary};
 use crate::cloud_auth;
 use crate::config_loader::load_subscription_from_url;
@@ -42,9 +45,9 @@ use crate::sync::{
     NetdiskSyncResult, SyncStateV2, SyncedDeviceInfo,
 };
 use auv_proxy::{
-    build_proxied_url_with_extra, spawn_lan_config_push,
-    spawn_local_proxy_with_profile, LanConfigPushHandle, LanPushCallback, ProxyHandle,
-    ProxyProfile, ProxyStats, ProxyUrlOptions,
+    build_proxied_url_with_extra, spawn_lan_ai_search_push, spawn_lan_config_push,
+    spawn_local_proxy_with_profile, LanAiSearchCallback, LanAiSearchHandle, LanAiSearchStatus,
+    LanConfigPushHandle, LanPushCallback, ProxyHandle, ProxyProfile, ProxyStats, ProxyUrlOptions,
 };
 use futures_util::future::join_all;
 use serde_json::{json, Value};
@@ -64,6 +67,7 @@ pub struct AuvEngine {
     pub proxy_port: Arc<AtomicU16>,
     proxy_handle: Mutex<Option<ProxyHandle>>,
     lan_push_handle: Mutex<Option<LanConfigPushHandle>>,
+    lan_ai_search_handle: Mutex<Option<LanAiSearchHandle>>,
     subscription: Mutex<Option<TvBoxSubscription>>,
     health_ledger: Mutex<SiteHealthLedger>,
     spider_episode_flags: Mutex<HashMap<(String, String), String>>,
@@ -94,6 +98,7 @@ impl AuvEngine {
             proxy_port,
             proxy_handle: Mutex::new(None),
             lan_push_handle: Mutex::new(None),
+            lan_ai_search_handle: Mutex::new(None),
             subscription: Mutex::new(None),
             health_ledger: Mutex::new(initial_ledger),
             spider_episode_flags: Mutex::new(HashMap::new()),
@@ -211,6 +216,38 @@ impl AuvEngine {
 
     pub fn stop_lan_config_push(&self) {
         if let Ok(mut g) = self.lan_push_handle.lock() {
+            if let Some(mut h) = g.take() {
+                h.shutdown();
+            }
+        }
+    }
+
+    pub async fn start_lan_ai_search_push(
+        &self,
+        device_name: String,
+        callback: LanAiSearchCallback,
+    ) -> AuvResult<(String, String, u16)> {
+        self.stop_lan_ai_search_push();
+        let handle = spawn_lan_ai_search_push(device_name, callback)
+            .await
+            .map_err(AuvError::Other)?;
+        let out = (handle.url.clone(), handle.ip.clone(), handle.port);
+        if let Ok(mut g) = self.lan_ai_search_handle.lock() {
+            *g = Some(handle);
+        }
+        Ok(out)
+    }
+
+    pub fn update_lan_ai_search_status(&self, status: LanAiSearchStatus) {
+        if let Ok(g) = self.lan_ai_search_handle.lock() {
+            if let Some(ref h) = *g {
+                h.update_status(status);
+            }
+        }
+    }
+
+    pub fn stop_lan_ai_search_push(&self) {
+        if let Ok(mut g) = self.lan_ai_search_handle.lock() {
             if let Some(mut h) = g.take() {
                 h.shutdown();
             }
@@ -2160,6 +2197,24 @@ impl AuvEngine {
         config: &AiProviderConfig,
     ) -> AuvResult<AiConnectionTestResult> {
         test_ai_provider_connection(self.transport.as_ref(), config).await
+    }
+
+    pub fn ai_has_local_config(&self, self_device: &SyncedDeviceInfo) -> bool {
+        has_local_ai_provider_config(self.store.as_ref(), self_device)
+    }
+
+    pub async fn ai_smart_search(
+        &self,
+        self_device: &SyncedDeviceInfo,
+        user_prompt: &str,
+    ) -> AuvResult<AiSmartSearchResult> {
+        ai_smart_search(
+            self.transport.as_ref(),
+            self.store.as_ref(),
+            self_device,
+            user_prompt,
+        )
+        .await
     }
 }
 
