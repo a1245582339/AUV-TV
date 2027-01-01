@@ -18,8 +18,10 @@ pub mod search;
 pub mod sync;
 
 pub use ai_search::{
-    ai_smart_search, has_local_ai_provider_config, load_local_ai_provider_config,
-    parse_ai_smart_search_output, AiSmartSearchCandidate, AiSmartSearchResult,
+    ai_smart_search, ai_smart_search_with_options, has_local_ai_provider_config,
+    load_local_ai_provider_config, parse_ai_smart_search_output,
+    parse_ai_smart_search_output_with_exclusions, AiSmartSearchCandidate, AiSmartSearchResult,
+    MAX_AI_DISCOVER_BATCH_SIZE,
 };
 pub use ai_vault::{
     AiKeyVaultV1, AiProviderConfig, AiVaultStatusSummary, DeviceTrustDelegation,

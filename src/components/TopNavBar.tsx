@@ -12,6 +12,7 @@ import {
   Home,
   Search,
   Settings,
+  Sparkles,
   Tv,
   type LucideIcon,
 } from 'lucide-react';
@@ -27,7 +28,7 @@ import type { TvBoxSite } from '../types/tvbox';
 import { openExternalUrl } from '../updater/desktopUpdater';
 import { cleanSiteDisplayName } from '../utils/displayClean';
 
-export type TvTab = 'vod' | 'live' | 'search' | 'history' | 'settings';
+export type TvTab = 'vod' | 'live' | 'search' | 'ai' | 'history' | 'settings';
 
 export const DOCS_SITE_URL = 'https://docs.auvtv.ccwu.cc';
 export const CLIENT_DOWNLOAD_URL = `${DOCS_SITE_URL}/download`;
@@ -77,11 +78,12 @@ interface TopNavBarProps {
   logoUrl?: string;
   sponsorOverrides?: SponsorChannelOverrides;
   isDesktopClient?: boolean;
+  showAiTab?: boolean;
   hasAvailableUpdate?: boolean;
   onOpenExternalUrl?: (url: string) => void;
 }
 
-const NAV_ITEMS: Array<{ key: TvTab; label: string; Icon: LucideIcon }> = [
+const BASE_NAV_ITEMS: Array<{ key: TvTab; label: string; Icon: LucideIcon }> = [
   { key: 'vod', label: '首页', Icon: Home },
   { key: 'live', label: '直播', Icon: Tv },
   { key: 'search', label: '搜索', Icon: Search },
@@ -107,6 +109,7 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
   onOpenConfigModal,
   sponsorOverrides,
   isDesktopClient = false,
+  showAiTab = false,
   hasAvailableUpdate = false,
   onOpenExternalUrl,
 }) => {
@@ -202,9 +205,21 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
       ? cleanSiteDisplayName(currentSite.name, { compact: true })
       : '配置点播源';
 
+  const navItems = React.useMemo(() => {
+    if (!showAiTab) return BASE_NAV_ITEMS;
+    return [
+      { key: 'vod' as TvTab, label: '首页', Icon: Home },
+      { key: 'live' as TvTab, label: '直播', Icon: Tv },
+      { key: 'search' as TvTab, label: '搜索', Icon: Search },
+      { key: 'ai' as TvTab, label: 'AI', Icon: Sparkles },
+      { key: 'history' as TvTab, label: '历史', Icon: History },
+      { key: 'settings' as TvTab, label: '设置', Icon: Settings },
+    ];
+  }, [showAiTab]);
+
   const navPillsElement = (
     <nav className="tv-nav-pills" aria-label="主导航">
-      {NAV_ITEMS.map((item) => {
+      {navItems.map((item) => {
         const NavIcon = item.Icon;
         return (
           <button

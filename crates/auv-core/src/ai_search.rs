@@ -1,6 +1,7 @@
-//! Cross-Platform AI Natural-Language Smart Media Search (`ai_search.rs`).
+//! Cross-Platform AI Natural-Language Smart Media Discovery (`ai_search.rs`).
 //! Resolves fuzzy plot memories, scene descriptions, or genre/mood preferences into
-//! clean canonical Chinese film/series titles using the user's locally decrypted AI model key.
+//! up-to-10 canonical Chinese film/series cards with exclusion-based "换一批" pagination
+//! and real Douban HD poster & rating hydration.
 
 use crate::ai_vault::{
     load_existing_local_identity, load_local_encrypted_ai_config, sanitize_ai_provider_config,
@@ -11,9 +12,14 @@ use crate::health::now_unix_ms;
 use crate::host::SecretStore;
 use crate::http::{HttpRequest, HttpTransport};
 use crate::sync::SyncedDeviceInfo;
+use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+pub const MAX_AI_DISCOVER_BATCH_SIZE: usize = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -25,6 +31,10 @@ pub struct AiSmartSearchCandidate {
     pub category: String,
     #[serde(default)]
     pub reason: String,
+    #[serde(default)]
+    pub poster: String,
+    #[serde(default)]
+    pub score: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,29 +42,34 @@ pub struct AiSmartSearchCandidate {
 pub struct AiSmartSearchResult {
     pub summary: String,
     pub candidates: Vec<AiSmartSearchCandidate>,
+    #[serde(default)]
+    pub has_more: bool,
     pub model: String,
     pub latency_ms: u64,
 }
 
-const AI_SMART_SEARCH_SYSTEM_PROMPT: &str = r#"你是影视资料检索助手，负责根据用户的剧情记忆、场景描述、角色特征或观影偏好，精准匹配对应的电影、剧集、动漫、综艺或纪录片片名，供点播搜索引擎检索片源。
+const AI_SMART_SEARCH_SYSTEM_PROMPT: &str = r#"你是影视片单推荐与检索助手，负责根据用户的剧情记忆、场景描述、角色特征、系列名称或观影偏好，返回真实存在的电影、剧集、动漫、综艺或纪录片作品卡片。
 
 请严格只输出一个合法的 JSON 对象（不要输出 Markdown 代码块，不要输出额外解释文字），格式如下：
 {
-  "summary": "简短总结匹配结果（12~36字）",
+  "summary": "简短总结本次匹配或推荐结果（12~36字）",
+  "hasMore": true,
   "candidates": [
     {
       "title": "标准中文影视片名",
-      "year": "四位年份如2022，不确定填空字符串",
+      "year": "四位年份如2012，不确定填空字符串",
       "category": "电影/剧集/动漫/综艺/纪录片",
-      "reason": "一句话说明与用户描述的契合点（15~42字）"
+      "reason": "一句话说明推荐理由或与描述的契合点（15~42字）"
     }
   ]
 }
 
-规则：
-1. 返回 1 到 5 部最契合的真实影视作品，按匹配度从高到低排列。若用户描述的是具体某一部作品，将最准确的那部排在第一位；若用户寻求推荐，给出 4 到 5 部高契合度代表作。
-2. title 必须是国内主流影视库收录的纯净标准中文译名或原名（例如"开端"、"火星救援"、"盗梦空间"），严禁带书名号《》、引号、年份后缀或多余标点。
-3. 严禁虚构不存在的影视作品。"#;
+核心规则（必须严格遵守）：
+1. 每次最多返回 10 部真实影视作品（0 <= candidates.length <= 10），按契合度从高到低排列，严禁虚构不存在的作品。
+2. 明确数量或特定作品查询（严禁凑数）：若用户明确指定了某一部具体作品或固定数量的系列（例如"复仇者联盟前四部"、"指环王三部曲"、或指向唯一一部剧的剧情），只返回真正符合要求的那几部（例如"复仇者联盟前四部"只返回前 4 部），严禁塞入其他续作或无关作品凑满 10 部，且必须将 "hasMore" 设为 false。
+3. 开放式题材或类型推荐：若用户搜索的是开放式题材（例如"超级英雄电影"、"高分悬疑反转电影"、"跨越年代的家庭伦理剧"），当符合条件的作品充足时优先返回满 10 部代表作；若除本次返回的 10 部外仍有其他符合条件的作品，将 "hasMore" 设为 true，否则设为 false。
+4. 换一批排重：若用户消息中附带了「已展示过的片名列表」，本次返回的 candidates 必须严格排除其中所有作品（含同名及同部作品的不同译名）。若排除后已没有其他真正符合要求的作品，请直接返回 "candidates": [] 且 "hasMore": false，严禁强行凑数。
+5. title 必须是国内主流影视库收录的纯净标准中文片名（如"复仇者联盟"、"开端"、"火星救援"），严禁带书名号《》、引号、年份后缀或多余标点。"#;
 
 pub fn has_local_ai_provider_config(
     store: &dyn SecretStore,
@@ -100,6 +115,22 @@ fn is_quote_or_book_mark(ch: char) -> bool {
         ch,
         '《' | '》' | '「' | '」' | '『' | '』' | '【' | '】' | '"' | '\'' | '“' | '”' | '‘' | '’'
     )
+}
+
+pub fn normalize_title_for_dedup(raw: &str) -> String {
+    raw.trim()
+        .to_lowercase()
+        .chars()
+        .filter(|ch| {
+            !ch.is_whitespace()
+                && !is_quote_or_book_mark(*ch)
+                && !matches!(
+                    *ch,
+                    '·' | '•' | '・' | ':' | '：' | '-' | '—' | '_' | ',' | '.' | '，' | '。'
+                        | '!' | '！' | '?' | '？' | '(' | ')' | '（' | '）' | '[' | ']'
+                )
+        })
+        .collect()
 }
 
 fn extract_four_digit_year(raw: &str) -> String {
@@ -155,7 +186,6 @@ fn clean_candidate_title(raw_title: &str) -> (String, String) {
 
 fn strip_thinking_and_fences(raw: &str) -> String {
     let mut cleaned = raw.trim().to_string();
-    // Strip closed <think>...</think> blocks (case-insensitive)
     loop {
         let lower = cleaned.to_ascii_lowercase();
         if let Some(start) = lower.find("<think>") {
@@ -166,7 +196,6 @@ fn strip_thinking_and_fences(raw: &str) -> String {
                     .to_string();
                 continue;
             } else {
-                // Unclosed <think>: jump to the first '{' or '[' after <think>
                 if let Some(json_rel) = cleaned[start + 7..].find(['{', '[']) {
                     cleaned = cleaned[start + 7 + json_rel..].trim().to_string();
                 }
@@ -176,7 +205,6 @@ fn strip_thinking_and_fences(raw: &str) -> String {
         break;
     }
 
-    // Strip markdown ```json ... ``` fences if present
     if let Some(fence_start) = cleaned.find("```") {
         let after_ticks = &cleaned[fence_start + 3..];
         let after_lang = if let Some(nl) = after_ticks.find('\n') {
@@ -305,28 +333,39 @@ fn normalize_candidate_value(val: &Value) -> Option<AiSmartSearchCandidate> {
         year,
         category,
         reason,
+        poster: String::new(),
+        score: String::new(),
     })
 }
 
 pub fn parse_ai_smart_search_output(
     raw_text: &str,
 ) -> AuvResult<(String, Vec<AiSmartSearchCandidate>)> {
+    let (summary, cands, _) = parse_ai_smart_search_output_with_exclusions(raw_text, &[], false)?;
+    Ok((summary, cands))
+}
+
+pub fn parse_ai_smart_search_output_with_exclusions(
+    raw_text: &str,
+    exclude_titles: &[String],
+    allow_empty: bool,
+) -> AuvResult<(String, Vec<AiSmartSearchCandidate>, bool)> {
     let cleaned = strip_thinking_and_fences(raw_text);
+    let excluded_norms: HashSet<String> = exclude_titles
+        .iter()
+        .map(|t| normalize_title_for_dedup(t))
+        .filter(|n| !n.is_empty())
+        .collect();
 
     let push_dedup = |list: &mut Vec<AiSmartSearchCandidate>,
                       seen: &mut HashSet<String>,
                       cand: Option<AiSmartSearchCandidate>| {
-        if list.len() >= 6 {
+        if list.len() >= MAX_AI_DISCOVER_BATCH_SIZE {
             return;
         }
         if let Some(c) = cand {
-            let norm: String = c
-                .title
-                .to_lowercase()
-                .chars()
-                .filter(|ch| !ch.is_whitespace())
-                .collect();
-            if !norm.is_empty() && seen.insert(norm) {
+            let norm = normalize_title_for_dedup(&c.title);
+            if !norm.is_empty() && !excluded_norms.contains(&norm) && seen.insert(norm) {
                 list.push(c);
             }
         }
@@ -337,8 +376,11 @@ pub fn parse_ai_smart_search_output(
             let mut out = Vec::new();
             let mut seen = HashSet::new();
             let mut summary = String::new();
+            let mut explicit_has_more: Option<bool> = None;
+            let mut had_structured_array = false;
 
             if let Some(arr) = parsed.as_array() {
+                had_structured_array = true;
                 for item in arr {
                     push_dedup(&mut out, &mut seen, normalize_candidate_value(item));
                 }
@@ -346,6 +388,11 @@ pub fn parse_ai_smart_search_output(
                 if let Some(s) = obj.get("summary").and_then(Value::as_str) {
                     summary = s.trim().chars().take(120).collect();
                 }
+                explicit_has_more = obj
+                    .get("hasMore")
+                    .and_then(Value::as_bool)
+                    .or_else(|| obj.get("has_more").and_then(Value::as_bool));
+
                 let arr_opt = obj
                     .get("candidates")
                     .and_then(Value::as_array)
@@ -353,6 +400,7 @@ pub fn parse_ai_smart_search_output(
                     .or_else(|| obj.get("items").and_then(Value::as_array))
                     .or_else(|| obj.get("results").and_then(Value::as_array));
                 if let Some(arr) = arr_opt {
+                    had_structured_array = true;
                     for item in arr {
                         push_dedup(&mut out, &mut seen, normalize_candidate_value(item));
                     }
@@ -365,7 +413,18 @@ pub fn parse_ai_smart_search_output(
                 } else {
                     summary
                 };
-                return Ok((final_summary, out));
+                let has_more = explicit_has_more.unwrap_or(true)
+                    && out.len() >= MAX_AI_DISCOVER_BATCH_SIZE;
+                return Ok((final_summary, out, has_more));
+            }
+
+            if allow_empty && had_structured_array {
+                let final_summary = if summary.is_empty() {
+                    "没有更多了".to_string()
+                } else {
+                    summary
+                };
+                return Ok((final_summary, Vec::new(), false));
             }
         }
     }
@@ -388,12 +447,8 @@ pub fn parse_ai_smart_search_output(
         if title.is_empty() {
             continue;
         }
-        let norm: String = title
-            .to_lowercase()
-            .chars()
-            .filter(|ch| !ch.is_whitespace())
-            .collect();
-        if !seen.insert(norm) {
+        let norm = normalize_title_for_dedup(&title);
+        if norm.is_empty() || excluded_norms.contains(&norm) || !seen.insert(norm) {
             continue;
         }
         let line_tail = rest.lines().next().unwrap_or("").trim();
@@ -420,20 +475,311 @@ pub fn parse_ai_smart_search_output(
             year,
             category: String::new(),
             reason,
+            poster: String::new(),
+            score: String::new(),
         });
-        if fallback.len() >= 5 {
+        if fallback.len() >= MAX_AI_DISCOVER_BATCH_SIZE {
             break;
         }
     }
 
     if !fallback.is_empty() {
         let summary = format!("匹配到 {} 部相关作品", fallback.len());
-        return Ok((summary, fallback));
+        let has_more = fallback.len() >= MAX_AI_DISCOVER_BATCH_SIZE;
+        return Ok((summary, fallback, has_more));
+    }
+
+    if allow_empty {
+        return Ok(("没有更多了".to_string(), Vec::new(), false));
     }
 
     Err(AuvError::Parse(
         "AI 未能识别出对应的影视片名，请换一种方式描述剧情或特征".to_string(),
     ))
+}
+
+// ---------------------------------------------------------------------------
+// Douban Poster & Score Hydration for AI Waterfall Cards
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct CachedDoubanCardMeta {
+    poster: String,
+    score: String,
+    year: String,
+}
+
+static DOUBAN_CARD_META_CACHE: OnceLock<Mutex<HashMap<String, CachedDoubanCardMeta>>> =
+    OnceLock::new();
+
+const MOBILE_DOUBAN_UA: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1";
+const DESKTOP_DOUBAN_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+fn normalize_douban_poster_url(raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // Extract stable Douban photo ID `p1469137689.jpg` so signed mobile CDN URLs never expire
+    if let Some(p_idx) = trimmed.find("/public/p") {
+        let after = &trimmed[p_idx + "/public/".len()..];
+        let end_idx = after.find(['?', '#', '/']).unwrap_or(after.len());
+        let file_part = &after[..end_idx];
+        if file_part.starts_with('p')
+            && file_part[1..].chars().take_while(|c| c.is_ascii_digit()).count() >= 5
+            && (file_part.ends_with(".jpg")
+                || file_part.ends_with(".webp")
+                || file_part.ends_with(".png"))
+        {
+            return format!(
+                "https://img9.doubanio.com/view/photo/s_ratio_poster/public/{}",
+                file_part
+            );
+        }
+    }
+    trimmed.to_string()
+}
+
+fn score_douban_candidate_match(
+    query_norm: &str,
+    query_year: &str,
+    cand_title: &str,
+    cand_year: &str,
+    has_poster: bool,
+    has_score: bool,
+) -> i32 {
+    let cand_norm = normalize_title_for_dedup(cand_title);
+    if cand_norm.is_empty() || query_norm.is_empty() {
+        return -1;
+    }
+    let mut pts = if cand_norm == query_norm {
+        110
+    } else if cand_norm.starts_with(query_norm) || query_norm.starts_with(&cand_norm) {
+        62
+    } else if cand_norm.contains(query_norm) || query_norm.contains(&cand_norm) {
+        38
+    } else {
+        0
+    };
+    if pts == 0 {
+        return -1;
+    }
+    if !query_year.is_empty() && !cand_year.is_empty() {
+        if query_year == cand_year {
+            pts += 45;
+        } else if let (Ok(qy), Ok(cy)) = (query_year.parse::<i32>(), cand_year.parse::<i32>()) {
+            if (qy - cy).abs() <= 1 {
+                pts += 22;
+            } else {
+                pts -= 12;
+            }
+        }
+    }
+    if has_poster {
+        pts += 10;
+    }
+    if has_score {
+        pts += 5;
+    }
+    pts
+}
+
+pub fn parse_douban_rexxar_meta(raw_json: &str, title: &str, year_hint: &str) -> Option<(String, String, String)> {
+    let root: Value = serde_json::from_str(raw_json).ok()?;
+    let cards = root.get("cards")?.as_array()?;
+    let query_norm = normalize_title_for_dedup(title);
+    let mut best: Option<(i32, String, String, String)> = None;
+
+    for card in cards {
+        let target_type = card.get("target_type").and_then(Value::as_str).unwrap_or("");
+        if target_type != "movie" && target_type != "tv" {
+            continue;
+        }
+        let Some(target) = card.get("target").and_then(Value::as_object) else {
+            continue;
+        };
+        let cand_title = target.get("title").and_then(Value::as_str).unwrap_or("");
+        let cand_year = target
+            .get("year")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let raw_cover = target.get("cover_url").and_then(Value::as_str).unwrap_or("");
+        let poster = normalize_douban_poster_url(raw_cover);
+        let score = target
+            .get("rating")
+            .and_then(|r| r.get("value"))
+            .and_then(Value::as_f64)
+            .filter(|v| *v > 0.0)
+            .map(|v| format!("{:.1}", v))
+            .unwrap_or_default();
+
+        let pts = score_douban_candidate_match(
+            &query_norm,
+            year_hint,
+            cand_title,
+            cand_year,
+            !poster.is_empty(),
+            !score.is_empty(),
+        );
+        if pts < 0 {
+            continue;
+        }
+        if best.as_ref().map(|b| pts > b.0).unwrap_or(true) {
+            best = Some((pts, poster, score, cand_year.to_string()));
+        }
+    }
+
+    best.map(|(_, poster, score, yr)| (poster, score, yr))
+}
+
+pub fn parse_douban_subject_suggest_meta(
+    raw_json: &str,
+    title: &str,
+    year_hint: &str,
+) -> Option<(String, String)> {
+    let arr: Vec<Value> = serde_json::from_str(raw_json).ok()?;
+    let query_norm = normalize_title_for_dedup(title);
+    let mut best: Option<(i32, String, String)> = None;
+
+    for item in &arr {
+        let cand_title = item.get("title").and_then(Value::as_str).unwrap_or("");
+        let cand_year = item
+            .get("year")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let raw_img = item.get("img").and_then(Value::as_str).unwrap_or("");
+        let poster = normalize_douban_poster_url(raw_img);
+        let pts = score_douban_candidate_match(
+            &query_norm,
+            year_hint,
+            cand_title,
+            cand_year,
+            !poster.is_empty(),
+            false,
+        );
+        if pts < 0 {
+            continue;
+        }
+        if best.as_ref().map(|b| pts > b.0).unwrap_or(true) {
+            best = Some((pts, poster, cand_year.to_string()));
+        }
+    }
+
+    best.map(|(_, poster, yr)| (poster, yr))
+}
+
+async fn lookup_single_douban_meta(
+    transport: &dyn HttpTransport,
+    title: &str,
+    year_hint: &str,
+) -> Option<CachedDoubanCardMeta> {
+    let cache_key = format!("{}::{}", normalize_title_for_dedup(title), year_hint.trim());
+    let cache_lock = DOUBAN_CARD_META_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache_lock.lock() {
+        if let Some(hit) = guard.get(&cache_key) {
+            return Some(hit.clone());
+        }
+    }
+
+    let encoded = utf8_percent_encode(title.trim(), NON_ALPHANUMERIC).to_string();
+    let rexxar_url = format!(
+        "https://m.douban.com/rexxar/api/v2/search/suggestion?q={}",
+        encoded
+    );
+    let mut req = HttpRequest::get(rexxar_url);
+    req.ua = Some(MOBILE_DOUBAN_UA.to_string());
+    req.referer = Some("https://m.douban.com/movie/".to_string());
+    req.timeout_ms = Some(1_600);
+
+    let mut found: Option<CachedDoubanCardMeta> = None;
+    if let Ok(Ok(res)) = tokio::time::timeout(Duration::from_millis(1_700), transport.send(req)).await {
+        if res.is_ok() {
+            if let Some((poster, score, yr)) =
+                parse_douban_rexxar_meta(&res.text(), title, year_hint)
+            {
+                if !poster.is_empty() || !score.is_empty() {
+                    found = Some(CachedDoubanCardMeta {
+                        poster,
+                        score,
+                        year: yr,
+                    });
+                }
+            }
+        }
+    }
+
+    if found.as_ref().map(|m| m.poster.is_empty()).unwrap_or(true) {
+        let suggest_url = format!("https://movie.douban.com/j/subject_suggest?q={}", encoded);
+        let mut sreq = HttpRequest::get(suggest_url);
+        sreq.ua = Some(DESKTOP_DOUBAN_UA.to_string());
+        sreq.referer = Some("https://movie.douban.com/".to_string());
+        sreq.timeout_ms = Some(1_500);
+        if let Ok(Ok(res)) =
+            tokio::time::timeout(Duration::from_millis(1_600), transport.send(sreq)).await
+        {
+            if res.is_ok() {
+                if let Some((poster, yr)) =
+                    parse_douban_subject_suggest_meta(&res.text(), title, year_hint)
+                {
+                    found = Some(CachedDoubanCardMeta {
+                        poster,
+                        score: found.as_ref().map(|f| f.score.clone()).unwrap_or_default(),
+                        year: if yr.is_empty() {
+                            found.as_ref().map(|f| f.year.clone()).unwrap_or_default()
+                        } else {
+                            yr
+                        },
+                    });
+                }
+            }
+        }
+    }
+
+    if let Some(ref meta) = found {
+        if !meta.poster.is_empty() {
+            if let Ok(mut guard) = cache_lock.lock() {
+                if guard.len() > 256 {
+                    guard.clear();
+                }
+                guard.insert(cache_key, meta.clone());
+            }
+        }
+    }
+
+    found
+}
+
+async fn enrich_candidates_with_douban_meta(
+    transport: &dyn HttpTransport,
+    candidates: &mut [AiSmartSearchCandidate],
+) {
+    if candidates.is_empty() {
+        return;
+    }
+    let queries: Vec<(String, String)> = candidates
+        .iter()
+        .map(|c| (c.title.clone(), c.year.clone()))
+        .collect();
+    let futs = queries
+        .iter()
+        .map(|(title, year)| lookup_single_douban_meta(transport, title, year));
+    let results = futures_util::future::join_all(futs).await;
+
+    for (cand, meta_opt) in candidates.iter_mut().zip(results.into_iter()) {
+        if let Some(meta) = meta_opt {
+            if cand.poster.is_empty() && !meta.poster.is_empty() {
+                cand.poster = meta.poster;
+            }
+            if cand.score.is_empty() && !meta.score.is_empty() {
+                cand.score = meta.score;
+            }
+            if cand.year.is_empty() && !meta.year.is_empty() {
+                cand.year = meta.year;
+            }
+        }
+    }
 }
 
 fn extract_chat_completion_content(parsed: &Value) -> String {
@@ -457,11 +803,45 @@ fn extract_chat_completion_content(parsed: &Value) -> String {
     String::new()
 }
 
+pub fn build_ai_discover_user_message(prompt: &str, exclude_titles: &[String]) -> String {
+    let truncated_prompt: String = prompt.trim().chars().take(600).collect();
+    let clean_excludes: Vec<String> = exclude_titles
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .take(120)
+        .collect();
+    if clean_excludes.is_empty() {
+        return truncated_prompt;
+    }
+    let numbered = clean_excludes
+        .iter()
+        .enumerate()
+        .map(|(i, t)| format!("{}. {}", i + 1, t))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "用户搜片需求：{}\n\n已展示过的片名列表（本次换一批严禁重复返回以下任何一部，也不要返回同部作品的其他译名）：\n{}\n\n若排除上述已展示作品后，已经没有其他真正符合用户需求的真实作品，请直接返回 \"candidates\": [] 且 \"hasMore\": false，严禁强行凑数。",
+        truncated_prompt, numbered
+    )
+}
+
 pub async fn ai_smart_search(
     transport: &dyn HttpTransport,
     store: &dyn SecretStore,
     self_device: &SyncedDeviceInfo,
     user_prompt: &str,
+) -> AuvResult<AiSmartSearchResult> {
+    ai_smart_search_with_options(transport, None, store, self_device, user_prompt, &[]).await
+}
+
+pub async fn ai_smart_search_with_options(
+    ai_transport: &dyn HttpTransport,
+    meta_transport: Option<&dyn HttpTransport>,
+    store: &dyn SecretStore,
+    self_device: &SyncedDeviceInfo,
+    user_prompt: &str,
+    exclude_titles: &[String],
 ) -> AuvResult<AiSmartSearchResult> {
     let prompt = user_prompt.trim();
     if prompt.is_empty() {
@@ -482,16 +862,16 @@ pub async fn ai_smart_search(
     let endpoint =
         auv_proxy::resolve_strict_ai_chat_endpoint(&clean.base_url).map_err(AuvError::Parse)?;
 
-    let truncated_prompt: String = prompt.chars().take(600).collect();
+    let user_message = build_ai_discover_user_message(prompt, exclude_titles);
     let reasoning = is_reasoning_model_name(&clean.model);
     let payload = if reasoning {
         json!({
             "model": clean.model,
             "messages": [
                 { "role": "system", "content": AI_SMART_SEARCH_SYSTEM_PROMPT },
-                { "role": "user", "content": truncated_prompt }
+                { "role": "user", "content": user_message }
             ],
-            "max_tokens": 1600,
+            "max_tokens": 3200,
             "stream": false
         })
     } else {
@@ -499,21 +879,21 @@ pub async fn ai_smart_search(
             "model": clean.model,
             "messages": [
                 { "role": "system", "content": AI_SMART_SEARCH_SYSTEM_PROMPT },
-                { "role": "user", "content": truncated_prompt }
+                { "role": "user", "content": user_message }
             ],
-            "max_tokens": 900,
+            "max_tokens": 1800,
             "temperature": 0.3,
             "stream": false
         })
     };
 
     let mut req = HttpRequest::post_json(endpoint, payload.to_string());
-    req.timeout_ms = Some(35_000);
+    req.timeout_ms = Some(40_000);
     req.extra_headers
         .insert("Authorization".to_string(), format!("Bearer {}", clean.api_key));
 
     let started = now_unix_ms();
-    let resp = transport.send(req).await?;
+    let resp = ai_transport.send(req).await?;
     let latency_ms = (now_unix_ms() - started).max(1) as u64;
     let body_text = resp.text();
     let parsed = serde_json::from_str::<Value>(&body_text).ok();
@@ -545,7 +925,14 @@ pub async fn ai_smart_search(
         ));
     }
 
-    let (summary, candidates) = parse_ai_smart_search_output(&content)?;
+    let allow_empty = !exclude_titles.is_empty();
+    let (summary, mut candidates, has_more) =
+        parse_ai_smart_search_output_with_exclusions(&content, exclude_titles, allow_empty)?;
+
+    if let Some(meta_http) = meta_transport {
+        enrich_candidates_with_douban_meta(meta_http, &mut candidates).await;
+    }
+
     let actual_model = val
         .get("model")
         .and_then(Value::as_str)
@@ -555,6 +942,7 @@ pub async fn ai_smart_search(
     Ok(AiSmartSearchResult {
         summary,
         candidates,
+        has_more,
         model: actual_model,
         latency_ms,
     })
@@ -571,38 +959,76 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     #[test]
-    fn test_parse_ai_smart_search_handles_clean_json_thinking_and_fences() {
+    fn test_parse_ai_smart_search_handles_up_to_10_batch_exclusions_and_exhaustion() {
         let raw_with_think = r#"<think>
-用户想找程序员和女大学生在公交车爆炸循环的国产剧，显然是2022年的《开端》。
+用户想要复仇者联盟前四部，只有4部，不能凑数。
 </think>
 ```json
 {
-  "summary": "为你找到公交车时间循环题材剧集",
+  "summary": "复仇者联盟前四部系列电影",
+  "hasMore": false,
   "candidates": [
-    {
-      "title": "《开端》 (2022)",
-      "year": "",
-      "category": "剧集",
-      "reason": "游戏架构师肖鹤云与李诗情在45路公交车爆炸时间循环中寻找真相"
-    },
-    {
-      "title": "源代码",
-      "year": 2011,
-      "category": "电影",
-      "reason": "列车爆炸8分钟时间循环悬疑科幻经典"
-    }
+    {"title": "《复仇者联盟》 (2012)", "year": "", "category": "电影", "reason": "初代复联集结纽约大战"},
+    {"title": "复仇者联盟2：奥创纪元", "year": 2015, "category": "电影", "reason": "复联对抗人工智能奥创"},
+    {"title": "复仇者联盟3：无限战争", "year": "2018", "category": "电影", "reason": "灭霸集齐无限宝石响指之战"},
+    {"title": "复仇者联盟4：终局之战", "year": "2019", "category": "电影", "reason": "时空劫持逆转终局之战"}
   ]
 }
 ```"#;
 
-        let (summary, cands) = parse_ai_smart_search_output(raw_with_think).unwrap();
-        assert_eq!(summary, "为你找到公交车时间循环题材剧集");
-        assert_eq!(cands.len(), 2);
-        assert_eq!(cands[0].title, "开端");
-        assert_eq!(cands[0].year, "2022");
-        assert_eq!(cands[0].category, "剧集");
-        assert_eq!(cands[1].title, "源代码");
-        assert_eq!(cands[1].year, "2011");
+        let (summary, cands, has_more) =
+            parse_ai_smart_search_output_with_exclusions(raw_with_think, &[], false).unwrap();
+        assert_eq!(summary, "复仇者联盟前四部系列电影");
+        assert_eq!(cands.len(), 4);
+        assert!(!has_more);
+        assert_eq!(cands[0].title, "复仇者联盟");
+        assert_eq!(cands[0].year, "2012");
+
+        // Excluding all 4 on "换一批" with allow_empty=true yields empty list + has_more=false
+        let excluded = vec![
+            "复仇者联盟".to_string(),
+            "复仇者联盟2：奥创纪元".to_string(),
+            "复仇者联盟3：无限战争".to_string(),
+            "复仇者联盟4：终局之战".to_string(),
+        ];
+        let (_, next_cands, next_more) =
+            parse_ai_smart_search_output_with_exclusions(raw_with_think, &excluded, true).unwrap();
+        assert!(next_cands.is_empty());
+        assert!(!next_more);
+    }
+
+    #[test]
+    fn test_parse_douban_rexxar_meta_picks_exact_title_and_year_over_sequel() {
+        let sample = r#"{
+          "cards": [
+            {
+              "target_type": "movie",
+              "target": {
+                "title": "复仇者联盟5",
+                "year": "2026",
+                "cover_url": "https://qnmob3-sign.doubanio.com/view/photo/large/public/p2936595686.jpg?sa_cv=1",
+                "rating": {"value": 5.7}
+              }
+            },
+            {
+              "target_type": "movie",
+              "target": {
+                "title": "复仇者联盟",
+                "year": "2012",
+                "cover_url": "https://qnmob3-sign.doubanio.com/view/photo/large/public/p1469137689.jpg?sa_cv=2",
+                "rating": {"value": 8.3}
+              }
+            }
+          ]
+        }"#;
+        let (poster, score, yr) =
+            parse_douban_rexxar_meta(sample, "复仇者联盟", "2012").unwrap();
+        assert_eq!(
+            poster,
+            "https://img9.doubanio.com/view/photo/s_ratio_poster/public/p1469137689.jpg"
+        );
+        assert_eq!(score, "8.3");
+        assert_eq!(yr, "2012");
     }
 
     #[test]
@@ -670,7 +1096,7 @@ mod tests {
                 "model": "deepseek-reasoner",
                 "choices": [{
                     "message": {
-                        "content": "<think>分析剧情...</think>{\"summary\":\"匹配到梦境潜入科幻电影\",\"candidates\":[{\"title\":\"盗梦空间\",\"year\":\"2010\",\"category\":\"电影\",\"reason\":\"诺兰执导的多层梦境潜入经典\"}]}"
+                        "content": "<think>分析剧情...</think>{\"summary\":\"匹配到梦境潜入科幻电影\",\"hasMore\":false,\"candidates\":[{\"title\":\"盗梦空间\",\"year\":\"2010\",\"category\":\"电影\",\"reason\":\"诺兰执导的多层梦境潜入经典\"}]}"
                     }
                 }]
             }),
@@ -681,6 +1107,7 @@ mod tests {
             .unwrap();
         assert_eq!(res.model, "deepseek-reasoner");
         assert_eq!(res.candidates.len(), 1);
+        assert!(!res.has_more);
         assert_eq!(res.candidates[0].title, "盗梦空间");
         assert_eq!(res.candidates[0].year, "2010");
 
@@ -691,7 +1118,6 @@ mod tests {
             reqs[0].extra_headers.get("Authorization").map(String::as_str),
             Some("Bearer sk-test-secret-key")
         );
-        // Reasoning model must omit temperature
         let body_str = String::from_utf8_lossy(reqs[0].body.as_deref().unwrap());
         assert!(!body_str.contains("\"temperature\""));
     }

@@ -102,6 +102,7 @@ import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Language
@@ -235,12 +236,23 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private val DOCK_TABS = listOf(
-    MobileTab.HOME,
-    MobileTab.LIVE,
-    MobileTab.SEARCH,
-    MobileTab.SETTINGS,
-)
+private fun resolveMobileDockTabs(aiConfigured: Boolean): List<MobileTab> =
+    if (aiConfigured) {
+        listOf(
+            MobileTab.HOME,
+            MobileTab.LIVE,
+            MobileTab.SEARCH,
+            MobileTab.AI,
+            MobileTab.SETTINGS,
+        )
+    } else {
+        listOf(
+            MobileTab.HOME,
+            MobileTab.LIVE,
+            MobileTab.SEARCH,
+            MobileTab.SETTINGS,
+        )
+    }
 
 private val PosterCanvasBg = Color(0xFF111827)
 private val DockInactiveTint = CinemaTheme.TextMuted
@@ -268,6 +280,10 @@ fun MobileRootScreen(vm: MobileViewModel) {
     val pan123Busy by vm.pan123LoginBusy.collectAsState()
     val pan123Error by vm.pan123LoginError.collectAsState()
     val relayTitle by vm.relayResolvingTitle.collectAsState()
+    val aiVaultStatus by vm.aiVaultStatus.collectAsState()
+    val dockTabs = remember(aiVaultStatus.configured) {
+        resolveMobileDockTabs(aiVaultStatus.configured)
+    }
 
     val snackbarHostState = remember { SnackbarHostState() }
     val cfg = LocalConfiguration.current
@@ -429,6 +445,7 @@ fun MobileRootScreen(vm: MobileViewModel) {
                             MobileTab.HOME -> MobileHomeScreen(vm)
                             MobileTab.LIVE -> MobileLiveScreen(vm)
                             MobileTab.SEARCH -> MobileSearchScreen(vm)
+                            MobileTab.AI -> MobileAiDiscoverScreen(vm)
                             MobileTab.HISTORY -> MobileHistoryScreen(
                                 vm = vm,
                                 onBack = { vm.navigateBackTab() },
@@ -447,7 +464,11 @@ fun MobileRootScreen(vm: MobileViewModel) {
 
                 if (isTablet) {
                     Row(modifier = Modifier.fillMaxSize()) {
-                        TabletSideDock(activeTab = activeTab, onSelect = { vm.selectTab(it) })
+                        TabletSideDock(
+                            tabs = dockTabs,
+                            activeTab = activeTab,
+                            onSelect = { vm.selectTab(it) },
+                        )
                         contentBody(Modifier.weight(1f).fillMaxHeight())
                     }
                 } else {
@@ -460,6 +481,7 @@ fun MobileRootScreen(vm: MobileViewModel) {
                         )
                         if (activeTab != MobileTab.HISTORY) {
                             PhoneBottomDock(
+                                tabs = dockTabs,
                                 activeTab = activeTab,
                                 onSelect = { vm.selectTab(it) },
                                 hazeState = dockHazeState,
@@ -1766,17 +1788,21 @@ private fun tabIcon(tab: MobileTab): ImageVector = when (tab) {
     MobileTab.HOME -> Icons.Rounded.Home
     MobileTab.LIVE -> Icons.Rounded.LiveTv
     MobileTab.SEARCH -> Icons.Rounded.Search
+    MobileTab.AI -> Icons.Rounded.AutoAwesome
     MobileTab.HISTORY -> Icons.Rounded.History
     MobileTab.SETTINGS -> Icons.Rounded.Settings
 }
 
 @Composable
 private fun PhoneBottomDock(
+    tabs: List<MobileTab>,
     activeTab: MobileTab,
     onSelect: (MobileTab) -> Unit,
     hazeState: HazeState,
     modifier: Modifier = Modifier,
 ) {
+    val pillWidth = if (tabs.size >= 5) 46.dp else 52.dp
+    val sidePad = if (tabs.size >= 5) 6.dp else 10.dp
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -1795,11 +1821,11 @@ private fun PhoneBottomDock(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .padding(start = 10.dp, end = 10.dp, top = 10.dp, bottom = 8.dp),
+                .padding(start = sidePad, end = sidePad, top = 10.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceEvenly,
         ) {
-            DOCK_TABS.forEach { tab ->
+            tabs.forEach { tab ->
                 val selected = activeTab == tab
                 val interaction = remember { MutableInteractionSource() }
                 Column(
@@ -1811,7 +1837,7 @@ private fun PhoneBottomDock(
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(width = 52.dp, height = 30.dp)
+                            .size(width = pillWidth, height = 30.dp)
                             .clip(CircleShape)
                             .then(
                                 if (selected) {
@@ -1847,7 +1873,11 @@ private fun PhoneBottomDock(
 }
 
 @Composable
-private fun TabletSideDock(activeTab: MobileTab, onSelect: (MobileTab) -> Unit) {
+private fun TabletSideDock(
+    tabs: List<MobileTab>,
+    activeTab: MobileTab,
+    onSelect: (MobileTab) -> Unit,
+) {
     Row(modifier = Modifier.fillMaxHeight()) {
         Column(
             modifier = Modifier
@@ -1862,7 +1892,7 @@ private fun TabletSideDock(activeTab: MobileTab, onSelect: (MobileTab) -> Unit) 
         ) {
             AuvBrandMark(size = 30.dp)
             Spacer(Modifier.height(10.dp))
-            (DOCK_TABS + MobileTab.HISTORY).forEach { tab ->
+            (tabs + MobileTab.HISTORY).forEach { tab ->
                 val selected = activeTab == tab
                 Column(
                     modifier = Modifier
@@ -3282,8 +3312,6 @@ private fun MobileSearchScreen(vm: MobileViewModel) {
     val siteFilter by vm.searchSiteFilter.collectAsState()
     val progress by vm.searchProgress.collectAsState()
     val loading by vm.searchLoading.collectAsState()
-    val aiStatus by vm.aiVaultStatus.collectAsState()
-    val searchMode by vm.searchMode.collectAsState()
     var input by remember(query) { mutableStateOf(query) }
     var searchFocused by remember { mutableStateOf(false) }
     val hasSubscription = !sub?.sites.isNullOrEmpty()
@@ -3320,7 +3348,28 @@ private fun MobileSearchScreen(vm: MobileViewModel) {
 
     Column(modifier = Modifier.fillMaxSize().statusBarsPadding().padding(horizontal = 16.dp)) {
         Spacer(Modifier.height(14.dp))
-        Text("探索与搜索", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 22.sp)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            if (searchEnteredByJump) {
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .frostedGlass(CircleShape, elevated = true)
+                        .clickable { vm.navigateBackTab() },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                        contentDescription = "返回",
+                        tint = CinemaTheme.TextPrimary,
+                        modifier = Modifier.size(19.dp),
+                    )
+                }
+            }
+            Text("探索与搜索", color = CinemaTheme.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 22.sp)
+        }
         Spacer(Modifier.height(14.dp))
 
         if (!hasSubscription) {
@@ -3355,18 +3404,6 @@ private fun MobileSearchScreen(vm: MobileViewModel) {
                 }
             }
             return
-        }
-
-        if (aiStatus.configured) {
-            MobileSearchModeToggle(
-                selectedMode = searchMode,
-                onSelectMode = vm::setSearchMode,
-            )
-            Spacer(Modifier.height(10.dp))
-            if (searchMode == "ai") {
-                MobileAiSearchSection(vm)
-                return
-            }
         }
 
         val searchShape = RoundedCornerShape(999.dp)

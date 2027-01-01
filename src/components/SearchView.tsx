@@ -1,12 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Search as SearchIcon, Sparkles } from 'lucide-react';
+import { Search as SearchIcon } from 'lucide-react';
 import { type SearchSubmitTrigger, trackEvent } from '../analytics/posthog';
-import {
-  AI_CONFIG_CHANGED_EVENT,
-  getLocalAiProviderConfig,
-} from '../sync/e2eeSync';
-import { isTauriRuntime } from '../transport/proxyClient';
-import { AiSearchPanel } from './AiSearchPanel';
 import {
   buildLiveHotSearchKeywords,
   fetchDoubanHotKeywords,
@@ -203,8 +197,6 @@ export const SearchView: React.FC<SearchViewProps> = ({
   const [suggestions, setSuggestions] = useState<SearchSuggestion[]>([]);
   const [suggestOpen, setSuggestOpen] = useState(false);
   const [activeSuggestIdx, setActiveSuggestIdx] = useState(-1);
-  const [aiConfigured, setAiConfigured] = useState<boolean>(false);
-  const [searchMode, setSearchMode] = useState<'keyword' | 'ai'>('keyword');
   const suggestAbortRef = useRef<AbortController | null>(null);
   const inputFocusedRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
@@ -502,43 +494,6 @@ export const SearchView: React.FC<SearchViewProps> = ({
   }, [query, history]);
 
   useEffect(() => {
-    let alive = true;
-    const checkAiStatus = () => {
-      if (!isTauriRuntime()) {
-        setAiConfigured(false);
-        setSearchMode('keyword');
-        return;
-      }
-      void getLocalAiProviderConfig()
-        .then((cfg) => {
-          if (!alive) return;
-          const ok = Boolean(cfg?.apiKey);
-          setAiConfigured(ok);
-          if (!ok) {
-            setSearchMode('keyword');
-          }
-        })
-        .catch(() => {});
-    };
-    checkAiStatus();
-    window.addEventListener(AI_CONFIG_CHANGED_EVENT, checkAiStatus);
-    window.addEventListener('tvbox-sync-status-changed', checkAiStatus);
-    window.addEventListener('tvbox-sync-state-applied', checkAiStatus);
-    return () => {
-      alive = false;
-      window.removeEventListener(AI_CONFIG_CHANGED_EVENT, checkAiStatus);
-      window.removeEventListener('tvbox-sync-status-changed', checkAiStatus);
-      window.removeEventListener('tvbox-sync-state-applied', checkAiStatus);
-    };
-  }, []);
-
-  useEffect(() => {
-    if (initialQuery.trim()) {
-      setSearchMode('keyword');
-    }
-  }, [initialQuery]);
-
-  useEffect(() => {
     return () => {
       abortRef.current?.abort();
       suggestAbortRef.current?.abort();
@@ -565,59 +520,9 @@ export const SearchView: React.FC<SearchViewProps> = ({
     return results.filter((r) => r.siteKey === effectiveSiteFilter);
   }, [results, effectiveSiteFilter]);
 
-  const effectiveMode: 'keyword' | 'ai' = aiConfigured ? searchMode : 'keyword';
-
-  const modeSwitcherNode = aiConfigured ? (
-    <div className="tv-search-mode-row" data-testid="search-mode-switcher">
-      <div className="tv-segmented-control" role="tablist" aria-label="搜索方式">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={effectiveMode === 'keyword'}
-          data-testid="search-mode-keyword"
-          className={`tv-seg-btn ${effectiveMode === 'keyword' ? 'is-active' : ''}`}
-          onClick={() => setSearchMode('keyword')}
-        >
-          关键词搜索
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={effectiveMode === 'ai'}
-          data-testid="search-mode-ai"
-          className={`tv-seg-btn tv-seg-btn-ai ${effectiveMode === 'ai' ? 'is-active' : ''}`}
-          onClick={() => setSearchMode('ai')}
-        >
-          <Sparkles size={13} />
-          <span>AI 搜索</span>
-        </button>
-      </div>
-    </div>
-  ) : null;
-
-  if (effectiveMode === 'ai') {
-    return (
-      <section className="tv-search-page" data-testid="search-view">
-        <AiSearchPanel
-          sites={sites}
-          subscriptionScope={subscriptionScope}
-          hasSubscription={hasSubscription}
-          canGoBack={canGoBack}
-          canUseNetdisk={canUseNetdisk}
-          modeSwitcher={modeSwitcherNode}
-          onBack={onBack}
-          onSelectVod={onSelectVod}
-          onOpenConfig={onOpenConfig}
-          onOpenAppDownloadGate={onOpenAppDownloadGate}
-        />
-      </section>
-    );
-  }
-
   return (
     <section className="tv-search-page" data-testid="search-view">
       <div className="tv-search-header-card">
-        {modeSwitcherNode}
         <form
           className="tv-search-bar-main"
           onSubmit={(e) => {

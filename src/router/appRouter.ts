@@ -31,6 +31,7 @@ const VALID_TABS = new Set<TvTab>([
   'vod',
   'live',
   'search',
+  'ai',
   'history',
   'settings',
 ]);

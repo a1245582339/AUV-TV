@@ -13,6 +13,7 @@ import {
 } from './auth/webAccess';
 import { AdminBackdoorView } from './components/AdminBackdoorView';
 import { AggregatePanView } from './components/AggregatePanView';
+import { AiDiscoverView } from './components/AiDiscoverView';
 import { AppDownloadGateModal } from './components/AppDownloadGateModal';
 import { CloudSettingsView } from './components/CloudSettingsView';
 import { ConfigModal } from './components/ConfigModal';
@@ -92,9 +93,11 @@ import {
   upsertSavedSubscription,
 } from './storage/localStore';
 import {
+  AI_CONFIG_CHANGED_EVENT,
   type AppliedSyncDiff,
   type ClassifiedNetdiskSyncError,
   disconnectSync,
+  getLocalAiProviderConfig,
   hasLinkedOtherDevices,
   installE2eeSyncLifecycle,
   normalizeSyncSourceUrl,
@@ -116,6 +119,7 @@ import {
 } from './storage/pageCache';
 import {
   formatPosterUrl,
+  isTauriRuntime,
   resolveProxyBase,
   setActiveSubscriptionHosts,
 } from './transport/proxyClient';
@@ -273,6 +277,44 @@ export const App: React.FC = () => {
 
   const webAccess = useWebAccess();
   const updater = useDesktopUpdater({ isDesktopClient: webAccess.isDesktopClient });
+  const [aiConfigured, setAiConfigured] = useState<boolean>(false);
+  const [appInfoToast, setAppInfoToast] = useState<string | null>(null);
+  const appInfoToastTimerRef = useRef<number | null>(null);
+  const showDesktopAiTab = Boolean(
+    (webAccess.isDesktopClient || isTauriRuntime()) && aiConfigured
+  );
+
+  useEffect(() => {
+    let alive = true;
+    const syncAiFlag = () => {
+      if (!webAccess.isDesktopClient && !isTauriRuntime()) {
+        setAiConfigured(false);
+        return;
+      }
+      void getLocalAiProviderConfig()
+        .then((cfg) => {
+          if (!alive) return;
+          setAiConfigured(Boolean(cfg?.apiKey));
+        })
+        .catch(() => {});
+    };
+    syncAiFlag();
+    window.addEventListener(AI_CONFIG_CHANGED_EVENT, syncAiFlag);
+    window.addEventListener('tvbox-sync-status-changed', syncAiFlag);
+    window.addEventListener('tvbox-sync-state-applied', syncAiFlag);
+    return () => {
+      alive = false;
+      window.removeEventListener(AI_CONFIG_CHANGED_EVENT, syncAiFlag);
+      window.removeEventListener('tvbox-sync-status-changed', syncAiFlag);
+      window.removeEventListener('tvbox-sync-state-applied', syncAiFlag);
+    };
+  }, [webAccess.isDesktopClient]);
+
+  useEffect(() => {
+    if (runtimeReady && route.view === 'ai' && !showDesktopAiTab) {
+      navigate({ view: 'vod' }, { replace: true, fromTab: 'vod' });
+    }
+  }, [runtimeReady, route.view, showDesktopAiTab, navigate]);
   const [offlinePlayback, setOfflinePlayback] = useState<{
     detail: VodDetail;
     entryId: string;
@@ -1890,6 +1932,7 @@ export const App: React.FC = () => {
         onOpenConfigModal={() => openVodConfigModal()}
         logoUrl={subscription?.logo}
         isDesktopClient={webAccess.isDesktopClient}
+        showAiTab={showDesktopAiTab}
         hasAvailableUpdate={updater.hasAvailableUpdate}
         onOpenExternalUrl={(url) => void updater.openExternalUrl(url)}
       />
@@ -2008,6 +2051,29 @@ export const App: React.FC = () => {
             onSelectVod={handleOpenVodDetail}
             onOpenConfig={() => openVodConfigModal()}
             onOpenAppDownloadGate={() => openAppDownloadGate()}
+          />
+        )}
+
+        {route.view === 'ai' && showDesktopAiTab && (
+          <AiDiscoverView
+            onSelectCandidate={(cand) => {
+              const kw = cleanTitleForAggregateSearch(cand.title) || cand.title.trim();
+              if (!kw) return;
+              navigate(
+                { view: 'search', searchQuery: kw },
+                { fromTab: 'ai', searchOriginTab: 'ai' }
+              );
+            }}
+            onToast={(msg) => {
+              setAppInfoToast(msg);
+              if (appInfoToastTimerRef.current !== null) {
+                window.clearTimeout(appInfoToastTimerRef.current);
+              }
+              appInfoToastTimerRef.current = window.setTimeout(() => {
+                setAppInfoToast(null);
+                appInfoToastTimerRef.current = null;
+              }, 2600);
+            }}
           />
         )}
 
@@ -2523,6 +2589,25 @@ export const App: React.FC = () => {
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {appInfoToast && !syncErrorToast && (
+        <div
+          className="tv-global-toast"
+          role="status"
+          aria-live="polite"
+          data-testid="app-info-toast"
+          onClick={() => {
+            if (appInfoToastTimerRef.current !== null) {
+              window.clearTimeout(appInfoToastTimerRef.current);
+              appInfoToastTimerRef.current = null;
+            }
+            setAppInfoToast(null);
+          }}
+        >
+          <span className="tv-global-toast-dot" aria-hidden="true" />
+          <span className="tv-global-toast-text">{appInfoToast}</span>
         </div>
       )}
 

@@ -25,10 +25,20 @@ const LOCAL_ACTIVE_PAIR_SECRET_KEY = 'tvbox.ai_active_pair_secret.v1';
 
 export type AiProviderPresetId =
   | 'deepseek'
+  | 'openai'
   | 'gemini'
+  | 'anthropic'
+  | 'xai'
+  | 'doubao'
+  | 'kimi'
+  | 'zhipu'
+  | 'minimax'
+  | 'stepfun'
   | 'siliconflow'
   | 'openrouter'
-  | 'openai'
+  | 'groq'
+  | 'mistral'
+  | 'ollama'
   | 'custom';
 
 export interface AiProviderPreset {
@@ -42,42 +52,112 @@ export interface AiProviderPreset {
 export const AI_PROVIDER_PRESETS: readonly AiProviderPreset[] = [
   {
     id: 'deepseek',
-    label: 'DeepSeek',
+    label: 'DeepSeek（深度求索）',
     baseUrl: 'https://api.deepseek.com/v1',
-    defaultModel: 'deepseek-chat',
+    defaultModel: 'deepseek-v4-pro',
     placeholderKey: 'sk-...',
   },
   {
+    id: 'openai',
+    label: 'OpenAI',
+    baseUrl: 'https://api.openai.com/v1',
+    defaultModel: 'gpt-6.3-astra',
+    placeholderKey: 'sk-proj-...',
+  },
+  {
     id: 'gemini',
-    label: 'Google Gemini (OpenAI 兼容)',
+    label: 'Google Gemini',
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
-    defaultModel: 'gemini-2.5-flash',
+    defaultModel: 'gemini-3.1-pro-preview',
     placeholderKey: 'AIza...',
   },
   {
+    id: 'anthropic',
+    label: 'Anthropic Claude',
+    baseUrl: 'https://api.anthropic.com/v1',
+    defaultModel: 'claude-opus-5-6',
+    placeholderKey: 'sk-ant-...',
+  },
+  {
+    id: 'xai',
+    label: 'xAI（Grok）',
+    baseUrl: 'https://api.x.ai/v1',
+    defaultModel: 'grok-4.7',
+    placeholderKey: 'xai-...',
+  },
+  {
+    id: 'doubao',
+    label: '火山方舟（豆包 Doubao）',
+    baseUrl: 'https://ark.cn-beijing.volces.com/api/v3',
+    defaultModel: 'doubao-seed-2-2-turbo-261215',
+    placeholderKey: 'ark-...',
+  },
+  {
+    id: 'kimi',
+    label: '月之暗面（Kimi）',
+    baseUrl: 'https://api.moonshot.cn/v1',
+    defaultModel: 'kimi-k3.1-pro',
+    placeholderKey: 'sk-...',
+  },
+  {
+    id: 'zhipu',
+    label: '智谱清言（GLM）',
+    baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
+    defaultModel: 'glm-5.3',
+    placeholderKey: '...',
+  },
+  {
+    id: 'minimax',
+    label: 'MiniMax（海螺 AI）',
+    baseUrl: 'https://api.minimaxi.com/v1',
+    defaultModel: 'MiniMax-M4',
+    placeholderKey: 'eyJ...',
+  },
+  {
+    id: 'stepfun',
+    label: '阶跃星辰（StepFun）',
+    baseUrl: 'https://api.stepfun.com/v1',
+    defaultModel: 'step-5',
+    placeholderKey: '...',
+  },
+  {
     id: 'siliconflow',
-    label: '硅基流动 SiliconFlow',
+    label: '硅基流动（SiliconFlow）',
     baseUrl: 'https://api.siliconflow.cn/v1',
-    defaultModel: 'deepseek-ai/DeepSeek-V3',
+    defaultModel: 'deepseek-ai/DeepSeek-V4-Pro',
     placeholderKey: 'sk-...',
   },
   {
     id: 'openrouter',
     label: 'OpenRouter',
     baseUrl: 'https://openrouter.ai/api/v1',
-    defaultModel: 'deepseek/deepseek-chat',
+    defaultModel: 'anthropic/claude-opus-5-6',
     placeholderKey: 'sk-or-...',
   },
   {
-    id: 'openai',
-    label: 'OpenAI',
-    baseUrl: 'https://api.openai.com/v1',
-    defaultModel: 'gpt-4o-mini',
-    placeholderKey: 'sk-proj-...',
+    id: 'groq',
+    label: 'Groq',
+    baseUrl: 'https://api.groq.com/openai/v1',
+    defaultModel: 'openai/gpt-oss-120b',
+    placeholderKey: 'gsk_...',
+  },
+  {
+    id: 'mistral',
+    label: 'Mistral AI',
+    baseUrl: 'https://api.mistral.ai/v1',
+    defaultModel: 'mistral-large-latest',
+    placeholderKey: '...',
+  },
+  {
+    id: 'ollama',
+    label: 'Ollama（本地局域网）',
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    defaultModel: 'qwen3:32b',
+    placeholderKey: 'ollama',
   },
   {
     id: 'custom',
-    label: '自定义 (OpenAI 兼容)',
+    label: '自定义（OpenAI 兼容接口）',
     baseUrl: '',
     defaultModel: '',
     placeholderKey: 'sk-...',

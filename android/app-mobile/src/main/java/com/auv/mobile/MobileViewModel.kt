@@ -78,6 +78,7 @@ enum class MobileTab(val label: String) {
     HOME("首页"),
     LIVE("直播"),
     SEARCH("搜索"),
+    AI("AI"),
     HISTORY("历史"),
     SETTINGS("设置"),
 }
@@ -512,17 +513,20 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     private val _aiTestResult = MutableStateFlow<AiConnectionTestResult?>(null)
     val aiTestResult: StateFlow<AiConnectionTestResult?> = _aiTestResult.asStateFlow()
 
-    private val _searchMode = MutableStateFlow("keyword") // "keyword" | "ai"
-    val searchMode: StateFlow<String> = _searchMode.asStateFlow()
-
     private val _aiSearchPrompt = MutableStateFlow("")
     val aiSearchPrompt: StateFlow<String> = _aiSearchPrompt.asStateFlow()
 
     private val _aiSearchThinking = MutableStateFlow(false)
     val aiSearchThinking: StateFlow<Boolean> = _aiSearchThinking.asStateFlow()
 
-    private val _aiSearchVodLoading = MutableStateFlow(false)
-    val aiSearchVodLoading: StateFlow<Boolean> = _aiSearchVodLoading.asStateFlow()
+    private val _aiNextBatchLoading = MutableStateFlow(false)
+    val aiNextBatchLoading: StateFlow<Boolean> = _aiNextBatchLoading.asStateFlow()
+
+    private val _aiSearchExhausted = MutableStateFlow(false)
+    val aiSearchExhausted: StateFlow<Boolean> = _aiSearchExhausted.asStateFlow()
+
+    private val _aiNoMoreNotice = MutableStateFlow(false)
+    val aiNoMoreNotice: StateFlow<Boolean> = _aiNoMoreNotice.asStateFlow()
 
     private val _aiSearchError = MutableStateFlow<String?>(null)
     val aiSearchError: StateFlow<String?> = _aiSearchError.asStateFlow()
@@ -536,16 +540,8 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     private val _aiSearchCandidates = MutableStateFlow<List<com.auv.core.AiSmartSearchCandidate>>(emptyList())
     val aiSearchCandidates: StateFlow<List<com.auv.core.AiSmartSearchCandidate>> = _aiSearchCandidates.asStateFlow()
 
-    private val _aiSelectedCandidate = MutableStateFlow("__all__")
-    val aiSelectedCandidate: StateFlow<String> = _aiSelectedCandidate.asStateFlow()
-
-    private val _aiResultsByTitle = MutableStateFlow<Map<String, List<VodItem>>>(emptyMap())
-    val aiResultsByTitle: StateFlow<Map<String, List<VodItem>>> = _aiResultsByTitle.asStateFlow()
-
-    private val _aiSearchSiteFilter = MutableStateFlow(SearchSiteCandidatePlanner.ALL_SITES_KEY)
-    val aiSearchSiteFilter: StateFlow<String> = _aiSearchSiteFilter.asStateFlow()
-
-    private val aiSearchedTitles = HashSet<String>()
+    val aiWaterfallGridState = LazyGridState()
+    private val aiSeenTitles = ArrayList<String>()
     private var aiSearchJob: Job? = null
 
     // --- Offline Encrypted Video Cache ---
@@ -697,6 +693,8 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         _activeTab.value = tab
         if (tab == MobileTab.SEARCH) {
             refreshHotSearch(forceRefresh = false)
+        }
+        if (tab == MobileTab.AI) {
             refreshAiVaultStatus()
         }
         if (tab == MobileTab.LIVE && _liveGroups.value.isEmpty() && _liveSources.value.isNotEmpty() && !_liveLoading.value) {
@@ -1340,8 +1338,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun jumpToSearchFromCurrentTab(keyword: String) {
-        _searchMode.value = "keyword"
+    private fun jumpToSearchFromCurrentTab(keyword: String, trigger: String = "home_card") {
         val prevTab = _activeTab.value
         if (prevTab != MobileTab.SEARCH) {
             if (tabBackStack.lastOrNull() != prevTab) {
@@ -1355,7 +1352,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
             showToast("请先配置点播订阅源后再搜索播放")
             return
         }
-        searchVod(keyword, fromJump = true)
+        searchVod(keyword, fromJump = true, trigger = trigger)
     }
 
     fun openVodItem(item: VodItem) {
@@ -2757,8 +2754,8 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
             runCatching { repo.getAiVaultStatus() }
                 .onSuccess {
                     _aiVaultStatus.value = it
-                    if (!it.configured) {
-                        _searchMode.value = "keyword"
+                    if (!it.configured && _activeTab.value == MobileTab.AI) {
+                        _activeTab.value = MobileTab.HOME
                     }
                 }
         }
@@ -2812,7 +2809,9 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 val next = repo.clearAiProviderConfig()
                 _aiVaultStatus.value = next
-                _searchMode.value = "keyword"
+                if (_activeTab.value == MobileTab.AI) {
+                    _activeTab.value = MobileTab.HOME
+                }
                 showToast("已清除 AI 模型配置")
             } catch (e: Throwable) {
                 showToast(friendlyError(e, "清除失败"))
@@ -2870,52 +2869,45 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    // --- AI Natural-Language Smart Media Search ---
+    // --- AI Natural-Language Media Discovery Waterfall ---
 
-    fun setSearchMode(mode: String) {
-        val target = if (mode == "ai" && _aiVaultStatus.value.configured) "ai" else "keyword"
-        _searchMode.value = target
-    }
-
-    fun selectAiSearchSiteFilter(siteKey: String) {
-        _aiSearchSiteFilter.value = siteKey.ifBlank { SearchSiteCandidatePlanner.ALL_SITES_KEY }
-    }
+    private fun normalizeAiTitleKey(raw: String): String =
+        com.auv.core.MediaTitleNormalizer.normalizeTitle(raw).ifBlank {
+            raw.trim().lowercase().replace(Regex("\\s+"), "")
+        }
 
     fun clearAiSearch() {
         aiSearchJob?.cancel()
         aiSearchJob = null
-        aiSearchedTitles.clear()
+        aiSeenTitles.clear()
+        aiWaterfallGridState.requestScrollToItem(0)
         _aiSearchPrompt.value = ""
         _aiSearchThinking.value = false
-        _aiSearchVodLoading.value = false
+        _aiNextBatchLoading.value = false
+        _aiSearchExhausted.value = false
+        _aiNoMoreNotice.value = false
         _aiSearchError.value = null
         _aiSearchSummary.value = ""
         _aiSearchModel.value = ""
         _aiSearchCandidates.value = emptyList()
-        _aiSelectedCandidate.value = "__all__"
-        _aiResultsByTitle.value = emptyMap()
-        _aiSearchSiteFilter.value = SearchSiteCandidatePlanner.ALL_SITES_KEY
     }
 
     fun runAiSmartSearch(rawPrompt: String) {
         val clean = rawPrompt.trim()
         if (clean.isEmpty()) return
-        if (_subscription.value?.sites.isNullOrEmpty()) {
-            showToast("请先在「设置」配置点播订阅源")
-            return
-        }
+
         aiSearchJob?.cancel()
-        aiSearchedTitles.clear()
+        aiSeenTitles.clear()
+        aiWaterfallGridState.requestScrollToItem(0)
         _aiSearchPrompt.value = clean
         _aiSearchThinking.value = true
-        _aiSearchVodLoading.value = false
+        _aiNextBatchLoading.value = false
+        _aiSearchExhausted.value = false
+        _aiNoMoreNotice.value = false
         _aiSearchError.value = null
         _aiSearchSummary.value = ""
         _aiSearchModel.value = ""
         _aiSearchCandidates.value = emptyList()
-        _aiSelectedCandidate.value = "__all__"
-        _aiResultsByTitle.value = emptyMap()
-        _aiSearchSiteFilter.value = SearchSiteCandidatePlanner.ALL_SITES_KEY
 
         AuvAnalytics.track(
             "ai_search_submitted",
@@ -2925,70 +2917,80 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         aiSearchJob = viewModelScope.launch {
             try {
                 val aiRes = repo.aiSmartSearch(clean)
-                val defaultSel = if (aiRes.candidates.size == 1) {
-                    aiRes.candidates.first().title
-                } else {
-                    "__all__"
-                }
+                val batch = aiRes.candidates.take(10)
+                aiSeenTitles.clear()
+                aiSeenTitles.addAll(batch.map { it.title })
                 _aiSearchSummary.value = aiRes.summary
                 _aiSearchModel.value = aiRes.model
-                _aiSearchCandidates.value = aiRes.candidates
-                _aiSelectedCandidate.value = defaultSel
-                _aiSearchThinking.value = false
-
-                if (aiRes.candidates.isEmpty()) return@launch
-
-                _aiSearchVodLoading.value = true
-                val topList = aiRes.candidates.take(3)
-                for ((idx, cand) in topList.withIndex()) {
-                    val title = cand.title.trim()
-                    if (title.isEmpty()) continue
-                    repo.vodSearchStreaming(
-                        keyword = title,
-                        maxSites = if (idx == 0) 20 else 14,
-                        concurrency = 8,
-                    ) { update ->
-                        _aiResultsByTitle.value = _aiResultsByTitle.value + (title to update.results)
-                    }
-                    aiSearchedTitles.add(title)
-                }
-                refreshHealthySiteFlows()
+                _aiSearchCandidates.value = batch
+                _aiSearchExhausted.value = !aiRes.hasMore || batch.size < 10
+                _aiNoMoreNotice.value = false
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Throwable) {
-                _aiSearchError.value = friendlyError(e, "AI 搜片失败")
+                _aiSearchError.value = friendlyError(e, "AI 找片失败")
             } finally {
                 _aiSearchThinking.value = false
-                _aiSearchVodLoading.value = false
             }
         }
     }
 
-    fun selectAiCandidate(targetTitle: String) {
-        val next = targetTitle.ifBlank { "__all__" }
-        _aiSelectedCandidate.value = next
-        _aiSearchSiteFilter.value = SearchSiteCandidatePlanner.ALL_SITES_KEY
-        if (next != "__all__" && next !in aiSearchedTitles && !_subscription.value?.sites.isNullOrEmpty()) {
-            aiSearchJob?.cancel()
-            aiSearchJob = viewModelScope.launch {
-                _aiSearchVodLoading.value = true
-                try {
-                    repo.vodSearchStreaming(
-                        keyword = next,
-                        maxSites = 22,
-                        concurrency = 8,
-                    ) { update ->
-                        _aiResultsByTitle.value = _aiResultsByTitle.value + (next to update.results)
+    fun requestAiNextBatch() {
+        if (_aiSearchThinking.value || _aiNextBatchLoading.value) return
+        val activePrompt = _aiSearchPrompt.value.trim()
+        if (activePrompt.isEmpty() || _aiSearchCandidates.value.isEmpty()) return
+
+        if (_aiSearchExhausted.value) {
+            _aiNoMoreNotice.value = true
+            showToast("没有更多了")
+            return
+        }
+
+        aiSearchJob?.cancel()
+        aiSearchJob = viewModelScope.launch {
+            _aiNextBatchLoading.value = true
+            _aiSearchError.value = null
+            try {
+                val aiRes = repo.aiSmartSearch(
+                    prompt = activePrompt,
+                    excludeTitles = aiSeenTitles.toList(),
+                )
+                val seenNorms = aiSeenTitles.mapTo(HashSet()) { normalizeAiTitleKey(it) }
+                val fresh = aiRes.candidates.filter { cand ->
+                    val norm = normalizeAiTitleKey(cand.title)
+                    norm.isNotEmpty() && seenNorms.add(norm)
+                }.take(10)
+
+                if (fresh.isEmpty()) {
+                    _aiSearchExhausted.value = true
+                    _aiNoMoreNotice.value = true
+                    showToast("没有更多了")
+                } else {
+                    aiSeenTitles.addAll(fresh.map { it.title })
+                    if (aiRes.summary.isNotBlank()) {
+                        _aiSearchSummary.value = aiRes.summary
                     }
-                    aiSearchedTitles.add(next)
-                    refreshHealthySiteFlows()
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (_: Throwable) {
-                } finally {
-                    _aiSearchVodLoading.value = false
+                    if (aiRes.model.isNotBlank()) {
+                        _aiSearchModel.value = aiRes.model
+                    }
+                    _aiSearchCandidates.value = fresh
+                    _aiSearchExhausted.value = !aiRes.hasMore || fresh.size < 10
+                    _aiNoMoreNotice.value = false
+                    aiWaterfallGridState.requestScrollToItem(0)
                 }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Throwable) {
+                showToast(friendlyError(e, "换一批请求失败"))
+            } finally {
+                _aiNextBatchLoading.value = false
             }
         }
+    }
+
+    fun openAiCandidateInSearch(candidate: com.auv.core.AiSmartSearchCandidate) {
+        val kw = candidate.title.trim()
+        if (kw.isEmpty()) return
+        jumpToSearchFromCurrentTab(kw, trigger = "ai_card")
     }
 }

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Eye, EyeOff, KeyRound, RefreshCw, Sparkles, Trash2, Zap } from 'lucide-react';
+import { Check, ChevronDown, Eye, EyeOff, KeyRound, RefreshCw, Sparkles, Trash2, X, Zap } from 'lucide-react';
 import {
   AI_CONFIG_CHANGED_EVENT,
   AI_PROVIDER_PRESETS,
@@ -30,6 +30,18 @@ export const AiModelSettingsCard: React.FC<AiModelSettingsCardProps> = ({ onToas
   const [testing, setTesting] = useState<boolean>(false);
   const [testResult, setTestResult] = useState<AiConnectionTestResult | null>(null);
   const [errorMsg, setErrorMsg] = useState<string>('');
+  const [pickerOpen, setPickerOpen] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (!pickerOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setPickerOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [pickerOpen]);
 
   const hydrateFromStatus = useCallback((next: AiKeyVaultStatus, forceFormReset = false) => {
     setStatus(next);
@@ -93,10 +105,11 @@ export const AiModelSettingsCard: React.FC<AiModelSettingsCardProps> = ({ onToas
   const handleSelectPreset = (nextId: string) => {
     const preset = AI_PROVIDER_PRESETS.find((p) => p.id === nextId);
     setProviderId(nextId);
-    if (preset && preset.id !== 'custom') {
+    if (preset) {
       setBaseUrl(preset.baseUrl);
       setModel(preset.defaultModel);
     }
+    setPickerOpen(false);
     dirtyRef.current = true;
     setErrorMsg('');
     setTestResult(null);
@@ -214,42 +227,26 @@ export const AiModelSettingsCard: React.FC<AiModelSettingsCardProps> = ({ onToas
         )}
       </div>
 
-      <div className="tv-ai-preset-row" data-testid="ai-provider-presets">
-        {AI_PROVIDER_PRESETS.map((preset) => (
-          <button
-            key={preset.id}
-            type="button"
-            data-testid={`ai-preset-${preset.id}`}
-            className={`tv-pill-btn is-subtle ${providerId === preset.id ? 'is-active' : ''}`}
-            onClick={() => handleSelectPreset(preset.id)}
-          >
-            {preset.id === 'gemini'
-              ? 'Google Gemini'
-              : preset.id === 'siliconflow'
-                ? '硅基流动'
-                : preset.id === 'custom'
-                  ? '自定义'
-                  : preset.label}
-          </button>
-        ))}
-      </div>
-
       <form className="tv-ai-form-grid" onSubmit={handleSave}>
-        <label className="tv-field">
-          <span>接口地址</span>
-          <input
-            type="url"
-            className="tv-text-input"
-            data-testid="ai-base-url-input"
-            placeholder="https://api.deepseek.com/v1"
-            value={baseUrl}
-            onChange={(e) => {
-              setBaseUrl(e.target.value);
-              dirtyRef.current = true;
-              setTestResult(null);
-            }}
-          />
-        </label>
+        <div className="tv-field">
+          <span>模型供应商</span>
+          <button
+            type="button"
+            className="tv-ai-provider-select-btn"
+            data-testid="ai-provider-select-btn"
+            aria-haspopup="listbox"
+            aria-expanded={pickerOpen}
+            onClick={() => setPickerOpen(true)}
+          >
+            <span className="tv-ai-provider-select-main">
+              <span className="tv-ai-provider-select-label">{activePreset.label}</span>
+              {activePreset.defaultModel && (
+                <span className="tv-ai-provider-select-tag">{activePreset.defaultModel}</span>
+              )}
+            </span>
+            <ChevronDown size={16} className="tv-ai-provider-select-chevron" aria-hidden="true" />
+          </button>
+        </div>
 
         <label className="tv-field">
           <span>模型名称</span>
@@ -257,10 +254,26 @@ export const AiModelSettingsCard: React.FC<AiModelSettingsCardProps> = ({ onToas
             type="text"
             className="tv-text-input"
             data-testid="ai-model-name-input"
-            placeholder={activePreset.defaultModel || 'deepseek-chat'}
+            placeholder={activePreset.defaultModel || '输入模型 ID'}
             value={model}
             onChange={(e) => {
               setModel(e.target.value);
+              dirtyRef.current = true;
+              setTestResult(null);
+            }}
+          />
+        </label>
+
+        <label className="tv-field tv-ai-full-span">
+          <span>接口地址</span>
+          <input
+            type="url"
+            className="tv-text-input"
+            data-testid="ai-base-url-input"
+            placeholder={activePreset.baseUrl || 'https://api.deepseek.com/v1'}
+            value={baseUrl}
+            onChange={(e) => {
+              setBaseUrl(e.target.value);
               dirtyRef.current = true;
               setTestResult(null);
             }}
@@ -367,6 +380,63 @@ export const AiModelSettingsCard: React.FC<AiModelSettingsCardProps> = ({ onToas
           </div>
         </div>
       </form>
+
+      {pickerOpen && (
+        <div
+          className="tv-modal-backdrop tv-ai-provider-popup-backdrop"
+          data-testid="ai-provider-picker-modal"
+          onClick={() => setPickerOpen(false)}
+        >
+          <div
+            className="tv-modal-card tv-ai-provider-popup-card"
+            role="dialog"
+            aria-modal="true"
+            aria-label="选择模型供应商"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="tv-modal-header">
+              <h2 className="tv-modal-title">选择模型供应商</h2>
+              <button
+                type="button"
+                className="tv-icon-close-btn"
+                aria-label="关闭"
+                onClick={() => setPickerOpen(false)}
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="tv-ai-provider-popup-list" role="listbox" data-testid="ai-provider-presets">
+              {AI_PROVIDER_PRESETS.map((preset) => {
+                const isSelected = providerId === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    role="option"
+                    aria-selected={isSelected}
+                    data-testid={`ai-preset-${preset.id}`}
+                    className={`tv-ai-provider-option ${isSelected ? 'is-active' : ''}`}
+                    onClick={() => handleSelectPreset(preset.id)}
+                  >
+                    <div className="tv-ai-provider-option-body">
+                      <span className="tv-ai-provider-option-name">{preset.label}</span>
+                      <span className="tv-ai-provider-option-meta">
+                        {preset.defaultModel
+                          ? `默认旗舰模型 · ${preset.defaultModel}`
+                          : '手动填写任意 OpenAI 兼容接口地址与模型名称'}
+                      </span>
+                    </div>
+                    {isSelected && (
+                      <Check size={16} className="tv-ai-provider-option-check" aria-hidden="true" />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

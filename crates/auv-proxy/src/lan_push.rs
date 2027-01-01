@@ -331,6 +331,10 @@ pub struct LanAiSearchStatus {
     #[serde(default)]
     pub summary: String,
     #[serde(default)]
+    pub has_more: bool,
+    #[serde(default)]
+    pub no_more_notice: bool,
+    #[serde(default)]
     pub error: Option<String>,
     #[serde(default)]
     pub selected_title: Option<String>,
@@ -349,6 +353,8 @@ impl Default for LanAiSearchStatus {
             phase: "idle".to_string(),
             prompt: String::new(),
             summary: String::new(),
+            has_more: false,
+            no_more_notice: false,
             error: None,
             selected_title: None,
             candidates: Vec::new(),
@@ -359,6 +365,7 @@ impl Default for LanAiSearchStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LanAiSearchEvent {
     PromptSubmitted { seq: u64, prompt: String },
+    NextBatchRequested { seq: u64 },
     CandidateSelected { title: Option<String> },
 }
 
@@ -471,6 +478,8 @@ async fn ai_search_submit_handler(
             phase: "thinking".to_string(),
             prompt: clean.clone(),
             summary: String::new(),
+            has_more: false,
+            no_more_notice: false,
             error: None,
             selected_title: None,
             candidates: Vec::new(),
@@ -485,6 +494,51 @@ async fn ai_search_submit_handler(
 
     let body = format!(
         r#"{{"ok":true,"seq":{},"message":"已同步到电视，正在用 AI 匹配片源"}}"#,
+        next_seq
+    );
+    (StatusCode::OK, headers, body).into_response()
+}
+
+async fn ai_search_next_batch_handler(State(state): State<LanAiSearchState>) -> Response {
+    let mut headers = cors_headers();
+    headers.insert("content-type", HeaderValue::from_static("application/json"));
+
+    let (ok_to_fetch, next_seq) = {
+        let mut guard = state.status.lock().unwrap();
+        if guard.prompt.trim().is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                headers,
+                r#"{"ok":false,"message":"请先输入搜片描述"}"#,
+            )
+                .into_response();
+        }
+        if !guard.has_more {
+            guard.no_more_notice = true;
+            let seq = guard.seq;
+            (false, seq)
+        } else {
+            let seq = guard.seq.saturating_add(1);
+            guard.seq = seq;
+            guard.phase = "thinking".to_string();
+            guard.no_more_notice = false;
+            (true, seq)
+        }
+    };
+
+    if !ok_to_fetch {
+        (state.callback)(LanAiSearchEvent::NextBatchRequested { seq: next_seq });
+        return (
+            StatusCode::OK,
+            headers,
+            r#"{"ok":true,"exhausted":true,"message":"没有更多了"}"#,
+        )
+            .into_response();
+    }
+
+    (state.callback)(LanAiSearchEvent::NextBatchRequested { seq: next_seq });
+    let body = format!(
+        r#"{{"ok":true,"seq":{},"exhausted":false,"message":"正在获取下一批推荐…"}}"#,
         next_seq
     );
     (StatusCode::OK, headers, body).into_response()
@@ -509,7 +563,7 @@ async fn ai_search_select_handler(
     (
         StatusCode::OK,
         headers,
-        r#"{"ok":true,"message":"已在电视切换片源筛选"}"#,
+        r#"{"ok":true,"message":"已在电视跳转搜索该片源"}"#,
     )
         .into_response()
 }
@@ -528,6 +582,7 @@ pub async fn spawn_lan_ai_search_push(
     let app = Router::new()
         .route("/", get(ai_search_index_handler))
         .route("/api/ai-search", post(ai_search_submit_handler))
+        .route("/api/ai-search/next-batch", post(ai_search_next_batch_handler))
         .route("/api/ai-search/status", get(ai_search_status_handler))
         .route("/api/ai-search/select", post(ai_search_select_handler))
         .with_state(state);
@@ -629,7 +684,17 @@ const LAN_AI_SEARCH_HTML_TEMPLATE: &str = r#"<!doctype html>
   .status-box.err { color: #fda4af; }
   .result-card { display: none; }
   .result-card.visible { display: block; }
-  .result-head { font-size: 13.5px; color: #bae6fd; font-weight: 600; margin-bottom: 10px; }
+  .result-top {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 10px; margin-bottom: 10px;
+  }
+  .result-head { font-size: 13.5px; color: #bae6fd; font-weight: 600; }
+  .next-btn {
+    background: rgba(56, 189, 248, 0.16); color: #7dd3fc;
+    border: 1px solid rgba(56, 189, 248, 0.35); border-radius: 999px;
+    padding: 5px 12px; font-size: 12px; font-weight: 600; cursor: pointer;
+    white-space: nowrap;
+  }
   .cand-list { display: flex; flex-direction: column; gap: 8px; }
   .cand-item {
     background: rgba(15, 23, 36, 0.9);
@@ -675,7 +740,10 @@ const LAN_AI_SEARCH_HTML_TEMPLATE: &str = r#"<!doctype html>
   </div>
 
   <div id="resultCard" class="card result-card">
-    <div id="resultSummary" class="result-head"></div>
+    <div class="result-top">
+      <div id="resultSummary" class="result-head"></div>
+      <button id="nextBatchBtn" type="button" class="next-btn" onclick="requestNextBatch()">换一批</button>
+    </div>
     <div id="candList" class="cand-list"></div>
   </div>
 </div>
@@ -698,14 +766,47 @@ function escapeHtml(s) {
 }
 
 async function selectOnTv(title) {
+  if (!title) return;
   try {
     await fetch('/api/ai-search/select', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ title: title || null }),
+      body: JSON.stringify({ title }),
     });
+    const st = document.getElementById('statusBox');
+    st.className = 'status-box ok';
+    st.textContent = '已在电视跳转搜索《' + title + '》';
     await refreshStatus();
   } catch (_) {}
+}
+
+async function requestNextBatch() {
+  const st = document.getElementById('statusBox');
+  const nextBtn = document.getElementById('nextBatchBtn');
+  if (nextBtn) nextBtn.disabled = true;
+  try {
+    const res = await fetch('/api/ai-search/next-batch', { method: 'POST' });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      st.className = 'status-box err';
+      st.textContent = data.message || '请求失败';
+      return;
+    }
+    if (data.exhausted) {
+      st.className = 'status-box';
+      st.textContent = '没有更多了';
+      return;
+    }
+    st.className = 'status-box';
+    st.textContent = '正在获取下一批推荐…';
+    startPolling();
+    await refreshStatus();
+  } catch (_) {
+    st.className = 'status-box err';
+    st.textContent = '连接电视失败';
+  } finally {
+    if (nextBtn) nextBtn.disabled = false;
+  }
 }
 
 function renderStatus(data) {
@@ -719,20 +820,20 @@ function renderStatus(data) {
   }
   if (data.phase === 'thinking') {
     st.className = 'status-box';
-    st.textContent = '电视正在用 AI 分析片单并检索片源…';
-    card.className = 'card result-card';
+    st.textContent = '电视正在用 AI 生成推荐片单…';
     return;
   }
   if (data.phase === 'error') {
     st.className = 'status-box err';
     st.textContent = data.error || '电视 AI 搜片失败，请重试';
-    card.className = 'card result-card';
     stopPolling();
     return;
   }
   if (data.phase === 'ready') {
-    st.className = 'status-box ok';
-    st.textContent = '已在电视展示片源，点击下方片名可在电视切换筛选';
+    st.className = data.noMoreNotice ? 'status-box' : 'status-box ok';
+    st.textContent = data.noMoreNotice
+      ? '没有更多了'
+      : '已在电视展示卡片瀑布流，点击下方片名可在电视跳转搜索片源';
     const cands = Array.isArray(data.candidates) ? data.candidates : [];
     if (cands.length === 0) {
       card.className = 'card result-card';
@@ -740,16 +841,11 @@ function renderStatus(data) {
       return;
     }
     card.className = 'card result-card visible';
-    sum.textContent = data.summary || ('匹配到 ' + cands.length + ' 部影片');
+    sum.textContent = data.summary || ('为你推荐 ' + cands.length + ' 部作品');
     const selected = data.selectedTitle || '';
     let html = '';
-    if (cands.length > 1) {
-      html += '<button type="button" class="cand-item ' + (!selected ? 'active' : '') + '" data-title="">' +
-        '<div class="cand-top"><span>全部匹配影片</span><span class="cand-tag">' + cands.length + ' 部</span></div>' +
-        '</button>';
-    }
     for (const c of cands) {
-      const isAct = selected === c.title || (cands.length === 1 && !selected);
+      const isAct = selected === c.title;
       const meta = [c.year, c.category].filter(Boolean).join(' · ');
       html += '<button type="button" class="cand-item ' + (isAct ? 'active' : '') + '" data-title="' + escapeHtml(c.title) + '">' +
         '<div class="cand-top"><span>' + escapeHtml(c.title) + '</span>' +
@@ -944,6 +1040,8 @@ mod tests {
             phase: "ready".to_string(),
             prompt: "公交车爆炸时间循环的国产剧".to_string(),
             summary: "匹配到时间循环悬疑剧".to_string(),
+            has_more: false,
+            no_more_notice: false,
             error: None,
             selected_title: None,
             candidates: vec![LanAiSearchCandidateView {

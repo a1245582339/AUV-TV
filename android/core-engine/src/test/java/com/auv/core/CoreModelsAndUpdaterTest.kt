@@ -1327,29 +1327,47 @@ class CoreModelsAndUpdaterTest {
         val aiPayload = """
             {
               "summary": "为你匹配到时间循环悬疑剧",
-              "model": "deepseek-chat",
+              "hasMore": false,
+              "model": "deepseek-v4-pro",
               "latencyMs": 640,
               "candidates": [
                 {
                   "title": "开端",
                   "year": "2022",
                   "category": "剧集",
-                  "reason": "公交车爆炸时间循环"
+                  "reason": "公交车爆炸时间循环",
+                  "poster": "https://img9.doubanio.com/view/photo/s_ratio_poster/public/p2767903352.jpg",
+                  "score": "7.9"
                 }
               ]
             }
         """.trimIndent()
         val parsed = json.decodeFromString<AiSmartSearchResult>(aiPayload)
-        assertEquals("deepseek-chat", parsed.model)
+        assertEquals("deepseek-v4-pro", parsed.model)
+        assertEquals(false, parsed.hasMore)
         assertEquals(1, parsed.candidates.size)
         assertEquals("开端", parsed.candidates.first().title)
         assertEquals("2022", parsed.candidates.first().year)
+        assertEquals("7.9", parsed.candidates.first().score)
+        assertTrue(parsed.candidates.first().poster.contains("doubanio.com"))
+
+        // Verify expanded flagship presets
+        assertEquals("deepseek-v4-pro", AiProviderPresetOption.DEEPSEEK.defaultModel)
+        assertEquals("gpt-6.3-astra", AiProviderPresetOption.OPENAI.defaultModel)
+        assertEquals("gemini-3.1-pro-preview", AiProviderPresetOption.GEMINI.defaultModel)
+        assertEquals("claude-opus-5-6", AiProviderPresetOption.ANTHROPIC.defaultModel)
+        assertEquals("grok-4.7", AiProviderPresetOption.XAI.defaultModel)
+        assertEquals("kimi-k3.1-pro", AiProviderPresetOption.KIMI.defaultModel)
+        assertEquals("glm-5.3", AiProviderPresetOption.ZHIPU.defaultModel)
+        assertTrue(AiProviderPresetOption.entries.size >= 15)
 
         val lanStatus = LanAiSearchStatus(
             seq = 2L,
             phase = "ready",
             prompt = "公交车循环剧",
             summary = parsed.summary,
+            hasMore = false,
+            noMoreNotice = true,
             selectedTitle = "开端",
             candidates = listOf(
                 LanAiSearchCandidateView(
@@ -1366,6 +1384,8 @@ class CoreModelsAndUpdaterTest {
         )
         assertEquals(2L, roundTrip.seq)
         assertEquals("ready", roundTrip.phase)
+        assertEquals(false, roundTrip.hasMore)
+        assertEquals(true, roundTrip.noMoreNotice)
         assertEquals("开端", roundTrip.selectedTitle)
         assertEquals(1, roundTrip.candidates.size)
     }

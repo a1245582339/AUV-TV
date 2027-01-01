@@ -3,7 +3,6 @@ package com.auv.mobile
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -11,19 +10,26 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -70,6 +76,7 @@ internal fun MobileAiSettingsSection(vm: MobileViewModel) {
         mutableStateOf("")
     }
     var showKey by remember(savedCfg?.updatedAt, status.configured) { mutableStateOf(false) }
+    var providerPopupOpen by remember { mutableStateOf(false) }
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
@@ -174,58 +181,67 @@ internal fun MobileAiSettingsSection(vm: MobileViewModel) {
                 }
             }
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                AiProviderPresetOption.entries.forEach { preset ->
-                    val active = selectedPreset == preset
-                    Box(
-                        modifier = Modifier
-                            .then(
-                                if (active) Modifier.cyanSelectedGlass(RoundedCornerShape(999.dp))
-                                else Modifier.frostedGlass(RoundedCornerShape(999.dp)),
-                            )
-                            .clickable {
-                                selectedPreset = preset
-                                if (preset != AiProviderPresetOption.CUSTOM) {
-                                    baseUrl = preset.defaultBaseUrl
-                                    modelName = preset.defaultModel
-                                }
-                                vm.clearAiTestResult()
-                            }
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                    ) {
+            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                Text("模型供应商", color = CinemaTheme.TextMuted, fontSize = 11.5.sp)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(CinemaTheme.BgDeep)
+                        .border(0.8.dp, CinemaTheme.GlassBorder, RoundedCornerShape(12.dp))
+                        .clickable { providerPopupOpen = true }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = preset.shortLabel,
-                            color = if (active) CinemaTheme.AccentCyan else CinemaTheme.TextSecondary,
-                            fontSize = 12.sp,
-                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                            text = selectedPreset.label,
+                            color = CinemaTheme.TextPrimary,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
+                        if (selectedPreset.defaultModel.isNotBlank()) {
+                            Text(
+                                text = "默认旗舰模型 · ${selectedPreset.defaultModel}",
+                                color = CinemaTheme.TextMuted,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
+                    Spacer(Modifier.width(8.dp))
+                    Icon(
+                        imageVector = Icons.Rounded.KeyboardArrowDown,
+                        contentDescription = "选择模型供应商",
+                        tint = CinemaTheme.AccentCyan,
+                        modifier = Modifier.size(20.dp),
+                    )
                 }
             }
 
             MobileAiInputField(
-                label = "接口地址",
-                value = baseUrl,
-                placeholder = "https://api.deepseek.com/v1",
+                label = "模型名称",
+                value = modelName,
+                placeholder = selectedPreset.defaultModel.ifBlank { "输入模型 ID" },
                 monospace = true,
                 onValueChange = {
-                    baseUrl = it
+                    modelName = it
                     vm.clearAiTestResult()
                 },
             )
 
             MobileAiInputField(
-                label = "模型名称",
-                value = modelName,
-                placeholder = selectedPreset.defaultModel.ifBlank { "deepseek-chat" },
+                label = "接口地址",
+                value = baseUrl,
+                placeholder = selectedPreset.defaultBaseUrl.ifBlank { "https://api.deepseek.com/v1" },
                 monospace = true,
                 onValueChange = {
-                    modelName = it
+                    baseUrl = it
                     vm.clearAiTestResult()
                 },
             )
@@ -400,6 +416,146 @@ internal fun MobileAiSettingsSection(vm: MobileViewModel) {
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                         )
+                    }
+                }
+            }
+        }
+    }
+
+    if (providerPopupOpen) {
+        MobileAiProviderActionPopup(
+            selected = selectedPreset,
+            onDismiss = { providerPopupOpen = false },
+            onSelect = { picked ->
+                selectedPreset = picked
+                baseUrl = picked.defaultBaseUrl
+                modelName = picked.defaultModel
+                vm.clearAiTestResult()
+                providerPopupOpen = false
+            },
+        )
+    }
+}
+
+@Composable
+private fun MobileAiProviderActionPopup(
+    selected: AiProviderPresetOption,
+    onDismiss: () -> Unit,
+    onSelect: (AiProviderPresetOption) -> Unit,
+) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp, vertical = 28.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .frostedModalSurface(RoundedCornerShape(22.dp))
+                    .padding(vertical = 16.dp),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 18.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "选择模型供应商",
+                        color = CinemaTheme.TextPrimary,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Box(
+                        modifier = Modifier
+                            .size(30.dp)
+                            .frostedGlass(RoundedCornerShape(999.dp))
+                            .clickable(onClick = onDismiss),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "关闭",
+                            tint = CinemaTheme.TextSecondary,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+                HorizontalDivider(thickness = 0.5.dp, color = CinemaTheme.Hairline)
+
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 430.dp)
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    items(AiProviderPresetOption.entries, key = { it.id }) { preset ->
+                        val active = preset == selected
+                        val rowShape = RoundedCornerShape(14.dp)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(rowShape)
+                                .then(
+                                    if (active) {
+                                        Modifier
+                                            .background(CinemaTheme.AccentCyanSoft)
+                                            .border(0.9.dp, CinemaTheme.AccentCyanBorder, rowShape)
+                                    } else {
+                                        Modifier
+                                            .background(CinemaTheme.GlassElevated.copy(alpha = 0.45f))
+                                            .border(0.6.dp, CinemaTheme.GlassBorder, rowShape)
+                                    },
+                                )
+                                .clickable { onSelect(preset) }
+                                .padding(horizontal = 14.dp, vertical = 11.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = preset.label,
+                                    color = if (active) CinemaTheme.AccentCyan else CinemaTheme.TextPrimary,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = if (preset.defaultModel.isNotBlank()) {
+                                        "默认旗舰模型 · ${preset.defaultModel}"
+                                    } else {
+                                        "手动输入任意 OpenAI 兼容接口与模型"
+                                    },
+                                    color = CinemaTheme.TextMuted,
+                                    fontSize = 11.sp,
+                                    fontFamily = if (preset.defaultModel.isNotBlank()) FontFamily.Monospace else FontFamily.Default,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (active) {
+                                Spacer(Modifier.width(8.dp))
+                                Icon(
+                                    imageVector = Icons.Rounded.Check,
+                                    contentDescription = null,
+                                    tint = CinemaTheme.AccentCyan,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
                     }
                 }
             }

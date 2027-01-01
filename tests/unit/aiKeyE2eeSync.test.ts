@@ -433,17 +433,34 @@ describe('Multi-Device P-256 E2EE AI Key Vault, Zero-Plaintext Pairing & Mutual 
       '未配置'
     );
 
-    // Click SiliconFlow preset -> updates baseUrl & model inputs
+    // Open scrollable Provider Action Popup -> select SiliconFlow -> pre-fills baseUrl & flagship defaultModel
+    act(() => {
+      (
+        container.querySelector('[data-testid="ai-provider-select-btn"]') as HTMLButtonElement
+      ).click();
+    });
+    expect(container.querySelector('[data-testid="ai-provider-picker-modal"]')).not.toBeNull();
+    // Verify expanded flagship presets exist in the scrollable popup
+    expect(container.querySelector('[data-testid="ai-preset-anthropic"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="ai-preset-xai"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="ai-preset-kimi"]')).not.toBeNull();
+
     act(() => {
       (container.querySelector('[data-testid="ai-preset-siliconflow"]') as HTMLButtonElement).click();
     });
+    expect(container.querySelector('[data-testid="ai-provider-picker-modal"]')).toBeNull();
+
     const baseUrlInput = container.querySelector(
       '[data-testid="ai-base-url-input"]'
+    ) as HTMLInputElement;
+    const modelInput = container.querySelector(
+      '[data-testid="ai-model-name-input"]'
     ) as HTMLInputElement;
     const keyInput = container.querySelector(
       '[data-testid="ai-api-key-input"]'
     ) as HTMLInputElement;
     expect(baseUrlInput.value).toBe('https://api.siliconflow.cn/v1');
+    expect(modelInput.value).toBe('deepseek-ai/DeepSeek-V4-Pro');
 
     act(() => {
       const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;

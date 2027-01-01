@@ -62,6 +62,7 @@ import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.Computer
@@ -564,6 +565,7 @@ private fun TvRootMainTabsScaffold(
         TvLiveStage(vm = vm, onExitLive = { vm.selectTab(TvTab.HOME) })
         return
     }
+    val aiStatus by vm.aiVaultStatus.collectAsState()
     Box(modifier = Modifier.fillMaxSize()) {
         TvCinemaAmbientBackdrop(modifier = Modifier.fillMaxSize())
         if (heroCandidate != null && heroCandidate.vodPic.isNotBlank()) {
@@ -605,6 +607,7 @@ private fun TvRootMainTabsScaffold(
         Column(modifier = Modifier.fillMaxSize()) {
             TvFloatingTopNavBar(
                 activeTab = activeTab,
+                showAiTab = aiStatus.configured,
                 onSelectTab = { vm.selectTab(it) },
             )
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
@@ -615,6 +618,7 @@ private fun TvRootMainTabsScaffold(
                         onAmbientSampled = onAmbientSampled,
                     )
                     TvTab.SEARCH -> TvSearchStage(vm)
+                    TvTab.AI -> TvAiDiscoverStage(vm)
                     TvTab.HISTORY -> TvHistoryStage(vm = vm)
                     TvTab.SETTINGS -> TvSettingsStage(
                         vm = vm,
@@ -2074,6 +2078,7 @@ private fun TvPan123LoginDialog(
 @Composable
 private fun TvFloatingTopNavBar(
     activeTab: TvTab,
+    showAiTab: Boolean = false,
     onSelectTab: (TvTab) -> Unit,
 ) {
     var clock by remember { mutableStateOf("") }
@@ -2085,13 +2090,18 @@ private fun TvFloatingTopNavBar(
         }
     }
 
-    val navOrder = listOf(
-        Triple(TvTab.HOME, Icons.Rounded.Home, "首页"),
-        Triple(TvTab.SEARCH, Icons.Rounded.Search, "搜索"),
-        Triple(TvTab.LIVE, Icons.Rounded.LiveTv, "直播"),
-        Triple(TvTab.HISTORY, Icons.Rounded.History, "历史"),
-        Triple(TvTab.SETTINGS, Icons.Rounded.Settings, "设置"),
-    )
+    val navOrder = remember(showAiTab) {
+        buildList {
+            add(Triple(TvTab.HOME, Icons.Rounded.Home, "首页"))
+            add(Triple(TvTab.SEARCH, Icons.Rounded.Search, "搜索"))
+            if (showAiTab) {
+                add(Triple(TvTab.AI, Icons.Rounded.AutoAwesome, "AI"))
+            }
+            add(Triple(TvTab.LIVE, Icons.Rounded.LiveTv, "直播"))
+            add(Triple(TvTab.HISTORY, Icons.Rounded.History, "历史"))
+            add(Triple(TvTab.SETTINGS, Icons.Rounded.Settings, "设置"))
+        }
+    }
 
     val navDockShape = RoundedCornerShape(999.dp)
     Row(
@@ -3772,8 +3782,6 @@ private fun TvSearchStage(vm: TvViewModel) {
     val siteFilter by vm.searchSiteFilter.collectAsState()
     val progress by vm.searchProgress.collectAsState()
     val loading by vm.searchLoading.collectAsState()
-    val aiStatus by vm.aiVaultStatus.collectAsState()
-    val searchMode by vm.searchMode.collectAsState()
     var input by remember(query) { mutableStateOf(query) }
     val hasSubscription = !sub?.sites.isNullOrEmpty()
 
@@ -3812,16 +3820,11 @@ private fun TvSearchStage(vm: TvViewModel) {
         return
     }
 
-    if (aiStatus.configured && searchMode == "ai") {
-        TvAiSearchStageSection(vm)
-        return
-    }
-
     Column(modifier = Modifier.fillMaxSize()) {
         TvSearchInputHeader(
             input = input,
-            showAiModeSwitch = aiStatus.configured,
-            onSelectMode = vm::setSearchMode,
+            canGoBack = searchEnteredByJump,
+            onBack = { vm.navigateBackTab() },
             onInputChange = {
                 input = it
                 vm.updateSearchSuggestions(it)
@@ -3935,8 +3938,8 @@ private fun TvSearchNoSubscriptionState(onOpenSettings: () -> Unit) {
 @Composable
 private fun TvSearchInputHeader(
     input: String,
-    showAiModeSwitch: Boolean = false,
-    onSelectMode: (String) -> Unit = {},
+    canGoBack: Boolean = false,
+    onBack: () -> Unit = {},
     onInputChange: (String) -> Unit,
     onSubmit: () -> Unit,
 ) {
@@ -3944,15 +3947,36 @@ private fun TvSearchInputHeader(
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            Text("全网聚合搜索", color = TvCinema.TextPrimary, fontSize = 26.sp, fontWeight = FontWeight.Bold)
-            if (showAiModeSwitch) {
-                TvSearchModePills(
-                    selectedMode = "keyword",
-                    onSelectMode = onSelectMode,
-                )
+            if (canGoBack) {
+                TvFocusCard(
+                    onClick = onBack,
+                    cornerRadius = 999.dp,
+                    scaleOnFocus = 1.05f,
+                    idleBg = TvCinema.GlassSubtle,
+                ) { focused ->
+                    Row(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "返回",
+                            tint = if (focused) TvCinema.AccentCyan else TvCinema.TextPrimary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = "返回",
+                            color = if (focused) TvCinema.AccentCyan else TvCinema.TextPrimary,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
             }
+            Text("全网聚合搜索", color = TvCinema.TextPrimary, fontSize = 26.sp, fontWeight = FontWeight.Bold)
         }
         Spacer(Modifier.height(14.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {

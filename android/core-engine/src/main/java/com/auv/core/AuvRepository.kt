@@ -1841,16 +1841,25 @@ class AuvRepository(
         runCatching { core.aiHasLocalConfig(json.encodeToString(getSelfDeviceInfo())) }
             .getOrDefault(false)
 
-    suspend fun aiSmartSearch(prompt: String): AiSmartSearchResult =
+    suspend fun aiSmartSearch(
+        prompt: String,
+        excludeTitles: List<String> = emptyList(),
+    ): AiSmartSearchResult =
         withContext(Dispatchers.IO) {
             val selfJson = json.encodeToString(getSelfDeviceInfo())
-            val raw = core.aiSmartSearchJson(selfJson, prompt)
+            val excludeJson = if (excludeTitles.isEmpty()) {
+                "[]"
+            } else {
+                json.encodeToString(excludeTitles)
+            }
+            val raw = core.aiSmartSearchJson(selfJson, prompt, excludeJson)
             json.decodeFromString(raw)
         }
 
     suspend fun startLanAiSearchPush(
         deviceName: String,
         onPromptSubmitted: (seq: Long, prompt: String) -> Unit,
+        onNextBatchRequested: (seq: Long) -> Unit = {},
         onCandidateSelected: (title: String?) -> Unit,
     ): NativeLanPushInfo = withContext(Dispatchers.IO) {
         core.startLanAiSearchPush(
@@ -1858,6 +1867,10 @@ class AuvRepository(
             object : NativeLanAiSearchCallback {
                 override fun onAiPromptSubmitted(seq: ULong, prompt: String) {
                     onPromptSubmitted(seq.toLong(), prompt)
+                }
+
+                override fun onAiNextBatchRequested(seq: ULong) {
+                    onNextBatchRequested(seq.toLong())
                 }
 
                 override fun onAiCandidateSelected(title: String) {

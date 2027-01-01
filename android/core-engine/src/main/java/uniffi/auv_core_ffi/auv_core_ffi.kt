@@ -658,6 +658,9 @@ internal interface UniffiCallbackInterfaceNativeLanAiSearchCallbackMethod0 : com
     fun callback(`uniffiHandle`: Long,`seq`: Long,`prompt`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
 internal interface UniffiCallbackInterfaceNativeLanAiSearchCallbackMethod1 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`seq`: Long,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+internal interface UniffiCallbackInterfaceNativeLanAiSearchCallbackMethod2 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`title`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
 internal interface UniffiCallbackInterfaceNativeLanPushCallbackMethod0 : com.sun.jna.Callback {
@@ -678,20 +681,23 @@ internal interface UniffiCallbackInterfaceNativeSpiderCallbackMethod0 : com.sun.
 internal interface UniffiCallbackInterfaceNativeSpiderCallbackMethod1 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`jarUrl`: RustBuffer.ByValue,`apiClass`: RustBuffer.ByValue,`siteKey`: RustBuffer.ByValue,`ext`: RustBuffer.ByValue,`action`: RustBuffer.ByValue,`argsJson`: RustBuffer.ByValue,`uniffiOutReturn`: RustBuffer,uniffiCallStatus: UniffiRustCallStatus,)
 }
-@Structure.FieldOrder("onAiPromptSubmitted", "onAiCandidateSelected", "uniffiFree")
+@Structure.FieldOrder("onAiPromptSubmitted", "onAiNextBatchRequested", "onAiCandidateSelected", "uniffiFree")
 internal open class UniffiVTableCallbackInterfaceNativeLanAiSearchCallback(
     @JvmField internal var `onAiPromptSubmitted`: UniffiCallbackInterfaceNativeLanAiSearchCallbackMethod0? = null,
-    @JvmField internal var `onAiCandidateSelected`: UniffiCallbackInterfaceNativeLanAiSearchCallbackMethod1? = null,
+    @JvmField internal var `onAiNextBatchRequested`: UniffiCallbackInterfaceNativeLanAiSearchCallbackMethod1? = null,
+    @JvmField internal var `onAiCandidateSelected`: UniffiCallbackInterfaceNativeLanAiSearchCallbackMethod2? = null,
     @JvmField internal var `uniffiFree`: UniffiCallbackInterfaceFree? = null,
 ) : Structure() {
     class UniffiByValue(
         `onAiPromptSubmitted`: UniffiCallbackInterfaceNativeLanAiSearchCallbackMethod0? = null,
-        `onAiCandidateSelected`: UniffiCallbackInterfaceNativeLanAiSearchCallbackMethod1? = null,
+        `onAiNextBatchRequested`: UniffiCallbackInterfaceNativeLanAiSearchCallbackMethod1? = null,
+        `onAiCandidateSelected`: UniffiCallbackInterfaceNativeLanAiSearchCallbackMethod2? = null,
         `uniffiFree`: UniffiCallbackInterfaceFree? = null,
-    ): UniffiVTableCallbackInterfaceNativeLanAiSearchCallback(`onAiPromptSubmitted`,`onAiCandidateSelected`,`uniffiFree`,), Structure.ByValue
+    ): UniffiVTableCallbackInterfaceNativeLanAiSearchCallback(`onAiPromptSubmitted`,`onAiNextBatchRequested`,`onAiCandidateSelected`,`uniffiFree`,), Structure.ByValue
 
    internal fun uniffiSetValue(other: UniffiVTableCallbackInterfaceNativeLanAiSearchCallback) {
         `onAiPromptSubmitted` = other.`onAiPromptSubmitted`
+        `onAiNextBatchRequested` = other.`onAiNextBatchRequested`
         `onAiCandidateSelected` = other.`onAiCandidateSelected`
         `uniffiFree` = other.`uniffiFree`
     }
@@ -930,6 +936,7 @@ internal open class UniffiVTableCallbackInterfaceNativeSpiderCallback(
 
 
 
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -971,7 +978,7 @@ internal interface UniffiLib : Library {
     ): Byte
     fun uniffi_auv_core_ffi_fn_method_auvnativecore_ai_save_provider_config_json(`ptr`: Pointer,`configJson`: RustBuffer.ByValue,`deviceJson`: RustBuffer.ByValue,`syncProvider`: RustBuffer.ByValue,`groupId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    fun uniffi_auv_core_ffi_fn_method_auvnativecore_ai_smart_search_json(`ptr`: Pointer,`deviceJson`: RustBuffer.ByValue,`prompt`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    fun uniffi_auv_core_ffi_fn_method_auvnativecore_ai_smart_search_json(`ptr`: Pointer,`deviceJson`: RustBuffer.ByValue,`prompt`: RustBuffer.ByValue,`excludeTitlesJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_auv_core_ffi_fn_method_auvnativecore_ai_sync_vault_now_json(`ptr`: Pointer,`provider`: RustBuffer.ByValue,`deviceJson`: RustBuffer.ByValue,`groupId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1287,6 +1294,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_auv_core_ffi_checksum_method_nativelanaisearchcallback_on_ai_prompt_submitted(
     ): Short
+    fun uniffi_auv_core_ffi_checksum_method_nativelanaisearchcallback_on_ai_next_batch_requested(
+    ): Short
     fun uniffi_auv_core_ffi_checksum_method_nativelanaisearchcallback_on_ai_candidate_selected(
     ): Short
     fun uniffi_auv_core_ffi_checksum_method_nativelanpushcallback_on_config_pushed(
@@ -1336,7 +1345,7 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_ai_save_provider_config_json() != 38601.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_ai_smart_search_json() != 37409.toShort()) {
+    if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_ai_smart_search_json() != 56538.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_auv_core_ffi_checksum_method_auvnativecore_ai_sync_vault_now_json() != 49636.toShort()) {
@@ -1477,7 +1486,10 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_auv_core_ffi_checksum_method_nativelanaisearchcallback_on_ai_prompt_submitted() != 57472.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_auv_core_ffi_checksum_method_nativelanaisearchcallback_on_ai_candidate_selected() != 21726.toShort()) {
+    if (lib.uniffi_auv_core_ffi_checksum_method_nativelanaisearchcallback_on_ai_next_batch_requested() != 51819.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_auv_core_ffi_checksum_method_nativelanaisearchcallback_on_ai_candidate_selected() != 28828.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_auv_core_ffi_checksum_method_nativelanpushcallback_on_config_pushed() != 47944.toShort()) {
@@ -1870,7 +1882,7 @@ public interface AuvNativeCoreInterface {
     
     fun `aiSaveProviderConfigJson`(`configJson`: kotlin.String, `deviceJson`: kotlin.String, `syncProvider`: kotlin.String, `groupId`: kotlin.String): kotlin.String
     
-    fun `aiSmartSearchJson`(`deviceJson`: kotlin.String, `prompt`: kotlin.String): kotlin.String
+    fun `aiSmartSearchJson`(`deviceJson`: kotlin.String, `prompt`: kotlin.String, `excludeTitlesJson`: kotlin.String): kotlin.String
     
     fun `aiSyncVaultNowJson`(`provider`: kotlin.String, `deviceJson`: kotlin.String, `groupId`: kotlin.String): kotlin.String
     
@@ -2129,12 +2141,12 @@ open class AuvNativeCore: Disposable, AutoCloseable, AuvNativeCoreInterface {
     
 
     
-    @Throws(NativeCoreException::class)override fun `aiSmartSearchJson`(`deviceJson`: kotlin.String, `prompt`: kotlin.String): kotlin.String {
+    @Throws(NativeCoreException::class)override fun `aiSmartSearchJson`(`deviceJson`: kotlin.String, `prompt`: kotlin.String, `excludeTitlesJson`: kotlin.String): kotlin.String {
             return FfiConverterString.lift(
     callWithPointer {
     uniffiRustCallWithError(NativeCoreException) { _status ->
     UniffiLib.INSTANCE.uniffi_auv_core_ffi_fn_method_auvnativecore_ai_smart_search_json(
-        it, FfiConverterString.lower(`deviceJson`),FfiConverterString.lower(`prompt`),_status)
+        it, FfiConverterString.lower(`deviceJson`),FfiConverterString.lower(`prompt`),FfiConverterString.lower(`excludeTitlesJson`),_status)
 }
     }
     )
@@ -2980,6 +2992,8 @@ public interface NativeLanAiSearchCallback {
     
     fun `onAiPromptSubmitted`(`seq`: kotlin.ULong, `prompt`: kotlin.String)
     
+    fun `onAiNextBatchRequested`(`seq`: kotlin.ULong)
+    
     fun `onAiCandidateSelected`(`title`: kotlin.String)
     
     companion object
@@ -3033,7 +3047,19 @@ internal object uniffiCallbackInterfaceNativeLanAiSearchCallback {
             uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
         }
     }
-    internal object `onAiCandidateSelected`: UniffiCallbackInterfaceNativeLanAiSearchCallbackMethod1 {
+    internal object `onAiNextBatchRequested`: UniffiCallbackInterfaceNativeLanAiSearchCallbackMethod1 {
+        override fun callback(`uniffiHandle`: Long,`seq`: Long,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeNativeLanAiSearchCallback.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onAiNextBatchRequested`(
+                    FfiConverterULong.lift(`seq`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+    internal object `onAiCandidateSelected`: UniffiCallbackInterfaceNativeLanAiSearchCallbackMethod2 {
         override fun callback(`uniffiHandle`: Long,`title`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
             val uniffiObj = FfiConverterTypeNativeLanAiSearchCallback.handleMap.get(uniffiHandle)
             val makeCall = { ->
@@ -3054,6 +3080,7 @@ internal object uniffiCallbackInterfaceNativeLanAiSearchCallback {
 
     internal var vtable = UniffiVTableCallbackInterfaceNativeLanAiSearchCallback.UniffiByValue(
         `onAiPromptSubmitted`,
+        `onAiNextBatchRequested`,
         `onAiCandidateSelected`,
         uniffiFree,
     )

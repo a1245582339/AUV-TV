@@ -14,6 +14,7 @@ const VIEW_TITLES: Record<AppRouteView, string> = {
   vod: DEFAULT_DOCUMENT_TITLE,
   live: `电视直播 — ${SITE_BRAND_NAME}`,
   search: `全站搜索 — ${SITE_BRAND_NAME}`,
+  ai: `AI 找片 — ${SITE_BRAND_NAME}`,
   history: `观看历史 — ${SITE_BRAND_NAME}`,
   settings: `设置与数据源 — ${SITE_BRAND_NAME}`,
   admin: `管理控制台 — ${SITE_BRAND_NAME}`,

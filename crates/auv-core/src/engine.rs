@@ -1,5 +1,5 @@
 use crate::ai_search::{
-    ai_smart_search, has_local_ai_provider_config, AiSmartSearchResult,
+    ai_smart_search_with_options, has_local_ai_provider_config, AiSmartSearchResult,
 };
 use crate::ai_vault::{AiProviderConfig, AiVaultStatusSummary};
 use crate::cloud_auth;
@@ -2225,12 +2225,15 @@ impl AuvEngine {
         &self,
         self_device: &SyncedDeviceInfo,
         user_prompt: &str,
+        exclude_titles: &[String],
     ) -> AuvResult<AiSmartSearchResult> {
-        ai_smart_search(
+        ai_smart_search_with_options(
             self.ai_transport.as_ref(),
+            Some(self.transport.as_ref()),
             self.store.as_ref(),
             self_device,
             user_prompt,
+            exclude_titles,
         )
         .await
     }

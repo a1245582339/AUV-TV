@@ -102,6 +102,7 @@ pub trait NativeLanPushCallback: Send + Sync {
 #[uniffi::export(callback_interface)]
 pub trait NativeLanAiSearchCallback: Send + Sync {
     fn on_ai_prompt_submitted(&self, seq: u64, prompt: String);
+    fn on_ai_next_batch_requested(&self, seq: u64);
     fn on_ai_candidate_selected(&self, title: String);
 }
 
@@ -251,6 +252,9 @@ impl AuvNativeCore {
                 Arc::new(move |event| match event {
                     LanAiSearchEvent::PromptSubmitted { seq, prompt } => {
                         cb_arc.on_ai_prompt_submitted(seq, prompt);
+                    }
+                    LanAiSearchEvent::NextBatchRequested { seq } => {
+                        cb_arc.on_ai_next_batch_requested(seq);
                     }
                     LanAiSearchEvent::CandidateSelected { title } => {
                         cb_arc.on_ai_candidate_selected(title.unwrap_or_default());
@@ -816,14 +820,22 @@ impl AuvNativeCore {
         &self,
         device_json: String,
         prompt: String,
+        exclude_titles_json: String,
     ) -> Result<String, NativeCoreError> {
         let device: SyncedDeviceInfo =
             serde_json::from_str(&device_json).map_err(|e| NativeCoreError::Failure {
                 reason: e.to_string(),
             })?;
-        let res = self
-            .runtime
-            .block_on(self.engine.ai_smart_search(&device, &prompt))?;
+        let exclude_titles: Vec<String> = if exclude_titles_json.trim().is_empty() {
+            Vec::new()
+        } else {
+            serde_json::from_str(&exclude_titles_json).unwrap_or_default()
+        };
+        let res = self.runtime.block_on(self.engine.ai_smart_search(
+            &device,
+            &prompt,
+            &exclude_titles,
+        ))?;
         to_json(&res)
     }
 }
