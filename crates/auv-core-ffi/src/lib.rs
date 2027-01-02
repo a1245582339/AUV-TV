@@ -551,7 +551,11 @@ impl AuvNativeCore {
         device_json: String,
         local_state_json: String,
     ) -> Result<String, NativeCoreError> {
-        let p = parse_provider(&provider)?;
+        let p = if provider.trim().is_empty() {
+            None
+        } else {
+            Some(parse_provider(&provider)?)
+        };
         let device: SyncedDeviceInfo =
             serde_json::from_str(&device_json).map_err(|e| NativeCoreError::Failure {
                 reason: e.to_string(),
@@ -575,7 +579,11 @@ impl AuvNativeCore {
         code: String,
         group_id: String,
     ) -> Result<String, NativeCoreError> {
-        let p = parse_provider(&provider)?;
+        let p = if provider.trim().is_empty() {
+            None
+        } else {
+            Some(parse_provider(&provider)?)
+        };
         let res = self.runtime.block_on(
             self.engine
                 .sync_poll_netdisk_pairing_status(p, &code, &group_id),
@@ -591,7 +599,11 @@ impl AuvNativeCore {
         local_state_json: String,
         overwrite_source_conflict: bool,
     ) -> Result<String, NativeCoreError> {
-        let p = parse_provider(&provider)?;
+        let p = if provider.trim().is_empty() {
+            None
+        } else {
+            Some(parse_provider(&provider)?)
+        };
         let device: SyncedDeviceInfo =
             serde_json::from_str(&device_json).map_err(|e| NativeCoreError::Failure {
                 reason: e.to_string(),

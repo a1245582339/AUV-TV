@@ -225,6 +225,19 @@ export interface EncryptedAiKeyEnvelope {
   updatedAt: number;
 }
 
+export interface EncryptedPairBootstrapEnvelope {
+  sessionId: string;
+  recipientDeviceId: string;
+  recipientEncPublicKey: string;
+  ephemeralPublicKey: string; // Base64 65-byte raw P-256
+  iv: string; // Base64 12-byte AES-GCM IV
+  ciphertext: string; // Base64 AES-256-GCM ciphertext || 16-byte tag
+  authorDeviceId: string;
+  authorSignPublicKey: string;
+  authorSignature: string; // Base64 64-byte ECDSA-P256-SHA256
+  createdAt: number;
+}
+
 export interface SignedAiClearNotice {
   groupId: string;
   authorDeviceId: string;
@@ -676,6 +689,238 @@ export async function derivePairProofKeyHex(params: {
   const salt = `AUV-PAIR-PROOF-KEY-V1|${params.pairSalt}|${params.sessionId}`;
   const derived = await pbkdf2Sha256(params.code.trim(), salt);
   return bytesToHex(derived);
+}
+
+export async function derivePairRelayLookupIdHex(code: string): Promise<string> {
+  const derived = await pbkdf2Sha256(code.trim(), 'AUV-PAIR-RELAY-LOOKUP-V1');
+  return bytesToHex(derived);
+}
+
+async function derivePairBundleAesKey(
+  ephemeralPubRaw: Uint8Array,
+  recipientPubRaw: Uint8Array,
+  sharedSecret32B: Uint8Array,
+  proofKeyBytes: Uint8Array
+): Promise<CryptoKey> {
+  const subtle = getSubtle();
+  const domain = textEncoder.encode('AUV-PAIR-BUNDLE-WRAP-V1\0');
+  const kdfInput = new Uint8Array(
+    domain.byteLength +
+      ephemeralPubRaw.byteLength +
+      recipientPubRaw.byteLength +
+      sharedSecret32B.byteLength +
+      proofKeyBytes.byteLength
+  );
+  let off = 0;
+  kdfInput.set(domain, off);
+  off += domain.byteLength;
+  kdfInput.set(ephemeralPubRaw, off);
+  off += ephemeralPubRaw.byteLength;
+  kdfInput.set(recipientPubRaw, off);
+  off += recipientPubRaw.byteLength;
+  kdfInput.set(sharedSecret32B, off);
+  off += sharedSecret32B.byteLength;
+  kdfInput.set(proofKeyBytes, off);
+
+  const keyBytes = await subtle.digest('SHA-256', asBuf(kdfInput));
+  return subtle.importKey('raw', keyBytes, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+}
+
+function buildPairBundleAad(
+  sessionId: string,
+  recipientDeviceId: string,
+  recipientEncPublicKey: string
+): Uint8Array {
+  return textEncoder.encode(
+    `AUV-PAIR-BUNDLE-AAD-V1|${sessionId}|${recipientDeviceId}|${recipientEncPublicKey}`
+  );
+}
+
+function buildPairBundleSignMessage(params: {
+  sessionId: string;
+  recipientDeviceId: string;
+  recipientEncPublicKey: string;
+  ephemeralPublicKey: string;
+  iv: string;
+  ciphertext: string;
+  authorDeviceId: string;
+  authorSignPublicKey: string;
+  createdAt: number;
+}): string {
+  return `AUV-PAIR-BUNDLE-SIG-V1|${params.sessionId}|${params.recipientDeviceId}|${params.recipientEncPublicKey}|${params.ephemeralPublicKey}|${params.iv}|${params.ciphertext}|${params.authorDeviceId}|${params.authorSignPublicKey}|${params.createdAt}`;
+}
+
+export async function sealPairBootstrapEnvelope(params: {
+  sessionId: string;
+  proofKeyHex: string;
+  authorIdentity: LocalDeviceCryptoIdentity;
+  recipientDeviceId: string;
+  recipientEncPublicKey: string;
+  plaintextJson: string;
+  now?: number;
+}): Promise<EncryptedPairBootstrapEnvelope> {
+  const subtle = getSubtle();
+  const proofKeyBytes = hexToBytes(params.proofKeyHex.trim());
+  const recipientPubRaw = base64ToBytes(params.recipientEncPublicKey);
+  if (recipientPubRaw.byteLength !== 65 || recipientPubRaw[0] !== 0x04) {
+    throw new Error('Invalid recipient P-256 encryption public key');
+  }
+
+  const recipientPubKey = await subtle.importKey(
+    'raw',
+    asBuf(recipientPubRaw),
+    { name: 'ECDH', namedCurve: 'P-256' },
+    false,
+    []
+  );
+  const ephPair = await subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, [
+    'deriveBits',
+  ]);
+  const ephPubRaw = new Uint8Array(await subtle.exportKey('raw', ephPair.publicKey));
+  const sharedBits = new Uint8Array(
+    await subtle.deriveBits({ name: 'ECDH', public: recipientPubKey }, ephPair.privateKey, 256)
+  );
+  const aesKey = await derivePairBundleAesKey(
+    ephPubRaw,
+    recipientPubRaw,
+    sharedBits,
+    proofKeyBytes
+  );
+
+  const ivBytes = randomBytes(12);
+  const aad = buildPairBundleAad(
+    params.sessionId,
+    params.recipientDeviceId,
+    params.recipientEncPublicKey
+  );
+  const plaintext = textEncoder.encode(params.plaintextJson);
+  const encryptedBuf = await subtle.encrypt(
+    { name: 'AES-GCM', iv: asBuf(ivBytes), additionalData: asBuf(aad), tagLength: 128 },
+    aesKey,
+    asBuf(plaintext)
+  );
+
+  const ephemeralPublicKey = bytesToBase64(ephPubRaw);
+  const iv = bytesToBase64(ivBytes);
+  const ciphertext = bytesToBase64(new Uint8Array(encryptedBuf));
+  const createdAt = Math.max(1, Math.round(params.now ?? Date.now()));
+
+  const signMsg = buildPairBundleSignMessage({
+    sessionId: params.sessionId,
+    recipientDeviceId: params.recipientDeviceId,
+    recipientEncPublicKey: params.recipientEncPublicKey,
+    ephemeralPublicKey,
+    iv,
+    ciphertext,
+    authorDeviceId: params.authorIdentity.deviceId,
+    authorSignPublicKey: params.authorIdentity.signPublicKey,
+    createdAt,
+  });
+  const authorSignature = await signMessageP256(
+    params.authorIdentity.signPrivateKeyPkcs8,
+    textEncoder.encode(signMsg)
+  );
+
+  return {
+    sessionId: params.sessionId,
+    recipientDeviceId: params.recipientDeviceId,
+    recipientEncPublicKey: params.recipientEncPublicKey,
+    ephemeralPublicKey,
+    iv,
+    ciphertext,
+    authorDeviceId: params.authorIdentity.deviceId,
+    authorSignPublicKey: params.authorIdentity.signPublicKey,
+    authorSignature,
+    createdAt,
+  };
+}
+
+export async function openPairBootstrapEnvelope(params: {
+  expectedSessionId: string;
+  proofKeyHex: string;
+  recipientIdentity: LocalDeviceCryptoIdentity;
+  envelope: EncryptedPairBootstrapEnvelope;
+  expectedAuthorSignPublicKey: string;
+}): Promise<string | null> {
+  const { envelope, recipientIdentity } = params;
+  if (
+    !envelope ||
+    envelope.sessionId !== params.expectedSessionId ||
+    envelope.recipientDeviceId !== recipientIdentity.deviceId ||
+    envelope.recipientEncPublicKey !== recipientIdentity.encPublicKey ||
+    envelope.authorSignPublicKey !== params.expectedAuthorSignPublicKey
+  ) {
+    return null;
+  }
+
+  const signMsg = buildPairBundleSignMessage({
+    sessionId: envelope.sessionId,
+    recipientDeviceId: envelope.recipientDeviceId,
+    recipientEncPublicKey: envelope.recipientEncPublicKey,
+    ephemeralPublicKey: envelope.ephemeralPublicKey,
+    iv: envelope.iv,
+    ciphertext: envelope.ciphertext,
+    authorDeviceId: envelope.authorDeviceId,
+    authorSignPublicKey: envelope.authorSignPublicKey,
+    createdAt: envelope.createdAt,
+  });
+  if (
+    !(await verifySignatureP256(
+      envelope.authorSignPublicKey,
+      textEncoder.encode(signMsg),
+      envelope.authorSignature
+    ))
+  ) {
+    return null;
+  }
+
+  try {
+    const subtle = getSubtle();
+    const proofKeyBytes = hexToBytes(params.proofKeyHex.trim());
+    const ephPubRaw = base64ToBytes(envelope.ephemeralPublicKey);
+    const recipientPubRaw = base64ToBytes(recipientIdentity.encPublicKey);
+    if (ephPubRaw.byteLength !== 65 || ephPubRaw[0] !== 0x04) return null;
+
+    const [ephPubKey, recipientPrivKey] = await Promise.all([
+      subtle.importKey('raw', asBuf(ephPubRaw), { name: 'ECDH', namedCurve: 'P-256' }, false, []),
+      subtle.importKey(
+        'pkcs8',
+        asBuf(base64ToBytes(recipientIdentity.encPrivateKeyPkcs8)),
+        { name: 'ECDH', namedCurve: 'P-256' },
+        false,
+        ['deriveBits']
+      ),
+    ]);
+
+    const sharedBits = new Uint8Array(
+      await subtle.deriveBits({ name: 'ECDH', public: ephPubKey }, recipientPrivKey, 256)
+    );
+    const aesKey = await derivePairBundleAesKey(
+      ephPubRaw,
+      recipientPubRaw,
+      sharedBits,
+      proofKeyBytes
+    );
+    const aad = buildPairBundleAad(
+      envelope.sessionId,
+      envelope.recipientDeviceId,
+      envelope.recipientEncPublicKey
+    );
+
+    const plainBuf = await subtle.decrypt(
+      {
+        name: 'AES-GCM',
+        iv: asBuf(base64ToBytes(envelope.iv)),
+        additionalData: asBuf(aad),
+        tagLength: 128,
+      },
+      aesKey,
+      asBuf(base64ToBytes(envelope.ciphertext))
+    );
+    return textDecoder.decode(new Uint8Array(plainBuf));
+  } catch {
+    return null;
+  }
 }
 
 export async function computePairClaimProofHex(params: {

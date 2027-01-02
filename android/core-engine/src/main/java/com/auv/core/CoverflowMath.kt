@@ -24,6 +24,24 @@ data class CoverflowSlotPose(
 )
 
 /**
+ * Continuously interpolated 3D pose driven by a single float carousel position so all cards can
+ * update strictly inside Compose Draw phase (`graphicsLayer`) with zero per-frame recomposition.
+ */
+data class CoverflowContinuousPose(
+    val fractionalOffset: Float,
+    val visible: Boolean,
+    val zIndex: Float,
+    val translationXDp: Float,
+    val translationYDp: Float,
+    val scale: Float,
+    val rotationYDeg: Float,
+    val hingeRollDeg: Float,
+    val alpha: Float,
+    val dimOverlayAlpha: Float,
+    val captionAlpha: Float,
+)
+
+/**
  * Animated 3D frame produced by combining a card's resting [CoverflowSlotPose] with its
  * elevated, per-card-angled face-up fold-down entrance arc (`progress` in `0f..1f`).
  */
@@ -54,6 +72,74 @@ object CoverflowMath {
         if (diff > half) diff -= total
         if (diff < -half) diff += total
         return diff
+    }
+
+    /**
+     * Shortest signed fractional circular distance from continuous [activePosition] to [index]
+     * in `[-total / 2f, +total / 2f]`.
+     */
+    fun circularFractionalOffset(index: Int, activePosition: Float, total: Int): Float {
+        if (total <= 1) return 0f
+        val totalF = total.toFloat()
+        val safeActive = ((activePosition % totalF) + totalF) % totalF
+        var diff = index.toFloat() - safeActive
+        val half = totalF * 0.5f
+        if (diff > half) diff -= totalF
+        if (diff < -half) diff += totalF
+        return diff
+    }
+
+    /**
+     * Resolves an unbounded target carousel position closest to [currentPosition] around the ring
+     * of [total] slides so wrap-around steps (`last -> 0` or `0 -> last`) glide forward/backward
+     * by 1 slot instead of rewinding across the deck.
+     */
+    fun shortestTargetPosition(currentPosition: Float, targetIndex: Int, total: Int): Float {
+        if (total <= 1) return 0f
+        val totalF = total.toFloat()
+        val safeTarget = ((targetIndex % total) + total) % total
+        val wrappedCurrent = ((currentPosition % totalF) + totalF) % totalF
+        var delta = safeTarget.toFloat() - wrappedCurrent
+        val half = totalF * 0.5f
+        if (delta > half) delta -= totalF
+        if (delta < -half) delta += totalF
+        return currentPosition + delta
+    }
+
+    private fun lerpFloat(a: Float, b: Float, t: Float): Float = a + (b - a) * t
+
+    /**
+     * Smoothly interpolates [resolveSlotPose] for any fractional offset during a Coverflow transition.
+     */
+    fun resolveContinuousPose(
+        fractionalOffset: Float,
+        fiveCardMode: Boolean,
+        spreadX1Dp: Float,
+        spreadX2Dp: Float,
+    ): CoverflowContinuousPose {
+        val maxVisible = if (fiveCardMode) 3f else 2f
+        val clamped = fractionalOffset.coerceIn(-3f, 3f)
+        val lowSlot = kotlin.math.floor(clamped.toDouble()).toInt()
+        val highSlot = kotlin.math.ceil(clamped.toDouble()).toInt()
+        val t = (clamped - lowSlot.toFloat()).coerceIn(0f, 1f)
+        val low = resolveSlotPose(lowSlot, fiveCardMode, spreadX1Dp, spreadX2Dp)
+        val high = if (highSlot == lowSlot) low else resolveSlotPose(highSlot, fiveCardMode, spreadX1Dp, spreadX2Dp)
+        val alpha = lerpFloat(low.alpha, high.alpha, t)
+        val absOff = abs(fractionalOffset)
+        val captionAlpha = (1f - (absOff / 0.52f)).coerceIn(0f, 1f)
+        return CoverflowContinuousPose(
+            fractionalOffset = fractionalOffset,
+            visible = absOff < maxVisible && alpha > 0.004f,
+            zIndex = (5f - absOff).coerceAtLeast(0.5f),
+            translationXDp = lerpFloat(low.translationXDp, high.translationXDp, t),
+            translationYDp = lerpFloat(low.translationYDp, high.translationYDp, t),
+            scale = lerpFloat(low.scale, high.scale, t),
+            rotationYDeg = lerpFloat(low.rotationYDeg, high.rotationYDeg, t),
+            hingeRollDeg = lerpFloat(low.hingeRollDeg, high.hingeRollDeg, t),
+            alpha = alpha,
+            dimOverlayAlpha = lerpFloat(low.dimOverlayAlpha, high.dimOverlayAlpha, t),
+            captionAlpha = captionAlpha,
+        )
     }
 
     /**

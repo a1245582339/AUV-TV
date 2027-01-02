@@ -281,21 +281,158 @@ pub struct ResolvedStream {
     pub subtitles: Vec<ExternalSubtitle>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudCredentials {
+    #[serde(default)]
     pub quark_cookie: String,
+    #[serde(default)]
     pub quark_nickname: Option<String>,
+    #[serde(default)]
     pub uc_cookie: String,
+    #[serde(default)]
     pub uc_nickname: Option<String>,
+    #[serde(default)]
     pub ali_refresh_token: String,
+    #[serde(default)]
     pub ali_nickname: Option<String>,
+    #[serde(default)]
     pub baidu_cookie: String,
+    #[serde(default)]
     pub baidu_nickname: Option<String>,
+    #[serde(default)]
     pub pan123_token: String,
+    #[serde(default)]
     pub pan123_nickname: Option<String>,
+    #[serde(default)]
     pub bili_cookie: String,
+    #[serde(default)]
     pub bili_nickname: Option<String>,
+}
+
+impl CloudCredentials {
+    pub fn has_any_logged_in(&self) -> bool {
+        !self.quark_cookie.trim().is_empty()
+            || !self.uc_cookie.trim().is_empty()
+            || !self.ali_refresh_token.trim().is_empty()
+            || !self.baidu_cookie.trim().is_empty()
+            || !self.pan123_token.trim().is_empty()
+            || !self.bili_cookie.trim().is_empty()
+    }
+
+    pub fn is_sync_provider_logged_in(&self, provider: CloudProvider) -> bool {
+        match provider {
+            CloudProvider::Quark => !self.quark_cookie.trim().is_empty(),
+            CloudProvider::Uc => !self.uc_cookie.trim().is_empty(),
+            CloudProvider::Ali => !self.ali_refresh_token.trim().is_empty(),
+            CloudProvider::Baidu => !self.baidu_cookie.trim().is_empty(),
+            CloudProvider::Pan123 => !self.pan123_token.trim().is_empty(),
+            CloudProvider::Bili => false,
+        }
+    }
+
+    pub fn first_logged_in_sync_provider(&self) -> Option<CloudProvider> {
+        [
+            CloudProvider::Quark,
+            CloudProvider::Uc,
+            CloudProvider::Ali,
+            CloudProvider::Baidu,
+            CloudProvider::Pan123,
+        ]
+        .into_iter()
+        .find(|p| self.is_sync_provider_logged_in(*p))
+    }
+
+    pub fn merged_with(&self, incoming: &CloudCredentials, prefer_incoming: bool) -> (Self, bool) {
+        fn pick(
+            local_tok: &str,
+            local_nick: &Option<String>,
+            rem_tok: &str,
+            rem_nick: &Option<String>,
+            prefer_incoming: bool,
+        ) -> (String, Option<String>) {
+            let l_ok = !local_tok.trim().is_empty();
+            let r_ok = !rem_tok.trim().is_empty();
+            match (l_ok, r_ok) {
+                (true, true) => {
+                    if prefer_incoming {
+                        (
+                            rem_tok.trim().to_string(),
+                            rem_nick.clone().or_else(|| local_nick.clone()),
+                        )
+                    } else {
+                        (
+                            local_tok.trim().to_string(),
+                            local_nick.clone().or_else(|| rem_nick.clone()),
+                        )
+                    }
+                }
+                (false, true) => (rem_tok.trim().to_string(), rem_nick.clone()),
+                (true, false) => (local_tok.trim().to_string(), local_nick.clone()),
+                (false, false) => (String::new(), None),
+            }
+        }
+
+        let (quark_cookie, quark_nickname) = pick(
+            &self.quark_cookie,
+            &self.quark_nickname,
+            &incoming.quark_cookie,
+            &incoming.quark_nickname,
+            prefer_incoming,
+        );
+        let (uc_cookie, uc_nickname) = pick(
+            &self.uc_cookie,
+            &self.uc_nickname,
+            &incoming.uc_cookie,
+            &incoming.uc_nickname,
+            prefer_incoming,
+        );
+        let (ali_refresh_token, ali_nickname) = pick(
+            &self.ali_refresh_token,
+            &self.ali_nickname,
+            &incoming.ali_refresh_token,
+            &incoming.ali_nickname,
+            prefer_incoming,
+        );
+        let (baidu_cookie, baidu_nickname) = pick(
+            &self.baidu_cookie,
+            &self.baidu_nickname,
+            &incoming.baidu_cookie,
+            &incoming.baidu_nickname,
+            prefer_incoming,
+        );
+        let (pan123_token, pan123_nickname) = pick(
+            &self.pan123_token,
+            &self.pan123_nickname,
+            &incoming.pan123_token,
+            &incoming.pan123_nickname,
+            prefer_incoming,
+        );
+        let (bili_cookie, bili_nickname) = pick(
+            &self.bili_cookie,
+            &self.bili_nickname,
+            &incoming.bili_cookie,
+            &incoming.bili_nickname,
+            prefer_incoming,
+        );
+
+        let next = Self {
+            quark_cookie,
+            quark_nickname,
+            uc_cookie,
+            uc_nickname,
+            ali_refresh_token,
+            ali_nickname,
+            baidu_cookie,
+            baidu_nickname,
+            pan123_token,
+            pan123_nickname,
+            bili_cookie,
+            bili_nickname,
+        };
+        let changed = &next != self;
+        (next, changed)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -2764,6 +2764,10 @@ export function setNetdiskSyncStorageAdapterForTest(adapter: NetdiskSyncFileAdap
   clearNetdiskSyncStorageCaches();
 }
 
+export function hasNetdiskSyncStorageAdapterOverrideForTest(): boolean {
+  return testAdapterOverride !== null;
+}
+
 export function getActiveNetdiskSyncStorageAdapter(): NetdiskSyncFileAdapter {
   return testAdapterOverride ?? defaultAdapter;
 }

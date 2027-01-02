@@ -359,13 +359,80 @@ export const MultiDeviceSyncCard: React.FC<MultiDeviceSyncCardProps> = ({
         )}
       </div>
 
-      {loggedInDrives.length === 0 ? (
+      <div className="tv-wechat-devices-stack" data-testid="sync-wechat-devices-layout">
+        <div className="tv-sync-card tv-my-devices-list-card">
+          <div className="tv-my-device-row" data-testid="sync-device-row-self">
+            <div className="tv-my-device-left">
+              <div className="tv-my-device-icon is-self">
+                {renderPlatformIcon(config.platform, 18)}
+              </div>
+              <div className="tv-my-device-meta">
+                <strong className="tv-my-device-name">{config.deviceName}</strong>
+                <span className="tv-my-device-sub" data-testid="sync-connection-status">
+                  {selfSubtitle}
+                </span>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              className="tv-pill-btn is-primary tv-my-device-code-btn"
+              data-testid="view-pair-code-btn"
+              onClick={() => setActiveModal('show-code')}
+            >
+              查看匹配码
+            </button>
+          </div>
+
+          {otherDevices.map((device) => (
+            <div
+              key={device.deviceId}
+              className="tv-my-device-row is-peer"
+              data-testid={`sync-device-row-${device.deviceId}`}
+            >
+              <div className="tv-my-device-left">
+                <div className="tv-my-device-icon">
+                  {renderPlatformIcon(device.platform, 18)}
+                </div>
+                <div className="tv-my-device-meta">
+                  <strong className="tv-my-device-name">{device.name}</strong>
+                  <span className="tv-my-device-sub">
+                    {formatPlatformSubtitle(device.platform)}
+                  </span>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                className="tv-my-device-unlink-btn"
+                data-testid={`unlink-device-btn-${device.deviceId}`}
+                disabled={removingDeviceId === device.deviceId}
+                onClick={() => void handleUnlinkOtherDevice(device)}
+              >
+                {removingDeviceId === device.deviceId ? '取消中…' : '取消关联'}
+              </button>
+            </div>
+          ))}
+        </div>
+
+        <button
+          type="button"
+          className="tv-sync-card tv-link-device-card-btn"
+          data-testid="link-device-btn"
+          onClick={() => setActiveModal('enter-code')}
+        >
+          <Link2 size={16} aria-hidden="true" />
+          <span>关联设备</span>
+        </button>
+      </div>
+
+      {loggedInDrives.length === 0 && (
         <div
           className="tv-sync-card tv-sync-onboarding-card"
           data-testid="sync-drive-login-guide"
         >
           <p className="tv-sync-onboarding-desc">
-            多端同步数据直接保存在您自己的个人网盘中，请选择一个网盘登录
+            登录个人网盘可开启多设备后台持续同步
           </p>
           <div className="tv-sync-drive-grid">
             {SYNC_DRIVE_PROVIDERS.map((provider) => (
@@ -385,13 +452,15 @@ export const MultiDeviceSyncCard: React.FC<MultiDeviceSyncCardProps> = ({
             ))}
           </div>
         </div>
-      ) : !activeDrive ? (
+      )}
+
+      {loggedInDrives.length > 0 && !activeDrive && (
         <div
           className="tv-sync-card tv-sync-onboarding-card"
           data-testid="sync-drive-select-guide"
         >
           <p className="tv-sync-onboarding-desc">
-            请选择一个已登录的网盘用于保存多端同步数据
+            选择一个已登录网盘用于后台持续同步
           </p>
           <div className="tv-sync-drive-grid">
             {loggedInDrives.map((provider) => {
@@ -450,78 +519,11 @@ export const MultiDeviceSyncCard: React.FC<MultiDeviceSyncCardProps> = ({
             </div>
           )}
         </div>
-      ) : (
-        <div className="tv-wechat-devices-stack" data-testid="sync-wechat-devices-layout">
-          <div className="tv-sync-card tv-my-devices-list-card">
-            <div className="tv-my-device-row" data-testid="sync-device-row-self">
-              <div className="tv-my-device-left">
-                <div className="tv-my-device-icon is-self">
-                  {renderPlatformIcon(config.platform, 18)}
-                </div>
-                <div className="tv-my-device-meta">
-                  <strong className="tv-my-device-name">{config.deviceName}</strong>
-                  <span className="tv-my-device-sub" data-testid="sync-connection-status">
-                    {selfSubtitle}
-                  </span>
-                </div>
-              </div>
-
-              <button
-                type="button"
-                className="tv-pill-btn is-primary tv-my-device-code-btn"
-                data-testid="view-pair-code-btn"
-                onClick={() => setActiveModal('show-code')}
-              >
-                查看匹配码
-              </button>
-            </div>
-
-            {otherDevices.map((device) => (
-              <div
-                key={device.deviceId}
-                className="tv-my-device-row is-peer"
-                data-testid={`sync-device-row-${device.deviceId}`}
-              >
-                <div className="tv-my-device-left">
-                  <div className="tv-my-device-icon">
-                    {renderPlatformIcon(device.platform, 18)}
-                  </div>
-                  <div className="tv-my-device-meta">
-                    <strong className="tv-my-device-name">{device.name}</strong>
-                    <span className="tv-my-device-sub">
-                      {formatPlatformSubtitle(device.platform)}
-                    </span>
-                  </div>
-                </div>
-
-                <button
-                  type="button"
-                  className="tv-my-device-unlink-btn"
-                  data-testid={`unlink-device-btn-${device.deviceId}`}
-                  disabled={removingDeviceId === device.deviceId}
-                  onClick={() => void handleUnlinkOtherDevice(device)}
-                >
-                  {removingDeviceId === device.deviceId ? '取消中…' : '取消关联'}
-                </button>
-              </div>
-            ))}
-          </div>
-
-          <button
-            type="button"
-            className="tv-sync-card tv-link-device-card-btn"
-            data-testid="link-device-btn"
-            onClick={() => setActiveModal('enter-code')}
-          >
-            <Link2 size={16} aria-hidden="true" />
-            <span>关联设备</span>
-          </button>
-        </div>
       )}
 
-      {activeModal === 'show-code' && activeDrive && (
+      {activeModal === 'show-code' && (
         <ShowPairingCodeModal
-          provider={activeDrive}
+          provider={activeDrive ?? undefined}
           onPaired={() => {
             refreshSnapshot();
             onSyncCompleted?.();
@@ -530,7 +532,7 @@ export const MultiDeviceSyncCard: React.FC<MultiDeviceSyncCardProps> = ({
           onClose={() => {
             setActiveModal('none');
             refreshSnapshot();
-            if (getNetdiskSyncConfig().groupId) {
+            if (getNetdiskSyncConfig().groupId && getNetdiskSyncConfig().syncDriveProvider) {
               void syncNow({ forceFullPull: false }).then(() => {
                 refreshSnapshot();
               });
@@ -539,9 +541,9 @@ export const MultiDeviceSyncCard: React.FC<MultiDeviceSyncCardProps> = ({
         />
       )}
 
-      {activeModal === 'enter-code' && activeDrive && (
+      {activeModal === 'enter-code' && (
         <EnterPairingCodeModal
-          provider={activeDrive}
+          provider={activeDrive ?? undefined}
           onPaired={() => {
             refreshSnapshot();
             onSyncCompleted?.();
@@ -584,16 +586,16 @@ export const MultiDeviceSyncCard: React.FC<MultiDeviceSyncCardProps> = ({
               </div>
               <div className="tv-sync-tips-body">
                 <p>
-                  「我的设备」通过将设备关联信息、订阅源、追更列表与观看历史安全保存在<strong>你自己的个人网盘</strong>中来实现多端同步。
+                  输入 6 位匹配码即可在设备间端到端加密同步订阅源、观看历史、追更记录、已登录网盘与 AI 模型配置。
                 </p>
                 <ol className="tv-sync-tips-steps">
                   <li>
-                    <strong>第一步：登录网盘</strong>
-                    <span>先选择一个常用网盘（支持夸克、UC、阿里、百度或 123 云盘）完成登录。</span>
+                    <strong>第一步：查看匹配码</strong>
+                    <span>在一台设备的「设置 → 我的设备」点击「查看匹配码」。</span>
                   </li>
                   <li>
-                    <strong>第二步：生成并输入匹配码</strong>
-                    <span>在另一台设备上登录同一个网盘，点击「关联设备」输入本机 6 位匹配码，即可完成多台设备关联与自动同步。</span>
+                    <strong>第二步：输入匹配码关联</strong>
+                    <span>在另一台设备点击「关联设备」输入 6 位数字即可同步；若任一设备已登录个人网盘，还会自动开启后续多端持续同步。</span>
                   </li>
                 </ol>
               </div>
@@ -869,7 +871,9 @@ export const ShowPairingCodeModal: React.FC<ShowPairingCodeModalProps> = ({
               {creating ? (
                 <div className="tv-sync-claiming-status" data-testid="create-pair-loading">
                   <div className="tv-mini-spinner" aria-hidden="true" />
-                  <span>正在同步到{provider ? getSyncDriveLabel(provider) : '个人网盘'}…</span>
+                  <span>
+                    {provider ? `正在生成匹配码并同步至${getSyncDriveLabel(provider)}…` : '正在生成匹配码…'}
+                  </span>
                 </div>
               ) : (
                 <div className="tv-pair-utility-row">
@@ -1324,8 +1328,8 @@ export const EnterPairingCodeModal: React.FC<EnterPairingCodeModalProps> = ({
 
               {showHowToTip && (
                 <div className="tv-pair-help-box" data-testid="how-to-find-pair-code-tip">
-                  <p>1. 两台设备均登录并选择同一个网盘</p>
-                  <p>2. 在原设备点击「查看匹配码」，将 6 位数字输入上方即可自动关联</p>
+                  <p>1. 打开另一台设备的「设置 → 我的设备」</p>
+                  <p>2. 点击「查看匹配码」，将显示的 6 位数字输入上方即可完成配置同步</p>
                 </div>
               )}
             </div>

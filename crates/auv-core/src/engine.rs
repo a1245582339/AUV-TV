@@ -37,8 +37,8 @@ use crate::probe::{
 };
 use crate::search::filter_and_rank_vod_items;
 use crate::sync::{
-    claim_netdisk_pairing_code, clear_and_sync_ai_provider_config, create_netdisk_pairing_code,
-    get_ai_vault_status, poll_netdisk_pairing_status, remove_netdisk_device,
+    claim_device_pairing_code, clear_and_sync_ai_provider_config, create_device_pairing_code,
+    get_ai_vault_status, poll_device_pairing_status, remove_netdisk_device,
     save_and_sync_ai_provider_config, sync_ai_vault_now, sync_netdisk_now,
     test_ai_provider_connection, AiConnectionTestResult, NetdiskPairingClaimResult,
     NetdiskPairingCreateResult, NetdiskPairingPollResult, NetdiskRemoveDeviceResult,
@@ -2094,25 +2094,25 @@ impl AuvEngine {
 
     pub async fn sync_create_netdisk_pairing_code(
         &self,
-        provider: CloudProvider,
+        provider: Option<CloudProvider>,
         self_device: &SyncedDeviceInfo,
         local_state: &SyncStateV2,
     ) -> AuvResult<NetdiskPairingCreateResult> {
         let enriched = self.enrich_state_with_local_health(local_state);
         let res =
-            create_netdisk_pairing_code(&self.netdisk, provider, self_device, &enriched).await?;
+            create_device_pairing_code(&self.netdisk, provider, self_device, &enriched).await?;
         self.absorb_state_health(&res.state);
         Ok(res)
     }
 
     pub async fn sync_poll_netdisk_pairing_status(
         &self,
-        provider: CloudProvider,
+        provider: Option<CloudProvider>,
         expected_code: &str,
         group_id: &str,
     ) -> AuvResult<NetdiskPairingPollResult> {
         let res =
-            poll_netdisk_pairing_status(&self.netdisk, provider, expected_code, group_id).await?;
+            poll_device_pairing_status(&self.netdisk, provider, expected_code, group_id).await?;
         if let Some(ref st) = res.state {
             self.absorb_state_health(st);
         }
@@ -2121,14 +2121,14 @@ impl AuvEngine {
 
     pub async fn sync_claim_netdisk_pairing_code(
         &self,
-        provider: CloudProvider,
+        provider: Option<CloudProvider>,
         raw_code: &str,
         self_device: &SyncedDeviceInfo,
         local_state: &SyncStateV2,
         overwrite_source_conflict: bool,
     ) -> AuvResult<NetdiskPairingClaimResult> {
         let enriched = self.enrich_state_with_local_health(local_state);
-        let res = claim_netdisk_pairing_code(
+        let res = claim_device_pairing_code(
             &self.netdisk,
             provider,
             raw_code,

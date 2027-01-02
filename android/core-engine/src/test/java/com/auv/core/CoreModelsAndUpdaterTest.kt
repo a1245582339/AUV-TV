@@ -1390,4 +1390,30 @@ class CoreModelsAndUpdaterTest {
         assertEquals("开端", roundTrip.selectedTitle)
         assertEquals(1, roundTrip.candidates.size)
     }
+
+    @Test
+    fun coverflowContinuousPose_interpolatesSmoothlyAndWrapsShortestRingArc() {
+        // Wrap-around from slide 6 -> slide 0 in a 7-card deck must advance +1f (to 7f), not rewind -6f
+        assertEquals(7f, CoverflowMath.shortestTargetPosition(currentPosition = 6f, targetIndex = 0, total = 7), 0.0001f)
+        // Reverse wrap-around from slide 0 -> slide 6 must step -1f
+        assertEquals(-1f, CoverflowMath.shortestTargetPosition(currentPosition = 0f, targetIndex = 6, total = 7), 0.0001f)
+        // Mid-flight rapid right tap from 6.4f -> target 1 advances +1.6f to 8.0f seamlessly
+        assertEquals(8f, CoverflowMath.shortestTargetPosition(currentPosition = 6.4f, targetIndex = 1, total = 7), 0.0001f)
+
+        assertEquals(0f, CoverflowMath.circularFractionalOffset(index = 0, activePosition = 7f, total = 7), 0.0001f)
+        assertEquals(0.5f, CoverflowMath.circularFractionalOffset(index = 1, activePosition = 0.5f, total = 7), 0.0001f)
+        assertEquals(-0.5f, CoverflowMath.circularFractionalOffset(index = 0, activePosition = 0.5f, total = 7), 0.0001f)
+
+        val center = CoverflowMath.resolveContinuousPose(0f, fiveCardMode = true, spreadX1Dp = 172f, spreadX2Dp = 308f)
+        assertEquals(0f, center.translationXDp, 0.001f)
+        assertEquals(1f, center.scale, 0.001f)
+        assertEquals(0f, center.rotationYDeg, 0.001f)
+        assertEquals(1f, center.captionAlpha, 0.001f)
+
+        val midRight = CoverflowMath.resolveContinuousPose(0.5f, fiveCardMode = true, spreadX1Dp = 172f, spreadX2Dp = 308f)
+        assertEquals(86f, midRight.translationXDp, 0.001f)
+        assertEquals(0.92f, midRight.scale, 0.001f)
+        assertEquals(-7f, midRight.rotationYDeg, 0.001f)
+        assertTrue(midRight.captionAlpha in 0.01f..0.15f)
+    }
 }

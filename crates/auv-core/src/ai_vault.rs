@@ -126,6 +126,22 @@ pub struct EncryptedAiKeyEnvelope {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct EncryptedPairBootstrapEnvelope {
+    pub session_id: String,
+    pub recipient_device_id: String,
+    pub recipient_enc_public_key: String,
+    pub ephemeral_public_key: String,
+    pub iv: String,
+    pub ciphertext: String,
+    pub author_device_id: String,
+    pub author_sign_public_key: String,
+    pub author_signature: String,
+    #[serde(default)]
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SignedAiClearNotice {
     pub group_id: String,
     pub author_device_id: String,
@@ -606,6 +622,228 @@ pub fn derive_pair_proof_key_hex(code: &str, pair_salt: &str, session_id: &str) 
         &mut out,
     );
     hex::encode(out)
+}
+
+pub fn derive_pair_relay_lookup_id_hex(code: &str) -> String {
+    let mut out = [0u8; 32];
+    pbkdf2_hmac::<Sha256>(
+        code.trim().as_bytes(),
+        b"AUV-PAIR-RELAY-LOOKUP-V1",
+        PBKDF2_PAIR_ITERATIONS,
+        &mut out,
+    );
+    hex::encode(out)
+}
+
+fn derive_pair_bundle_aes_key(
+    eph_pub_raw: &[u8],
+    recipient_pub_raw: &[u8],
+    shared_secret_32b: &[u8],
+    proof_key_bytes: &[u8],
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"AUV-PAIR-BUNDLE-WRAP-V1\0");
+    hasher.update(eph_pub_raw);
+    hasher.update(recipient_pub_raw);
+    hasher.update(shared_secret_32b);
+    hasher.update(proof_key_bytes);
+    let digest = hasher.finalize();
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&digest);
+    key
+}
+
+fn build_pair_bundle_aad(
+    session_id: &str,
+    recipient_device_id: &str,
+    recipient_enc_pub_b64: &str,
+) -> Vec<u8> {
+    format!(
+        "AUV-PAIR-BUNDLE-AAD-V1|{}|{}|{}",
+        session_id, recipient_device_id, recipient_enc_pub_b64
+    )
+    .into_bytes()
+}
+
+fn build_pair_bundle_sign_message(
+    session_id: &str,
+    recipient_device_id: &str,
+    recipient_enc_pub_b64: &str,
+    ephemeral_public_key: &str,
+    iv: &str,
+    ciphertext: &str,
+    author_device_id: &str,
+    author_sign_public_key: &str,
+    created_at: i64,
+) -> String {
+    format!(
+        "AUV-PAIR-BUNDLE-SIG-V1|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        session_id,
+        recipient_device_id,
+        recipient_enc_pub_b64,
+        ephemeral_public_key,
+        iv,
+        ciphertext,
+        author_device_id,
+        author_sign_public_key,
+        created_at
+    )
+}
+
+pub fn seal_pair_bootstrap_envelope(
+    session_id: &str,
+    proof_key_hex: &str,
+    author_identity: &LocalDeviceCryptoIdentity,
+    recipient_device_id: &str,
+    recipient_enc_pub_b64: &str,
+    plaintext_bytes: &[u8],
+    now_ms: i64,
+) -> AuvResult<EncryptedPairBootstrapEnvelope> {
+    let proof_key_bytes = hex::decode(proof_key_hex.trim())
+        .map_err(|e| AuvError::Parse(format!("Invalid proof key hex: {}", e)))?;
+    let recipient_pub_raw = decode_b64_flexible(recipient_enc_pub_b64)?;
+    if recipient_pub_raw.len() != 65 || recipient_pub_raw[0] != 0x04 {
+        return Err(AuvError::Parse(
+            "Invalid recipient P-256 encryption public key".to_string(),
+        ));
+    }
+    let recipient_pk = PublicKey::from_sec1_bytes(&recipient_pub_raw)
+        .map_err(|e| AuvError::Parse(format!("Invalid recipient EC point: {}", e)))?;
+
+    let eph_sk = SecretKey::random(&mut OsRng);
+    let eph_pk = eph_sk.public_key();
+    let eph_pub_point = EncodedPoint::from(&eph_pk);
+    let eph_pub_raw = eph_pub_point.as_bytes();
+
+    let shared = diffie_hellman(eph_sk.to_nonzero_scalar(), recipient_pk.as_affine());
+    let aes_key_bytes = derive_pair_bundle_aes_key(
+        eph_pub_raw,
+        &recipient_pub_raw,
+        shared.raw_secret_bytes().as_slice(),
+        &proof_key_bytes,
+    );
+
+    let cipher = Aes256Gcm::new_from_slice(&aes_key_bytes)
+        .map_err(|e| AuvError::Other(format!("AES-256-GCM init error: {}", e)))?;
+    let mut iv_bytes = [0u8; 12];
+    OsRng.fill_bytes(&mut iv_bytes);
+
+    let aad = build_pair_bundle_aad(session_id, recipient_device_id, recipient_enc_pub_b64);
+    let ciphertext_bytes = cipher
+        .encrypt(
+            Nonce::from_slice(&iv_bytes),
+            Payload {
+                msg: plaintext_bytes,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| AuvError::Other("AES-256-GCM encryption failed".to_string()))?;
+
+    let ephemeral_public_key = BASE64_STD.encode(eph_pub_raw);
+    let iv = BASE64_STD.encode(iv_bytes);
+    let ciphertext = BASE64_STD.encode(ciphertext_bytes);
+    let created_at = now_ms.max(1);
+
+    let sign_msg = build_pair_bundle_sign_message(
+        session_id,
+        recipient_device_id,
+        recipient_enc_pub_b64,
+        &ephemeral_public_key,
+        &iv,
+        &ciphertext,
+        &author_identity.device_id,
+        &author_identity.sign_public_key,
+        created_at,
+    );
+    let author_signature =
+        sign_message_p256(&author_identity.sign_private_scalar, sign_msg.as_bytes())?;
+
+    Ok(EncryptedPairBootstrapEnvelope {
+        session_id: session_id.to_string(),
+        recipient_device_id: recipient_device_id.to_string(),
+        recipient_enc_public_key: recipient_enc_pub_b64.to_string(),
+        ephemeral_public_key,
+        iv,
+        ciphertext,
+        author_device_id: author_identity.device_id.clone(),
+        author_sign_public_key: author_identity.sign_public_key.clone(),
+        author_signature,
+        created_at,
+    })
+}
+
+pub fn open_pair_bootstrap_envelope(
+    expected_session_id: &str,
+    proof_key_hex: &str,
+    recipient_identity: &LocalDeviceCryptoIdentity,
+    envelope: &EncryptedPairBootstrapEnvelope,
+    expected_author_sign_pub: &str,
+) -> Option<Vec<u8>> {
+    if envelope.session_id != expected_session_id
+        || envelope.recipient_device_id != recipient_identity.device_id
+        || envelope.recipient_enc_public_key != recipient_identity.enc_public_key
+        || envelope.author_sign_public_key != expected_author_sign_pub
+    {
+        return None;
+    }
+
+    let sign_msg = build_pair_bundle_sign_message(
+        &envelope.session_id,
+        &envelope.recipient_device_id,
+        &envelope.recipient_enc_public_key,
+        &envelope.ephemeral_public_key,
+        &envelope.iv,
+        &envelope.ciphertext,
+        &envelope.author_device_id,
+        &envelope.author_sign_public_key,
+        envelope.created_at,
+    );
+    if !verify_signature_p256(
+        &envelope.author_sign_public_key,
+        sign_msg.as_bytes(),
+        &envelope.author_signature,
+    ) {
+        return None;
+    }
+
+    let proof_key_bytes = hex::decode(proof_key_hex.trim()).ok()?;
+    let eph_pub_raw = decode_b64_flexible(&envelope.ephemeral_public_key).ok()?;
+    if eph_pub_raw.len() != 65 || eph_pub_raw[0] != 0x04 {
+        return None;
+    }
+    let eph_pk = PublicKey::from_sec1_bytes(&eph_pub_raw).ok()?;
+    let recipient_pub_raw = decode_b64_flexible(&recipient_identity.enc_public_key).ok()?;
+    let recipient_priv_bytes = decode_b64_flexible(&recipient_identity.enc_private_scalar).ok()?;
+    let recipient_sk = SecretKey::from_slice(&recipient_priv_bytes).ok()?;
+
+    let shared = diffie_hellman(recipient_sk.to_nonzero_scalar(), eph_pk.as_affine());
+    let aes_key_bytes = derive_pair_bundle_aes_key(
+        &eph_pub_raw,
+        &recipient_pub_raw,
+        shared.raw_secret_bytes().as_slice(),
+        &proof_key_bytes,
+    );
+
+    let iv_bytes = decode_b64_flexible(&envelope.iv).ok()?;
+    if iv_bytes.len() != 12 {
+        return None;
+    }
+    let ct_bytes = decode_b64_flexible(&envelope.ciphertext).ok()?;
+    let aad = build_pair_bundle_aad(
+        &envelope.session_id,
+        &envelope.recipient_device_id,
+        &envelope.recipient_enc_public_key,
+    );
+    let cipher = Aes256Gcm::new_from_slice(&aes_key_bytes).ok()?;
+    cipher
+        .decrypt(
+            Nonce::from_slice(&iv_bytes),
+            Payload {
+                msg: &ct_bytes,
+                aad: &aad,
+            },
+        )
+        .ok()
 }
 
 pub fn compute_pair_claim_proof_hex(

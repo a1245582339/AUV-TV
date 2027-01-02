@@ -2199,7 +2199,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                 throw ce
             } catch (t: Throwable) {
                 if (generatePairJob == thisJob) {
-                    _createPairError.value = friendlyError(t, "获取匹配码失败，请检查网盘登录状态或网络后重试")
+                    _createPairError.value = friendlyError(t, "获取匹配码失败，请检查网络连接后重试")
                 }
             } finally {
                 if (generatePairJob == thisJob) {
@@ -2218,7 +2218,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                 if (SyncClockAnchor.remainingSeconds(session.expiresAtMs) <= 0L) {
                     break
                 }
-                delay(3000L)
+                delay(1200L)
                 if (_pairingSession.value?.code != session.code) break
                 val outcome = runCatching { repo.pollPairingStatus(session.code, session.groupId) }.getOrNull()
                     ?: continue
@@ -2430,6 +2430,8 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
             }
             return
         }
+        _credentials.value = repo.getCredentials()
+        refreshSyncFlows()
         refreshHistoryAndFollowFlows()
         refreshAiVaultStatus()
         summary.vodUrlToReload?.let { applyVodSubscription(it, fromSync = true) }

@@ -1,6 +1,8 @@
 package com.auv.tv
 
+import android.content.Context
 import android.graphics.Bitmap
+import android.util.LruCache
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -32,8 +34,10 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.layout.ContentScale
@@ -47,11 +51,16 @@ import androidx.compose.ui.unit.min
 import androidx.compose.ui.unit.sp
 import androidx.core.graphics.drawable.toBitmap
 import coil.compose.AsyncImage
+import coil.imageLoader
 import coil.request.ImageRequest
+import coil.request.SuccessResult
+import com.auv.core.AmbientPalette
 import com.auv.core.AuvOfficialLinks
 import com.auv.core.PosterFallbackKind
 import com.auv.core.PosterFallbackResolver
 import com.auv.core.SyncDriveProvider
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * Unified poster renderer for 10ft Android TV:
@@ -66,6 +75,8 @@ fun TvPosterImage(
     modifier: Modifier = Modifier,
     contentScale: ContentScale = ContentScale.Crop,
     allowHardware: Boolean = true,
+    maxWidthPx: Int = 480,
+    maxHeightPx: Int = 720,
     onSuccessBitmap: ((Bitmap) -> Unit)? = null,
 ) {
     val hasValidUrl = remember(posterUrl) { PosterFallbackResolver.hasUsablePosterUrl(posterUrl) }
@@ -81,9 +92,14 @@ fun TvPosterImage(
             )
         }
         if (hasValidUrl && !imageFailed) {
-            val request = remember(posterUrl, allowHardware, onSuccessBitmap != null) {
+            val request = remember(posterUrl, allowHardware, maxWidthPx, maxHeightPx, onSuccessBitmap != null) {
                 ImageRequest.Builder(context)
                     .data(posterUrl)
+                    .apply {
+                        if (maxWidthPx > 0 && maxHeightPx > 0) {
+                            size(maxWidthPx, maxHeightPx)
+                        }
+                    }
                     .allowHardware(allowHardware && onSuccessBitmap == null)
                     .build()
             }
@@ -103,6 +119,136 @@ fun TvPosterImage(
                 modifier = Modifier.fillMaxSize(),
             )
         }
+    }
+}
+
+/**
+ * Downsampled pre-blurred bokeh texture + extracted ambient tint cached in RAM so Android TV
+ * never executes costly full-screen GPU `RenderEffect` Gaussian blur shaders during 60fps animations.
+ */
+internal data class TvPreblurredBackdrop(
+    val key: String,
+    val blurredBitmap: ImageBitmap?,
+    val ambientColor: Color,
+)
+
+internal object TvPreblurredBackdropCache {
+    private const val THUMB_W = 48
+    private const val THUMB_H = 72
+    private const val BLUR_RADIUS = 8
+
+    private val cache = object : LruCache<String, TvPreblurredBackdrop>(28) {}
+
+    fun peek(cacheKey: String): TvPreblurredBackdrop? = synchronized(cache) {
+        cache.get(cacheKey)
+    }
+
+    suspend fun loadOrCreate(
+        context: Context,
+        posterUrl: String,
+        fallbackSeed: String,
+    ): TvPreblurredBackdrop {
+        val cleanUrl = posterUrl.trim()
+        val cacheKey = if (cleanUrl.isNotEmpty()) cleanUrl else "seed::$fallbackSeed"
+        peek(cacheKey)?.let { return it }
+
+        val fallbackColor = Color(AmbientPalette.fallbackColorInt(fallbackSeed))
+        if (!PosterFallbackResolver.hasUsablePosterUrl(cleanUrl)) {
+            val fallbackEntry = TvPreblurredBackdrop(cacheKey, null, fallbackColor)
+            synchronized(cache) { cache.put(cacheKey, fallbackEntry) }
+            return fallbackEntry
+        }
+
+        val fetchedBitmap: Bitmap? = withContext(Dispatchers.IO) {
+            runCatching {
+                val req = ImageRequest.Builder(context)
+                    .data(cleanUrl)
+                    .size(THUMB_W, THUMB_H)
+                    .allowHardware(false)
+                    .build()
+                val res = context.imageLoader.execute(req)
+                if (res is SuccessResult) {
+                    res.drawable.toBitmap(THUMB_W, THUMB_H, Bitmap.Config.ARGB_8888)
+                } else {
+                    null
+                }
+            }.getOrNull()
+        }
+
+        val entry = withContext(Dispatchers.Default) {
+            if (fetchedBitmap == null) {
+                TvPreblurredBackdrop(cacheKey, null, fallbackColor)
+            } else {
+                val sampledColor = Color(AmbientPalette.extractAmbientColorInt(fetchedBitmap, fallbackSeed))
+                val blurred = createBoxBlurredBitmap(fetchedBitmap, radius = BLUR_RADIUS, passes = 2)
+                TvPreblurredBackdrop(cacheKey, blurred.asImageBitmap(), sampledColor)
+            }
+        }
+        synchronized(cache) {
+            cache.put(cacheKey, entry)
+        }
+        return entry
+    }
+
+    private fun createBoxBlurredBitmap(src: Bitmap, radius: Int, passes: Int): Bitmap {
+        val w = src.width.coerceAtLeast(2)
+        val h = src.height.coerceAtLeast(2)
+        val total = w * h
+        var pixels = IntArray(total)
+        var scratch = IntArray(total)
+        src.getPixels(pixels, 0, w, 0, 0, w, h)
+
+        val div = radius * 2 + 1
+        repeat(passes.coerceAtLeast(1)) {
+            // Horizontal pass
+            for (y in 0 until h) {
+                val rowOff = y * w
+                var rSum = 0
+                var gSum = 0
+                var bSum = 0
+                for (i in -radius..radius) {
+                    val px = pixels[rowOff + i.coerceIn(0, w - 1)]
+                    rSum += (px shr 16) and 0xFF
+                    gSum += (px shr 8) and 0xFF
+                    bSum += px and 0xFF
+                }
+                for (x in 0 until w) {
+                    scratch[rowOff + x] = (0xFF shl 24) or
+                        ((rSum / div) shl 16) or
+                        ((gSum / div) shl 8) or
+                        (bSum / div)
+                    val outPx = pixels[rowOff + (x - radius).coerceIn(0, w - 1)]
+                    val inPx = pixels[rowOff + (x + radius + 1).coerceIn(0, w - 1)]
+                    rSum += ((inPx shr 16) and 0xFF) - ((outPx shr 16) and 0xFF)
+                    gSum += ((inPx shr 8) and 0xFF) - ((outPx shr 8) and 0xFF)
+                    bSum += (inPx and 0xFF) - (outPx and 0xFF)
+                }
+            }
+            // Vertical pass
+            for (x in 0 until w) {
+                var rSum = 0
+                var gSum = 0
+                var bSum = 0
+                for (i in -radius..radius) {
+                    val px = scratch[i.coerceIn(0, h - 1) * w + x]
+                    rSum += (px shr 16) and 0xFF
+                    gSum += (px shr 8) and 0xFF
+                    bSum += px and 0xFF
+                }
+                for (y in 0 until h) {
+                    pixels[y * w + x] = (0xFF shl 24) or
+                        ((rSum / div) shl 16) or
+                        ((gSum / div) shl 8) or
+                        (bSum / div)
+                    val outPx = scratch[(y - radius).coerceIn(0, h - 1) * w + x]
+                    val inPx = scratch[(y + radius + 1).coerceIn(0, h - 1) * w + x]
+                    rSum += ((inPx shr 16) and 0xFF) - ((outPx shr 16) and 0xFF)
+                    gSum += ((inPx shr 8) and 0xFF) - ((outPx shr 8) and 0xFF)
+                    bSum += (inPx and 0xFF) - (outPx and 0xFF)
+                }
+            }
+        }
+        return Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888)
     }
 }
 

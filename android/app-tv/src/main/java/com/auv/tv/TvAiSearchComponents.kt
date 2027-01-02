@@ -98,7 +98,7 @@ internal fun TvAiDiscoverStage(vm: TvViewModel) {
     }
 
     if (!resultsPageOpen) {
-        Column(modifier = Modifier.fillMaxSize()) {
+        Column(modifier = Modifier.fillMaxSize().padding(top = 86.dp)) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()

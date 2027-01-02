@@ -527,6 +527,7 @@ data class PairingCodeSession(
     val stateVersion: Long = 0L,
     val devices: List<SyncedDeviceInfo> = emptyList(),
     val state: SyncStateV2? = null,
+    val syncedDriveProvider: String? = null,
 )
 
 @Serializable
@@ -540,6 +541,9 @@ data class NetdiskPairingPollResult(
     val stateVersion: Long = 0L,
     val devices: List<SyncedDeviceInfo> = emptyList(),
     val state: SyncStateV2? = null,
+    val syncedDriveProvider: String? = null,
+    val credentialsUpdated: Boolean = false,
+    val aiConfigUpdated: Boolean = false,
 )
 
 @Serializable
@@ -555,6 +559,9 @@ data class NetdiskPairingClaimResult(
     val stateVersion: Long = 0L,
     val devices: List<SyncedDeviceInfo> = emptyList(),
     val overwroteLocal: Boolean = false,
+    val syncedDriveProvider: String? = null,
+    val credentialsUpdated: Boolean = false,
+    val aiConfigUpdated: Boolean = false,
 )
 
 @Serializable

@@ -597,28 +597,28 @@ describe('upload-release-quark helpers', () => {
       if (u.endsWith('/main/versions.json')) {
         return new Response(
           JSON.stringify({
-            android: { version: '1.5.45', tag: 'android-v1.5.45' },
-            macos: { version: '1.5.45', tag: 'desktop-v1.5.45' },
-            windows: { version: '1.5.45', tag: 'desktop-v1.5.45' },
-            linux: { version: '1.5.45', tag: 'desktop-v1.5.45' },
+            android: { version: '99.0.1', tag: 'android-v99.0.1' },
+            macos: { version: '99.0.1', tag: 'desktop-v99.0.1' },
+            windows: { version: '99.0.1', tag: 'desktop-v99.0.1' },
+            linux: { version: '99.0.1', tag: 'desktop-v99.0.1' },
           }),
           { status: 200 }
         );
       }
-      if (u.includes('/releases/download/desktop-v1.5.45/quark-shares.json')) {
+      if (u.includes('/releases/download/desktop-v99.0.1/quark-shares.json')) {
         return new Response(
           JSON.stringify({
             schemaVersion: 1,
-            updatedAt: '2027-01-02T03:10:00Z',
+            updatedAt: '2099-01-02T03:10:00Z',
             slots: {
               'macos-applesilicon-m1-m4.dmg': {
-                fileName: 'AUV-v1.5.45-macOS-AppleSilicon-M1-M4.dmg',
-                version: '1.5.45',
+                fileName: 'AUV-v99.0.1-macOS-AppleSilicon-M1-M4.dmg',
+                version: '99.0.1',
                 shareUrl: 'https://pan.quark.cn/s/macarm1545ok',
               },
               'android-phone-tablet-arm64.apk': {
-                fileName: 'AUV-v1.5.45-Android-Phone-Tablet-arm64.apk',
-                version: '1.5.45',
+                fileName: 'AUV-v99.0.1-Android-Phone-Tablet-arm64.apk',
+                version: '99.0.1',
                 shareUrl: 'https://pan.quark.cn/s/andmob1545ok',
               },
             },

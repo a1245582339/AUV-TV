@@ -898,8 +898,8 @@ class AuvRepository(
         val loggedKeys = loggedInSyncDrives().map { it.provider.key }.toSet()
         val rawProvider = store.syncDriveProvider?.takeIf { SyncDriveProvider.fromKey(it) != null }
         val activeProvider = rawProvider?.takeIf { it in loggedKeys }
-        val activeGroup = if (activeProvider != null) store.syncGroupId else null
-        val devices = if (activeProvider != null) store.loadLinkedDevices() else emptyList()
+        val activeGroup = store.syncGroupId?.takeIf { it.isNotBlank() }
+        val devices = if (activeGroup != null) store.loadLinkedDevices() else emptyList()
         return NetdiskSyncStatus(
             deviceId = self.deviceId,
             deviceName = self.name,
@@ -1186,12 +1186,11 @@ class AuvRepository(
         }
 
     /**
-     * Generates a 5-minute 6-digit pairing code directly in the selected personal netdisk.
-     * Never queues behind background [syncMutex] and supports 0ms coroutine cancellation.
+     * Generates a 5-minute 6-digit pairing code (works with ZERO Netdisk logins via the zero-plaintext
+     * E2EE relay, and simultaneously syncs to personal Netdisk whenever a Netdisk is logged in).
      */
     suspend fun createPairingCode(): PairingCodeSession = withContext(Dispatchers.IO) {
-        val provider = getSyncStatus().syncDriveProvider
-            ?: throw IllegalStateException("请先在「我的设备」中选择并登录一个同步网盘")
+        val provider = getSyncStatus().syncDriveProvider.orEmpty()
         val attemptId = activePairAttemptId.incrementAndGet()
         val callerCancelled = AtomicBoolean(false)
         val selfJson = json.encodeToString(getSelfDeviceInfo())
@@ -1212,6 +1211,11 @@ class AuvRepository(
         activePairingCode = session.code
 
         val now = System.currentTimeMillis()
+        session.syncedDriveProvider?.takeIf { SyncDriveProvider.fromKey(it) != null }?.let { autoDrive ->
+            if (store.syncDriveProvider.isNullOrBlank()) {
+                store.syncDriveProvider = autoDrive
+            }
+        }
         if (session.groupId.isNotBlank()) {
             store.syncGroupId = session.groupId
         }
@@ -1227,14 +1231,14 @@ class AuvRepository(
     }
 
     /**
-     * Polls `/地道影视同步/auv_sync_pair.json` & `auv_sync_state.json` while the pairing code modal is open.
+     * Polls zero-plaintext E2EE pairing relay & Netdisk while the pairing code modal is open.
      * Never blocks behind [syncMutex] and supports 0ms cancellation.
      */
     suspend fun pollPairingStatus(
         expectedCode: String = activePairingCode.orEmpty(),
         groupId: String? = store.syncGroupId,
     ): Pair<NetdiskPairingPollResult, SyncApplySummary?>? = withContext(Dispatchers.IO) {
-        val provider = getSyncStatus().syncDriveProvider ?: return@withContext null
+        val provider = getSyncStatus().syncDriveProvider.orEmpty()
         val cleanCode = expectedCode.filter { it.isDigit() }
         if (cleanCode.length != 6) return@withContext null
         val gid = groupId.orEmpty()
@@ -1251,6 +1255,9 @@ class AuvRepository(
         val result = json.decodeFromString<NetdiskPairingPollResult>(raw)
         var summary: SyncApplySummary? = null
         if (result.claimed) {
+            result.syncedDriveProvider?.takeIf { SyncDriveProvider.fromKey(it) != null }?.let { syncedProv ->
+                store.syncDriveProvider = syncedProv
+            }
             val remoteState = result.state
             if (remoteState != null) {
                 summary = applyMergedSyncState(
@@ -1282,7 +1289,7 @@ class AuvRepository(
     }
 
     /**
-     * Claims a 6-digit pairing code on the selected personal netdisk.
+     * Claims a 6-digit pairing code (works even on a freshly installed device with ZERO Netdisk logins!).
      * Never queues behind background [syncMutex] and supports 0ms coroutine cancellation.
      * Preserves 3-branch source conflict confirmation (does not touch local data when conflicting).
      */
@@ -1292,8 +1299,7 @@ class AuvRepository(
     ): ClaimPairingOutcome = withContext(Dispatchers.IO) {
         val clean = code.filter { it.isDigit() }
         require(clean.length == 6) { "请输入完整的 6 位数字匹配码" }
-        val provider = getSyncStatus().syncDriveProvider
-            ?: throw IllegalStateException("请先在「我的设备」中选择并登录一个同步网盘")
+        val provider = getSyncStatus().syncDriveProvider.orEmpty()
 
         val attemptId = activePairAttemptId.incrementAndGet()
         val callerCancelled = AtomicBoolean(false)
@@ -1321,7 +1327,7 @@ class AuvRepository(
             return@withContext ClaimPairingOutcome.RequiresOverwriteConfirm(
                 PendingPairingOverwriteSession(
                     code = clean,
-                    provider = provider,
+                    provider = res.syncedDriveProvider ?: provider,
                     groupId = res.groupId,
                     localVodUrl = res.localVodUrl.orEmpty(),
                     remoteVodUrl = res.remoteVodUrl.orEmpty(),
@@ -1338,6 +1344,9 @@ class AuvRepository(
         if (res.overwroteLocal || overwriteOnConflict) {
             store.purgeLocalDataWithoutTombstones()
             runCatching { core.resetSiteHealth(null) }
+        }
+        res.syncedDriveProvider?.takeIf { SyncDriveProvider.fromKey(it) != null }?.let { syncedProv ->
+            store.syncDriveProvider = syncedProv
         }
         store.syncDirty = false
         val summary = applyMergedSyncState(
@@ -1391,12 +1400,32 @@ class AuvRepository(
 
     suspend fun removeDevice(targetDeviceId: String): NetdiskRemoveDeviceResult = withContext(Dispatchers.IO) {
         val status = getSyncStatus()
-        val provider = status.syncDriveProvider
-            ?: throw IllegalStateException("尚未选择同步网盘")
         val groupId = status.syncGroupId
             ?: throw IllegalStateException("当前未加入同步设备组")
         val cleanTarget = targetDeviceId.trim()
         require(cleanTarget.isNotEmpty()) { "无效的设备标识" }
+        val provider = status.syncDriveProvider
+
+        if (provider.isNullOrBlank()) {
+            val remaining = status.linkedDevices.filter { it.deviceId != cleanTarget }
+            if (cleanTarget == status.deviceId || remaining.size <= 1) {
+                store.clearSyncGroupMetadata(clearDriveSelection = false)
+                return@withContext NetdiskRemoveDeviceResult(
+                    removed = true,
+                    groupId = "",
+                    version = 0L,
+                    devices = emptyList(),
+                )
+            }
+            store.saveLinkedDevices(remaining)
+            store.syncLastSyncedAtMs = System.currentTimeMillis()
+            return@withContext NetdiskRemoveDeviceResult(
+                removed = true,
+                groupId = groupId,
+                version = status.lastVersion + 1L,
+                devices = remaining,
+            )
+        }
 
         val removeDeferred = repoScope.async(Dispatchers.IO) {
             core.syncRemoveNetdiskDeviceJson(provider, groupId, cleanTarget)

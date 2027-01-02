@@ -12,10 +12,12 @@ import {
 import {
   getActiveLiveUrl,
   getActiveSubUrl,
+  getCloudCredentials,
   getSubscriptionsUpdatedAt,
   getWatchHistory,
   getWatchHistoryTombstones,
   replaceWatchHistoryFromSync,
+  saveCloudCredentials,
   setActiveLiveUrl,
   setActiveSubUrl,
   upsertSavedLiveUrl,
@@ -24,7 +26,7 @@ import {
   wipeLocalHistoryAndSourcesForSyncOverwrite,
 } from '../storage/localStore';
 import { isTauriRuntime } from '../transport/proxyClient';
-import type { WatchHistoryItem } from '../types/tvbox';
+import type { CloudDriveCredentials, WatchHistoryItem } from '../types/tvbox';
 import { normalizeMediaTitle } from '../utils/mediaTitle';
 import {
   AI_PROVIDER_PRESETS,
@@ -44,7 +46,9 @@ import {
   type DeviceTrustDelegation,
   derivePairCodeVerifierHex,
   derivePairProofKeyHex,
+  derivePairRelayLookupIdHex,
   type EncryptedAiKeyEnvelope,
+  type EncryptedPairBootstrapEnvelope,
   formatPublicKeyShortId,
   getOrCreateLocalDeviceCryptoIdentity,
   isValidP256UncompressedPublicKey,
@@ -56,6 +60,7 @@ import {
   mergeVaultRevocations,
   normalizeAiKeyVault,
   openAiConfigEnvelope,
+  openPairBootstrapEnvelope,
   pruneSupersededRevocations,
   readExistingLocalDeviceCryptoIdentity,
   resolveTrustedPeersFromSelf,
@@ -63,6 +68,7 @@ import {
   saveActiveHostPairSecret,
   saveLocalEncryptedAiConfig,
   sealAiConfigEnvelope,
+  sealPairBootstrapEnvelope,
   signMessageP256,
   SYNC_AI_VAULT_FILE_NAME,
   type VaultDevicePublicEntry,
@@ -78,6 +84,7 @@ import {
   getLoggedInSyncDrives,
   getSyncDriveLabel,
   getSyncDriveNickname,
+  hasNetdiskSyncStorageAdapterOverrideForTest,
   isSyncAbortError,
   isSyncDriveLoggedIn,
   NETDISK_SYNC_TIMEOUT_ERROR,
@@ -129,7 +136,7 @@ export const SYNC_REQUEST_TIMEOUT_MS = NETDISK_SYNC_TIMEOUT_MS; // 10 seconds
 export const SYNC_TIMEOUT_ERROR_MESSAGE = NETDISK_SYNC_TIMEOUT_ERROR;
 export const PAIR_CODE_TTL_SEC = 300; // 5 minutes
 export const PAIR_CLOCK_SKEW_TOLERANCE_MS = 30_000;
-export const PAIR_WAIT_POLL_INTERVAL_MS = 3000; // 3s silent netdisk poll while displaying 6-digit code
+export const PAIR_WAIT_POLL_INTERVAL_MS = 1200; // 1.2s responsive poll while displaying 6-digit code
 export const MAX_SYNC_HISTORY = 80;
 export const MAX_SYNC_FOLLOWS = 50;
 
@@ -248,21 +255,32 @@ export interface PairingCodeSession {
   code: string;
   formattedCode: string;
   groupId: string;
-  provider: SyncDriveProvider;
+  provider: SyncDriveProvider | null;
   createdAtMs: number;
   expiresAtMs: number;
   initialVersion: number;
   initialDeviceIds: string[];
   sessionId?: string;
+  lookupId?: string;
+  pairSalt?: string;
+  proofKeyHex?: string;
+  relayRegistered?: boolean;
+  hostState?: SyncStateV2;
 }
 
 export interface PendingSyncConflictSession {
-  provider: SyncDriveProvider;
+  provider: SyncDriveProvider | null;
   pairRecord: PairingCodeRecord;
   remoteState: SyncStateV2;
   localVodUrl: string;
   remoteVodUrl: string;
   enteredCode?: string;
+  relayFulfilled?: {
+    lookupId: string;
+    sessionId: string;
+    hostBundle: PairBootstrapBundleV1;
+    claimerDelegation: DeviceTrustDelegation;
+  };
 }
 
 export interface AppliedSyncDiff {
@@ -274,9 +292,37 @@ export interface AppliedSyncDiff {
 
 export interface NetdiskSyncCallOptions extends NetdiskSyncIoOptions {
   adapter?: NetdiskSyncFileAdapter;
-  provider?: SyncDriveProvider;
+  provider?: SyncDriveProvider | null;
   /** Optional pre-generated 6-digit code so UI can render the code at 0ms while uploading. */
   presetCode?: string;
+  /** Optional custom relay fetch handler (used by in-memory unit tests for zero-login E2EE relay). */
+  relayFetchImpl?: typeof fetch;
+}
+
+export interface BootstrapCloudCredentials {
+  quarkCookie: string;
+  quarkNickname?: string | null;
+  ucCookie: string;
+  ucNickname?: string | null;
+  aliRefreshToken: string;
+  aliNickname?: string | null;
+  baiduCookie: string;
+  baiduNickname?: string | null;
+  pan123Token: string;
+  pan123Nickname?: string | null;
+  biliCookie: string;
+  biliNickname?: string | null;
+}
+
+export interface PairBootstrapBundleV1 {
+  schemaVersion: 1;
+  senderDevice: SyncedDeviceInfo;
+  syncState: SyncStateV2;
+  originalSubscriptions?: SyncedSubscriptions | null;
+  syncDriveProvider?: SyncDriveProvider | null;
+  cloudCredentials?: BootstrapCloudCredentials | null;
+  aiProviderConfig?: AiProviderConfig | null;
+  delegation?: DeviceTrustDelegation | null;
 }
 
 function getRandomBytes(length: number): Uint8Array {
@@ -548,14 +594,15 @@ export function getSyncDriveProvider(): SyncDriveProvider | null {
 export function selectSyncDrive(provider: SyncDriveProvider | null): NetdiskSyncConfig {
   const cfg = getNetdiskSyncConfig();
   const providerChanged = cfg.syncDriveProvider !== provider;
+  const switchingBetweenTwoDrives = Boolean(cfg.syncDriveProvider && providerChanged);
   const next: NetdiskSyncConfig = {
     ...cfg,
     syncDriveProvider: provider,
-    groupId: providerChanged ? null : cfg.groupId,
-    devices: providerChanged ? [] : cfg.devices,
+    groupId: switchingBetweenTwoDrives ? null : cfg.groupId,
+    devices: switchingBetweenTwoDrives ? [] : cfg.devices,
   };
   saveNetdiskSyncConfig(next);
-  if (providerChanged) {
+  if (switchingBetweenTwoDrives) {
     if (pendingPushTimer !== null) {
       clearTimeout(pendingPushTimer);
       pendingPushTimer = null;
@@ -588,7 +635,7 @@ export function getOtherLinkedDevices(): SyncedDeviceInfo[] {
  */
 export function hasLinkedOtherDevices(): boolean {
   const cfg = getNetdiskSyncConfig();
-  if (!cfg.syncDriveProvider || !cfg.groupId) return false;
+  if (!cfg.groupId) return false;
   return cfg.devices.some((d) => d.deviceId !== cfg.deviceId);
 }
 
@@ -1825,13 +1872,256 @@ function stateDataFingerprint(state: SyncStateV2): string {
   });
 }
 
+const PAIR_RELAY_ORIGINS = [
+  'https://auvtv.bbroot.com',
+  'https://auvbox.bbroot.com',
+  'https://auvtv.ccwu.cc',
+] as const;
+
+interface RelayClaimPayload {
+  claimerDevice: SyncedDeviceInfo;
+  claimerSignPublicKey: string;
+  claimerEncPublicKey: string;
+  claimerCodeProof: string;
+  claimerDelegation: DeviceTrustDelegation;
+  claimerEncryptedBundle: EncryptedPairBootstrapEnvelope;
+  claimedAt: number;
+}
+
+interface RelayFulfillPayload {
+  hostDevice: SyncedDeviceInfo;
+  hostSignPublicKey: string;
+  hostEncPublicKey: string;
+  hostDelegation: DeviceTrustDelegation;
+  hostEncryptedBundle: EncryptedPairBootstrapEnvelope;
+  fulfilledAt: number;
+}
+
+function extractBootstrapCredentials(creds: CloudDriveCredentials): BootstrapCloudCredentials | null {
+  const clean: BootstrapCloudCredentials = {
+    quarkCookie: (creds.quarkCookie || '').trim(),
+    quarkNickname: (creds.quarkNickname || '').trim() || null,
+    ucCookie: (creds.ucCookie || '').trim(),
+    ucNickname: (creds.ucNickname || '').trim() || null,
+    aliRefreshToken: (creds.aliRefreshToken || '').trim(),
+    aliNickname: (creds.aliNickname || '').trim() || null,
+    baiduCookie: (creds.baiduCookie || '').trim(),
+    baiduNickname: (creds.baiduNickname || '').trim() || null,
+    pan123Token: (creds.pan123Token || '').trim(),
+    pan123Nickname: (creds.pan123Nickname || '').trim() || null,
+    biliCookie: (creds.biliCookie || '').trim(),
+    biliNickname: (creds.biliNickname || '').trim() || null,
+  };
+  const anyLoggedIn = Boolean(
+    clean.quarkCookie ||
+      clean.ucCookie ||
+      clean.aliRefreshToken ||
+      clean.baiduCookie ||
+      clean.pan123Token ||
+      clean.biliCookie
+  );
+  return anyLoggedIn ? clean : null;
+}
+
+function mergeBootstrapCredentialsIntoLocal(
+  incoming: BootstrapCloudCredentials | null | undefined,
+  preferIncoming: boolean
+): { merged: CloudDriveCredentials; changed: boolean } {
+  const cur = getCloudCredentials();
+  if (!incoming) {
+    return { merged: cur, changed: false };
+  }
+  const pick = (
+    lTok: string,
+    lNick: string | undefined,
+    rTok: string | undefined | null,
+    rNick: string | undefined | null
+  ): [string, string] => {
+    const lt = (lTok || '').trim();
+    const rt = (rTok || '').trim();
+    const ln = (lNick || '').trim();
+    const rn = (rNick || '').trim();
+    if (lt && rt) {
+      return preferIncoming ? [rt, rn || ln] : [lt, ln || rn];
+    }
+    if (!lt && rt) return [rt, rn];
+    if (lt && !rt) return [lt, ln];
+    return ['', ''];
+  };
+
+  const [quarkCookie, quarkNickname] = pick(
+    cur.quarkCookie,
+    cur.quarkNickname,
+    incoming.quarkCookie,
+    incoming.quarkNickname
+  );
+  const [ucCookie, ucNickname] = pick(
+    cur.ucCookie,
+    cur.ucNickname,
+    incoming.ucCookie,
+    incoming.ucNickname
+  );
+  const [aliRefreshToken, aliNickname] = pick(
+    cur.aliRefreshToken,
+    cur.aliNickname,
+    incoming.aliRefreshToken,
+    incoming.aliNickname
+  );
+  const [baiduCookie, baiduNickname] = pick(
+    cur.baiduCookie,
+    cur.baiduNickname,
+    incoming.baiduCookie,
+    incoming.baiduNickname
+  );
+  const [pan123Token, pan123Nickname] = pick(
+    cur.pan123Token,
+    cur.pan123Nickname,
+    incoming.pan123Token,
+    incoming.pan123Nickname
+  );
+  const [biliCookie, biliNickname] = pick(
+    cur.biliCookie,
+    cur.biliNickname,
+    incoming.biliCookie,
+    incoming.biliNickname
+  );
+
+  const next: CloudDriveCredentials = {
+    ...cur,
+    quarkCookie,
+    quarkNickname,
+    ucCookie,
+    ucNickname,
+    aliRefreshToken,
+    aliNickname,
+    baiduCookie,
+    baiduNickname,
+    pan123Token,
+    pan123Nickname,
+    biliCookie,
+    biliNickname,
+  };
+  const changed = JSON.stringify(next) !== JSON.stringify(cur);
+  if (changed) {
+    saveCloudCredentials(next);
+  }
+  return { merged: next, changed };
+}
+
+function resolveOptionalSyncProvider(
+  options?: NetdiskSyncCallOptions,
+  credsOverride?: CloudDriveCredentials
+): SyncDriveProvider | null {
+  const creds = credsOverride ?? getCloudCredentials();
+  const explicit = options?.provider ?? getSyncDriveProvider();
+  if (explicit && (options?.adapter || isSyncDriveLoggedIn(explicit, creds))) {
+    return explicit;
+  }
+  const logged = getLoggedInSyncDrives(creds);
+  return logged[0] ?? null;
+}
+
+function resolveRelayOrigins(options?: NetdiskSyncCallOptions): string[] {
+  if (options?.relayFetchImpl) {
+    return ['https://auvtv.bbroot.com'];
+  }
+  const origins: string[] = [];
+  if (typeof window !== 'undefined' && window.location?.origin) {
+    const loc = window.location.origin;
+    if (
+      loc.startsWith('https://') &&
+      !loc.includes('tauri.localhost') &&
+      !origins.includes(loc)
+    ) {
+      origins.push(loc);
+    }
+  }
+  for (const base of PAIR_RELAY_ORIGINS) {
+    if (!origins.includes(base)) {
+      origins.push(base);
+    }
+  }
+  return origins;
+}
+
+async function postPairRelayJson<T = Record<string, unknown>>(
+  subRoute: string,
+  payload: Record<string, unknown>,
+  options?: NetdiskSyncCallOptions
+): Promise<{ status: number; data: T & { ok?: boolean; error?: string } } | null> {
+  if ((options?.adapter || hasNetdiskSyncStorageAdapterOverrideForTest()) && !options?.relayFetchImpl) {
+    return null;
+  }
+  const fetchFn =
+    options?.relayFetchImpl ?? (typeof globalThis.fetch === 'function' ? globalThis.fetch : null);
+  if (!fetchFn) return null;
+
+  const bodyText = JSON.stringify(payload);
+  for (const origin of resolveRelayOrigins(options)) {
+    if (options?.signal?.aborted) {
+      throw createSyncAbortError();
+    }
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 4500);
+    const onAbort = () => ac.abort();
+    options?.signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      const resp = await fetchFn(`${origin}/api/pair/${subRoute}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: bodyText,
+        signal: ac.signal,
+      });
+      if (resp.status >= 500) {
+        continue;
+      }
+      const txt = await resp.text();
+      if (!txt) continue;
+      const parsed = JSON.parse(txt) as T & { ok?: boolean; error?: string };
+      if (parsed && typeof parsed === 'object' && 'ok' in parsed) {
+        return { status: resp.status, data: parsed };
+      }
+    } catch (err) {
+      if (options?.signal?.aborted || isAbortError(err)) {
+        throw createSyncAbortError();
+      }
+    } finally {
+      clearTimeout(timer);
+      options?.signal?.removeEventListener('abort', onAbort);
+    }
+  }
+  return null;
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(createSyncAbortError());
+  }
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createSyncAbortError());
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 // ---------------------------------------------------------------------------
-// Core Netdisk Multi-Device Pairing & Sync Operations
+// Core Multi-Device Pairing (Zero-Login E2EE Relay + Personal Netdisk Dual-Channel)
 // ---------------------------------------------------------------------------
 
 /**
- * Generates a 5-minute 6-digit pairing code (supporting leading `0`) and stores
- * `auv_sync_state.json` + `auv_sync_pair.json` under `/地道影视同步/` on the selected drive.
+ * Generates a 5-minute 6-digit pairing code (supporting leading `0`).
+ * Works immediately even with ZERO Netdisks logged in via the zero-plaintext E2EE relay,
+ * and simultaneously writes `auv_sync_state.json` + `auv_sync_pair.json` to personal Netdisk
+ * whenever a sync Netdisk is logged in.
  */
 export async function createPairingCode(
   options: NetdiskSyncCallOptions = {}
@@ -1840,7 +2130,15 @@ export async function createPairingCode(
     throw createSyncAbortError();
   }
 
-  const provider = resolveRequiredProvider(options);
+  const provider = resolveOptionalSyncProvider(options);
+  if (
+    options.provider &&
+    !options.adapter &&
+    !isSyncDriveLoggedIn(options.provider)
+  ) {
+    throw new Error(`请先登录${getSyncDriveLabel(options.provider)}`);
+  }
+
   const cfg = getNetdiskSyncConfig();
   const meta = getSyncRuntimeMeta();
   const now = Date.now();
@@ -1849,7 +2147,7 @@ export async function createPairingCode(
   let groupId = cfg.groupId || '';
   let remoteState: SyncStateV2 | null = null;
 
-  if (groupId) {
+  if (groupId && provider) {
     remoteState = await readRemoteStateJson(provider, options).catch((err) => {
       if (options.signal?.aborted || isAbortError(err)) throw err;
       return null;
@@ -1899,18 +2197,20 @@ export async function createPairingCode(
   const createdAt = now;
   const rawExpiresAt = createdAt + PAIR_CODE_TTL_SEC * 1000;
 
-  // Start uploading state immediately on tick 0 so AbortSignal registers synchronously and I/O overlaps with local WebCrypto
-  const stateWritePromise = writeRemoteStateJson(provider, authoritativeState, options);
+  const stateWritePromise = provider
+    ? writeRemoteStateJson(provider, authoritativeState, options)
+    : Promise.resolve();
   stateWritePromise.catch(() => {});
 
   const selfIdentity = await getOrCreateLocalDeviceCryptoIdentity(selfDevice.deviceId, now);
   if (options.signal?.aborted) {
-    await stateWritePromise;
+    await stateWritePromise.catch(() => {});
     throw createSyncAbortError();
   }
   const sessionId = generateRandomHexId(16);
   const pairSalt = generateRandomHexId(16);
-  const [codeVerifier, proofKeyHex, existingLocalAi] = await Promise.all([
+  const [lookupId, codeVerifier, proofKeyHex, existingLocalAi] = await Promise.all([
+    derivePairRelayLookupIdHex(code),
     derivePairCodeVerifierHex({
       code,
       pairSalt,
@@ -1927,7 +2227,7 @@ export async function createPairingCode(
     loadLocalEncryptedAiConfig(selfIdentity),
   ]);
   if (options.signal?.aborted) {
-    await stateWritePromise;
+    await stateWritePromise.catch(() => {});
     throw createSyncAbortError();
   }
   const hostSignature = await signMessageP256(
@@ -1944,7 +2244,7 @@ export async function createPairingCode(
     })
   );
   if (options.signal?.aborted) {
-    await stateWritePromise;
+    await stateWritePromise.catch(() => {});
     throw createSyncAbortError();
   }
 
@@ -1959,7 +2259,7 @@ export async function createPairingCode(
     expiresAt: rawExpiresAt,
   });
 
-  // Zero-plaintext pairing offer: `code` is NEVER written in plaintext to Netdisk!
+  // Zero-plaintext pairing offer: `code` is NEVER written in plaintext to Netdisk or Relay!
   const pairRecord: PairingCodeRecord = {
     code: '',
     groupId,
@@ -1978,13 +2278,50 @@ export async function createPairingCode(
     hostSignature,
   };
 
-  await Promise.all([
-    stateWritePromise,
-    writeRemotePairJson(provider, pairRecord, options),
-    ...(existingLocalAi
-      ? [syncAiKeyVaultInternal(provider, groupId, selfDevice, options).catch(() => null)]
-      : []),
-  ]);
+  let relayRegistered = false;
+  if (provider) {
+    const [relayResp, netdiskOutcome] = await Promise.all([
+      postPairRelayJson(
+        'offer',
+        {
+          lookupId,
+          sessionId,
+          expiresAt: rawExpiresAt,
+          offer: pairRecord,
+        },
+        options
+      ).catch(() => null),
+      Promise.all([
+        stateWritePromise,
+        writeRemotePairJson(provider, pairRecord, options),
+        ...(existingLocalAi
+          ? [syncAiKeyVaultInternal(provider, groupId, selfDevice, options).catch(() => null)]
+          : []),
+      ])
+        .then(() => ({ ok: true as const, err: null }))
+        .catch((err) => ({ ok: false as const, err })),
+    ]);
+    relayRegistered = Boolean(relayResp && relayResp.status === 200 && relayResp.data.ok);
+    if (!netdiskOutcome.ok && !relayRegistered) {
+      throw netdiskOutcome.err;
+    }
+  } else {
+    const relayResp = await postPairRelayJson(
+      'offer',
+      {
+        lookupId,
+        sessionId,
+        expiresAt: rawExpiresAt,
+        offer: pairRecord,
+      },
+      options
+    );
+    if (!relayResp || relayResp.status !== 200 || !relayResp.data.ok) {
+      throw new Error('连接配对服务失败，请检查网络连接后重试');
+    }
+    relayRegistered = true;
+  }
+
   if (options.signal?.aborted) {
     clearActiveHostPairSecret(selfDevice.deviceId);
     throw createSyncAbortError();
@@ -1997,7 +2334,7 @@ export async function createPairingCode(
   if (currentCfg.deviceId === selfDevice.deviceId) {
     saveNetdiskSyncConfig({
       ...currentCfg,
-      syncDriveProvider: provider,
+      syncDriveProvider: provider ?? currentCfg.syncDriveProvider,
       groupId,
       devices: savedDevices,
     });
@@ -2018,6 +2355,11 @@ export async function createPairingCode(
     initialVersion: nextVersion,
     initialDeviceIds: savedDevices.map((d) => d.deviceId),
     sessionId,
+    lookupId,
+    pairSalt,
+    proofKeyHex,
+    relayRegistered,
+    hostState: authoritativeState,
   };
 }
 
@@ -2027,8 +2369,270 @@ export interface PollPairingStatusResult {
   diff?: AppliedSyncDiff;
 }
 
+async function tryPollAndFulfillRelayHostSession(
+  session: PairingCodeSession,
+  selfDevice: SyncedDeviceInfo,
+  options: NetdiskSyncCallOptions
+): Promise<PollPairingStatusResult | null> {
+  if (!session.relayRegistered || !session.lookupId || !session.sessionId || !session.proofKeyHex) {
+    return null;
+  }
+  const relayPoll = await postPairRelayJson<{
+    status?: string;
+    claim?: RelayClaimPayload;
+  }>(
+    'poll',
+    {
+      lookupId: session.lookupId,
+      sessionId: session.sessionId,
+    },
+    options
+  );
+  if (!relayPoll || relayPoll.status !== 200 || !relayPoll.data.ok) {
+    return null;
+  }
+  if (relayPoll.data.status !== 'claimed' || !relayPoll.data.claim) {
+    return { paired: false, devices: getLinkedDevices() };
+  }
+
+  const claim = relayPoll.data.claim;
+  const now = Date.now();
+  const hostIdentity = await getOrCreateLocalDeviceCryptoIdentity(selfDevice.deviceId, now);
+  const expectedProof = await computePairClaimProofHex({
+    proofKeyHex: session.proofKeyHex,
+    sessionId: session.sessionId,
+    groupId: session.groupId,
+    hostDeviceId: selfDevice.deviceId,
+    hostSignPublicKey: hostIdentity.signPublicKey,
+    claimerDeviceId: claim.claimerDevice?.deviceId || '',
+    claimerSignPublicKey: claim.claimerSignPublicKey || '',
+    claimerEncPublicKey: claim.claimerEncPublicKey || '',
+  }).catch(() => '');
+
+  const del = claim.claimerDelegation;
+  const validClaim =
+    Boolean(claim.claimerDevice?.deviceId) &&
+    claim.claimerDevice.deviceId !== selfDevice.deviceId &&
+    isValidP256UncompressedPublicKey(claim.claimerSignPublicKey) &&
+    isValidP256UncompressedPublicKey(claim.claimerEncPublicKey) &&
+    Boolean(expectedProof) &&
+    constantTimeEqualHex(expectedProof, claim.claimerCodeProof || '') &&
+    Boolean(del) &&
+    del.groupId === session.groupId &&
+    del.issuerDeviceId === claim.claimerDevice.deviceId &&
+    del.issuerSignPublicKey === claim.claimerSignPublicKey &&
+    del.subjectDeviceId === selfDevice.deviceId &&
+    del.subjectSignPublicKey === hostIdentity.signPublicKey &&
+    del.subjectEncPublicKey === hostIdentity.encPublicKey &&
+    (await verifyTrustDelegation(del));
+
+  if (!validClaim) {
+    await postPairRelayJson(
+      'reject-claim',
+      { lookupId: session.lookupId, sessionId: session.sessionId },
+      options
+    ).catch(() => null);
+    return { paired: false, devices: getLinkedDevices() };
+  }
+
+  const decryptedJson = await openPairBootstrapEnvelope({
+    expectedSessionId: session.sessionId,
+    proofKeyHex: session.proofKeyHex,
+    recipientIdentity: hostIdentity,
+    envelope: claim.claimerEncryptedBundle,
+    expectedAuthorSignPublicKey: claim.claimerSignPublicKey,
+  });
+  if (!decryptedJson) {
+    await postPairRelayJson(
+      'reject-claim',
+      { lookupId: session.lookupId, sessionId: session.sessionId },
+      options
+    ).catch(() => null);
+    return { paired: false, devices: getLinkedDevices() };
+  }
+
+  let claimerBundle: PairBootstrapBundleV1;
+  try {
+    claimerBundle = JSON.parse(decryptedJson) as PairBootstrapBundleV1;
+  } catch {
+    return { paired: false, devices: getLinkedDevices() };
+  }
+
+  const { merged: mergedCreds } = mergeBootstrapCredentialsIntoLocal(
+    claimerBundle.cloudCredentials,
+    false
+  );
+  const candidateDrive =
+    session.provider ??
+    (isValidDriveProvider(claimerBundle.syncDriveProvider)
+      ? claimerBundle.syncDriveProvider
+      : null);
+  const effectiveProvider = resolveOptionalSyncProvider(
+    { ...options, provider: candidateDrive },
+    mergedCreds
+  );
+
+  const hostAi = await loadLocalEncryptedAiConfig(hostIdentity);
+  let effectiveAi: AiProviderConfig | null = hostAi;
+  if (claimerBundle.aiProviderConfig) {
+    const cleanIncomingAi = sanitizeAiProviderConfig(claimerBundle.aiProviderConfig);
+    if (cleanIncomingAi && (!hostAi || cleanIncomingAi.updatedAt > hostAi.updatedAt)) {
+      await saveLocalEncryptedAiConfig(hostIdentity, cleanIncomingAi);
+      dispatchAiConfigChanged();
+      effectiveAi = cleanIncomingAi;
+    }
+  }
+
+  const meta = getSyncRuntimeMeta();
+  const baseHostState =
+    session.hostState ??
+    buildLocalSyncState(meta.syncSourcesEnabled, now, {
+      groupId: session.groupId,
+      version: session.initialVersion,
+      devices: [selfDevice],
+    });
+
+  const branch = classifySyncSourceCompatibility(
+    {
+      vodUrl: baseHostState.subscriptions?.vodUrl,
+      liveUrl: baseHostState.subscriptions?.liveUrl,
+    },
+    claimerBundle.syncState?.subscriptions
+  );
+
+  const updatedDevices = mergeDeviceLists(
+    [baseHostState.devices, claimerBundle.syncState?.devices, [selfDevice, claim.claimerDevice]],
+    now
+  );
+  const nextVersion =
+    Math.max(
+      meta.lastVersion,
+      baseHostState.version,
+      claimerBundle.syncState?.version || 0
+    ) + 1;
+
+  const mergedState: SyncStateV2 =
+    branch === 'conflict'
+      ? {
+          ...baseHostState,
+          schemaVersion: 2,
+          groupId: session.groupId,
+          version: nextVersion,
+          updatedAt: now,
+          devices: updatedDevices,
+        }
+      : {
+          ...mergeSyncStates(baseHostState, claimerBundle.syncState, true),
+          schemaVersion: 2,
+          groupId: session.groupId,
+          version: nextVersion,
+          updatedAt: now,
+          devices: updatedDevices,
+        };
+
+  const hostDelegation = await createTrustDelegation({
+    groupId: session.groupId,
+    issuerIdentity: hostIdentity,
+    subjectDeviceId: claim.claimerDevice.deviceId,
+    subjectSignPublicKey: claim.claimerSignPublicKey,
+    subjectEncPublicKey: claim.claimerEncPublicKey,
+    issuedAt: now,
+  });
+
+  const hostOutBundle: PairBootstrapBundleV1 = {
+    schemaVersion: 1,
+    senderDevice: selfDevice,
+    syncState: mergedState,
+    originalSubscriptions: baseHostState.subscriptions,
+    syncDriveProvider: effectiveProvider,
+    cloudCredentials: extractBootstrapCredentials(mergedCreds),
+    aiProviderConfig: effectiveAi,
+    delegation: hostDelegation,
+  };
+
+  const hostEncryptedBundle = await sealPairBootstrapEnvelope({
+    sessionId: session.sessionId,
+    proofKeyHex: session.proofKeyHex,
+    authorIdentity: hostIdentity,
+    recipientDeviceId: claim.claimerDevice.deviceId,
+    recipientEncPublicKey: claim.claimerEncPublicKey,
+    plaintextJson: JSON.stringify(hostOutBundle),
+    now,
+  });
+
+  const fulfillPayload: RelayFulfillPayload = {
+    hostDevice: selfDevice,
+    hostSignPublicKey: hostIdentity.signPublicKey,
+    hostEncPublicKey: hostIdentity.encPublicKey,
+    hostDelegation,
+    hostEncryptedBundle,
+    fulfilledAt: now,
+  };
+
+  await postPairRelayJson(
+    'fulfill',
+    {
+      lookupId: session.lookupId,
+      sessionId: session.sessionId,
+      fulfill: fulfillPayload,
+    },
+    options
+  );
+
+  clearActiveHostPairSecret(selfDevice.deviceId);
+  const diff = applyMergedSyncStateToLocal(mergedState, meta.syncSourcesEnabled);
+
+  saveNetdiskSyncConfig({
+    ...getNetdiskSyncConfig(),
+    syncDriveProvider: effectiveProvider,
+    groupId: session.groupId,
+    devices: updatedDevices,
+  });
+  updateSyncRuntimeMeta({
+    lastVersion: nextVersion,
+    lastPulledAt: now,
+    lastSyncedAt: now,
+    dirty: false,
+  });
+
+  if (effectiveProvider) {
+    const extraDevices: VaultDevicePublicEntry[] = [
+      {
+        deviceId: selfDevice.deviceId,
+        deviceName: selfDevice.name,
+        platform: selfDevice.platform,
+        signPublicKey: hostIdentity.signPublicKey,
+        encPublicKey: hostIdentity.encPublicKey,
+        addedAt: session.createdAtMs,
+      },
+      {
+        deviceId: claim.claimerDevice.deviceId,
+        deviceName: claim.claimerDevice.name,
+        platform: claim.claimerDevice.platform,
+        signPublicKey: claim.claimerSignPublicKey,
+        encPublicKey: claim.claimerEncPublicKey,
+        addedAt: now,
+      },
+    ];
+    await Promise.all([
+      writeRemoteStateJson(effectiveProvider, mergedState, options).catch(() => {}),
+      syncAiKeyVaultInternal(effectiveProvider, session.groupId, selfDevice, {
+        ...options,
+        extraDevices,
+        extraDelegations: [claim.claimerDelegation, hostDelegation],
+      }).catch(() => null),
+    ]);
+  }
+
+  return {
+    paired: true,
+    devices: updatedDevices,
+    diff,
+  };
+}
+
 /**
- * Quietly polls `/地道影视同步/auv_sync_pair.json` and `auv_sync_state.json` every 3s
+ * Quietly polls both the zero-plaintext E2EE relay and (when logged in) `/地道影视同步/auv_sync_pair.json`
  * while the "本机匹配码" modal is open, auto-merging once another device claims the code.
  */
 export async function pollPairingStatus(
@@ -2039,8 +2643,23 @@ export async function pollPairingStatus(
     return { paired: false, devices: getLinkedDevices() };
   }
 
-  const provider = options.provider ?? session.provider;
   const selfDevice = getLocalDeviceInfo();
+  const relayOutcome = await tryPollAndFulfillRelayHostSession(
+    session,
+    selfDevice,
+    options
+  ).catch(() => null);
+  if (options.signal?.aborted) {
+    return { paired: false, devices: getLinkedDevices() };
+  }
+  if (relayOutcome?.paired) {
+    return relayOutcome;
+  }
+
+  const provider = options.provider ?? session.provider ?? resolveOptionalSyncProvider(options);
+  if (!provider) {
+    return relayOutcome ?? { paired: false, devices: getLinkedDevices() };
+  }
 
   const [pairRecord, remoteState] = await Promise.all([
     readRemotePairJson(provider, options).catch(() => null),
@@ -2112,7 +2731,6 @@ export async function pollPairingStatus(
 
   if (remoteState && remoteState.groupId === session.groupId) {
     const meta = getSyncRuntimeMeta();
-    const now = Date.now();
     const localState = buildLocalSyncState(meta.syncSourcesEnabled, now, {
       groupId: session.groupId,
       version: meta.lastVersion,
@@ -2143,18 +2761,230 @@ export async function pollPairingStatus(
 export interface ClaimPairingResult {
   status: 'paired' | 'conflict';
   groupId: string;
-  provider: SyncDriveProvider;
+  provider: SyncDriveProvider | null;
   branch: SyncSourceCompatibilityBranch;
   devices?: SyncedDeviceInfo[];
   diff?: AppliedSyncDiff;
   conflict?: PendingSyncConflictSession;
 }
 
+async function applyFulfilledRelayClaimOnLocal(params: {
+  offer: PairingCodeRecord;
+  hostBundle: PairBootstrapBundleV1;
+  claimerDelegation: DeviceTrustDelegation;
+  lookupId: string;
+  code: string;
+  selfDevice: SyncedDeviceInfo;
+  overwriteConflict: boolean;
+  deferOnSourceConflict?: boolean;
+  options: NetdiskSyncCallOptions;
+}): Promise<ClaimPairingResult> {
+  const {
+    offer,
+    hostBundle,
+    claimerDelegation,
+    lookupId,
+    code,
+    selfDevice,
+    overwriteConflict,
+    deferOnSourceConflict,
+    options,
+  } = params;
+  const now = Date.now();
+  const groupId = offer.groupId || hostBundle.syncState?.groupId || generateRandomHexId(16);
+  const hostSubs = hostBundle.originalSubscriptions ?? hostBundle.syncState?.subscriptions ?? null;
+  const localVodUrl = getActiveSubUrl();
+  const localLiveUrl = getActiveLiveUrl();
+  const branch = classifySyncSourceCompatibility(
+    { vodUrl: localVodUrl, liveUrl: localLiveUrl },
+    hostSubs
+  );
+
+  const conflictRemoteState: SyncStateV2 = {
+    ...hostBundle.syncState,
+    schemaVersion: 2,
+    groupId,
+    subscriptions: hostSubs,
+  };
+
+  if (branch === 'conflict' && deferOnSourceConflict && !overwriteConflict) {
+    return {
+      status: 'conflict',
+      groupId,
+      provider: isValidDriveProvider(hostBundle.syncDriveProvider)
+        ? hostBundle.syncDriveProvider
+        : resolveOptionalSyncProvider(options),
+      branch: 'conflict',
+      conflict: {
+        provider: isValidDriveProvider(hostBundle.syncDriveProvider)
+          ? hostBundle.syncDriveProvider
+          : resolveOptionalSyncProvider(options),
+        pairRecord: offer,
+        remoteState: conflictRemoteState,
+        localVodUrl: localVodUrl.trim(),
+        remoteVodUrl: (hostSubs?.vodUrl || '').trim(),
+        enteredCode: code,
+        relayFulfilled: {
+          lookupId,
+          sessionId: offer.sessionId || '',
+          hostBundle,
+          claimerDelegation,
+        },
+      },
+    };
+  }
+
+  // Permanently consume/burn the D1 pairing row
+  if (offer.sessionId) {
+    await postPairRelayJson(
+      'result',
+      {
+        lookupId,
+        sessionId: offer.sessionId,
+        claimerDeviceId: selfDevice.deviceId,
+        consume: true,
+      },
+      options
+    ).catch(() => null);
+  }
+
+  const isOverwriting = branch === 'conflict' && overwriteConflict;
+  if (isOverwriting) {
+    wipeLocalHistoryAndSourcesForSyncOverwrite();
+    wipeLocalFollowsForSyncOverwrite();
+  }
+
+  const { merged: mergedCreds } = mergeBootstrapCredentialsIntoLocal(
+    hostBundle.cloudCredentials,
+    isOverwriting
+  );
+  const preferredDrive =
+    options.provider ??
+    getSyncDriveProvider() ??
+    (isValidDriveProvider(hostBundle.syncDriveProvider)
+      ? hostBundle.syncDriveProvider
+      : null);
+  const effectiveProvider = resolveOptionalSyncProvider(
+    { ...options, provider: preferredDrive },
+    mergedCreds
+  );
+
+  const selfIdentity = await getOrCreateLocalDeviceCryptoIdentity(selfDevice.deviceId, now);
+  if (hostBundle.aiProviderConfig) {
+    const cleanAi = sanitizeAiProviderConfig(hostBundle.aiProviderConfig);
+    const localAi = await loadLocalEncryptedAiConfig(selfIdentity);
+    if (cleanAi && (isOverwriting || !localAi || cleanAi.updatedAt >= localAi.updatedAt)) {
+      await saveLocalEncryptedAiConfig(selfIdentity, cleanAi);
+      dispatchAiConfigChanged();
+    }
+  }
+
+  const authoritativeRemote: SyncStateV2 = isOverwriting
+    ? conflictRemoteState
+    : hostBundle.syncState;
+  const localBase: SyncStateV2 = isOverwriting
+    ? {
+        schemaVersion: 2,
+        groupId,
+        version: authoritativeRemote.version,
+        updatedAt: now,
+        subscriptions: null,
+        devices: [selfDevice],
+        history: [],
+        follows: [],
+        siteHealth: {},
+      }
+    : buildLocalSyncState(true, now, {
+        groupId,
+        version: authoritativeRemote.version,
+        devices: [selfDevice],
+      });
+
+  const merged = mergeSyncStates(localBase, authoritativeRemote, true);
+  const nextVersion = Math.max(authoritativeRemote.version, merged.version) + 1;
+  const finalDevices = mergeDeviceLists(
+    [authoritativeRemote.devices, [hostBundle.senderDevice, selfDevice]],
+    now
+  );
+  const finalState: SyncStateV2 = {
+    ...merged,
+    schemaVersion: 2,
+    groupId,
+    version: nextVersion,
+    updatedAt: now,
+    devices: finalDevices,
+  };
+
+  saveNetdiskSyncConfig({
+    ...getNetdiskSyncConfig(),
+    syncDriveProvider: effectiveProvider,
+    groupId,
+    devices: finalDevices,
+  });
+  updateSyncRuntimeMeta({
+    syncSourcesEnabled: true,
+    lastVersion: nextVersion,
+    lastPulledAt: now,
+    lastSyncedAt: now,
+    dirty: false,
+  });
+
+  const diff = applyMergedSyncStateToLocal(finalState, true, {
+    forceBroadcastVodAndLive: isOverwriting,
+  });
+
+  if (effectiveProvider) {
+    const extraDevices: VaultDevicePublicEntry[] = [
+      {
+        deviceId: offer.hostDeviceId,
+        deviceName: offer.hostDeviceName,
+        platform: offer.hostPlatform,
+        signPublicKey: offer.hostSignPublicKey || '',
+        encPublicKey: offer.hostEncPublicKey || '',
+        addedAt: offer.createdAt || now,
+      },
+      {
+        deviceId: selfDevice.deviceId,
+        deviceName: selfDevice.name,
+        platform: selfDevice.platform,
+        signPublicKey: selfIdentity.signPublicKey,
+        encPublicKey: selfIdentity.encPublicKey,
+        addedAt: now,
+      },
+    ];
+    const extraDelegations: DeviceTrustDelegation[] = [claimerDelegation];
+    if (hostBundle.delegation && (await verifyTrustDelegation(hostBundle.delegation))) {
+      extraDelegations.push(hostBundle.delegation);
+    }
+    await Promise.all([
+      writeRemoteStateJson(effectiveProvider, finalState, options).catch(() => {}),
+      syncAiKeyVaultInternal(effectiveProvider, groupId, selfDevice, {
+        ...options,
+        extraDevices:
+          offer.hostSignPublicKey && offer.hostEncPublicKey ? extraDevices : undefined,
+        extraDelegations,
+      }).catch(() => null),
+    ]);
+    if (!options.adapter) {
+      schedulePostClaimAiVaultCatchup(effectiveProvider, groupId);
+    }
+  }
+
+  return {
+    status: 'paired',
+    groupId,
+    provider: effectiveProvider,
+    branch,
+    devices: finalDevices,
+    diff,
+  };
+}
+
 /**
- * Claims a 6-digit pairing code from `/地道影视同步/auv_sync_pair.json`:
- * - Validates code, 5-minute TTL (with clock-skew tolerance), and single-use status
- * - Evaluates 3-branch source compatibility before mutating local storage
- * - On conflict with `deferOnSourceConflict: true`, leaves local data untouched and returns `conflict`
+ * Claims a 6-digit pairing code:
+ * - Resolves first via the zero-plaintext E2EE relay (`/api/pair/*`) so unlogged-in fresh devices
+ *   receive full config (VOD/Live URLs, history, follows, Netdisk logins, E2EE AI Key) immediately.
+ * - Falls back seamlessly to `/地道影视同步/auv_sync_pair.json` on personal Netdisk when logged in.
  */
 export async function claimPairingCode(
   rawCodeInput: string,
@@ -2168,15 +2998,224 @@ export async function claimPairingCode(
   }
 
   const code = normalizeClaimCodeInput(rawCodeInput);
-  const provider = resolveRequiredProvider(options);
   const selfDevice = getLocalDeviceInfo();
+  const skipLiveRelay =
+    (Boolean(options.adapter) || hasNetdiskSyncStorageAdapterOverrideForTest()) &&
+    !options.relayFetchImpl;
+
+  // 1. Try zero-plaintext E2EE relay first (unless running an isolated Netdisk-adapter unit test)
+  let lookupId = '';
+  let inspectResp: {
+    status: number;
+    data: { ok?: boolean; error?: string; offer?: PairingCodeRecord; alreadyClaimedBy?: string | null };
+  } | null = null;
+  if (!skipLiveRelay) {
+    lookupId = await derivePairRelayLookupIdHex(code);
+    if (options.signal?.aborted) {
+      throw createSyncAbortError();
+    }
+    inspectResp = await postPairRelayJson<{
+      offer?: PairingCodeRecord;
+      alreadyClaimedBy?: string | null;
+    }>('inspect', { lookupId }, options);
+    if (options.signal?.aborted) {
+      throw createSyncAbortError();
+    }
+  }
+
+  if (inspectResp) {
+    if (inspectResp.status === 410) {
+      throw new Error('匹配码尝试次数过多已失效，请在另一台设备重新获取');
+    }
+    if (inspectResp.status === 200 && inspectResp.data.ok && inspectResp.data.offer) {
+      const offer = inspectResp.data.offer;
+      await verifyRemotePairCodeOrThrow(offer, code);
+      if (offer.hostDeviceId && offer.hostDeviceId === selfDevice.deviceId) {
+        throw new Error('不能输入本机的匹配码，请在另一台设备上关联');
+      }
+      if (
+        inspectResp.data.alreadyClaimedBy &&
+        inspectResp.data.alreadyClaimedBy !== selfDevice.deviceId
+      ) {
+        throw new Error('该匹配码已被使用，请在另一台设备重新获取');
+      }
+      const now = Date.now();
+      const effectiveExpires =
+        offer.expiresAt > 0
+          ? offer.expiresAt
+          : offer.createdAt > 0
+            ? offer.createdAt + PAIR_CODE_TTL_SEC * 1000
+            : 0;
+      if (effectiveExpires > 0 && now > effectiveExpires + PAIR_CLOCK_SKEW_TOLERANCE_MS) {
+        throw new Error('匹配码已过期（有效期 5 分钟），请在另一台设备重新获取');
+      }
+      if (
+        !offer.sessionId ||
+        !offer.pairSalt ||
+        !offer.hostSignPublicKey ||
+        !offer.hostEncPublicKey
+      ) {
+        throw new Error('配对信息不完整，请在另一台设备重新获取匹配码');
+      }
+
+      const selfIdentity = await getOrCreateLocalDeviceCryptoIdentity(selfDevice.deviceId, now);
+      const proofKeyHex = await derivePairProofKeyHex({
+        code,
+        pairSalt: offer.pairSalt,
+        sessionId: offer.sessionId,
+      });
+      const claimerCodeProof = await computePairClaimProofHex({
+        proofKeyHex,
+        sessionId: offer.sessionId,
+        groupId: offer.groupId,
+        hostDeviceId: offer.hostDeviceId,
+        hostSignPublicKey: offer.hostSignPublicKey,
+        claimerDeviceId: selfDevice.deviceId,
+        claimerSignPublicKey: selfIdentity.signPublicKey,
+        claimerEncPublicKey: selfIdentity.encPublicKey,
+      });
+      const claimerDelegation = await createTrustDelegation({
+        groupId: offer.groupId,
+        issuerIdentity: selfIdentity,
+        subjectDeviceId: offer.hostDeviceId,
+        subjectSignPublicKey: offer.hostSignPublicKey,
+        subjectEncPublicKey: offer.hostEncPublicKey,
+        issuedAt: now,
+      });
+
+      const localCreds = getCloudCredentials();
+      const localProvider = resolveOptionalSyncProvider(options, localCreds);
+      const localAi = await loadLocalEncryptedAiConfig(selfIdentity);
+      const localState = buildLocalSyncState(true, now, {
+        groupId: offer.groupId,
+        version: getSyncRuntimeMeta().lastVersion,
+        devices: [selfDevice],
+      });
+
+      const claimerBundle: PairBootstrapBundleV1 = {
+        schemaVersion: 1,
+        senderDevice: selfDevice,
+        syncState: localState,
+        originalSubscriptions: localState.subscriptions,
+        syncDriveProvider: localProvider,
+        cloudCredentials: extractBootstrapCredentials(localCreds),
+        aiProviderConfig: localAi,
+        delegation: claimerDelegation,
+      };
+
+      const claimerEncryptedBundle = await sealPairBootstrapEnvelope({
+        sessionId: offer.sessionId,
+        proofKeyHex,
+        authorIdentity: selfIdentity,
+        recipientDeviceId: offer.hostDeviceId,
+        recipientEncPublicKey: offer.hostEncPublicKey,
+        plaintextJson: JSON.stringify(claimerBundle),
+        now,
+      });
+
+      const claimPayload: RelayClaimPayload = {
+        claimerDevice: selfDevice,
+        claimerSignPublicKey: selfIdentity.signPublicKey,
+        claimerEncPublicKey: selfIdentity.encPublicKey,
+        claimerCodeProof,
+        claimerDelegation,
+        claimerEncryptedBundle,
+        claimedAt: now,
+      };
+
+      const claimResp = await postPairRelayJson(
+        'claim',
+        {
+          lookupId,
+          sessionId: offer.sessionId,
+          claim: claimPayload,
+        },
+        options
+      );
+      if (!claimResp) {
+        throw new Error('发送匹配请求失败，请检查网络连接后重试');
+      }
+      if (claimResp.status === 409) {
+        throw new Error('该匹配码已被使用，请在另一台设备重新获取');
+      }
+      if (claimResp.status !== 200 || !claimResp.data.ok) {
+        throw new Error('匹配码无效或已过期，请核对后重试');
+      }
+
+      for (let attempt = 0; attempt < 30; attempt++) {
+        await sleepAbortable(attempt === 0 ? 200 : 420, options.signal);
+        const resResp = await postPairRelayJson<{
+          status?: string;
+          fulfill?: RelayFulfillPayload;
+        }>(
+          'result',
+          {
+            lookupId,
+            sessionId: offer.sessionId,
+            claimerDeviceId: selfDevice.deviceId,
+            consume: false,
+          },
+          options
+        );
+        if (!resResp || resResp.status !== 200 || !resResp.data.ok) {
+          break;
+        }
+        if (resResp.data.status === 'expired') {
+          throw new Error('匹配码已过期，请在另一台设备重新获取');
+        }
+        if (resResp.data.status === 'fulfilled' && resResp.data.fulfill) {
+          const fulfill = resResp.data.fulfill;
+          if (fulfill.hostSignPublicKey !== offer.hostSignPublicKey) {
+            throw new Error('对端签名公钥校验不一致，已拦截异常同步请求');
+          }
+          const decryptedText = await openPairBootstrapEnvelope({
+            expectedSessionId: offer.sessionId,
+            proofKeyHex,
+            recipientIdentity: selfIdentity,
+            envelope: fulfill.hostEncryptedBundle,
+            expectedAuthorSignPublicKey: offer.hostSignPublicKey,
+          });
+          if (!decryptedText) {
+            throw new Error('端到端加密配置解密校验失败，请核对匹配码后重试');
+          }
+          const hostBundle = JSON.parse(decryptedText) as PairBootstrapBundleV1;
+          return applyFulfilledRelayClaimOnLocal({
+            offer,
+            hostBundle,
+            claimerDelegation,
+            lookupId,
+            code,
+            selfDevice,
+            overwriteConflict: Boolean(options.overwriteOnConflict),
+            deferOnSourceConflict: options.deferOnSourceConflict,
+            options,
+          });
+        }
+      }
+
+      throw new Error('等待原设备响应超时，请保持原设备「本机匹配码」弹窗打开后重试');
+    }
+  }
+
+  // 2. Fallback to personal Netdisk `/地道影视同步/auv_sync_pair.json` when logged in
+  const provider = resolveOptionalSyncProvider(options);
+  if (
+    options.provider &&
+    !options.adapter &&
+    !isSyncDriveLoggedIn(options.provider)
+  ) {
+    throw new Error(`请先登录${getSyncDriveLabel(options.provider)}`);
+  }
+  if (!provider) {
+    throw new Error('匹配码无效或已过期，请确认另一台设备正打开「查看匹配码」弹窗');
+  }
 
   const pairRecord = await readRemotePairJson(provider, options);
   if (options.signal?.aborted) {
     throw createSyncAbortError();
   }
   if (!pairRecord) {
-    throw new Error('未在网盘找到匹配码，请先在另一台设备点击「查看匹配码」');
+    throw new Error('未找到匹配码，请先在另一台设备点击「查看匹配码」');
   }
   await verifyRemotePairCodeOrThrow(pairRecord, code);
   if (pairRecord.hostDeviceId && pairRecord.hostDeviceId === selfDevice.deviceId) {
@@ -2268,7 +3307,7 @@ export async function claimPairingCode(
     return {
       status: 'paired',
       groupId: pairRecord.groupId,
-      provider,
+      provider: overwritten.provider,
       branch: 'conflict',
       devices: overwritten.devices,
       diff: overwritten.diff,
@@ -2355,16 +3394,14 @@ export async function claimPairingCode(
 
 /**
  * Executes Branch 3 overwrite confirmation ("覆盖并关联"):
- * 1. Wipes old local sources/history/follows without creating tombstones
- * 2. Applies authoritative remote snapshot + adds local device to `devices[]`
- * 3. Writes updated state and claims `auv_sync_pair.json` on netdisk
+ * Supports both zero-login E2EE relay conflicts and personal Netdisk conflicts.
  */
 export async function confirmOverwriteWithRemoteSync(
   conflict: PendingSyncConflictSession,
   options: NetdiskSyncCallOptions = {}
 ): Promise<{
   groupId: string;
-  provider: SyncDriveProvider;
+  provider: SyncDriveProvider | null;
   devices: SyncedDeviceInfo[];
   diff: AppliedSyncDiff;
 }> {
@@ -2372,7 +3409,28 @@ export async function confirmOverwriteWithRemoteSync(
     throw createSyncAbortError();
   }
 
-  const provider = options.provider ?? conflict.provider;
+  if (conflict.relayFulfilled) {
+    const selfDevice = getLocalDeviceInfo();
+    const res = await applyFulfilledRelayClaimOnLocal({
+      offer: conflict.pairRecord,
+      hostBundle: conflict.relayFulfilled.hostBundle,
+      claimerDelegation: conflict.relayFulfilled.claimerDelegation,
+      lookupId: conflict.relayFulfilled.lookupId,
+      code: conflict.enteredCode || '',
+      selfDevice,
+      overwriteConflict: true,
+      deferOnSourceConflict: false,
+      options,
+    });
+    return {
+      groupId: res.groupId,
+      provider: res.provider,
+      devices: res.devices ?? getLinkedDevices(),
+      diff: res.diff ?? { historyCount: 0, followsCount: 0 },
+    };
+  }
+
+  const provider = options.provider ?? conflict.provider ?? resolveRequiredProvider(options);
   const now = Date.now();
   const selfDevice = getLocalDeviceInfo(now);
   const nextVersion = Math.max(conflict.remoteState.version, 0) + 1;
@@ -2631,9 +3689,25 @@ export async function removeLinkedDevice(
   const groupId = cfg.groupId;
   const isSelf = targetDeviceId === cfg.deviceId;
 
-  if (!provider || !groupId) {
+  if (!groupId) {
     if (isSelf) disconnectLocalSync();
     return { ok: true, devices: [] };
+  }
+
+  if (!provider) {
+    const remaining = cfg.devices.filter((d) => d.deviceId !== targetDeviceId);
+    if (isSelf || remaining.length <= 1) {
+      clearActiveHostPairSecret(cfg.deviceId);
+      clearActiveHostPairSecret();
+      disconnectLocalSync();
+      return { ok: true, devices: [] };
+    }
+    saveNetdiskSyncConfig({
+      ...cfg,
+      devices: remaining,
+    });
+    updateSyncRuntimeMeta({ lastSyncedAt: Date.now() });
+    return { ok: true, devices: remaining };
   }
 
   const now = Date.now();

@@ -1610,13 +1610,13 @@ private fun MobileInputCodeDialog(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Text(
-                            text = "1. 确保两台设备登录并选择了同一个同步网盘",
+                            text = "1. 打开另一台设备的「设置 → 我的设备」",
                             color = CinemaTheme.TextSecondary,
                             fontSize = 12.sp,
                             lineHeight = 17.sp,
                         )
                         Text(
-                            text = "2. 在另一台设备打开「设置 → 我的设备」，点击「查看匹配码」即可看到 6 位数字",
+                            text = "2. 点击「查看匹配码」，将显示的 6 位数字输入上方即可同步配置",
                             color = CinemaTheme.TextSecondary,
                             fontSize = 12.sp,
                             lineHeight = 17.sp,
@@ -4935,7 +4935,7 @@ private fun MobileSettingsScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = "「我的设备」通过将关联信息、订阅源、追更列表与观看历史保存在你自己的个人网盘中来实现多端同步。",
+                        text = "通过 6 位匹配码可在设备间端到端加密同步订阅源、观看历史、追更记录、已登录网盘与 AI 模型配置。",
                         color = CinemaTheme.TextSecondary,
                         fontSize = 13.5.sp,
                         lineHeight = 20.sp,
@@ -4947,8 +4947,8 @@ private fun MobileSettingsScreen(
                             .padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text("1. 先在上方登录一个常用网盘（支持夸克、UC、百度、阿里、123 云盘）。", color = CinemaTheme.TextPrimary, fontSize = 12.5.sp, lineHeight = 18.sp)
-                        Text("2. 在另一台设备登录同一个网盘，输入本机 6 位匹配码，即可完成多台设备关联并自动同步观看历史。", color = CinemaTheme.TextPrimary, fontSize = 12.5.sp, lineHeight = 18.sp)
+                        Text("1. 在一台设备的「设置 → 我的设备」点击「查看匹配码」。", color = CinemaTheme.TextPrimary, fontSize = 12.5.sp, lineHeight = 18.sp)
+                        Text("2. 在另一台设备点击「关联设备」输入 6 位数字即可同步；若任一设备已登录网盘，还会自动开启后续多端持续同步。", color = CinemaTheme.TextPrimary, fontSize = 12.5.sp, lineHeight = 18.sp)
                     }
                 }
             },
@@ -5057,42 +5057,146 @@ private fun MobileMyDevicesEmbeddedSection(
             }
         }
 
-        when {
-            loggedInDrives.isEmpty() -> {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .frostedGlass(RoundedCornerShape(15.dp), elevated = true),
+            ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .frostedGlass(RoundedCornerShape(14.dp))
                         .padding(horizontal = 14.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    SettingsIconBadge(Icons.Rounded.Devices, accentCyan = true)
+                    SettingsIconBadge(devicePlatformIcon(syncStatus.platform), accentCyan = true)
                     Spacer(Modifier.width(12.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "登录上方任意网盘即可开启多端同步",
+                            text = syncStatus.deviceName.ifBlank { "本机" },
                             color = CinemaTheme.TextPrimary,
-                            fontWeight = FontWeight.Medium,
-                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 14.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                         Spacer(Modifier.height(2.dp))
                         Text(
-                            text = "同步记录保存在您自己的个人网盘，支持 6 位匹配码关联手机、电视与电脑",
+                            text = if (syncStatus.lastSyncedAtMs > 0L) {
+                                "本机 · ${formatSyncTimeText(syncStatus.lastSyncedAtMs)}"
+                            } else {
+                                "本机"
+                            },
                             color = CinemaTheme.TextMuted,
                             fontSize = 11.5.sp,
-                            lineHeight = 16.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Box(
+                        modifier = Modifier
+                            .shadow(
+                                elevation = 10.dp,
+                                shape = RoundedCornerShape(999.dp),
+                                ambientColor = CinemaTheme.PrimaryCtaGlow,
+                                spotColor = CinemaTheme.PrimaryCtaGlow,
+                            )
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(CinemaTheme.PrimaryCtaBrush)
+                            .clickable(onClick = onShowPairingCode)
+                            .padding(horizontal = 13.dp, vertical = 7.dp),
+                    ) {
+                        Text(
+                            text = "查看匹配码",
+                            color = CinemaTheme.PureWhite,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                        )
+                    }
+                }
+
+                syncStatus.otherDevices.forEach { dev ->
+                    HorizontalDivider(
+                        thickness = 0.5.dp,
+                        color = CinemaTheme.Hairline,
+                        modifier = Modifier.padding(horizontal = 14.dp),
+                    )
+                    val isRemoving = removingDeviceId == dev.deviceId
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        SettingsIconBadge(devicePlatformIcon(dev.platform))
+                        Spacer(Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = dev.name.ifBlank { "已关联设备" },
+                                color = CinemaTheme.TextPrimary,
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 14.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = devicePlatformLabel(dev.platform),
+                                color = CinemaTheme.TextMuted,
+                                fontSize = 11.5.sp,
+                            )
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        Box(
+                            modifier = Modifier
+                                .frostedGlass(RoundedCornerShape(999.dp))
+                                .clickable(enabled = !isRemoving) { onRequestUnlinkDevice(dev) }
+                                .padding(horizontal = 11.dp, vertical = 6.dp),
+                        ) {
+                            Text(
+                                text = if (isRemoving) "处理中..." else "取消关联",
+                                color = CinemaTheme.TextSecondary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
                     }
                 }
             }
 
-            !syncStatus.hasSelectedDrive -> {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            val linkCardShape = RoundedCornerShape(14.dp)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(linkCardShape)
+                    .background(CinemaTheme.GlassElevatedBrush)
+                    .border(1.dp, CinemaTheme.AccentCyanBorder, linkCardShape)
+                    .clickable(onClick = onOpenLinkDevice)
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    SettingsIconBadge(Icons.Rounded.Devices, accentCyan = true)
+                    Spacer(Modifier.width(12.dp))
                     Text(
-                        text = "选择一个已登录的网盘用于多端设备同步",
-                        color = CinemaTheme.TextSecondary,
-                        fontSize = 12.5.sp,
+                        text = "关联设备",
+                        color = CinemaTheme.TextPrimary,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 14.5.sp,
                     )
+                }
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                    contentDescription = null,
+                    tint = CinemaTheme.AccentCyan,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+
+            if (loggedInDrives.isNotEmpty() && !syncStatus.hasSelectedDrive) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     loggedInDrives.forEach { entry ->
                         Row(
                             modifier = Modifier
@@ -5104,10 +5208,10 @@ private fun MobileMyDevicesEmbeddedSection(
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                                MobileNetdiskBrandBadge(provider = entry.provider, size = 30.dp)
+                                MobileNetdiskBrandBadge(provider = entry.provider, size = 28.dp)
                                 Spacer(Modifier.width(10.dp))
                                 Column {
-                                    Text(entry.provider.displayName, color = CinemaTheme.TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                    Text(entry.provider.displayName, color = CinemaTheme.TextPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
                                     entry.nickname?.takeIf { it.isNotBlank() }?.let { nick ->
                                         Text(nick, color = CinemaTheme.TextMuted, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
@@ -5115,155 +5219,12 @@ private fun MobileMyDevicesEmbeddedSection(
                             }
                             Box(
                                 modifier = Modifier
-                                    .shadow(8.dp, RoundedCornerShape(999.dp), ambientColor = CinemaTheme.PrimaryCtaGlow, spotColor = CinemaTheme.PrimaryCtaGlow)
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .background(CinemaTheme.PrimaryCtaBrush)
+                                    .cyanSelectedGlass(RoundedCornerShape(999.dp))
                                     .padding(horizontal = 12.dp, vertical = 5.dp),
                             ) {
-                                Text("选用", color = CinemaTheme.PureWhite, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                Text("设为同步网盘", color = CinemaTheme.AccentCyan, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                             }
                         }
-                    }
-                }
-            }
-
-            else -> {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .frostedGlass(RoundedCornerShape(15.dp), elevated = true),
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            SettingsIconBadge(devicePlatformIcon(syncStatus.platform), accentCyan = true)
-                            Spacer(Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = syncStatus.deviceName.ifBlank { "本机" },
-                                    color = CinemaTheme.TextPrimary,
-                                    fontWeight = FontWeight.SemiBold,
-                                    fontSize = 14.5.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Spacer(Modifier.height(2.dp))
-                                Text(
-                                    text = if (syncStatus.lastSyncedAtMs > 0L) {
-                                        "本机 · ${formatSyncTimeText(syncStatus.lastSyncedAtMs)}"
-                                    } else {
-                                        "本机"
-                                    },
-                                    color = CinemaTheme.TextMuted,
-                                    fontSize = 11.5.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            Spacer(Modifier.width(10.dp))
-                            Box(
-                                modifier = Modifier
-                                    .shadow(
-                                        elevation = 10.dp,
-                                        shape = RoundedCornerShape(999.dp),
-                                        ambientColor = CinemaTheme.PrimaryCtaGlow,
-                                        spotColor = CinemaTheme.PrimaryCtaGlow,
-                                    )
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .background(CinemaTheme.PrimaryCtaBrush)
-                                    .clickable(onClick = onShowPairingCode)
-                                    .padding(horizontal = 13.dp, vertical = 7.dp),
-                            ) {
-                                Text(
-                                    text = "查看匹配码",
-                                    color = CinemaTheme.PureWhite,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1,
-                                )
-                            }
-                        }
-
-                        syncStatus.otherDevices.forEach { dev ->
-                            HorizontalDivider(
-                                thickness = 0.5.dp,
-                                color = CinemaTheme.Hairline,
-                                modifier = Modifier.padding(horizontal = 14.dp),
-                            )
-                            val isRemoving = removingDeviceId == dev.deviceId
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                SettingsIconBadge(devicePlatformIcon(dev.platform))
-                                Spacer(Modifier.width(12.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = dev.name.ifBlank { "已关联设备" },
-                                        color = CinemaTheme.TextPrimary,
-                                        fontWeight = FontWeight.Medium,
-                                        fontSize = 14.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    Text(
-                                        text = devicePlatformLabel(dev.platform),
-                                        color = CinemaTheme.TextMuted,
-                                        fontSize = 11.5.sp,
-                                    )
-                                }
-                                Spacer(Modifier.width(10.dp))
-                                Box(
-                                    modifier = Modifier
-                                        .frostedGlass(RoundedCornerShape(999.dp))
-                                        .clickable(enabled = !isRemoving) { onRequestUnlinkDevice(dev) }
-                                        .padding(horizontal = 11.dp, vertical = 6.dp),
-                                ) {
-                                    Text(
-                                        text = if (isRemoving) "处理中..." else "取消关联",
-                                        color = CinemaTheme.TextSecondary,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Medium,
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    val linkCardShape = RoundedCornerShape(14.dp)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(linkCardShape)
-                            .background(CinemaTheme.GlassElevatedBrush)
-                            .border(1.dp, CinemaTheme.AccentCyanBorder, linkCardShape)
-                            .clickable(onClick = onOpenLinkDevice)
-                            .padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            SettingsIconBadge(Icons.Rounded.Devices, accentCyan = true)
-                            Spacer(Modifier.width(12.dp))
-                            Text(
-                                text = "关联设备",
-                                color = CinemaTheme.TextPrimary,
-                                fontWeight = FontWeight.SemiBold,
-                                fontSize = 14.5.sp,
-                            )
-                        }
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                            contentDescription = null,
-                            tint = CinemaTheme.AccentCyan,
-                            modifier = Modifier.size(20.dp),
-                        )
                     }
                 }
             }
