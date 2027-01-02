@@ -224,7 +224,11 @@ export async function handlePairRelayRequest(
       ...offer,
       code: '',
       sessionId,
-      expiresAt,
+      // Preserve Host's original signed expiresAt verbatim so server/client clock skew never invalidates hostSignature.
+      expiresAt:
+        typeof offer.expiresAt === 'number' && Number.isFinite(offer.expiresAt) && offer.expiresAt > 0
+          ? Math.round(offer.expiresAt)
+          : expiresAt,
     };
     const offerJson = JSON.stringify(sanitizedOffer);
 
@@ -283,6 +287,8 @@ export async function handlePairRelayRequest(
       offer,
       alreadyClaimedBy:
         typeof claimedDevice?.deviceId === 'string' ? claimedDevice.deviceId : null,
+      serverNow: now,
+      relayExpiresAt: row.expires_at,
     });
   }
 

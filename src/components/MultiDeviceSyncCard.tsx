@@ -871,9 +871,7 @@ export const ShowPairingCodeModal: React.FC<ShowPairingCodeModalProps> = ({
               {creating ? (
                 <div className="tv-sync-claiming-status" data-testid="create-pair-loading">
                   <div className="tv-mini-spinner" aria-hidden="true" />
-                  <span>
-                    {provider ? `正在生成匹配码并同步至${getSyncDriveLabel(provider)}…` : '正在生成匹配码…'}
-                  </span>
+                  <span>正在生成匹配码…</span>
                 </div>
               ) : (
                 <div className="tv-pair-utility-row">

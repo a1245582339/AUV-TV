@@ -37,8 +37,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -77,7 +84,11 @@ private fun tvAiCandidateToVodItem(cand: AiSmartSearchCandidate, index: Int): Vo
 }
 
 @Composable
-internal fun TvAiDiscoverStage(vm: TvViewModel) {
+internal fun TvAiDiscoverStage(
+    vm: TvViewModel,
+    topBarFocus: FocusRequester,
+    entryFocus: FocusRequester,
+) {
     val lanInfo by vm.lanAiSearchInfo.collectAsState()
     val lanStatusText by vm.lanAiSearchStatusText.collectAsState()
     val resultsPageOpen by vm.aiResultsPageOpen.collectAsState()
@@ -116,6 +127,8 @@ internal fun TvAiDiscoverStage(vm: TvViewModel) {
             TvAiQrLandingHero(
                 lanInfo = lanInfo,
                 lanStatusText = lanStatusText,
+                topBarFocus = topBarFocus,
+                entryFocus = entryFocus,
                 onPickExample = { sample -> vm.runTvAiSmartSearch(sample) },
                 onRefreshQr = { vm.startLanAiSearchPush() },
                 modifier = Modifier
@@ -262,10 +275,19 @@ private fun TvAiRecommendationReasonCard(reasonText: String) {
 private fun TvAiQrLandingHero(
     lanInfo: NativeLanPushInfo?,
     lanStatusText: String,
+    topBarFocus: FocusRequester,
+    entryFocus: FocusRequester,
     onPickExample: (String) -> Unit,
     onRefreshQr: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val jumpUpToTopBar = Modifier.onPreviewKeyEvent { evt ->
+        if (evt.type == KeyEventType.KeyDown && evt.key == Key.DirectionUp) {
+            runCatching { topBarFocus.requestFocus(); true }.getOrDefault(false)
+        } else {
+            false
+        }
+    }
     Box(modifier = modifier, contentAlignment = Alignment.Center) {
         Row(
             modifier = Modifier
@@ -318,6 +340,7 @@ private fun TvAiQrLandingHero(
                     cornerRadius = 999.dp,
                     scaleOnFocus = 1.05f,
                     idleBg = TvCinema.GlassSubtle,
+                    modifier = jumpUpToTopBar,
                 ) { focused ->
                     Row(
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
@@ -369,13 +392,15 @@ private fun TvAiQrLandingHero(
                 }
 
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TV_AI_DISCOVER_EXAMPLES.forEach { sample ->
+                    TV_AI_DISCOVER_EXAMPLES.forEachIndexed { idx, sample ->
                         TvFocusCard(
                             onClick = { onPickExample(sample) },
                             cornerRadius = 12.dp,
                             scaleOnFocus = 1.02f,
                             idleBg = TvCinema.GlassSubtle,
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .then(if (idx == 0) Modifier.focusRequester(entryFocus).then(jumpUpToTopBar) else Modifier),
                         ) { focused ->
                             Row(
                                 modifier = Modifier

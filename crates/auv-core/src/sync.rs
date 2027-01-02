@@ -405,7 +405,29 @@ const PAIR_RELAY_ORIGINS: &[&str] = &[
     "https://auvtv.ccwu.cc",
 ];
 const ACTIVE_RELAY_HOST_SESSION_KEY: &str = "auv.pair_relay_host_session.v1";
+const LAST_COMPLETED_RELAY_POLL_KEY: &str = "auv.pair_relay_last_completed.v1";
 const PENDING_RELAY_CONFLICT_SESSION_KEY: &str = "auv.pair_relay_pending_conflict.v1";
+const PENDING_VAULT_BOOTSTRAP_KEY: &str = "auv.pending_vault_bootstrap.v1";
+const COMPLETED_RELAY_POLL_GRACE_MS: i64 = 90_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CompletedRelayPollSnapshot {
+    pub code: String,
+    pub session_id: String,
+    pub completed_at: i64,
+    pub result: NetdiskPairingPollResult,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PendingVaultPeerBootstrap {
+    pub group_id: String,
+    #[serde(default)]
+    pub devices: Vec<VaultDevicePublicEntry>,
+    #[serde(default)]
+    pub delegations: Vec<DeviceTrustDelegation>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1279,7 +1301,23 @@ pub async fn sync_ai_key_vault_internal(
 
     let remote_raw = read_remote_ai_vault(rt, provider).await?;
     let remote_vault = remote_raw.filter(|v| v.group_id.trim() == clean_gid);
-    let has_extra_trust = !extra_devices.is_empty() || !extra_delegations.is_empty();
+
+    // Automatically fold in any pending peer keys/delegations recorded during fast relay pairing
+    let pending_bootstrap = load_store_json::<PendingVaultPeerBootstrap>(
+        rt.store.as_ref(),
+        PENDING_VAULT_BOOTSTRAP_KEY,
+    )
+    .filter(|p| p.group_id.trim() == clean_gid);
+
+    let mut combined_extra_devices = extra_devices.to_vec();
+    let mut combined_extra_delegations = extra_delegations.to_vec();
+    if let Some(ref pending) = pending_bootstrap {
+        combined_extra_devices.extend(pending.devices.iter().cloned());
+        combined_extra_delegations.extend(pending.delegations.iter().cloned());
+    }
+
+    let has_extra_trust =
+        !combined_extra_devices.is_empty() || !combined_extra_delegations.is_empty();
 
     if remote_vault.is_none() && local_config.is_none() && !has_extra_trust {
         return Ok(None);
@@ -1297,14 +1335,15 @@ pub async fn sync_ai_key_vault_internal(
     let base_vault = remote_vault
         .clone()
         .unwrap_or_else(|| AiKeyVaultV1::empty(clean_gid, now));
-    let mut incoming_devices = Vec::with_capacity(1 + extra_devices.len());
+    let mut incoming_devices = Vec::with_capacity(1 + combined_extra_devices.len());
     incoming_devices.push(self_entry);
-    incoming_devices.extend_from_slice(extra_devices);
+    incoming_devices.extend(combined_extra_devices);
 
     let merged_devices = merge_vault_devices(&base_vault.devices, &incoming_devices);
-    let merged_delegations = merge_vault_delegations(&base_vault.delegations, extra_delegations);
+    let merged_delegations =
+        merge_vault_delegations(&base_vault.delegations, &combined_extra_delegations);
     let merged_revocations =
-        prune_superseded_revocations(&base_vault.revocations, extra_delegations);
+        prune_superseded_revocations(&base_vault.revocations, &combined_extra_delegations);
 
     let trusted_peers = resolve_trusted_peers_from_self(
         clean_gid,
@@ -1440,6 +1479,9 @@ pub async fn sync_ai_key_vault_internal(
     if should_write {
         write_remote_ai_vault(rt, provider, &next_vault).await?;
     }
+    if pending_bootstrap.is_some() {
+        clear_store_key(rt.store.as_ref(), PENDING_VAULT_BOOTSTRAP_KEY);
+    }
 
     Ok(Some(next_vault))
 }
@@ -1490,42 +1532,83 @@ fn resolve_effective_sync_provider(
     creds.first_logged_in_sync_provider()
 }
 
+fn save_pending_vault_bootstrap(
+    store: &dyn SecretStore,
+    group_id: &str,
+    devices: Vec<VaultDevicePublicEntry>,
+    delegations: Vec<DeviceTrustDelegation>,
+) {
+    let clean_gid = group_id.trim();
+    if clean_gid.is_empty() || (devices.is_empty() && delegations.is_empty()) {
+        return;
+    }
+    let existing = load_store_json::<PendingVaultPeerBootstrap>(store, PENDING_VAULT_BOOTSTRAP_KEY)
+        .filter(|p| p.group_id.trim() == clean_gid);
+    let merged_devices = match existing {
+        Some(ref prev) => merge_vault_devices(&prev.devices, &devices),
+        None => devices,
+    };
+    let merged_delegations = match existing {
+        Some(ref prev) => merge_vault_delegations(&prev.delegations, &delegations),
+        None => delegations,
+    };
+    save_store_json(
+        store,
+        PENDING_VAULT_BOOTSTRAP_KEY,
+        &PendingVaultPeerBootstrap {
+            group_id: clean_gid.to_string(),
+            devices: merged_devices,
+            delegations: merged_delegations,
+        },
+    );
+}
+
 async fn post_pair_relay_json(
     transport: &dyn HttpTransport,
     sub_route: &str,
     payload: &Value,
 ) -> Option<(u16, Value)> {
     let body_bytes = serde_json::to_vec(payload).ok()?;
-    for origin in PAIR_RELAY_ORIGINS {
-        let mut extra_headers = HashMap::new();
-        extra_headers.insert("Accept".to_string(), "application/json".to_string());
-        let req = HttpRequest {
-            method: "POST".to_string(),
-            url: format!("{}/api/pair/{}", origin, sub_route),
-            content_type: Some("application/json".to_string()),
-            extra_headers,
-            body: Some(body_bytes.clone()),
-            timeout_ms: Some(4_500),
-            ..Default::default()
-        };
-        let Ok(resp) = transport.send(req).await else {
-            continue;
-        };
-        if resp.status >= 500 || resp.body.is_empty() {
-            continue;
-        }
-        let Ok(parsed) = serde_json::from_slice::<Value>(&resp.body) else {
-            continue;
-        };
-        if parsed.get("ok").is_some() {
-            return Some((resp.status, parsed));
-        }
-    }
-    None
+    let futures: Vec<_> = PAIR_RELAY_ORIGINS
+        .iter()
+        .map(|origin| {
+            let url = format!("{}/api/pair/{}", origin, sub_route);
+            let body = body_bytes.clone();
+            Box::pin(async move {
+                let mut extra_headers = HashMap::new();
+                extra_headers.insert("Accept".to_string(), "application/json".to_string());
+                let req = HttpRequest {
+                    method: "POST".to_string(),
+                    url,
+                    content_type: Some("application/json".to_string()),
+                    extra_headers,
+                    body: Some(body),
+                    timeout_ms: Some(7_000),
+                    ..Default::default()
+                };
+                let resp = transport.send(req).await.map_err(|_| ())?;
+                if resp.status >= 500 || resp.body.is_empty() {
+                    return Err(());
+                }
+                let parsed = serde_json::from_slice::<Value>(&resp.body).map_err(|_| ())?;
+                if parsed.get("ok").is_some() {
+                    Ok((resp.status, parsed))
+                } else {
+                    Err(())
+                }
+            })
+        })
+        .collect();
+
+    futures_util::future::select_ok(futures)
+        .await
+        .ok()
+        .map(|(winner, _)| winner)
 }
 
 /// Zero-login + Netdisk-capable 6-digit pairing offer generator.
-/// Works even when `provider` is `None` and zero Netdisks are logged in!
+/// Relay-first: registers on the zero-plaintext E2EE relay (~0.8-1.4s) without blocking on slow
+/// Netdisk OSS reads/writes; falls back to personal Netdisk only if the relay is unreachable.
 pub async fn create_device_pairing_code(
     rt: &NetdiskRuntime,
     provider: Option<CloudProvider>,
@@ -1539,50 +1622,22 @@ pub async fn create_device_pairing_code(
     let effective_provider = resolve_effective_sync_provider(provider, &local_creds);
 
     let local_gid = local_state.group_id.trim();
-    let existing_remote = match (effective_provider, local_gid.is_empty()) {
-        (Some(prov), false) => match read_remote_state(rt, prov).await {
-            Ok(st) => st,
-            Err(AuvError::AuthRequired { provider, message }) => {
-                if provider == prov && Some(prov) == provider_opt_exact(Some(prov)) && local_creds.is_sync_provider_logged_in(prov) {
-                    return Err(AuvError::AuthRequired { provider, message });
-                }
-                None
-            }
-            Err(_) => None,
-        },
-        _ => None,
-    };
-
     let group_id = if !local_gid.is_empty() {
         local_gid.to_string()
     } else {
         generate_group_id()
     };
 
-    let mut next_state = match existing_remote {
-        Some(ref rem) if rem.group_id.trim() == group_id => {
-            let mut merged = merge_sync_states(local_state, rem, true);
-            merged.devices = rem.devices.clone();
-            upsert_device(&mut merged.devices, &self_dev, now);
-            merged.version = rem.version.max(local_state.version).saturating_add(1);
-            merged
-        }
-        _ => {
-            let mut fresh = local_state.clone();
-            fresh.schema_version = 2;
-            fresh.devices = if local_gid == group_id {
-                local_state.devices.clone()
-            } else {
-                Vec::new()
-            };
-            upsert_device(&mut fresh.devices, &self_dev, now);
-            fresh.version = local_state.version.saturating_add(1);
-            fresh
-        }
-    };
-
+    let mut next_state = local_state.clone();
     next_state.schema_version = 2;
     next_state.group_id = group_id.clone();
+    next_state.devices = if local_gid == group_id {
+        local_state.devices.clone()
+    } else {
+        Vec::new()
+    };
+    upsert_device(&mut next_state.devices, &self_dev, now);
+    next_state.version = local_state.version.saturating_add(1);
     next_state.updated_at = now.max(next_state.updated_at);
 
     let code = generate_pairing_code();
@@ -1660,35 +1715,41 @@ pub async fn create_device_pairing_code(
 
     let synced_drive_provider = effective_provider.map(|p| p.as_str().to_string());
 
-    let relay_registered = if let Some(prov) = effective_provider {
-        let (relay_res, netdisk_res) = tokio::join!(
-            post_pair_relay_json(rt.transport.as_ref(), "offer", &relay_offer_body),
-            async {
-                tokio::try_join!(
-                    write_remote_state(rt, prov, &next_state),
-                    write_remote_pair_record(rt, prov, &pair_rec),
-                )
-            }
-        );
-        let relay_ok = matches!(relay_res, Some((200, _)));
-        if let Err(netdisk_err) = netdisk_res {
-            if !relay_ok {
-                return Err(netdisk_err);
-            }
-        } else if has_local_ai {
-            let _ = sync_ai_key_vault_internal(rt, prov, &group_id, &self_dev, &[], &[], false).await;
-        }
-        relay_ok
-    } else {
-        let relay_res = post_pair_relay_json(rt.transport.as_ref(), "offer", &relay_offer_body).await;
-        if !matches!(relay_res, Some((200, _))) {
+    // Fast path: register on zero-plaintext E2EE relay first (races all 3 origins in parallel; zero Netdisk OSS blocking!)
+    let relay_res = post_pair_relay_json(rt.transport.as_ref(), "offer", &relay_offer_body).await;
+    let relay_registered = matches!(relay_res, Some((200, _)));
+
+    if !relay_registered {
+        // Fallback path: if relay is unreachable (or isolated Netdisk test), fall back to personal Netdisk
+        let Some(prov) = effective_provider else {
             return Err(AuvError::Network(
                 "连接配对服务失败，请检查网络连接后重试".to_string(),
             ));
+        };
+        if !local_gid.is_empty() {
+            if let Ok(Some(rem)) = read_remote_state(rt, prov).await {
+                if rem.group_id.trim() == group_id {
+                    let mut merged = merge_sync_states(local_state, &rem, true);
+                    merged.devices = rem.devices.clone();
+                    upsert_device(&mut merged.devices, &self_dev, now);
+                    merged.schema_version = 2;
+                    merged.group_id = group_id.clone();
+                    merged.version = rem.version.max(local_state.version).saturating_add(1);
+                    merged.updated_at = now.max(merged.updated_at);
+                    next_state = merged;
+                }
+            }
         }
-        true
-    };
+        tokio::try_join!(
+            write_remote_state(rt, prov, &next_state),
+            write_remote_pair_record(rt, prov, &pair_rec),
+        )?;
+        if has_local_ai {
+            let _ = sync_ai_key_vault_internal(rt, prov, &group_id, &self_dev, &[], &[], false).await;
+        }
+    }
 
+    clear_store_key(rt.store.as_ref(), LAST_COMPLETED_RELAY_POLL_KEY);
     save_store_json(
         rt.store.as_ref(),
         ACTIVE_RELAY_HOST_SESSION_KEY,
@@ -1717,11 +1778,6 @@ pub async fn create_device_pairing_code(
         state: next_state,
         synced_drive_provider,
     })
-}
-
-#[inline]
-fn provider_opt_exact(p: Option<CloudProvider>) -> Option<CloudProvider> {
-    p
 }
 
 /// Generates a 5-minute 6-digit pairing code backed by the specified personal netdisk (plus zero-plaintext relay).
@@ -1985,7 +2041,7 @@ async fn try_poll_and_fulfill_relay_host_session(
         fulfilled_at: now,
     };
 
-    let _ = post_pair_relay_json(
+    let fulfill_res = post_pair_relay_json(
         rt.transport.as_ref(),
         "fulfill",
         &json!({
@@ -1996,11 +2052,31 @@ async fn try_poll_and_fulfill_relay_host_session(
     )
     .await;
 
-    clear_active_host_pair_secret(rt.store.as_ref(), Some(&active.host_device.device_id));
-    clear_store_key(rt.store.as_ref(), ACTIVE_RELAY_HOST_SESSION_KEY);
+    // Only finalize locally after relay confirms `/api/pair/fulfill` HTTP 200; on transient failure
+    // keep `ACTIVE_RELAY_HOST_SESSION_KEY` intact so the next poll retries automatically!
+    if !matches!(fulfill_res, Some((200, _))) {
+        return Some(NetdiskPairingPollResult {
+            status: "waiting".to_string(),
+            claimed: false,
+            expired: false,
+            claimed_by_device_id: None,
+            claimed_at: None,
+            group_id: active.group_id.clone(),
+            state_version: active.host_state.version,
+            devices: active.host_state.devices.clone(),
+            state: Some(active.host_state.clone()),
+            synced_drive_provider: active.sync_drive_provider.clone(),
+            credentials_updated: creds_changed,
+            ai_config_updated: ai_updated,
+        });
+    }
 
-    if let Some(prov) = effective_provider {
-        let extra_devs = vec![
+    // Persist mutual peer keys & delegations locally so background Netdisk sync uploads them
+    // without EVER blocking the pairing handshake!
+    save_pending_vault_bootstrap(
+        rt.store.as_ref(),
+        &active.group_id,
+        vec![
             VaultDevicePublicEntry {
                 device_id: active.host_device.device_id.clone(),
                 device_name: active.host_device.name.clone(),
@@ -2017,22 +2093,11 @@ async fn try_poll_and_fulfill_relay_host_session(
                 enc_public_key: claim.claimer_enc_public_key,
                 added_at: now,
             },
-        ];
-        let extra_dels = vec![claim.claimer_delegation, host_delegation];
-        let _ = write_remote_state(rt, prov, &merged_state).await;
-        let _ = sync_ai_key_vault_internal(
-            rt,
-            prov,
-            &active.group_id,
-            &active.host_device,
-            &extra_devs,
-            &extra_dels,
-            false,
-        )
-        .await;
-    }
+        ],
+        vec![claim.claimer_delegation, host_delegation],
+    );
 
-    Some(NetdiskPairingPollResult {
+    let poll_result = NetdiskPairingPollResult {
         status: "claimed".to_string(),
         claimed: true,
         expired: false,
@@ -2045,7 +2110,23 @@ async fn try_poll_and_fulfill_relay_host_session(
         synced_drive_provider: effective_provider_key,
         credentials_updated: creds_changed,
         ai_config_updated: ai_updated,
-    })
+    };
+
+    // Save short-lived completion snapshot so a duplicate/retried poll never returns false `expired: true`
+    save_store_json(
+        rt.store.as_ref(),
+        LAST_COMPLETED_RELAY_POLL_KEY,
+        &CompletedRelayPollSnapshot {
+            code: active.code.clone(),
+            session_id: active.session_id.clone(),
+            completed_at: now,
+            result: poll_result.clone(),
+        },
+    );
+    clear_active_host_pair_secret(rt.store.as_ref(), Some(&active.host_device.device_id));
+    clear_store_key(rt.store.as_ref(), ACTIVE_RELAY_HOST_SESSION_KEY);
+
+    Some(poll_result)
 }
 
 /// Polls both the zero-plaintext E2EE pairing relay and (when logged in) `/地道影视同步/auv_sync_pair.json`.
@@ -2060,6 +2141,15 @@ pub async fn poll_device_pairing_status(
     let clean_code = sanitize_pairing_code(expected_code)?;
     let target_gid = group_id.trim();
     let now = now_unix_ms();
+
+    // If this exact code just completed via relay moments ago, return the completed result idempotently!
+    if let Some(snap) =
+        load_store_json::<CompletedRelayPollSnapshot>(rt.store.as_ref(), LAST_COMPLETED_RELAY_POLL_KEY)
+    {
+        if snap.code == clean_code && now.saturating_sub(snap.completed_at) <= COMPLETED_RELAY_POLL_GRACE_MS {
+            return Ok(snap.result);
+        }
+    }
 
     let active_relay: Option<ActiveRelayHostSession> =
         load_store_json(rt.store.as_ref(), ACTIVE_RELAY_HOST_SESSION_KEY)
@@ -2084,10 +2174,29 @@ pub async fn poll_device_pairing_status(
             });
         }
 
-        if let Some(relay_poll) = try_poll_and_fulfill_relay_host_session(rt, active, now).await {
-            if relay_poll.claimed || provider.is_none() {
+        if active.relay_registered {
+            if let Some(relay_poll) = try_poll_and_fulfill_relay_host_session(rt, active, now).await {
+                if relay_poll.expired {
+                    clear_store_key(rt.store.as_ref(), ACTIVE_RELAY_HOST_SESSION_KEY);
+                }
                 return Ok(relay_poll);
             }
+            // Transient relay network blip while session is still well within 5 min -> keep waiting,
+            // NEVER fall through to Netdisk (which would falsely report `expired: true`!)
+            return Ok(NetdiskPairingPollResult {
+                status: "waiting".to_string(),
+                claimed: false,
+                expired: false,
+                claimed_by_device_id: None,
+                claimed_at: None,
+                group_id: active.group_id.clone(),
+                state_version: active.host_state.version,
+                devices: active.host_state.devices.clone(),
+                state: Some(active.host_state.clone()),
+                synced_drive_provider: active.sync_drive_provider.clone(),
+                credentials_updated: false,
+                ai_config_updated: false,
+            });
         }
     }
 
@@ -2416,7 +2525,14 @@ async fn apply_fulfilled_relay_bootstrap_to_claimer(
         save_credentials(rt.store.as_ref(), &merged_creds);
     }
 
-    let effective_provider = resolve_effective_sync_provider(requested_provider, &merged_creds)
+    let explicit_local = if overwrote_local {
+        None
+    } else {
+        requested_provider.filter(|p| {
+            is_supported_sync_provider(*p) && merged_creds.is_sync_provider_logged_in(*p)
+        })
+    };
+    let effective_provider = explicit_local
         .or_else(|| {
             host_bundle
                 .sync_drive_provider
@@ -2425,6 +2541,11 @@ async fn apply_fulfilled_relay_bootstrap_to_claimer(
                 .filter(|p| {
                     is_supported_sync_provider(*p) && merged_creds.is_sync_provider_logged_in(*p)
                 })
+        })
+        .or_else(|| {
+            requested_provider.filter(|p| {
+                is_supported_sync_provider(*p) && merged_creds.is_sync_provider_logged_in(*p)
+            })
         })
         .or_else(|| merged_creds.first_logged_in_sync_provider());
     let synced_drive_provider = effective_provider.map(|p| p.as_str().to_string());
@@ -2479,44 +2600,38 @@ async fn apply_fulfilled_relay_bootstrap_to_claimer(
     upsert_device(&mut final_state.devices, &host_bundle.sender_device, now);
     upsert_device(&mut final_state.devices, self_dev, now);
 
-    if let Some(prov) = effective_provider {
-        let mut extra_devs = vec![
-            VaultDevicePublicEntry {
-                device_id: offer.host_device_id.clone(),
-                device_name: offer.host_device_name.clone(),
-                platform: offer.host_platform.clone(),
-                sign_public_key: offer.host_sign_public_key.clone(),
-                enc_public_key: offer.host_enc_public_key.clone(),
-                added_at: offer.created_at.max(1),
-            },
-            VaultDevicePublicEntry {
-                device_id: self_dev.device_id.clone(),
-                device_name: self_dev.name.clone(),
-                platform: self_dev.platform.clone(),
-                sign_public_key: self_identity.sign_public_key,
-                enc_public_key: self_identity.enc_public_key,
-                added_at: now,
-            },
-        ];
+    // Persist mutual peer keys & delegations locally so background Netdisk sync registers them
+    // without blocking the 6-digit pairing completion!
+    if !offer.host_sign_public_key.trim().is_empty() && !offer.host_enc_public_key.trim().is_empty() {
         let mut extra_dels = vec![claimer_delegation.clone()];
         if let Some(ref host_del) = host_bundle.delegation {
             if verify_trust_delegation(host_del) {
                 extra_dels.push(host_del.clone());
             }
-        } else {
-            extra_devs.clear();
         }
-        let _ = write_remote_state(rt, prov, &final_state).await;
-        let _ = sync_ai_key_vault_internal(
-            rt,
-            prov,
+        save_pending_vault_bootstrap(
+            rt.store.as_ref(),
             &group_id,
-            self_dev,
-            &extra_devs,
-            &extra_dels,
-            false,
-        )
-        .await;
+            vec![
+                VaultDevicePublicEntry {
+                    device_id: offer.host_device_id.clone(),
+                    device_name: offer.host_device_name.clone(),
+                    platform: offer.host_platform.clone(),
+                    sign_public_key: offer.host_sign_public_key.clone(),
+                    enc_public_key: offer.host_enc_public_key.clone(),
+                    added_at: offer.created_at.max(1),
+                },
+                VaultDevicePublicEntry {
+                    device_id: self_dev.device_id.clone(),
+                    device_name: self_dev.name.clone(),
+                    platform: self_dev.platform.clone(),
+                    sign_public_key: self_identity.sign_public_key,
+                    enc_public_key: self_identity.enc_public_key,
+                    added_at: now,
+                },
+            ],
+            extra_dels,
+        );
     }
 
     Ok(NetdiskPairingClaimResult {
@@ -2583,12 +2698,14 @@ pub async fn claim_device_pairing_code(
     }
 
     // 1. Try zero-plaintext E2EE pairing relay first
-    if let Some((status, inspect_json)) = post_pair_relay_json(
+    let relay_inspect = post_pair_relay_json(
         rt.transport.as_ref(),
         "inspect",
         &json!({ "lookupId": lookup_id }),
     )
-    .await
+    .await;
+    let relay_reachable = relay_inspect.is_some();
+    if let Some((status, inspect_json)) = relay_inspect
     {
         if status == 410 {
             return Err(AuvError::Other(
@@ -2616,7 +2733,16 @@ pub async fn claim_device_pairing_code(
                         ));
                     }
                 }
-                if is_pairing_record_expired(&offer, now) {
+                // Relay already enforces strict server-side 5-min TTL (`row.expires_at >= serverNow`).
+                // Only reject locally on expiry when serverNow/relayExpiresAt aren't provided (legacy/unit test).
+                let relay_expired = match (
+                    inspect_json.get("serverNow").and_then(Value::as_i64),
+                    inspect_json.get("relayExpiresAt").and_then(Value::as_i64),
+                ) {
+                    (Some(s_now), Some(r_exp)) if s_now > 0 && r_exp > 0 => s_now > r_exp,
+                    _ => is_pairing_record_expired(&offer, now),
+                };
+                if relay_expired {
                     return Err(AuvError::Other(
                         "匹配码已过期（超过 5 分钟），请在原设备重新获取".to_string(),
                     ));
@@ -2803,6 +2929,11 @@ pub async fn claim_device_pairing_code(
     // 2. Fallback to Netdisk `/地道影视同步/auv_sync_pair.json` if a sync Netdisk is logged in
     let local_creds = load_credentials(rt.store.as_ref());
     let Some(prov) = resolve_effective_sync_provider(provider, &local_creds) else {
+        if !relay_reachable {
+            return Err(AuvError::Network(
+                "连接配对服务失败，请检查网络连接后重试".to_string(),
+            ));
+        }
         return Err(AuvError::Other(
             "匹配码无效或已过期，请确认另一台设备正打开「查看匹配码」弹窗".to_string(),
         ));
@@ -5461,5 +5592,171 @@ mod tests {
         assert!(!joined_wire.contains("https://rust-phone-vod.example.com/api.json"));
         assert!(!joined_wire.contains("SESSDATA=bili_secret_9988"));
         assert!(!joined_wire.contains("sk-rust-zero-login-secret-key"));
+    }
+
+    #[tokio::test]
+    async fn test_reverse_tv_host_to_configured_phone_syncs_drive_provider_and_subscriptions_without_blocking_netdisk() {
+        let relay = Arc::new(InMemoryRelayServer::default());
+        // Transport ONLY handles relay routes (all Quark/Baidu netdisk URLs return 404!).
+        // Proves code creation, claim, and poll NEVER block or fail on Netdisk OSS during pairing!
+        let rt_tv = NetdiskRuntime::new(
+            Arc::new(InMemoryRelayTransport(relay.clone())),
+            Arc::new(MemorySecretStore::new()),
+            Arc::new(AtomicU16::new(0)),
+        );
+        let rt_phone = NetdiskRuntime::new(
+            Arc::new(InMemoryRelayTransport(relay.clone())),
+            Arc::new(MemorySecretStore::new()),
+            Arc::new(AtomicU16::new(0)),
+        );
+
+        let dev_tv = SyncedDeviceInfo {
+            device_id: "tv_host_fresh_2".into(),
+            name: "客厅电视".into(),
+            platform: "tv".into(),
+            ..Default::default()
+        };
+        let dev_phone = SyncedDeviceInfo {
+            device_id: "phone_claimer_2".into(),
+            name: "我的手机".into(),
+            platform: "mobile".into(),
+            ..Default::default()
+        };
+
+        // Phone has BOTH Quark and Baidu logged in, and explicitly selected Baidu as sync drive
+        save_credentials(
+            rt_phone.store.as_ref(),
+            &CloudCredentials {
+                quark_cookie: "__pus=quark_secret_cookie".into(),
+                quark_nickname: Some("夸克用户".into()),
+                baidu_cookie: "BDUSS=baidu_secret_cookie".into(),
+                baidu_nickname: Some("百度用户".into()),
+                ..Default::default()
+            },
+        );
+        let ai_cfg = AiProviderConfig {
+            provider_id: "deepseek".into(),
+            provider_label: "DeepSeek".into(),
+            base_url: "https://api.deepseek.com/v1".into(),
+            model: "deepseek-chat".into(),
+            api_key: "sk-reverse-sync-secret".into(),
+            updated_at: 1_770_020_000_000,
+        };
+        save_and_sync_ai_provider_config(&rt_phone, &ai_cfg, &dev_phone, None, "")
+            .await
+            .unwrap();
+
+        let phone_state = SyncStateV2 {
+            schema_version: 2,
+            subscriptions: Some(SyncedSubscriptions {
+                vod_url: "https://vod-from-phone.example.com/box.json".into(),
+                live_url: "https://live-from-phone.example.com/iptv.m3u".into(),
+                updated_at: 1_770_020_000_000,
+            }),
+            ..Default::default()
+        };
+        let empty_tv_state = SyncStateV2::default();
+
+        // 1) Fresh TV creates 6-digit code with NO Netdisk logged in
+        let tv_created = create_device_pairing_code(&rt_tv, None, &dev_tv, &empty_tv_state)
+            .await
+            .unwrap();
+        assert_eq!(tv_created.code.len(), 6);
+
+        // 2) Configured Phone claims TV's code with provider = Some(Baidu)
+        let code_for_phone = tv_created.code.clone();
+        let code_for_tv = tv_created.code.clone();
+        let gid_for_tv = tv_created.group_id.clone();
+
+        let (phone_claim_res, tv_poll_res) = tokio::join!(
+            claim_device_pairing_code(
+                &rt_phone,
+                Some(CloudProvider::Baidu),
+                &code_for_phone,
+                &dev_phone,
+                &phone_state,
+                false,
+            ),
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                poll_device_pairing_status(&rt_tv, None, &code_for_tv, &gid_for_tv).await
+            }
+        );
+
+        let phone_claimed = phone_claim_res.unwrap();
+        let tv_polled = tv_poll_res.unwrap();
+
+        assert_eq!(phone_claimed.status, "paired");
+        assert_eq!(phone_claimed.synced_drive_provider.as_deref(), Some("baidu"));
+        assert!(tv_polled.claimed);
+        assert!(!tv_polled.expired);
+        // TV MUST inherit Phone's exact syncDriveProvider (baidu), NOT empty and NOT overridden!
+        assert_eq!(tv_polled.synced_drive_provider.as_deref(), Some("baidu"));
+        assert!(tv_polled.credentials_updated);
+        assert!(tv_polled.ai_config_updated);
+
+        // TV MUST inherit Phone's VOD & Live subscription URLs!
+        let tv_state = tv_polled.state.unwrap();
+        assert_eq!(
+            tv_state.subscriptions.as_ref().unwrap().vod_url,
+            "https://vod-from-phone.example.com/box.json"
+        );
+        assert_eq!(
+            tv_state.subscriptions.as_ref().unwrap().live_url,
+            "https://live-from-phone.example.com/iptv.m3u"
+        );
+        assert_eq!(tv_state.devices.len(), 2);
+
+        // Duplicate poll on TV MUST still return `claimed == true` (NEVER false `expired: true`!)
+        let tv_dup_poll =
+            poll_device_pairing_status(&rt_tv, Some(CloudProvider::Baidu), &code_for_tv, &gid_for_tv)
+                .await
+                .unwrap();
+        assert!(tv_dup_poll.claimed);
+        assert!(!tv_dup_poll.expired);
+        assert_eq!(tv_dup_poll.synced_drive_provider.as_deref(), Some("baidu"));
+
+        // 3) Forward test: Phone (with Baidu selected as sync drive) creates code -> Fresh TV2 claims
+        let rt_tv2 = NetdiskRuntime::new(
+            Arc::new(InMemoryRelayTransport(relay.clone())),
+            Arc::new(MemorySecretStore::new()),
+            Arc::new(AtomicU16::new(0)),
+        );
+        let dev_tv2 = SyncedDeviceInfo {
+            device_id: "tv_fresh_claimer_3".into(),
+            name: "卧室电视".into(),
+            platform: "tv".into(),
+            ..Default::default()
+        };
+        let phone_created = create_device_pairing_code(
+            &rt_phone,
+            Some(CloudProvider::Baidu),
+            &dev_phone,
+            &phone_state,
+        )
+        .await
+        .unwrap();
+        let c2 = phone_created.code.clone();
+        let g2 = phone_created.group_id.clone();
+
+        let empty_tv2_state = SyncStateV2::default();
+        let (tv2_claim, phone_poll2) = tokio::join!(
+            claim_device_pairing_code(&rt_tv2, None, &c2, &dev_tv2, &empty_tv2_state, false),
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                poll_device_pairing_status(&rt_phone, Some(CloudProvider::Baidu), &c2, &g2).await
+            }
+        );
+        let tv2_claimed = tv2_claim.unwrap();
+        let phone_polled2 = phone_poll2.unwrap();
+        assert_eq!(tv2_claimed.status, "paired");
+        assert!(phone_polled2.claimed);
+        // Fresh TV2 MUST inherit Phone's exact syncDriveProvider ("baidu"), NOT Quark (first logged-in)!
+        assert_eq!(tv2_claimed.synced_drive_provider.as_deref(), Some("baidu"));
+        let tv2_state = tv2_claimed.merged_state.unwrap();
+        assert_eq!(
+            tv2_state.subscriptions.as_ref().unwrap().vod_url,
+            "https://vod-from-phone.example.com/box.json"
+        );
     }
 }

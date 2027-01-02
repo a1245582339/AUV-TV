@@ -35,10 +35,8 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Wifi
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -695,29 +693,15 @@ fun TvOfflineCacheStage(
     pendingDeleteIds?.let { ids ->
         val reclaimBytes = entries.filter { it.entryId in ids }
             .sumOf { maxOf(it.downloadedBytes, if (it.isCompleted) it.totalBytes else 0L) }
-        AlertDialog(
-            onDismissRequest = { pendingDeleteIds = null },
-            containerColor = TvCinema.SurfaceCard,
-            shape = RoundedCornerShape(20.dp),
-            title = { Text("确认删除离线缓存？", color = TvCinema.TextPrimary, fontWeight = FontWeight.Bold) },
-            text = {
-                Text(
-                    "将删除 ${ids.size} 个离线视频及弹幕缓存，预计释放 ${OfflineCacheFormatting.formatBytes(reclaimBytes)} 空间。",
-                    color = TvCinema.TextSecondary,
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    vm.deleteOfflineCacheEntries(ids)
-                    pendingDeleteIds = null
-                }) {
-                    Text("确认删除", color = TvCinema.Danger, fontWeight = FontWeight.Bold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingDeleteIds = null }) {
-                    Text("取消", color = TvCinema.TextSecondary)
-                }
+        TvFrostedConfirmModal(
+            title = "确认删除离线缓存？",
+            body = "将删除 ${ids.size} 个离线视频及弹幕缓存，预计释放 ${OfflineCacheFormatting.formatBytes(reclaimBytes)} 空间。",
+            cancelLabel = "取消",
+            confirmLabel = "确认删除",
+            onCancel = { pendingDeleteIds = null },
+            onConfirm = {
+                vm.deleteOfflineCacheEntries(ids)
+                pendingDeleteIds = null
             },
         )
     }

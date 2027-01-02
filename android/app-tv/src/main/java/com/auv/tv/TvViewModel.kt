@@ -2166,6 +2166,10 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
                     refreshHistoryAndFollowFlows()
                     startPairingSessionWatcher(session)
                 }
+            } catch (tce: kotlinx.coroutines.TimeoutCancellationException) {
+                if (generatePairJob == thisJob) {
+                    _createPairError.value = "生成匹配码超时，请检查网络连接后重试"
+                }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
@@ -2189,7 +2193,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
                 if (SyncClockAnchor.remainingSeconds(session.expiresAtMs) <= 0L) {
                     break
                 }
-                delay(1200L)
+                delay(800L)
                 if (_pairingSession.value?.code != session.code) break
                 val outcome = runCatching { repo.pollPairingStatus(session.code, session.groupId) }.getOrNull()
                     ?: continue
@@ -2204,6 +2208,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
                         _showCodeModalOpen.value = false
                         _createPairError.value = null
                         refreshSyncFlows()
+                        repo.pushPairedStateToNetdiskInBackground()
                         if (summary != null) {
                             applySyncSummaryToUi(
                                 summary = summary,
@@ -2255,6 +2260,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
                                 mapOf("provider" to (repo.store.syncDriveProvider ?: "unknown"), "mode" to "claim"),
                             )
                             refreshSyncFlows()
+                            repo.pushPairedStateToNetdiskInBackground()
                             schedulePostClaimAiVaultCatchup()
                             _inputCodeModalOpen.value = false
                             onCompleted?.invoke()
@@ -2270,6 +2276,11 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
                             _pendingPairingOverwrite.value = outcome.pending
                         }
                     }
+                }
+            } catch (tce: kotlinx.coroutines.TimeoutCancellationException) {
+                if (claimPairJob == thisJob) {
+                    _claimPairError.value = "连接配对服务超时，请确认另一台设备正打开匹配码弹窗后重试"
+                    onFailed?.invoke()
                 }
             } catch (ce: CancellationException) {
                 throw ce
@@ -2312,6 +2323,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
                         _liveGroups.value = emptyList()
                         _activeSiteKey.value = "__douban__"
                         refreshSyncFlows()
+                        repo.pushPairedStateToNetdiskInBackground()
                         schedulePostClaimAiVaultCatchup()
                         if (summary.vodUrlToReload == null) {
                             refreshHealthySiteFlows()

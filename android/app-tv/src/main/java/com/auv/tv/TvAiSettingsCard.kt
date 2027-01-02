@@ -30,8 +30,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -40,6 +40,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
@@ -47,9 +54,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.auv.core.AiProviderConfig
 import com.auv.core.AiProviderPresetOption
+import kotlinx.coroutines.delay
 
 @Composable
-internal fun TvAiSettingsSection(vm: TvViewModel) {
+internal fun TvAiSettingsSection(
+    vm: TvViewModel,
+    topBarFocus: FocusRequester? = null,
+    canJumpUpToTopBar: () -> Boolean = { false },
+) {
     val status by vm.aiVaultStatus.collectAsState()
     val syncStatus by vm.syncStatus.collectAsState()
     val busy by vm.aiBusy.collectAsState()
@@ -158,6 +170,21 @@ internal fun TvAiSettingsSection(vm: TvViewModel) {
             }
         }
 
+        val upToTopBarModifier = if (topBarFocus != null) {
+            Modifier.onPreviewKeyEvent { evt ->
+                if (evt.type == KeyEventType.KeyDown && evt.key == Key.DirectionUp && canJumpUpToTopBar()) {
+                    runCatching {
+                        topBarFocus.requestFocus()
+                        true
+                    }.getOrDefault(false)
+                } else {
+                    false
+                }
+            }
+        } else {
+            Modifier
+        }
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -166,7 +193,7 @@ internal fun TvAiSettingsSection(vm: TvViewModel) {
                 onClick = { editDialogOpen = true },
                 cornerRadius = 12.dp,
                 scaleOnFocus = 1.03f,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1f).then(upToTopBarModifier),
             ) { focused ->
                 Row(
                     modifier = Modifier
@@ -196,7 +223,7 @@ internal fun TvAiSettingsSection(vm: TvViewModel) {
                     onClick = { if (!busy) vm.syncAiVaultNow() },
                     cornerRadius = 12.dp,
                     scaleOnFocus = 1.03f,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).then(upToTopBarModifier),
                 ) { focused ->
                     Row(
                         modifier = Modifier
@@ -227,7 +254,7 @@ internal fun TvAiSettingsSection(vm: TvViewModel) {
                     onClick = { if (!testing) vm.testAiProviderConnection() },
                     cornerRadius = 12.dp,
                     scaleOnFocus = 1.03f,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).then(upToTopBarModifier),
                 ) { focused ->
                     Row(
                         modifier = Modifier
@@ -300,6 +327,11 @@ private fun TvAiConfigEditDialog(
         mutableStateOf("")
     }
     var providerPickerOpen by remember { mutableStateOf(false) }
+    val providerBtnFocus = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        delay(80)
+        runCatching { providerBtnFocus.requestFocus() }
+    }
 
     val fieldColors = OutlinedTextFieldDefaults.colors(
         focusedTextColor = TvCinema.TextPrimary,
@@ -324,7 +356,7 @@ private fun TvAiConfigEditDialog(
                     onClick = { providerPickerOpen = true },
                     cornerRadius = 12.dp,
                     scaleOnFocus = 1.02f,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().focusRequester(providerBtnFocus),
                 ) { focused ->
                     Row(
                         modifier = Modifier
@@ -439,13 +471,26 @@ private fun TvAiConfigEditDialog(
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("取消", color = TvCinema.TextSecondary)
+            TvFocusCard(
+                onClick = onDismiss,
+                cornerRadius = 999.dp,
+            ) { focused ->
+                Text(
+                    "取消",
+                    color = if (focused) TvCinema.AccentCyan else TvCinema.TextSecondary,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp),
+                )
             }
         },
     )
 
     if (providerPickerOpen) {
+        val activeOptFocus = remember { FocusRequester() }
+        LaunchedEffect(Unit) {
+            delay(80)
+            runCatching { activeOptFocus.requestFocus() }
+        }
         AlertDialog(
             onDismissRequest = { providerPickerOpen = false },
             containerColor = TvCinema.SurfaceCard,
@@ -472,7 +517,9 @@ private fun TvAiConfigEditDialog(
                             selected = active,
                             cornerRadius = 12.dp,
                             scaleOnFocus = 1.02f,
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .then(if (active) Modifier.focusRequester(activeOptFocus) else Modifier),
                         ) { focused ->
                             Row(
                                 modifier = Modifier
@@ -514,8 +561,16 @@ private fun TvAiConfigEditDialog(
                 }
             },
             confirmButton = {
-                TextButton(onClick = { providerPickerOpen = false }) {
-                    Text("关闭", color = TvCinema.TextSecondary)
+                TvFocusCard(
+                    onClick = { providerPickerOpen = false },
+                    cornerRadius = 999.dp,
+                ) { focused ->
+                    Text(
+                        "关闭",
+                        color = if (focused) TvCinema.AccentCyan else TvCinema.TextSecondary,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp),
+                    )
                 }
             },
         )

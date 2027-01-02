@@ -55,17 +55,17 @@ const MIRROR_CACHE_TTL_MS = 3 * 60 * 1000;
  * upon the first valid binary responder with a hard wall-clock cap).
  */
 export const TIER1_CHINA_MIRROR_PREFIXES: readonly string[] = [
-  'https://wget.la/',
+  'https://gh-proxy.com/',
   'https://edgeone.gh-proxy.org/',
-  'https://hk.gh-proxy.org/',
-  'https://gh-proxy.org/',
+  'https://wget.la/',
 ];
 
 /**
- * Tier 2: Overseas fallback mirrors only probed if every Tier-1 mirror is unhealthy.
+ * Tier 2: Overseas & secondary fallback mirrors only probed if every Tier-1 mirror is unhealthy.
  */
 export const TIER2_FALLBACK_MIRROR_PREFIXES: readonly string[] = [
   'https://ghproxy.io/',
+  'https://gh-proxy.org/',
 ];
 
 export const FAST_REDIRECT_MIRROR_PREFIXES: readonly string[] = [
@@ -79,9 +79,12 @@ interface CachedMirrorHit {
 }
 
 const healthyMirrorCache = new Map<string, CachedMirrorHit>();
+const SIGNED_ASSET_URL_CACHE_TTL_MS = 120_000; // 2 min (GitHub S3 signed URLs live ~5 min)
+const signedAssetUrlCache = new Map<string, CachedMirrorHit>();
 
 export function resetDownloadMirrorCacheForTests(): void {
   healthyMirrorCache.clear();
+  signedAssetUrlCache.clear();
 }
 
 function matchesExpectedBinaryMagic(asset: string, sample: Uint8Array): boolean {
@@ -376,8 +379,36 @@ async function fetchBinaryFollowingRedirects(
   token: string | undefined,
   useApiAccept: boolean,
   rangeHeader: string | null,
-  requestMethod: 'GET' | 'HEAD' = 'GET'
+  requestMethod: 'GET' | 'HEAD' = 'GET',
+  signedCacheKey?: string
 ): Promise<Response> {
+  // Fast path: reuse cached GitHub signed S3 asset URL so parallel Range chunks skip github.com 302 RTT (~1.2s saved per chunk!)
+  if (signedCacheKey && !token && !useApiAccept) {
+    const cached = signedAssetUrlCache.get(signedCacheKey);
+    if (cached && Date.now() - cached.cachedAt < SIGNED_ASSET_URL_CACHE_TTL_MS) {
+      const headers: Record<string, string> = {
+        'User-Agent': UPDATER_USER_AGENT,
+      };
+      if (rangeHeader && requestMethod === 'GET') {
+        headers.Range = rangeHeader;
+      }
+      try {
+        const directRes = await fetch(cached.url, {
+          method: requestMethod,
+          headers,
+          redirect: 'manual',
+        });
+        if (directRes.status === 200 || directRes.status === 206) {
+          return directRes;
+        }
+        await directRes.body?.cancel?.();
+      } catch {
+        // Fall through to fresh redirect resolution
+      }
+      signedAssetUrlCache.delete(signedCacheKey);
+    }
+  }
+
   let currentUrl = initialUrl;
   const initialOrigin = new URL(initialUrl).origin;
 
@@ -417,6 +448,19 @@ async function fetchBinaryFollowingRedirects(
       await res.body?.cancel?.();
       currentUrl = new URL(location, currentUrl).toString();
       continue;
+    }
+
+    if (
+      signedCacheKey &&
+      !token &&
+      !useApiAccept &&
+      currentUrl !== initialUrl &&
+      (res.status === 200 || res.status === 206)
+    ) {
+      signedAssetUrlCache.set(signedCacheKey, {
+        url: currentUrl,
+        cachedAt: Date.now(),
+      });
     }
 
     return res;
@@ -561,6 +605,7 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
         : `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(asset)}`;
   }
 
+  const signedCacheKey = !useApiAssetEndpoint && !token ? `${repo}::${tag}::${asset}` : undefined;
   const upstreamMethod: 'GET' | 'HEAD' = method === 'HEAD' && !useApiAssetEndpoint ? 'HEAD' : 'GET';
   let binaryRes: Response;
   try {
@@ -569,7 +614,8 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
       useApiAssetEndpoint ? token : undefined,
       useApiAssetEndpoint,
       rangeHeader,
-      upstreamMethod
+      upstreamMethod,
+      signedCacheKey
     );
     if (upstreamMethod === 'HEAD' && binaryRes.status === 405) {
       await binaryRes.body?.cancel?.();
@@ -578,7 +624,8 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
         undefined,
         false,
         rangeHeader,
-        'GET'
+        'GET',
+        signedCacheKey
       );
     }
   } catch {

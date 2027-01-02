@@ -1199,8 +1199,11 @@ class AuvRepository(
         val createDeferred = repoScope.async(Dispatchers.IO) {
             core.syncCreateNetdiskPairingJson(provider, selfJson, localStateJson)
         }
-        val raw = withTimeout(NETDISK_PAIR_TIMEOUT_MS) {
+        val raw = withTimeoutOrNull(NETDISK_PAIR_TIMEOUT_MS) {
             createDeferred.awaitCancellable(onCancelled = { callerCancelled.set(true) })
+        } ?: run {
+            createDeferred.cancel()
+            throw java.io.IOException("生成匹配码超时，请检查网络连接后重试")
         }
         if (callerCancelled.get() || activePairAttemptId.get() != attemptId) {
             throw CancellationException()
@@ -1247,8 +1250,11 @@ class AuvRepository(
         val pollDeferred = repoScope.async(Dispatchers.IO) {
             core.syncPollNetdiskPairingJson(provider, cleanCode, gid)
         }
-        val raw = withTimeout(NETDISK_POLL_TIMEOUT_MS) {
+        val raw = withTimeoutOrNull(NETDISK_POLL_TIMEOUT_MS) {
             pollDeferred.awaitCancellable(onCancelled = { callerCancelled.set(true) })
+        } ?: run {
+            pollDeferred.cancel()
+            return@withContext null
         }
         if (callerCancelled.get()) throw CancellationException()
 
@@ -1315,8 +1321,11 @@ class AuvRepository(
                 overwriteOnConflict,
             )
         }
-        val raw = withTimeout(NETDISK_PAIR_TIMEOUT_MS) {
+        val raw = withTimeoutOrNull(NETDISK_PAIR_TIMEOUT_MS) {
             claimDeferred.awaitCancellable(onCancelled = { callerCancelled.set(true) })
+        } ?: run {
+            claimDeferred.cancel()
+            throw java.io.IOException("连接配对服务超时，请确认另一台设备正打开匹配码弹窗后重试")
         }
         if (callerCancelled.get() || activePairAttemptId.get() != attemptId) {
             throw CancellationException()
@@ -1357,6 +1366,19 @@ class AuvRepository(
             devicesOverride = res.devices.ifEmpty { merged.devices },
         )
         ClaimPairingOutcome.Paired(summary)
+    }
+
+    /**
+     * Persists the newly paired state & mutual AI Vault trust chain to personal Netdisk in the background
+     * without ever blocking the interactive 6-digit pairing handshake.
+     */
+    fun pushPairedStateToNetdiskInBackground() {
+        val status = getSyncStatus()
+        if (status.syncDriveProvider.isNullOrBlank() || status.syncGroupId.isNullOrBlank()) return
+        repoScope.launch(Dispatchers.IO) {
+            runCatching { syncNow(forcePush = true) }
+            runCatching { syncAiVaultNow() }
+        }
     }
 
     /**

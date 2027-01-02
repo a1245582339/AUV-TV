@@ -136,7 +136,7 @@ export const SYNC_REQUEST_TIMEOUT_MS = NETDISK_SYNC_TIMEOUT_MS; // 10 seconds
 export const SYNC_TIMEOUT_ERROR_MESSAGE = NETDISK_SYNC_TIMEOUT_ERROR;
 export const PAIR_CODE_TTL_SEC = 300; // 5 minutes
 export const PAIR_CLOCK_SKEW_TOLERANCE_MS = 30_000;
-export const PAIR_WAIT_POLL_INTERVAL_MS = 1200; // 1.2s responsive poll while displaying 6-digit code
+export const PAIR_WAIT_POLL_INTERVAL_MS = 850; // 0.85s responsive poll while displaying 6-digit code
 export const MAX_SYNC_HISTORY = 80;
 export const MAX_SYNC_FOLLOWS = 50;
 
@@ -1666,6 +1666,63 @@ async function tryFinalizePendingHostPairClaim(
   };
 }
 
+const PENDING_VAULT_BOOTSTRAP_STORAGE_KEY = 'auv_pending_vault_bootstrap_v1';
+
+interface PendingVaultPeerBootstrap {
+  groupId: string;
+  devices: VaultDevicePublicEntry[];
+  delegations: DeviceTrustDelegation[];
+}
+
+function loadPendingVaultBootstrap(groupId: string): PendingVaultPeerBootstrap | null {
+  try {
+    const raw = localStorage.getItem(PENDING_VAULT_BOOTSTRAP_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PendingVaultPeerBootstrap;
+    if (!parsed || parsed.groupId !== groupId) return null;
+    return {
+      groupId: parsed.groupId,
+      devices: Array.isArray(parsed.devices) ? parsed.devices : [],
+      delegations: Array.isArray(parsed.delegations) ? parsed.delegations : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
+function savePendingVaultBootstrap(
+  groupId: string,
+  devices: VaultDevicePublicEntry[],
+  delegations: DeviceTrustDelegation[]
+): void {
+  if (!groupId || (!devices.length && !delegations.length)) return;
+  try {
+    const prev = loadPendingVaultBootstrap(groupId);
+    const mergedDevices = prev ? mergeVaultDevices(prev.devices, devices) : devices;
+    const mergedDelegations = prev
+      ? mergeVaultDelegations(prev.delegations, delegations)
+      : delegations;
+    localStorage.setItem(
+      PENDING_VAULT_BOOTSTRAP_STORAGE_KEY,
+      JSON.stringify({
+        groupId,
+        devices: mergedDevices,
+        delegations: mergedDelegations,
+      } satisfies PendingVaultPeerBootstrap)
+    );
+  } catch {
+    // ignore storage quota error
+  }
+}
+
+function clearPendingVaultBootstrap(): void {
+  try {
+    localStorage.removeItem(PENDING_VAULT_BOOTSTRAP_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
 async function syncAiKeyVaultInternal(
   provider: SyncDriveProvider,
   groupId: string,
@@ -1687,8 +1744,18 @@ async function syncAiKeyVaultInternal(
   const remoteVault =
     remoteRaw && remoteRaw.groupId === groupId ? remoteRaw : null;
 
+  const pendingBootstrap = loadPendingVaultBootstrap(groupId);
+  const combinedExtraDevices = [
+    ...(options.extraDevices ?? []),
+    ...(pendingBootstrap?.devices ?? []),
+  ];
+  const combinedExtraDelegations = [
+    ...(options.extraDelegations ?? []),
+    ...(pendingBootstrap?.delegations ?? []),
+  ];
+
   const hasExtraTrust =
-    Boolean(options.extraDevices?.length) || Boolean(options.extraDelegations?.length);
+    combinedExtraDevices.length > 0 || combinedExtraDelegations.length > 0;
 
   // Fast exit: no AI vault on Netdisk, no local AI key, and no new pairing delegations to record
   if (!remoteVault && !localConfig && !hasExtraTrust) {
@@ -1707,15 +1774,15 @@ async function syncAiKeyVaultInternal(
   const baseVault = remoteVault ?? createEmptyAiKeyVault(groupId, now);
   const mergedDevices = mergeVaultDevices(baseVault.devices, [
     selfEntry,
-    ...(options.extraDevices ?? []),
+    ...combinedExtraDevices,
   ]);
   const mergedDelegations = mergeVaultDelegations(
     baseVault.delegations,
-    options.extraDelegations ?? []
+    combinedExtraDelegations
   );
   const mergedRevocations = await pruneSupersededRevocations(
     baseVault.revocations,
-    options.extraDelegations ?? []
+    combinedExtraDelegations
   );
 
   const trustedPeers = await resolveTrustedPeersFromSelf({
@@ -1853,6 +1920,9 @@ async function syncAiKeyVaultInternal(
 
   if (shouldWriteVault) {
     await writeRemoteAiVaultJson(provider, nextVault, options);
+  }
+  if (pendingBootstrap) {
+    clearPendingVaultBootstrap();
   }
 
   return nextVault;
@@ -2055,45 +2125,107 @@ async function postPairRelayJson<T = Record<string, unknown>>(
   const fetchFn =
     options?.relayFetchImpl ?? (typeof globalThis.fetch === 'function' ? globalThis.fetch : null);
   if (!fetchFn) return null;
+  if (options?.signal?.aborted) {
+    throw createSyncAbortError();
+  }
+
+  const origins = resolveRelayOrigins(options);
+  if (origins.length === 0) return null;
 
   const bodyText = JSON.stringify(payload);
-  for (const origin of resolveRelayOrigins(options)) {
-    if (options?.signal?.aborted) {
-      throw createSyncAbortError();
+  const controllers: AbortController[] = [];
+  const timers: ReturnType<typeof setTimeout>[] = [];
+
+  const cleanup = (skipIdx = -1) => {
+    for (let i = 0; i < timers.length; i++) {
+      clearTimeout(timers[i]);
     }
-    const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), 4500);
-    const onAbort = () => ac.abort();
-    options?.signal?.addEventListener('abort', onAbort, { once: true });
-    try {
-      const resp = await fetchFn(`${origin}/api/pair/${subRoute}`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
-        body: bodyText,
-        signal: ac.signal,
-      });
-      if (resp.status >= 500) {
-        continue;
+    for (let i = 0; i < controllers.length; i++) {
+      if (i !== skipIdx) {
+        try {
+          controllers[i].abort();
+        } catch {
+          // ignore
+        }
       }
-      const txt = await resp.text();
-      if (!txt) continue;
-      const parsed = JSON.parse(txt) as T & { ok?: boolean; error?: string };
-      if (parsed && typeof parsed === 'object' && 'ok' in parsed) {
-        return { status: resp.status, data: parsed };
-      }
-    } catch (err) {
-      if (options?.signal?.aborted || isAbortError(err)) {
-        throw createSyncAbortError();
-      }
-    } finally {
-      clearTimeout(timer);
-      options?.signal?.removeEventListener('abort', onAbort);
     }
-  }
-  return null;
+  };
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let remaining = origins.length;
+
+    const onCallerAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(createSyncAbortError());
+    };
+    options?.signal?.addEventListener('abort', onCallerAbort, { once: true });
+
+    const finishNullIfAllDone = () => {
+      remaining -= 1;
+      if (!settled && remaining <= 0) {
+        settled = true;
+        options?.signal?.removeEventListener('abort', onCallerAbort);
+        cleanup();
+        resolve(null);
+      }
+    };
+
+    origins.forEach((origin, idx) => {
+      const ac = new AbortController();
+      controllers.push(ac);
+      const timer = setTimeout(() => {
+        try {
+          ac.abort();
+        } catch {
+          // ignore
+        }
+      }, 7000);
+      timers.push(timer);
+
+      void (async () => {
+        try {
+          const resp = await fetchFn(`${origin}/api/pair/${subRoute}`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+            },
+            body: bodyText,
+            signal: ac.signal,
+          });
+          if (settled) return;
+          if (resp.status >= 500) {
+            finishNullIfAllDone();
+            return;
+          }
+          const txt = await resp.text();
+          if (settled) return;
+          if (!txt) {
+            finishNullIfAllDone();
+            return;
+          }
+          const parsed = JSON.parse(txt) as T & { ok?: boolean; error?: string };
+          if (parsed && typeof parsed === 'object' && 'ok' in parsed) {
+            settled = true;
+            options?.signal?.removeEventListener('abort', onCallerAbort);
+            cleanup(idx);
+            resolve({ status: resp.status, data: parsed });
+            return;
+          }
+          finishNullIfAllDone();
+        } catch {
+          if (options?.signal?.aborted) {
+            onCallerAbort();
+            return;
+          }
+          finishNullIfAllDone();
+        }
+      })();
+    });
+  });
 }
 
 function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
@@ -2143,50 +2275,34 @@ export async function createPairingCode(
   const meta = getSyncRuntimeMeta();
   const now = Date.now();
   const selfDevice = getLocalDeviceInfo(now);
+  const skipLiveRelay =
+    (Boolean(options.adapter) || hasNetdiskSyncStorageAdapterOverrideForTest()) &&
+    !options.relayFetchImpl;
 
   let groupId = cfg.groupId || '';
-  let remoteState: SyncStateV2 | null = null;
-
-  if (groupId && provider) {
-    remoteState = await readRemoteStateJson(provider, options).catch((err) => {
-      if (options.signal?.aborted || isAbortError(err)) throw err;
-      return null;
-    });
-    if (options.signal?.aborted) {
-      throw createSyncAbortError();
-    }
-    if (remoteState && remoteState.groupId && remoteState.groupId !== groupId) {
-      remoteState = null;
-    }
-  }
-
   if (!groupId) {
     groupId = generateRandomHexId(16);
   }
 
   const baseDevices = mergeDeviceLists(
-    [remoteState?.devices, cfg.groupId === groupId ? cfg.devices : [], [selfDevice]],
+    [cfg.groupId === groupId ? cfg.devices : [], [selfDevice]],
     now
   );
 
   const localState = buildLocalSyncState(meta.syncSourcesEnabled, now, {
     groupId,
-    version: Math.max(meta.lastVersion, remoteState?.version || 0),
+    version: meta.lastVersion,
     devices: baseDevices,
   });
 
-  const mergedState = remoteState
-    ? mergeSyncStates(localState, remoteState, meta.syncSourcesEnabled)
-    : localState;
-
-  const nextVersion = Math.max(mergedState.version, remoteState?.version || 0, meta.lastVersion) + 1;
-  const authoritativeState: SyncStateV2 = {
-    ...mergedState,
+  let nextVersion = Math.max(localState.version, meta.lastVersion) + 1;
+  let authoritativeState: SyncStateV2 = {
+    ...localState,
     schemaVersion: 2,
     groupId,
     version: nextVersion,
     updatedAt: now,
-    devices: mergeDeviceLists([mergedState.devices, [selfDevice]], now),
+    devices: mergeDeviceLists([localState.devices, [selfDevice]], now),
   };
 
   const cleanPreset = options.presetCode ? options.presetCode.trim() : '';
@@ -2197,14 +2313,8 @@ export async function createPairingCode(
   const createdAt = now;
   const rawExpiresAt = createdAt + PAIR_CODE_TTL_SEC * 1000;
 
-  const stateWritePromise = provider
-    ? writeRemoteStateJson(provider, authoritativeState, options)
-    : Promise.resolve();
-  stateWritePromise.catch(() => {});
-
   const selfIdentity = await getOrCreateLocalDeviceCryptoIdentity(selfDevice.deviceId, now);
   if (options.signal?.aborted) {
-    await stateWritePromise.catch(() => {});
     throw createSyncAbortError();
   }
   const sessionId = generateRandomHexId(16);
@@ -2227,7 +2337,6 @@ export async function createPairingCode(
     loadLocalEncryptedAiConfig(selfIdentity),
   ]);
   if (options.signal?.aborted) {
-    await stateWritePromise.catch(() => {});
     throw createSyncAbortError();
   }
   const hostSignature = await signMessageP256(
@@ -2244,7 +2353,6 @@ export async function createPairingCode(
     })
   );
   if (options.signal?.aborted) {
-    await stateWritePromise.catch(() => {});
     throw createSyncAbortError();
   }
 
@@ -2278,34 +2386,9 @@ export async function createPairingCode(
     hostSignature,
   };
 
+  // Relay-first: race all 3 relay origins in parallel with ZERO Netdisk OSS blocking!
   let relayRegistered = false;
-  if (provider) {
-    const [relayResp, netdiskOutcome] = await Promise.all([
-      postPairRelayJson(
-        'offer',
-        {
-          lookupId,
-          sessionId,
-          expiresAt: rawExpiresAt,
-          offer: pairRecord,
-        },
-        options
-      ).catch(() => null),
-      Promise.all([
-        stateWritePromise,
-        writeRemotePairJson(provider, pairRecord, options),
-        ...(existingLocalAi
-          ? [syncAiKeyVaultInternal(provider, groupId, selfDevice, options).catch(() => null)]
-          : []),
-      ])
-        .then(() => ({ ok: true as const, err: null }))
-        .catch((err) => ({ ok: false as const, err })),
-    ]);
-    relayRegistered = Boolean(relayResp && relayResp.status === 200 && relayResp.data.ok);
-    if (!netdiskOutcome.ok && !relayRegistered) {
-      throw netdiskOutcome.err;
-    }
-  } else {
+  if (!skipLiveRelay) {
     const relayResp = await postPairRelayJson(
       'offer',
       {
@@ -2315,11 +2398,42 @@ export async function createPairingCode(
         offer: pairRecord,
       },
       options
-    );
-    if (!relayResp || relayResp.status !== 200 || !relayResp.data.ok) {
+    ).catch((err) => {
+      if (options.signal?.aborted || isAbortError(err)) throw err;
+      return null;
+    });
+    relayRegistered = Boolean(relayResp && relayResp.status === 200 && relayResp.data.ok);
+  }
+
+  if (!relayRegistered) {
+    if (!provider) {
       throw new Error('连接配对服务失败，请检查网络连接后重试');
     }
-    relayRegistered = true;
+    if (cfg.groupId) {
+      const remoteState = await readRemoteStateJson(provider, options).catch((err) => {
+        if (options.signal?.aborted || isAbortError(err)) throw err;
+        return null;
+      });
+      if (remoteState && remoteState.groupId === groupId) {
+        const mergedState = mergeSyncStates(localState, remoteState, meta.syncSourcesEnabled);
+        nextVersion = Math.max(mergedState.version, remoteState.version, meta.lastVersion) + 1;
+        authoritativeState = {
+          ...mergedState,
+          schemaVersion: 2,
+          groupId,
+          version: nextVersion,
+          updatedAt: now,
+          devices: mergeDeviceLists([remoteState.devices, mergedState.devices, [selfDevice]], now),
+        };
+      }
+    }
+    await Promise.all([
+      writeRemoteStateJson(provider, authoritativeState, options),
+      writeRemotePairJson(provider, pairRecord, options),
+      ...(existingLocalAi
+        ? [syncAiKeyVaultInternal(provider, groupId, selfDevice, options).catch(() => null)]
+        : []),
+    ]);
   }
 
   if (options.signal?.aborted) {
@@ -2569,7 +2683,7 @@ async function tryPollAndFulfillRelayHostSession(
     fulfilledAt: now,
   };
 
-  await postPairRelayJson(
+  const fulfillResp = await postPairRelayJson(
     'fulfill',
     {
       lookupId: session.lookupId,
@@ -2578,6 +2692,9 @@ async function tryPollAndFulfillRelayHostSession(
     },
     options
   );
+  if (!fulfillResp || fulfillResp.status !== 200 || !fulfillResp.data.ok) {
+    return { paired: false, devices: getLinkedDevices() };
+  }
 
   clearActiveHostPairSecret(selfDevice.deviceId);
   const diff = applyMergedSyncStateToLocal(mergedState, meta.syncSourcesEnabled);
@@ -2595,29 +2712,38 @@ async function tryPollAndFulfillRelayHostSession(
     dirty: false,
   });
 
+  const extraDevices: VaultDevicePublicEntry[] = [
+    {
+      deviceId: selfDevice.deviceId,
+      deviceName: selfDevice.name,
+      platform: selfDevice.platform,
+      signPublicKey: hostIdentity.signPublicKey,
+      encPublicKey: hostIdentity.encPublicKey,
+      addedAt: session.createdAtMs,
+    },
+    {
+      deviceId: claim.claimerDevice.deviceId,
+      deviceName: claim.claimerDevice.name,
+      platform: claim.claimerDevice.platform,
+      signPublicKey: claim.claimerSignPublicKey,
+      encPublicKey: claim.claimerEncPublicKey,
+      addedAt: now,
+    },
+  ];
+  savePendingVaultBootstrap(session.groupId, extraDevices, [
+    claim.claimerDelegation,
+    hostDelegation,
+  ]);
+
   if (effectiveProvider) {
-    const extraDevices: VaultDevicePublicEntry[] = [
-      {
-        deviceId: selfDevice.deviceId,
-        deviceName: selfDevice.name,
-        platform: selfDevice.platform,
-        signPublicKey: hostIdentity.signPublicKey,
-        encPublicKey: hostIdentity.encPublicKey,
-        addedAt: session.createdAtMs,
-      },
-      {
-        deviceId: claim.claimerDevice.deviceId,
-        deviceName: claim.claimerDevice.name,
-        platform: claim.claimerDevice.platform,
-        signPublicKey: claim.claimerSignPublicKey,
-        encPublicKey: claim.claimerEncPublicKey,
-        addedAt: now,
-      },
-    ];
-    await Promise.all([
-      writeRemoteStateJson(effectiveProvider, mergedState, options).catch(() => {}),
+    // Non-blocking background Netdisk persistence: never delay closing the pairing modal!
+    void Promise.all([
+      writeRemoteStateJson(effectiveProvider, mergedState, { ...options, signal: undefined }).catch(
+        () => {}
+      ),
       syncAiKeyVaultInternal(effectiveProvider, session.groupId, selfDevice, {
         ...options,
+        signal: undefined,
         extraDevices,
         extraDelegations: [claim.claimerDelegation, hostDelegation],
       }).catch(() => null),
@@ -2652,8 +2778,8 @@ export async function pollPairingStatus(
   if (options.signal?.aborted) {
     return { paired: false, devices: getLinkedDevices() };
   }
-  if (relayOutcome?.paired) {
-    return relayOutcome;
+  if (relayOutcome?.paired || session.relayRegistered) {
+    return relayOutcome ?? { paired: false, devices: getLinkedDevices() };
   }
 
   const provider = options.provider ?? session.provider ?? resolveOptionalSyncProvider(options);
@@ -2858,12 +2984,11 @@ async function applyFulfilledRelayClaimOnLocal(params: {
     hostBundle.cloudCredentials,
     isOverwriting
   );
-  const preferredDrive =
-    options.provider ??
-    getSyncDriveProvider() ??
-    (isValidDriveProvider(hostBundle.syncDriveProvider)
-      ? hostBundle.syncDriveProvider
-      : null);
+  const hostDrive = isValidDriveProvider(hostBundle.syncDriveProvider)
+    ? hostBundle.syncDriveProvider
+    : null;
+  const localDrive = options.provider ?? getSyncDriveProvider();
+  const preferredDrive = isOverwriting ? (hostDrive ?? localDrive) : (localDrive ?? hostDrive);
   const effectiveProvider = resolveOptionalSyncProvider(
     { ...options, provider: preferredDrive },
     mergedCreds
@@ -2933,35 +3058,43 @@ async function applyFulfilledRelayClaimOnLocal(params: {
     forceBroadcastVodAndLive: isOverwriting,
   });
 
+  const extraDevices: VaultDevicePublicEntry[] =
+    offer.hostSignPublicKey && offer.hostEncPublicKey
+      ? [
+          {
+            deviceId: offer.hostDeviceId,
+            deviceName: offer.hostDeviceName,
+            platform: offer.hostPlatform,
+            signPublicKey: offer.hostSignPublicKey,
+            encPublicKey: offer.hostEncPublicKey,
+            addedAt: offer.createdAt || now,
+          },
+          {
+            deviceId: selfDevice.deviceId,
+            deviceName: selfDevice.name,
+            platform: selfDevice.platform,
+            signPublicKey: selfIdentity.signPublicKey,
+            encPublicKey: selfIdentity.encPublicKey,
+            addedAt: now,
+          },
+        ]
+      : [];
+  const extraDelegations: DeviceTrustDelegation[] = [claimerDelegation];
+  if (hostBundle.delegation && (await verifyTrustDelegation(hostBundle.delegation))) {
+    extraDelegations.push(hostBundle.delegation);
+  }
+  savePendingVaultBootstrap(groupId, extraDevices, extraDelegations);
+
   if (effectiveProvider) {
-    const extraDevices: VaultDevicePublicEntry[] = [
-      {
-        deviceId: offer.hostDeviceId,
-        deviceName: offer.hostDeviceName,
-        platform: offer.hostPlatform,
-        signPublicKey: offer.hostSignPublicKey || '',
-        encPublicKey: offer.hostEncPublicKey || '',
-        addedAt: offer.createdAt || now,
-      },
-      {
-        deviceId: selfDevice.deviceId,
-        deviceName: selfDevice.name,
-        platform: selfDevice.platform,
-        signPublicKey: selfIdentity.signPublicKey,
-        encPublicKey: selfIdentity.encPublicKey,
-        addedAt: now,
-      },
-    ];
-    const extraDelegations: DeviceTrustDelegation[] = [claimerDelegation];
-    if (hostBundle.delegation && (await verifyTrustDelegation(hostBundle.delegation))) {
-      extraDelegations.push(hostBundle.delegation);
-    }
-    await Promise.all([
-      writeRemoteStateJson(effectiveProvider, finalState, options).catch(() => {}),
+    // Non-blocking background Netdisk persistence so Claimer UI finishes in ~1-2s!
+    void Promise.all([
+      writeRemoteStateJson(effectiveProvider, finalState, { ...options, signal: undefined }).catch(
+        () => {}
+      ),
       syncAiKeyVaultInternal(effectiveProvider, groupId, selfDevice, {
         ...options,
-        extraDevices:
-          offer.hostSignPublicKey && offer.hostEncPublicKey ? extraDevices : undefined,
+        signal: undefined,
+        extraDevices: extraDevices.length > 0 ? extraDevices : undefined,
         extraDelegations,
       }).catch(() => null),
     ]);
@@ -3007,7 +3140,14 @@ export async function claimPairingCode(
   let lookupId = '';
   let inspectResp: {
     status: number;
-    data: { ok?: boolean; error?: string; offer?: PairingCodeRecord; alreadyClaimedBy?: string | null };
+    data: {
+      ok?: boolean;
+      error?: string;
+      offer?: PairingCodeRecord;
+      alreadyClaimedBy?: string | null;
+      serverNow?: number;
+      relayExpiresAt?: number;
+    };
   } | null = null;
   if (!skipLiveRelay) {
     lookupId = await derivePairRelayLookupIdHex(code);
@@ -3017,6 +3157,8 @@ export async function claimPairingCode(
     inspectResp = await postPairRelayJson<{
       offer?: PairingCodeRecord;
       alreadyClaimedBy?: string | null;
+      serverNow?: number;
+      relayExpiresAt?: number;
     }>('inspect', { lookupId }, options);
     if (options.signal?.aborted) {
       throw createSyncAbortError();
@@ -3040,13 +3182,21 @@ export async function claimPairingCode(
         throw new Error('该匹配码已被使用，请在另一台设备重新获取');
       }
       const now = Date.now();
-      const effectiveExpires =
-        offer.expiresAt > 0
-          ? offer.expiresAt
-          : offer.createdAt > 0
-            ? offer.createdAt + PAIR_CODE_TTL_SEC * 1000
-            : 0;
-      if (effectiveExpires > 0 && now > effectiveExpires + PAIR_CLOCK_SKEW_TOLERANCE_MS) {
+      const sNow = inspectResp.data.serverNow;
+      const rExp = inspectResp.data.relayExpiresAt;
+      const relayExpired =
+        typeof sNow === 'number' && typeof rExp === 'number' && sNow > 0 && rExp > 0
+          ? sNow > rExp
+          : (() => {
+              const effectiveExpires =
+                offer.expiresAt > 0
+                  ? offer.expiresAt
+                  : offer.createdAt > 0
+                    ? offer.createdAt + PAIR_CODE_TTL_SEC * 1000
+                    : 0;
+              return effectiveExpires > 0 && now > effectiveExpires + PAIR_CLOCK_SKEW_TOLERANCE_MS;
+            })();
+      if (relayExpired) {
         throw new Error('匹配码已过期（有效期 5 分钟），请在另一台设备重新获取');
       }
       if (
@@ -3207,6 +3357,9 @@ export async function claimPairingCode(
     throw new Error(`请先登录${getSyncDriveLabel(options.provider)}`);
   }
   if (!provider) {
+    if (!skipLiveRelay && !inspectResp) {
+      throw new Error('连接配对服务失败，请检查网络连接后重试');
+    }
     throw new Error('匹配码无效或已过期，请确认另一台设备正打开「查看匹配码」弹窗');
   }
 

@@ -652,8 +652,9 @@ class CoreModelsAndUpdaterTest {
         val directGhIdx = urls.indexOfFirst { it.startsWith("https://github.com/") }
         val firstCfProxyIdx = urls.indexOfFirst { it.contains("auvtv.bbroot.com") }
         assertTrue("ghproxy.io mirror must be present", firstMirrorIdx >= 0)
+        assertTrue("gh-proxy.com mirror must be present ahead of CF fallback", urls.any { it.startsWith("https://gh-proxy.com/") })
         assertTrue("wget.la mirror must be present ahead of CF fallback", urls.any { it.startsWith("https://wget.la/") })
-        assertEquals("https://wget.la/", ApkUpdater.chinaMirrorPrefixes.first())
+        assertEquals("https://gh-proxy.com/", ApkUpdater.chinaMirrorPrefixes.first())
         assertTrue("direct GitHub fallback must be present", directGhIdx > firstMirrorIdx)
         assertTrue("CF proxy fallback must come after fast mirrors", firstCfProxyIdx > directGhIdx)
         assertTrue(urls.any { it.contains("?proxy=1") })

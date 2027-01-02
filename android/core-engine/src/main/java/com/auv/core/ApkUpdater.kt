@@ -29,6 +29,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import okhttp3.Call
 import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -39,6 +40,7 @@ import java.net.Inet6Address
 import java.net.InetAddress
 import java.nio.ByteBuffer
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedDeque
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CopyOnWriteArrayList
@@ -120,10 +122,10 @@ internal object Ipv4FirstDns : Dns {
 }
 
 /**
- * Thread-safe sliding-window transfer speed meter (1.6s rolling window).
+ * Thread-safe sliding-window transfer speed meter (3.0s rolling window to avoid false 0 KB/s dips).
  */
 internal class TransferSpeedMeter(
-    private val windowMs: Long = 1_600L,
+    private val windowMs: Long = 3_000L,
     private val nowMs: () -> Long = { System.currentTimeMillis() },
 ) {
     private data class Sample(val atMs: Long, val bytes: Long)
@@ -143,11 +145,13 @@ internal class TransferSpeedMeter(
         prune(now)
     }
 
+    fun lastActivityAtMs(): Long = lastSampleAt.get()
+
     fun bytesPerSecond(): Long {
         val now = nowMs()
         prune(now)
         val last = lastSampleAt.get()
-        if (last == 0L || now - last > 2_800L) return 0L
+        if (last == 0L || now - last > 4_000L) return 0L
         val bytes = windowBytes.get()
         if (bytes <= 0L) return 0L
         val oldest = samples.peekFirst()?.atMs ?: firstSampleAt.get()
@@ -171,11 +175,13 @@ object ApkUpdater {
     const val AUTO_UPDATE_CHECK_INTERVAL_MS: Long = 2L * 24 * 60 * 60 * 1000L // 48 hours (2 days)
     private const val DEFAULT_GITHUB_REPO = "a1245582339/AUV-TV"
     private const val PROBE_SAMPLE_BYTES = 128 * 1024L // 128 KB body sample (reused as initial APK bytes; fast on TV Wi-Fi)
-    private const val RANGE_CHUNK_BYTES = 2_048 * 1024L // 2 MB chunks minimize per-request GitHub redirect TTFB while enabling 2.5s slow-chunk failover
-    private const val MAX_PARALLEL_WORKERS = 8
-    private const val MAX_CONNS_PER_MIRROR = 4
-    private const val MIN_ACCEPTABLE_CHUNK_BPS = 90 * 1024L
-    private const val SLOW_CHUNK_GRACE_MS = 2_500L
+    private const val RANGE_CHUNK_BYTES = 512 * 1024L // 512 KB chunks maximize parallel mirror aggregation & prevent 30s slow-link timeouts
+    private const val MAX_PARALLEL_WORKERS = 16
+    private const val MAX_CONNS_PER_MIRROR = 6
+    private const val MIN_ACCEPTABLE_CHUNK_BPS = 25 * 1024L
+    private const val SLOW_CHUNK_GRACE_MS = 4_500L
+    private const val HEDGE_STALL_MS = 4_500L
+    private const val MIN_REMAINING_FOR_SLOW_ABORT_BYTES = 256 * 1024L
 
     fun shouldRunScheduledAutoCheck(
         autoCheckEnabled: Boolean,
@@ -189,7 +195,12 @@ object ApkUpdater {
     }
 
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
-    private val sharedPool = ConnectionPool(18, 5, TimeUnit.MINUTES)
+    private val sharedPool = ConnectionPool(32, 5, TimeUnit.MINUTES)
+
+    private fun highConcurrencyDispatcher(): Dispatcher = Dispatcher().apply {
+        maxRequests = 64
+        maxRequestsPerHost = 8
+    }
 
     private val checkHttp = OkHttpClient.Builder()
         .dns(Ipv4FirstDns)
@@ -201,6 +212,7 @@ object ApkUpdater {
         .build()
 
     private val probeHttp = OkHttpClient.Builder()
+        .dispatcher(highConcurrencyDispatcher())
         .dns(Ipv4FirstDns)
         .connectionPool(sharedPool)
         .connectTimeout(4, TimeUnit.SECONDS)
@@ -210,11 +222,12 @@ object ApkUpdater {
         .build()
 
     private val chunkHttp = OkHttpClient.Builder()
+        .dispatcher(highConcurrencyDispatcher())
         .dns(Ipv4FirstDns)
         .connectionPool(sharedPool)
         .connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(8, TimeUnit.SECONDS)
-        .callTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.SECONDS)
+        .callTimeout(28, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
 
@@ -222,7 +235,7 @@ object ApkUpdater {
         .dns(Ipv4FirstDns)
         .connectionPool(sharedPool)
         .connectTimeout(6, TimeUnit.SECONDS)
-        .readTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
 
@@ -234,10 +247,9 @@ object ApkUpdater {
     )
 
     internal val chinaMirrorPrefixes = listOf(
-        "https://wget.la/",
+        "https://gh-proxy.com/",
         "https://edgeone.gh-proxy.org/",
-        "https://hk.gh-proxy.org/",
-        "https://gh-proxy.org/",
+        "https://wget.la/",
         "https://ghproxy.io/",
     )
 
@@ -593,10 +605,28 @@ object ApkUpdater {
     )
 
     private data class ChunkRange(
-        val start: Long,
+        val id: Long,
+        var start: Long,
         val end: Long,
         var attempts: Int = 0,
-    )
+        val done: AtomicBoolean = AtomicBoolean(false),
+        val maxWrittenOffset: AtomicLong = AtomicLong(start),
+        val activeCall: AtomicReference<Call?> = AtomicReference(null),
+        val lastMirrorUrl: AtomicReference<String?> = AtomicReference(null),
+        val startedAtMs: AtomicLong = AtomicLong(0L),
+        val lastProgressAtMs: AtomicLong = AtomicLong(0L),
+        val hedged: AtomicBoolean = AtomicBoolean(false),
+    ) {
+        fun recordWrittenRange(endExclusive: Long): Long {
+            while (true) {
+                val prev = maxWrittenOffset.get()
+                if (endExclusive <= prev) return 0L
+                if (maxWrittenOffset.compareAndSet(prev, endExclusive)) {
+                    return endExclusive - prev
+                }
+            }
+        }
+    }
 
     private class MirrorSlot(
         val url: String,
@@ -607,11 +637,11 @@ object ApkUpdater {
         val cooldownUntilMs = AtomicLong(0L)
         val failures = AtomicInteger(0)
 
-        fun isAvailable(now: Long): Boolean = now >= cooldownUntilMs.get() && failures.get() < 4
+        fun isAvailable(now: Long): Boolean = now >= cooldownUntilMs.get() && failures.get() < 5
 
         fun penalize(cooldownMs: Long, severe: Boolean = false) {
             cooldownUntilMs.set(System.currentTimeMillis() + cooldownMs)
-            scoreBps = max(10_000L, scoreBps / 2)
+            scoreBps = max(10_000L, (scoreBps * 2L) / 3L)
             if (severe) failures.incrementAndGet()
         }
 
@@ -638,7 +668,7 @@ object ApkUpdater {
         candidates: List<String>,
     ): List<MirrorProbeResult> = supervisorScope {
         if (candidates.isEmpty()) return@supervisorScope emptyList()
-        val probeTargets = candidates.take(10)
+        val probeTargets = candidates.take(12)
         val results = CopyOnWriteArrayList<MirrorProbeResult>()
         val activeCalls = CopyOnWriteArrayList<Call>()
         val aborted = AtomicBoolean(false)
@@ -816,25 +846,30 @@ object ApkUpdater {
             }
 
             val queue = ConcurrentLinkedQueue<ChunkRange>()
+            val inFlight = ConcurrentHashMap<Long, ChunkRange>()
             var off = startOffset
+            var nextChunkId = 0L
             while (off < totalBytes) {
                 val end = min(totalBytes - 1L, off + RANGE_CHUNK_BYTES - 1L)
-                queue.add(ChunkRange(off, end))
+                queue.add(ChunkRange(id = nextChunkId++, start = off, end = end))
                 off = end + 1L
             }
 
-            // Smooth ~6 Hz progress emitter with real-time sliding-window speed.
+            // Smooth ~6 Hz progress emitter with real-time sliding-window speed & honest mirror-switch hint.
             tickerJob = launch(Dispatchers.IO) {
                 while (isActive && !aborted.get()) {
                     val cur = downloaded.get().coerceAtMost(totalBytes)
+                    val bps = speedMeter.bytesPerSecond()
+                    val lastAct = speedMeter.lastActivityAtMs()
+                    val stalledNow = bps == 0L && lastAct > 0L && (System.currentTimeMillis() - lastAct) >= 2_500L
                     if (!aborted.get() && isActive) {
                         onProgress(
                             ApkDownloadProgress(
                                 fraction = (cur.toFloat() / totalBytes.toFloat()).coerceIn(0f, 0.999f),
                                 downloadedBytes = cur,
                                 totalBytes = totalBytes,
-                                speedBytesPerSec = speedMeter.bytesPerSecond(),
-                                stageLabel = "",
+                                speedBytesPerSec = bps,
+                                stageLabel = if (stalledNow) "正在切换更快通道…" else "",
                             ),
                         )
                     }
@@ -851,7 +886,7 @@ object ApkUpdater {
                     // Aggregate bandwidth across multiple fast mirrors instead of queueing all workers behind 1 mirror.
                     val idleFast = ready.firstOrNull {
                         it.semaphore.availablePermits > 0 &&
-                            (it === top || it.scoreBps >= max(250_000L, (top.scoreBps * 35L) / 100L))
+                            (it === top || it.scoreBps >= max(80_000L, (top.scoreBps * 25L) / 100L))
                     }
                     return idleFast ?: top
                 }
@@ -860,11 +895,162 @@ object ApkUpdater {
                     val top = anyAvailable.first()
                     val idleFast = anyAvailable.firstOrNull {
                         it.semaphore.availablePermits > 0 &&
-                            (it === top || it.scoreBps >= max(250_000L, (top.scoreBps * 35L) / 100L))
+                            (it === top || it.scoreBps >= max(80_000L, (top.scoreBps * 25L) / 100L))
                     }
                     return idleFast ?: top
                 }
-                return mirrorList.minByOrNull { it.cooldownUntilMs.get() }
+                // If all mirrors are on cooldown, recover the least-penalized one immediately instead of giving up!
+                val recovered = mirrorList.minByOrNull { it.cooldownUntilMs.get() }
+                recovered?.failures?.set(0)
+                recovered?.cooldownUntilMs?.set(0L)
+                return recovered
+            }
+
+            suspend fun downloadChunkAttempt(
+                chunk: ChunkRange,
+                slot: MirrorSlot,
+                buf: ByteArray,
+                isHedge: Boolean,
+            ): Pair<Boolean, Long> {
+                slot.semaphore.acquire()
+                var call: Call? = null
+                var attemptWritten = 0L
+                val reqStart = chunk.start
+                val reqEnd = chunk.end
+                val expected = reqEnd - reqStart + 1L
+                if (expected <= 0L || chunk.done.get()) {
+                    slot.semaphore.release()
+                    return true to 0L
+                }
+                try {
+                    if (aborted.get() || !currentCoroutineContext().isActive || chunk.done.get()) {
+                        return chunk.done.get() to 0L
+                    }
+                    val req = Request.Builder()
+                        .url(slot.url)
+                        .header("Range", "bytes=$reqStart-$reqEnd")
+                        .header("Accept-Encoding", "identity")
+                        .build()
+                    call = chunkHttp.newCall(req)
+                    activeCalls.add(call)
+                    if (!isHedge) {
+                        chunk.activeCall.set(call)
+                        chunk.lastMirrorUrl.set(slot.url)
+                        val now = System.currentTimeMillis()
+                        chunk.startedAtMs.set(now)
+                        chunk.lastProgressAtMs.set(now)
+                    }
+                    if (aborted.get() || !currentCoroutineContext().isActive || chunk.done.get()) {
+                        runCatching { call.cancel() }
+                        return chunk.done.get() to 0L
+                    }
+
+                    var bodyStartMs = 0L
+                    call.execute().use { resp ->
+                        if (aborted.get() || !currentCoroutineContext().isActive) {
+                            throw CancellationException("Download cancelled")
+                        }
+                        if (chunk.done.get()) return true to 0L
+                        if (resp.code == 429 || resp.code == 503) {
+                            slot.penalize(cooldownMs = 4_000L, severe = false)
+                            return false to 0L
+                        }
+                        if (resp.code != 206 && !(resp.code == 200 && reqStart == 0L && reqEnd == totalBytes - 1L)) {
+                            slot.penalize(cooldownMs = 12_000L, severe = true)
+                            return false to 0L
+                        }
+                        val body = resp.body ?: run {
+                            slot.penalize(cooldownMs = 8_000L, severe = true)
+                            return false to 0L
+                        }
+                        val nowCheck = System.currentTimeMillis()
+                        val bestAlternativeBps = mirrorList
+                            .filter { it !== slot && it.isAvailable(nowCheck) && it.semaphore.availablePermits > 0 }
+                            .maxOfOrNull { it.scoreBps } ?: 0L
+                        val slowThresholdBps = if (bestAlternativeBps >= 80_000L) {
+                            max(MIN_ACCEPTABLE_CHUNK_BPS, bestAlternativeBps / 5L)
+                        } else {
+                            0L
+                        }
+
+                        body.byteStream().use { input ->
+                            while (attemptWritten < expected) {
+                                if (aborted.get() || !currentCoroutineContext().isActive) {
+                                    throw CancellationException("Download cancelled")
+                                }
+                                if (chunk.done.get()) return true to 0L
+                                val toRead = min(buf.size.toLong(), expected - attemptWritten).toInt()
+                                val n = input.read(buf, 0, toRead)
+                                if (n < 0) break
+                                if (n > 0) {
+                                    val nowMs = System.currentTimeMillis()
+                                    if (bodyStartMs == 0L) {
+                                        // Start timing AFTER TTFB + first byte arrives so 302 redirect latency NEVER triggers false slow-kills!
+                                        bodyStartMs = nowMs
+                                    }
+                                    if (aborted.get() || !currentCoroutineContext().isActive) {
+                                        throw CancellationException("Download cancelled")
+                                    }
+                                    if (chunk.done.get()) return true to 0L
+                                    val bb = ByteBuffer.wrap(buf, 0, n)
+                                    var writeAt = reqStart + attemptWritten
+                                    while (bb.hasRemaining()) {
+                                        writeAt += channel.write(bb, writeAt)
+                                    }
+                                    attemptWritten += n.toLong()
+                                    chunk.lastProgressAtMs.set(nowMs)
+                                    val newlyCovered = chunk.recordWrittenRange(reqStart + attemptWritten)
+                                    if (newlyCovered > 0L) {
+                                        downloaded.addAndGet(newlyCovered)
+                                    }
+                                    speedMeter.record(n.toLong())
+
+                                    // Only abort a genuinely crawling socket when >= 256 KB remain AND a faster idle mirror exists
+                                    val remainingBytes = expected - attemptWritten
+                                    if (slowThresholdBps > 0L && remainingBytes >= MIN_REMAINING_FOR_SLOW_ABORT_BYTES) {
+                                        val bodyElapsed = nowMs - bodyStartMs
+                                        if (bodyElapsed >= SLOW_CHUNK_GRACE_MS) {
+                                            val avgBps = (attemptWritten * 1_000L) / bodyElapsed
+                                            if (avgBps < slowThresholdBps) {
+                                                slot.penalize(cooldownMs = 8_000L, severe = false)
+                                                runCatching { call?.cancel() }
+                                                break
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    val bodyElapsed = if (bodyStartMs > 0L) max(1L, System.currentTimeMillis() - bodyStartMs) else 1L
+                    if (attemptWritten >= expected) {
+                        slot.reward((attemptWritten * 1_000L) / bodyElapsed)
+                        if (chunk.done.compareAndSet(false, true) && isHedge) {
+                            runCatching { chunk.activeCall.getAndSet(null)?.cancel() }
+                        }
+                        return true to attemptWritten
+                    }
+                    if (attemptWritten == 0L) {
+                        slot.penalize(cooldownMs = 6_000L, severe = true)
+                    }
+                    return false to attemptWritten
+                } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
+                    if (aborted.get() || !currentCoroutineContext().isActive) {
+                        throw CancellationException("Download cancelled")
+                    }
+                    if (!chunk.done.get()) {
+                        slot.penalize(cooldownMs = 6_000L, severe = true)
+                    }
+                    return chunk.done.get() to attemptWritten
+                } finally {
+                    call?.let { activeCalls.remove(it) }
+                    if (!isHedge && chunk.activeCall.get() === call) {
+                        chunk.activeCall.set(null)
+                    }
+                    slot.semaphore.release()
+                }
             }
 
             val workerCount = min(MAX_PARALLEL_WORKERS, max(1, queue.size))
@@ -872,140 +1058,66 @@ object ApkUpdater {
                 async(Dispatchers.IO) {
                     val buf = ByteArray(32 * 1024)
                     while (isActive && !aborted.get()) {
-                        val chunk = queue.poll() ?: break
-                        val triedMirrors = HashSet<String>()
-                        var chunkPos = chunk.start
-                        var chunkDone = false
-
-                        while (isActive && !aborted.get() && !chunkDone && chunk.attempts < 10) {
-                            chunk.attempts++
-                            val slot = pickMirror(triedMirrors) ?: break
-                            triedMirrors.add(slot.url)
-                            if (triedMirrors.size >= mirrorList.size) {
-                                triedMirrors.clear()
+                        val chunk = queue.poll()
+                        if (chunk == null) {
+                            // Tail-chunk hedging: if queue is empty and an in-flight chunk is crawling/stalled >4.5s,
+                            // race its remaining bytes on an alternate fast mirror so progress never sticks at 95%!
+                            val now = System.currentTimeMillis()
+                            val straggler = inFlight.values.firstOrNull { candidate ->
+                                !candidate.done.get() &&
+                                    !candidate.hedged.get() &&
+                                    candidate.startedAtMs.get() > 0L &&
+                                    (now - candidate.startedAtMs.get() >= HEDGE_STALL_MS ||
+                                        now - candidate.lastProgressAtMs.get() >= 2_500L)
                             }
-
-                            slot.semaphore.acquire()
-                            var call: Call? = null
-                            var hadError = false
-                            try {
-                                if (aborted.get() || !isActive) {
-                                    throw CancellationException("Download cancelled")
+                            if (straggler != null && straggler.hedged.compareAndSet(false, true)) {
+                                val exclude = straggler.lastMirrorUrl.get()?.let { setOf(it) } ?: emptySet()
+                                val hedgeSlot = pickMirror(exclude)
+                                if (hedgeSlot != null) {
+                                    downloadChunkAttempt(straggler, hedgeSlot, buf, isHedge = true)
                                 }
-                                val expected = chunk.end - chunkPos + 1L
-                                val req = Request.Builder()
-                                    .url(slot.url)
-                                    .header("Range", "bytes=$chunkPos-${chunk.end}")
-                                    .header("Accept-Encoding", "identity")
-                                    .build()
-                                call = chunkHttp.newCall(req)
-                                activeCalls.add(call)
-                                if (aborted.get() || !isActive) {
-                                    runCatching { call.cancel() }
-                                    throw CancellationException("Download cancelled")
-                                }
-                                val chunkStartMs = System.currentTimeMillis()
-                                var attemptWritten = 0L
-
-                                call.execute().use { resp ->
-                                    if (aborted.get() || !isActive) {
-                                        throw CancellationException("Download cancelled")
-                                    }
-                                    if (resp.code == 429 || resp.code == 503) {
-                                        slot.penalize(cooldownMs = 5_000L, severe = false)
-                                        hadError = true
-                                        return@use
-                                    }
-                                    if (resp.code != 206 && !(resp.code == 200 && chunkPos == 0L && chunk.end == totalBytes - 1L)) {
-                                        slot.penalize(cooldownMs = 15_000L, severe = true)
-                                        hadError = true
-                                        return@use
-                                    }
-                                    val body = resp.body ?: run {
-                                        slot.penalize(cooldownMs = 10_000L, severe = true)
-                                        hadError = true
-                                        return@use
-                                    }
-                                    val bestAlternativeBps = mirrorList
-                                        .filter { it !== slot && it.isAvailable(System.currentTimeMillis()) }
-                                        .maxOfOrNull { it.scoreBps } ?: 0L
-                                    val slowThresholdBps = if (bestAlternativeBps >= MIN_ACCEPTABLE_CHUNK_BPS) {
-                                        max(MIN_ACCEPTABLE_CHUNK_BPS, bestAlternativeBps / 3L)
-                                    } else {
-                                        0L
-                                    }
-
-                                    body.byteStream().use { input ->
-                                        while (attemptWritten < expected) {
-                                            if (aborted.get() || !isActive) {
-                                                throw CancellationException("Download cancelled")
-                                            }
-                                            val toRead = min(buf.size.toLong(), expected - attemptWritten).toInt()
-                                            val n = input.read(buf, 0, toRead)
-                                            if (n < 0) break
-                                            if (n > 0) {
-                                                if (aborted.get() || !isActive) {
-                                                    throw CancellationException("Download cancelled")
-                                                }
-                                                val bb = ByteBuffer.wrap(buf, 0, n)
-                                                var writeAt = chunkPos + attemptWritten
-                                                while (bb.hasRemaining()) {
-                                                    writeAt += channel.write(bb, writeAt)
-                                                }
-                                                attemptWritten += n.toLong()
-                                                downloaded.addAndGet(n.toLong())
-                                                speedMeter.record(n.toLong())
-
-                                                if (slowThresholdBps > 0L) {
-                                                    val elapsed = System.currentTimeMillis() - chunkStartMs
-                                                    if (elapsed >= SLOW_CHUNK_GRACE_MS) {
-                                                        val avgBps = (attemptWritten * 1_000L) / elapsed
-                                                        if (avgBps < slowThresholdBps) {
-                                                            slot.penalize(cooldownMs = 15_000L, severe = false)
-                                                            call?.cancel()
-                                                            break
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-
-                                chunkPos += attemptWritten
-                                val elapsed = max(1L, System.currentTimeMillis() - chunkStartMs)
-                                if (chunkPos > chunk.end) {
-                                    slot.reward((attemptWritten * 1_000L) / elapsed)
-                                    chunkDone = true
-                                } else if (attemptWritten == 0L) {
-                                    slot.penalize(cooldownMs = 8_000L, severe = true)
-                                    hadError = true
-                                }
-                            } catch (t: Throwable) {
-                                if (t is CancellationException) throw t
-                                // Convert socket-close / ClosedChannelException caused by cancellation
-                                // into CancellationException so it NEVER crashes the caller's scope.
-                                if (aborted.get() || !isActive) {
-                                    throw CancellationException("Download cancelled")
-                                }
-                                slot.penalize(cooldownMs = 8_000L, severe = true)
-                                hadError = true
-                            } finally {
-                                call?.let { activeCalls.remove(it) }
-                                slot.semaphore.release()
+                                continue
                             }
-
-                            if (hadError && !chunkDone && isActive && !aborted.get()) {
-                                delay(250L)
-                            }
+                            if (inFlight.isEmpty()) break
+                            delay(180L)
+                            continue
                         }
+                        if (chunk.done.get()) continue
 
-                        if (!chunkDone) {
-                            if (aborted.get() || !isActive) {
-                                throw CancellationException("Download cancelled")
+                        inFlight[chunk.id] = chunk
+                        try {
+                            val triedMirrors = HashSet<String>()
+                            while (isActive && !aborted.get() && !chunk.done.get() && chunk.attempts < 18) {
+                                chunk.attempts++
+                                val slot = pickMirror(triedMirrors) ?: break
+                                triedMirrors.add(slot.url)
+                                if (triedMirrors.size >= mirrorList.size) {
+                                    triedMirrors.clear()
+                                }
+                                val (ok, written) = downloadChunkAttempt(chunk, slot, buf, isHedge = false)
+                                if (ok || chunk.done.get()) {
+                                    break
+                                }
+                                if (written > 0L) {
+                                    chunk.start = min(chunk.end + 1L, chunk.start + written)
+                                    if (chunk.start > chunk.end) {
+                                        chunk.done.set(true)
+                                        break
+                                    }
+                                }
+                                if (isActive && !aborted.get()) {
+                                    delay(180L)
+                                }
                             }
-                            aborted.set(true)
-                            return@async false
+                            if (!chunk.done.get()) {
+                                if (aborted.get() || !isActive) {
+                                    throw CancellationException("Download cancelled")
+                                }
+                                aborted.set(true)
+                                return@async false
+                            }
+                        } finally {
+                            inFlight.remove(chunk.id)
                         }
                     }
                     !aborted.get() && isActive
@@ -1092,6 +1204,7 @@ object ApkUpdater {
                         var written = 0L
                         var lastEmitMs = 0L
                         var verifiedMagic = false
+                        var streamBodyStartMs = 0L
                         body.byteStream().use { input ->
                             apkFile.outputStream().use { output ->
                                 val buf = ByteArray(32 * 1024)
@@ -1101,6 +1214,8 @@ object ApkUpdater {
                                     val n = input.read(buf)
                                     if (n < 0) break
                                     if (n == 0) continue
+                                    val now = System.currentTimeMillis()
+                                    if (streamBodyStartMs == 0L) streamBodyStartMs = now
                                     if (!verifiedMagic) {
                                         if (written == 0L && n >= 4 && !isZipMagic(buf, n)) {
                                             return@use false
@@ -1110,7 +1225,15 @@ object ApkUpdater {
                                     output.write(buf, 0, n)
                                     written += n.toLong()
                                     speedMeter.record(n.toLong())
-                                    val now = System.currentTimeMillis()
+                                    val streamElapsed = now - streamBodyStartMs
+                                    if (streamElapsed >= 6_000L &&
+                                        index < candidates.lastIndex &&
+                                        speedMeter.bytesPerSecond() < 8 * 1024L &&
+                                        (total <= 0L || total - written >= 512 * 1024L)
+                                    ) {
+                                        runCatching { call.cancel() }
+                                        return@use false
+                                    }
                                     if ((lastEmitMs == 0L || now - lastEmitMs >= 150L) && !aborted.get() && currentCoroutineContext().isActive) {
                                         lastEmitMs = now
                                         val frac = if (total > 0L) (written.toFloat() / total.toFloat()).coerceIn(0f, 0.999f) else 0f

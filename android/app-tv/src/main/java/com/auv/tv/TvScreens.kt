@@ -29,6 +29,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -104,7 +105,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -125,6 +125,7 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
@@ -408,6 +409,11 @@ fun TvRootScreen(vm: TvViewModel) {
 
         // Cross-source seamless resume resolving frosted overlay
         relayTitle?.let { title ->
+            val cancelRelayFocus = remember { FocusRequester() }
+            LaunchedEffect(title) {
+                delay(80)
+                runCatching { cancelRelayFocus.requestFocus() }
+            }
             BackHandler { vm.cancelRelayResolve() }
             Box(
                 modifier = Modifier
@@ -426,9 +432,19 @@ fun TvRootScreen(vm: TvViewModel) {
                     Text("正在打开...", color = TvCinema.TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                     Spacer(Modifier.height(6.dp))
                     Text("《$title》", color = TvCinema.AccentCyan, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Spacer(Modifier.height(14.dp))
-                    TextButton(onClick = { vm.cancelRelayResolve() }) {
-                        Text("按返回键取消", color = TvCinema.TextSecondary, fontSize = 13.sp)
+                    Spacer(Modifier.height(16.dp))
+                    TvFocusCard(
+                        onClick = { vm.cancelRelayResolve() },
+                        cornerRadius = 999.dp,
+                        modifier = Modifier.focusRequester(cancelRelayFocus),
+                    ) { focused ->
+                        Text(
+                            "取消",
+                            color = if (focused) TvCinema.AccentCyan else TvCinema.TextSecondary,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 22.dp, vertical = 8.dp),
+                        )
                     }
                 }
             }
@@ -762,6 +778,9 @@ private fun TvRootMainTabsScaffold(
         }
     }
 
+    val activeTabFocus = remember { FocusRequester() }
+    val tabContentEntryFocus = remember(activeTab) { FocusRequester() }
+
     Box(modifier = Modifier.fillMaxSize()) {
         TvUnifiedCinemaBackdrop(
             previousBackdrop = previousBackdrop,
@@ -775,13 +794,29 @@ private fun TvRootMainTabsScaffold(
             when (activeTab) {
                 TvTab.HOME -> TvHomeStage(
                     vm = vm,
+                    topBarFocus = activeTabFocus,
+                    entryFocus = tabContentEntryFocus,
                     onActiveHeroSlideChanged = { slide -> homeActiveSlide = slide },
                 )
-                TvTab.SEARCH -> TvSearchStage(vm)
-                TvTab.AI -> TvAiDiscoverStage(vm)
-                TvTab.HISTORY -> TvHistoryStage(vm = vm)
+                TvTab.SEARCH -> TvSearchStage(
+                    vm = vm,
+                    topBarFocus = activeTabFocus,
+                    entryFocus = tabContentEntryFocus,
+                )
+                TvTab.AI -> TvAiDiscoverStage(
+                    vm = vm,
+                    topBarFocus = activeTabFocus,
+                    entryFocus = tabContentEntryFocus,
+                )
+                TvTab.HISTORY -> TvHistoryStage(
+                    vm = vm,
+                    topBarFocus = activeTabFocus,
+                    entryFocus = tabContentEntryFocus,
+                )
                 TvTab.SETTINGS -> TvSettingsStage(
                     vm = vm,
+                    topBarFocus = activeTabFocus,
+                    entryFocus = tabContentEntryFocus,
                     onOpenDrivePicker = onOpenDrivePicker,
                     onRequestDriveLogin = onRequestDriveLogin,
                     onLoginDriveForSync = onLoginDriveForSync,
@@ -794,6 +829,8 @@ private fun TvRootMainTabsScaffold(
             TvFloatingTopNavBar(
                 activeTab = activeTab,
                 showAiTab = aiStatus.configured,
+                activeTabFocus = activeTabFocus,
+                contentEntryFocus = tabContentEntryFocus,
                 scrollFractionProvider = scrollFractionProvider,
                 backdropProvider = { currentBackdrop },
                 crossfadeProvider = { crossfadeAnim.value },
@@ -813,6 +850,11 @@ private fun TvRootMultiRepoDialog(
     onSelect: (MultiRepoEntry) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val firstFocus = remember { FocusRequester() }
+    LaunchedEffect(multiRepos.size) {
+        delay(80)
+        runCatching { firstFocus.requestFocus() }
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = TvCinema.SurfaceCard,
@@ -823,12 +865,14 @@ private fun TvRootMultiRepoDialog(
                 modifier = Modifier.height(280.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                items(multiRepos) { entry ->
+                itemsIndexed(multiRepos) { idx, entry ->
                     TvFocusCard(
                         onClick = { onSelect(entry) },
                         cornerRadius = 12.dp,
                         scaleOnFocus = 1.03f,
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .then(if (idx == 0) Modifier.focusRequester(firstFocus) else Modifier),
                     ) { focused ->
                         Column(modifier = Modifier.padding(14.dp)) {
                             Text(
@@ -850,8 +894,17 @@ private fun TvRootMultiRepoDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = onDismiss) {
-                Text("关闭", color = TvCinema.TextSecondary)
+            TvFocusCard(
+                onClick = onDismiss,
+                cornerRadius = 999.dp,
+                modifier = if (multiRepos.isEmpty()) Modifier.focusRequester(firstFocus) else Modifier,
+            ) { focused ->
+                Text(
+                    "关闭",
+                    color = if (focused) TvCinema.AccentCyan else TvCinema.TextSecondary,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 9.dp),
+                )
             }
         },
     )
@@ -878,6 +931,12 @@ private fun TvRootCloudQrDialog(
     val isError = qrPollState == "error"
     val isLoading = qrPollState == "loading"
     val hasMask = isScanned || isConfirmed || isExpired || isError
+
+    val qrCloseFocus = remember { FocusRequester() }
+    LaunchedEffect(session.qrContent, session.qrImageUrl) {
+        delay(80)
+        runCatching { qrCloseFocus.requestFocus() }
+    }
 
     AlertDialog(
         onDismissRequest = { vm.cancelCloudQr() },
@@ -1020,13 +1079,30 @@ private fun TvRootCloudQrDialog(
             }
         },
         dismissButton = {
-            TextButton(onClick = { vm.refreshCloudQr() }) {
-                Text(if (isScanned) "重新扫码" else "刷新二维码", color = TvCinema.AccentCyan)
+            TvFocusCard(
+                onClick = { vm.refreshCloudQr() },
+                cornerRadius = 999.dp,
+            ) { focused ->
+                Text(
+                    if (isScanned) "重新扫码" else "刷新二维码",
+                    color = if (focused) TvCinema.TextPrimary else TvCinema.AccentCyan,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 9.dp),
+                )
             }
         },
         confirmButton = {
-            TextButton(onClick = { vm.cancelCloudQr() }) {
-                Text("关闭", color = TvCinema.TextSecondary)
+            TvFocusCard(
+                onClick = { vm.cancelCloudQr() },
+                cornerRadius = 999.dp,
+                modifier = Modifier.focusRequester(qrCloseFocus),
+            ) { focused ->
+                Text(
+                    "关闭",
+                    color = if (focused) TvCinema.AccentCyan else TvCinema.TextSecondary,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 9.dp),
+                )
             }
         },
     )
@@ -1510,7 +1586,7 @@ private fun TvUpdateDownloadProgressCard(ds: ApkDownloadProgress) {
 // =========================================================================
 
 @Composable
-private fun TvFrostedConfirmModal(
+internal fun TvFrostedConfirmModal(
     title: String,
     body: String,
     cancelLabel: String,
@@ -2397,10 +2473,13 @@ private fun TvPan123LoginDialog(
 // FLOATING FROSTED TOP NAV BAR
 // =========================================================================
 
+@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
 private fun TvFloatingTopNavBar(
     activeTab: TvTab,
     showAiTab: Boolean = false,
+    activeTabFocus: FocusRequester = remember { FocusRequester() },
+    contentEntryFocus: FocusRequester? = null,
     scrollFractionProvider: () -> Float = { 0f },
     backdropProvider: () -> TvPreblurredBackdrop? = { null },
     crossfadeProvider: () -> Float = { 1f },
@@ -2542,6 +2621,7 @@ private fun TvFloatingTopNavBar(
         ) {
             Row(
                 modifier = Modifier
+                    .focusGroup()
                     .clip(navDockShape)
                     .drawBehind {
                         val ambient = resolveAmbientTint()
@@ -2560,7 +2640,7 @@ private fun TvFloatingTopNavBar(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                navOrder.forEach { (tab, icon, label) ->
+                navOrder.forEachIndexed { idx, (tab, icon, label) ->
                     val isSelected = activeTab == tab
                     TvFocusCard(
                         onClick = { onSelectTab(tab) },
@@ -2569,6 +2649,23 @@ private fun TvFloatingTopNavBar(
                         scaleOnFocus = 1.06f,
                         selected = isSelected,
                         showIdleBorder = false,
+                        modifier = Modifier
+                            .then(if (isSelected) Modifier.focusRequester(activeTabFocus) else Modifier)
+                            .focusProperties {
+                                if (idx == 0) left = FocusRequester.Cancel
+                                if (idx == navOrder.lastIndex) right = FocusRequester.Cancel
+                                up = FocusRequester.Cancel
+                            }
+                            .onPreviewKeyEvent { evt ->
+                                if (evt.type == KeyEventType.KeyDown && evt.key == Key.DirectionDown && contentEntryFocus != null) {
+                                    runCatching {
+                                        contentEntryFocus.requestFocus()
+                                        true
+                                    }.getOrDefault(false)
+                                } else {
+                                    false
+                                }
+                            },
                     ) { focused ->
                         val iconTint = when {
                             isSelected -> TvCinema.OnPrimaryCta
@@ -2665,6 +2762,8 @@ private fun TvFloatingTopNavBar(
 @Composable
 private fun TvHomeStage(
     vm: TvViewModel,
+    topBarFocus: FocusRequester,
+    entryFocus: FocusRequester,
     onActiveHeroSlideChanged: (VodItem?) -> Unit = {},
 ) {
     val context = LocalContext.current
@@ -2763,7 +2862,8 @@ private fun TvHomeStage(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         // TOP FOLLOW UPDATE REMINDER CAPSULE (10ft D-Pad One-Click Play!)
-        if (unreadFollowAlerts.isNotEmpty()) {
+        val hasTopFollowAlert = unreadFollowAlerts.isNotEmpty()
+        if (hasTopFollowAlert) {
             val topAlert = unreadFollowAlerts.first()
             item(key = "tv_follow_alert_${topAlert.normKey}") {
                 Row(
@@ -2778,6 +2878,15 @@ private fun TvHomeStage(
                         cornerRadius = 999.dp,
                         scaleOnFocus = 1.03f,
                         idleBg = Color(0xCC2C1814),
+                        modifier = Modifier
+                            .focusRequester(entryFocus)
+                            .onPreviewKeyEvent { evt ->
+                                if (evt.type == KeyEventType.KeyDown && evt.key == Key.DirectionUp) {
+                                    runCatching { topBarFocus.requestFocus(); true }.getOrDefault(false)
+                                } else {
+                                    false
+                                }
+                            },
                     ) { focused ->
                         Text(
                             text = "🔔《${topAlert.title}》已更新至第 ${topAlert.latestEpisodeCount} 集 · 立即观看",
@@ -2791,6 +2900,13 @@ private fun TvHomeStage(
                         onClick = { vm.dismissFollowUpdateAlert(topAlert.normKey) },
                         cornerRadius = 999.dp,
                         scaleOnFocus = 1.05f,
+                        modifier = Modifier.onPreviewKeyEvent { evt ->
+                            if (evt.type == KeyEventType.KeyDown && evt.key == Key.DirectionUp) {
+                                runCatching { topBarFocus.requestFocus(); true }.getOrDefault(false)
+                            } else {
+                                false
+                            }
+                        },
                     ) { focused ->
                         Icon(
                             imageVector = Icons.Rounded.Close,
@@ -2824,6 +2940,21 @@ private fun TvHomeStage(
                         markHeroInteraction()
                         vm.openVodItem(slide)
                     },
+                    modifier = Modifier
+                        .then(if (!hasTopFollowAlert) Modifier.focusRequester(entryFocus) else Modifier)
+                        .then(
+                            if (!hasTopFollowAlert) {
+                                Modifier.onPreviewKeyEvent { evt ->
+                                    if (evt.type == KeyEventType.KeyDown && evt.key == Key.DirectionUp) {
+                                        runCatching { topBarFocus.requestFocus(); true }.getOrDefault(false)
+                                    } else {
+                                        false
+                                    }
+                                }
+                            } else {
+                                Modifier
+                            },
+                        ),
                 )
             }
         } else if (loading) {
@@ -2980,13 +3111,14 @@ private fun TvHomeStage(
 
         // BAND 2: Spotlight Wide Cinema Row
         if (displayItems.isNotEmpty()) {
+            val spotlightIsTopEntry = !hasTopFollowAlert && heroSlides.isEmpty()
             item(key = "spotlight_row") {
                 LazyRow(
                     state = vm.homeSpotlightRowState,
                     contentPadding = PaddingValues(horizontal = 44.dp, vertical = 12.dp),
                     horizontalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
-                    itemsIndexed(displayItems.take(10), key = { idx, item -> "wide_${item.siteKey}_${item.vodId}_$idx" }) { _, item ->
+                    itemsIndexed(displayItems.take(10), key = { idx, item -> "wide_${item.siteKey}_${item.vodId}_$idx" }) { idx, item ->
                         val score = extractTvScore(item.vodScore, item.vodRemarks)
                         TvFocusCard(
                             onClick = { vm.openVodItem(item) },
@@ -2997,7 +3129,21 @@ private fun TvHomeStage(
                             idleBg = TvPosterCanvasBg,
                             modifier = Modifier
                                 .width(204.dp)
-                                .height(118.dp),
+                                .height(118.dp)
+                                .then(if (spotlightIsTopEntry && idx == 0) Modifier.focusRequester(entryFocus) else Modifier)
+                                .then(
+                                    if (spotlightIsTopEntry) {
+                                        Modifier.onPreviewKeyEvent { evt ->
+                                            if (evt.type == KeyEventType.KeyDown && evt.key == Key.DirectionUp) {
+                                                runCatching { topBarFocus.requestFocus(); true }.getOrDefault(false)
+                                            } else {
+                                                false
+                                            }
+                                        }
+                                    } else {
+                                        Modifier
+                                    },
+                                ),
                         ) { focused ->
                             TvPosterImage(
                                 posterUrl = vm.repo.buildPosterProxyUrl(item.vodPic),
@@ -3104,6 +3250,7 @@ private fun TvCoverflowHeroStage(
     onStep: (Int) -> Unit,
     onSelectIndex: (Int) -> Unit,
     onSelectCenter: (VodItem) -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
     val cardW = 194.dp
@@ -3136,7 +3283,7 @@ private fun TvCoverflowHeroStage(
     )
 
     Box(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .height(326.dp)
             .onFocusChanged { stageFocused = it.isFocused }
@@ -4248,7 +4395,11 @@ private fun TvDetailLinesAndEpisodes(
 }
 
 @Composable
-private fun TvSearchStage(vm: TvViewModel) {
+private fun TvSearchStage(
+    vm: TvViewModel,
+    topBarFocus: FocusRequester,
+    entryFocus: FocusRequester,
+) {
     val sub by vm.subscription.collectAsState()
     val query by vm.searchQuery.collectAsState()
     val results by vm.searchResults.collectAsState()
@@ -4294,7 +4445,11 @@ private fun TvSearchStage(vm: TvViewModel) {
     }
 
     if (!hasSubscription) {
-        TvSearchNoSubscriptionState(onOpenSettings = { vm.selectTab(TvTab.SETTINGS) })
+        TvSearchNoSubscriptionState(
+            topBarFocus = topBarFocus,
+            entryFocus = entryFocus,
+            onOpenSettings = { vm.selectTab(TvTab.SETTINGS) },
+        )
         return
     }
 
@@ -4302,6 +4457,8 @@ private fun TvSearchStage(vm: TvViewModel) {
         TvSearchInputHeader(
             input = input,
             canGoBack = searchEnteredByJump,
+            topBarFocus = topBarFocus,
+            entryFocus = entryFocus,
             onBack = { vm.navigateBackTab() },
             onInputChange = {
                 input = it
@@ -4372,7 +4529,11 @@ private fun TvSearchStage(vm: TvViewModel) {
 }
 
 @Composable
-private fun TvSearchNoSubscriptionState(onOpenSettings: () -> Unit) {
+private fun TvSearchNoSubscriptionState(
+    topBarFocus: FocusRequester,
+    entryFocus: FocusRequester,
+    onOpenSettings: () -> Unit,
+) {
     Column(modifier = Modifier.fillMaxSize().padding(start = 44.dp, end = 44.dp, top = 86.dp)) {
         Text("全网聚合搜索", color = TvCinema.TextPrimary, fontSize = 26.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(14.dp))
@@ -4399,6 +4560,15 @@ private fun TvSearchNoSubscriptionState(onOpenSettings: () -> Unit) {
                     onClick = onOpenSettings,
                     style = TvFocusStyle.PrimaryCta,
                     cornerRadius = 999.dp,
+                    modifier = Modifier
+                        .focusRequester(entryFocus)
+                        .onPreviewKeyEvent { evt ->
+                            if (evt.type == KeyEventType.KeyDown && evt.key == Key.DirectionUp) {
+                                runCatching { topBarFocus.requestFocus(); true }.getOrDefault(false)
+                            } else {
+                                false
+                            }
+                        },
                 ) {
                     Text(
                         "前往设置配置",
@@ -4417,10 +4587,19 @@ private fun TvSearchNoSubscriptionState(onOpenSettings: () -> Unit) {
 private fun TvSearchInputHeader(
     input: String,
     canGoBack: Boolean = false,
+    topBarFocus: FocusRequester,
+    entryFocus: FocusRequester,
     onBack: () -> Unit = {},
     onInputChange: (String) -> Unit,
     onSubmit: () -> Unit,
 ) {
+    val jumpUpModifier = Modifier.onPreviewKeyEvent { evt ->
+        if (evt.type == KeyEventType.KeyDown && evt.key == Key.DirectionUp) {
+            runCatching { topBarFocus.requestFocus(); true }.getOrDefault(false)
+        } else {
+            false
+        }
+    }
     Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 44.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -4433,6 +4612,7 @@ private fun TvSearchInputHeader(
                     cornerRadius = 999.dp,
                     scaleOnFocus = 1.05f,
                     idleBg = TvCinema.GlassSubtle,
+                    modifier = Modifier.focusRequester(entryFocus).then(jumpUpModifier),
                 ) { focused ->
                     Row(
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
@@ -4473,12 +4653,15 @@ private fun TvSearchInputHeader(
                     cursorColor = TvCinema.AccentCyan,
                 ),
                 shape = RoundedCornerShape(999.dp),
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .then(if (!canGoBack) Modifier.focusRequester(entryFocus).then(jumpUpModifier) else Modifier),
             )
             TvFocusCard(
                 onClick = onSubmit,
                 style = TvFocusStyle.PrimaryCta,
                 cornerRadius = 999.dp,
+                modifier = if (!canGoBack) jumpUpModifier else Modifier,
             ) {
                 Text("搜索", color = TvCinema.OnPrimaryCta, fontWeight = FontWeight.Bold, fontSize = 15.sp, modifier = Modifier.padding(horizontal = 28.dp, vertical = 14.dp))
             }
@@ -4840,7 +5023,11 @@ private fun TvAggregatePanStage(
 }
 
 @Composable
-private fun TvHistoryStage(vm: TvViewModel) {
+private fun TvHistoryStage(
+    vm: TvViewModel,
+    topBarFocus: FocusRequester,
+    entryFocus: FocusRequester,
+) {
     val history by vm.history.collectAsState()
     var confirmClear by remember { mutableStateOf(false) }
 
@@ -4852,7 +5039,17 @@ private fun TvHistoryStage(vm: TvViewModel) {
         ) {
             Text("观看历史", color = TvCinema.TextPrimary, fontSize = 26.sp, fontWeight = FontWeight.Bold)
             if (history.isNotEmpty()) {
-                TvFocusCard(onClick = { confirmClear = true }, cornerRadius = 999.dp) { focused ->
+                TvFocusCard(
+                    onClick = { confirmClear = true },
+                    cornerRadius = 999.dp,
+                    modifier = Modifier.onPreviewKeyEvent { evt ->
+                        if (evt.type == KeyEventType.KeyDown && evt.key == Key.DirectionUp) {
+                            runCatching { topBarFocus.requestFocus(); true }.getOrDefault(false)
+                        } else {
+                            false
+                        }
+                    },
+                ) { focused ->
                     Text(
                         "清空历史",
                         color = if (focused) TvCinema.TextPrimary else TvCinema.Danger,
@@ -4875,7 +5072,7 @@ private fun TvHistoryStage(vm: TvViewModel) {
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                items(uniqueHistory, key = { item -> "tv_all_hist_${item.id}" }) { item ->
+                itemsIndexed(uniqueHistory, key = { _, item -> "tv_all_hist_${item.id}" }) { idx, item ->
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -4885,7 +5082,9 @@ private fun TvHistoryStage(vm: TvViewModel) {
                             onClick = { vm.openHistoryItem(item) },
                             cornerRadius = 14.dp,
                             scaleOnFocus = 1.02f,
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .weight(1f)
+                                .then(if (idx == 0) Modifier.focusRequester(entryFocus) else Modifier),
                         ) { focused ->
                             Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
                                 TvPosterImage(
@@ -4940,20 +5139,15 @@ private fun TvHistoryStage(vm: TvViewModel) {
     }
 
     if (confirmClear) {
-        AlertDialog(
-            onDismissRequest = { confirmClear = false },
-            containerColor = TvCinema.SurfaceCard,
-            title = { Text("清空观看历史？", color = TvCinema.TextPrimary, fontWeight = FontWeight.Bold) },
-            text = { Text("清空后将移除观看历史记录。", color = TvCinema.TextSecondary) },
-            confirmButton = {
-                TextButton(onClick = { confirmClear = false; vm.clearWatchHistory() }) {
-                    Text("确认清空", color = TvCinema.Danger)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmClear = false }) {
-                    Text("取消", color = TvCinema.TextSecondary)
-                }
+        TvFrostedConfirmModal(
+            title = "清空观看历史？",
+            body = "清空后将移除全部观看历史记录。",
+            cancelLabel = "取消",
+            confirmLabel = "确认清空",
+            onCancel = { confirmClear = false },
+            onConfirm = {
+                confirmClear = false
+                vm.clearWatchHistory()
             },
         )
     }
@@ -4976,6 +5170,8 @@ private fun tvDevicePlatformLabel(platform: String): String = when (platform.low
 @Composable
 private fun TvSettingsStage(
     vm: TvViewModel,
+    topBarFocus: FocusRequester,
+    entryFocus: FocusRequester,
     onOpenDrivePicker: () -> Unit,
     onRequestDriveLogin: (SyncDriveProvider) -> Unit,
     onLoginDriveForSync: (SyncDriveProvider) -> Unit,
@@ -5028,12 +5224,12 @@ private fun TvSettingsStage(
                     Triple(SyncDriveProvider.PAN123, creds.pan123Token.isNotBlank(), creds.pan123Nickname),
                 )
                 TvSettingsGroupContainer(title = "网盘与多端同步") {
-                    driveRows.chunked(2).forEach { pair ->
+                    driveRows.chunked(2).forEachIndexed { rowIdx, pair ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            pair.forEach { (provider, connected, nickname) ->
+                            pair.forEachIndexed { colIdx, (provider, connected, nickname) ->
                                 TvFocusCard(
                                     onClick = {
                                         if (connected) manageConnectedDrive = provider
@@ -5042,7 +5238,28 @@ private fun TvSettingsStage(
                                     selected = connected,
                                     cornerRadius = 14.dp,
                                     scaleOnFocus = 1.03f,
-                                    modifier = Modifier.weight(1f),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .then(
+                                            if (rowIdx == 0 && colIdx == 0) {
+                                                Modifier.focusRequester(entryFocus)
+                                            } else {
+                                                Modifier
+                                            },
+                                        )
+                                        .then(
+                                            if (rowIdx == 0) {
+                                                Modifier.onPreviewKeyEvent { evt ->
+                                                    if (evt.type == KeyEventType.KeyDown && evt.key == Key.DirectionUp) {
+                                                        runCatching { topBarFocus.requestFocus(); true }.getOrDefault(false)
+                                                    } else {
+                                                        false
+                                                    }
+                                                }
+                                            } else {
+                                                Modifier
+                                            },
+                                        ),
                                 ) { focused ->
                                     Row(
                                         modifier = Modifier
@@ -5215,7 +5432,14 @@ private fun TvSettingsStage(
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             item(key = "tv_ai_model_group") {
-                TvAiSettingsSection(vm = vm)
+                TvAiSettingsSection(
+                    vm = vm,
+                    topBarFocus = topBarFocus,
+                    canJumpUpToTopBar = {
+                        vm.settingsRightListState.firstVisibleItemIndex == 0 &&
+                            vm.settingsRightListState.firstVisibleItemScrollOffset == 0
+                    },
+                )
             }
 
             item(key = "tv_storage_group") {
@@ -5296,6 +5520,11 @@ private fun TvSettingsStage(
     }
 
     manageConnectedDrive?.let { targetDrive ->
+        val switchAccFocus = remember { FocusRequester() }
+        LaunchedEffect(targetDrive) {
+            delay(80)
+            runCatching { switchAccFocus.requestFocus() }
+        }
         AlertDialog(
             onDismissRequest = { manageConnectedDrive = null },
             containerColor = TvCinema.SurfaceCard,
@@ -5333,6 +5562,7 @@ private fun TvSettingsStage(
                         },
                         style = TvFocusStyle.PrimaryCta,
                         cornerRadius = 999.dp,
+                        modifier = Modifier.focusRequester(switchAccFocus),
                     ) {
                         Text(
                             "切换账号",
@@ -5344,8 +5574,16 @@ private fun TvSettingsStage(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { manageConnectedDrive = null }) {
-                    Text("取消", color = TvCinema.TextSecondary)
+                TvFocusCard(
+                    onClick = { manageConnectedDrive = null },
+                    cornerRadius = 999.dp,
+                ) { focused ->
+                    Text(
+                        "取消",
+                        color = if (focused) TvCinema.AccentCyan else TvCinema.TextSecondary,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
+                    )
                 }
             },
         )
@@ -5353,6 +5591,11 @@ private fun TvSettingsStage(
 
     if (showWebsiteQrFallback) {
         val qrBmp = remember { QrCodeBitmap.generate(AuvOfficialLinks.OFFICIAL_WEBSITE_URL, 420) }
+        val okFocus = remember { FocusRequester() }
+        LaunchedEffect(Unit) {
+            delay(80)
+            runCatching { okFocus.requestFocus() }
+        }
         AlertDialog(
             onDismissRequest = { showWebsiteQrFallback = false },
             containerColor = TvCinema.SurfaceCard,
@@ -5398,6 +5641,7 @@ private fun TvSettingsStage(
                     onClick = { showWebsiteQrFallback = false },
                     style = TvFocusStyle.PrimaryCta,
                     cornerRadius = 999.dp,
+                    modifier = Modifier.focusRequester(okFocus),
                 ) {
                     Text("知道了", color = TvCinema.OnPrimaryCta, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 20.dp, vertical = 9.dp))
                 }
@@ -5421,6 +5665,11 @@ private fun TvSettingsStage(
     }
 
     if (showSyncTipsDialog) {
+        val tipsOkFocus = remember { FocusRequester() }
+        LaunchedEffect(Unit) {
+            delay(80)
+            runCatching { tipsOkFocus.requestFocus() }
+        }
         AlertDialog(
             onDismissRequest = { showSyncTipsDialog = false },
             containerColor = TvCinema.SurfaceCard,
@@ -5449,6 +5698,7 @@ private fun TvSettingsStage(
                     onClick = { showSyncTipsDialog = false },
                     style = TvFocusStyle.PrimaryCta,
                     cornerRadius = 999.dp,
+                    modifier = Modifier.focusRequester(tipsOkFocus),
                 ) {
                     Text("知道了", color = TvCinema.OnPrimaryCta, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 20.dp, vertical = 9.dp))
                 }
@@ -5457,21 +5707,15 @@ private fun TvSettingsStage(
     }
 
     if (confirmClearCache) {
-        AlertDialog(
-            onDismissRequest = { confirmClearCache = false },
-            containerColor = TvCinema.SurfaceCard,
-            shape = RoundedCornerShape(20.dp),
-            title = { Text("确认清空本地页面缓存？", color = TvCinema.TextPrimary, fontWeight = FontWeight.Bold) },
-            text = { Text("将清除已缓存的首页片单、详情和直播列表，下次打开重新拉取。不会影响「离线缓存管理」中已下载的离线视频。", color = TvCinema.TextSecondary) },
-            confirmButton = {
-                TextButton(onClick = { confirmClearCache = false; vm.clearPageCache() }) {
-                    Text("确认清空", color = TvCinema.Danger, fontWeight = FontWeight.Bold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmClearCache = false }) {
-                    Text("取消", color = TvCinema.TextSecondary)
-                }
+        TvFrostedConfirmModal(
+            title = "确认清空本地页面缓存？",
+            body = "将清除已缓存的首页片单、详情和直播列表，下次打开重新拉取。不会影响「离线缓存管理」中已下载的离线视频。",
+            cancelLabel = "取消",
+            confirmLabel = "确认清空",
+            onCancel = { confirmClearCache = false },
+            onConfirm = {
+                confirmClearCache = false
+                vm.clearPageCache()
             },
         )
     }

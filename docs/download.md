@@ -21,11 +21,11 @@ description: 地道影视 · AUV 官方全平台客户端下载页：选择你�
 - Windows 64位 MSI（夸克单文件直达）：https://auvtv.bbroot.com/api/release/quark/windows-64bit-msi.msi
 - Linux 64位 AppImage（夸克单文件直达）：https://auvtv.bbroot.com/api/release/quark/linux-64bit.appimage
 - Linux Ubuntu/Debian .deb（夸克单文件直达）：https://auvtv.bbroot.com/api/release/quark/linux-64bit-ubuntu-debian.deb
-- https://auvtv.bbroot.com/api/release/download/android-v1.5.47/AUV-v1.5.47-Android-Phone-Tablet-arm64.apk
-- https://auvtv.bbroot.com/api/release/download/android-v1.5.47/AUV-v1.5.47-AndroidTV-64bit-arm64.apk
-- https://auvtv.bbroot.com/api/release/download/android-v1.5.47/AUV-v1.5.47-AndroidTV-32bit-armv7.apk
-- https://auvtv.bbroot.com/api/release/download/desktop-v1.5.46/AUV-v1.5.46-macOS-AppleSilicon-M1-M4.dmg
-- https://auvtv.bbroot.com/api/release/download/desktop-v1.5.46/AUV-v1.5.46-macOS-Intel.dmg
-- https://auvtv.bbroot.com/api/release/download/desktop-v1.5.46/AUV-v1.5.46-Windows-64bit-Setup.exe
-- https://auvtv.bbroot.com/api/release/download/desktop-v1.5.46/AUV-v1.5.46-Linux-64bit.AppImage
+- https://auvtv.bbroot.com/api/release/download/android-v1.5.48/AUV-v1.5.48-Android-Phone-Tablet-arm64.apk
+- https://auvtv.bbroot.com/api/release/download/android-v1.5.48/AUV-v1.5.48-AndroidTV-64bit-arm64.apk
+- https://auvtv.bbroot.com/api/release/download/android-v1.5.48/AUV-v1.5.48-AndroidTV-32bit-armv7.apk
+- https://auvtv.bbroot.com/api/release/download/desktop-v1.5.47/AUV-v1.5.47-macOS-AppleSilicon-M1-M4.dmg
+- https://auvtv.bbroot.com/api/release/download/desktop-v1.5.47/AUV-v1.5.47-macOS-Intel.dmg
+- https://auvtv.bbroot.com/api/release/download/desktop-v1.5.47/AUV-v1.5.47-Windows-64bit-Setup.exe
+- https://auvtv.bbroot.com/api/release/download/desktop-v1.5.47/AUV-v1.5.47-Linux-64bit.AppImage
 -->
