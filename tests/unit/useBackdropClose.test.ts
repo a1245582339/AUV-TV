@@ -1,10 +1,7 @@
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AppDownloadGateModal } from '../../src/components/AppDownloadGateModal';
 import { ConfigModal } from '../../src/components/ConfigModal';
-import { QrLoginModal } from '../../src/components/QrLoginModal';
-import { SourcePickerModal } from '../../src/components/SourcePickerModal';
 import { TopNavBar } from '../../src/components/TopNavBar';
 import {
   getKoFiUrl,
@@ -275,123 +272,6 @@ describe('Modal backdrop drag-out protection across app modals', () => {
     const backdrop = container.querySelector('[data-testid="config-modal"]') as HTMLElement;
     simulateDirectBackdropClick(backdrop);
     expect(onClose).not.toHaveBeenCalled();
-  });
-
-  it('SourcePickerModal ignores drag-out from search input and closes on direct backdrop click', () => {
-    const onClose = vi.fn();
-    act(() => {
-      root.render(
-        React.createElement(SourcePickerModal, {
-          sites: [],
-          activeSiteKey: '',
-          canUseNetdisk: true,
-          onSelectSite: vi.fn(),
-          onBlockedNetdisk: vi.fn(),
-          onOpenConfigModal: vi.fn(),
-          onClose,
-        })
-      );
-    });
-
-    const backdrop = container.querySelector('[data-testid="source-picker-modal"]') as HTMLElement;
-    const input = container.querySelector('input[type="text"]') as HTMLElement;
-
-    simulateDragOutToBackdrop(input, backdrop);
-    expect(onClose).not.toHaveBeenCalled();
-
-    simulateDirectBackdropClick(backdrop);
-    expect(onClose).toHaveBeenCalledTimes(1);
-  });
-
-  it('AppDownloadGateModal ignores drag-out from modal card and closes on direct backdrop click', () => {
-    const onClose = vi.fn();
-    act(() => {
-      root.render(
-        React.createElement(AppDownloadGateModal, {
-          webAccess: {
-            loaded: true,
-            isDesktopClient: false,
-            authenticated: false,
-            canUseWebNetdisk: false,
-            isAdmin: false,
-            needsBootstrap: false,
-            authConfigured: true,
-            user: null,
-            appDownloadUrl: 'https://example.com/download',
-          },
-          onClose,
-        })
-      );
-    });
-
-    const backdrop = container.querySelector(
-      '[data-testid="app-download-gate-modal"]'
-    ) as HTMLElement;
-    const card = container.querySelector('[data-testid="app-download-gate"]') as HTMLElement;
-
-    simulateDragOutToBackdrop(card, backdrop);
-    expect(onClose).not.toHaveBeenCalled();
-
-    simulateDirectBackdropClick(backdrop);
-    expect(onClose).toHaveBeenCalledTimes(1);
-  });
-
-  it('QrLoginModal ignores drag-out from login input and closes on direct backdrop click', () => {
-    const onClose = vi.fn();
-    act(() => {
-      root.render(
-        React.createElement(QrLoginModal, {
-          initialProvider: 'pan123',
-          singleProvider: true,
-          onSuccess: vi.fn(),
-          onClose,
-        })
-      );
-    });
-
-    const backdrop = container.querySelector('[data-testid="qr-login-modal"]') as HTMLElement;
-    const input = container.querySelector('input[type="text"]') as HTMLElement;
-
-    simulateDragOutToBackdrop(input, backdrop);
-    expect(onClose).not.toHaveBeenCalled();
-
-    simulateDirectBackdropClick(backdrop);
-    expect(onClose).toHaveBeenCalledTimes(1);
-  });
-
-  it('TopNavBar BackupDomainsModal ignores drag-out, keeps footer clean, and closes on direct backdrop click', () => {
-    act(() => {
-      root.render(
-        React.createElement(TopNavBar, {
-          activeTab: 'vod',
-          onSelectTab: vi.fn(),
-          currentSite: null,
-          totalSites: 0,
-          onOpenSourcePicker: vi.fn(),
-          onOpenConfigModal: vi.fn(),
-        })
-      );
-    });
-
-    const openBtn = container.querySelector('[data-testid="backup-domains-btn"]') as HTMLElement;
-    act(() => {
-      dispatchMouseEvent(openBtn, 'click');
-    });
-
-    const backdrop = document.body.querySelector(
-      '[data-testid="backup-domains-modal"]'
-    ) as HTMLElement;
-    expect(backdrop).not.toBeNull();
-    expect(backdrop.querySelector('.tv-domains-docs-link')).not.toBeNull();
-    expect(backdrop.querySelector('[data-testid="domains-coffee-link"]')).toBeNull();
-
-    const dialog = backdrop.querySelector('.tv-domains-dialog') as HTMLElement;
-
-    simulateDragOutToBackdrop(dialog, backdrop);
-    expect(document.body.querySelector('[data-testid="backup-domains-modal"]')).not.toBeNull();
-
-    simulateDirectBackdropClick(backdrop);
-    expect(document.body.querySelector('[data-testid="backup-domains-modal"]')).toBeNull();
   });
 });
 

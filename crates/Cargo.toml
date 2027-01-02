@@ -7,6 +7,22 @@ members = [
     "auv-core-ffi",
 ]
 
+# Optimize pure-Rust crypto primitives in dev/test so 120,000-round PBKDF2 & P-256 E2EE
+# tests finish in milliseconds without slowing cold compilation of non-crypto dependencies.
+[profile.dev.package]
+sha2.opt-level = 2
+hmac.opt-level = 2
+pbkdf2.opt-level = 2
+p256.opt-level = 2
+ecdsa.opt-level = 2
+elliptic-curve.opt-level = 2
+crypto-bigint.opt-level = 2
+primeorder.opt-level = 2
+aes.opt-level = 2
+aes-gcm.opt-level = 2
+ctr.opt-level = 2
+ghash.opt-level = 2
+
 [profile.release]
 opt-level = "z"
 lto = "thin"

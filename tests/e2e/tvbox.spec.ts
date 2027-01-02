@@ -1308,6 +1308,7 @@ test.describe('TVBox v2.0 Acceptance: 影视仓/OK影视 Standard UX + UC __puus
   });
 
   test('2. Live 饭太硬实网验收：首页海报->多源聚合搜索(网盘+多采集站)->单源独立详情(零混源)->实网在线HLS播放与视觉截图审计', async () => {
+    test.skip(!process.env.RUN_LIVE_E2E, 'Set RUN_LIVE_E2E=1 to run live third-party source acceptance');
     test.setTimeout(210_000);
     const { browser, page, pageErrors } = await launchIsolatedPage();
     try {

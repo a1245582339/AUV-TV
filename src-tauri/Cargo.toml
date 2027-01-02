@@ -60,3 +60,10 @@ objc2-quartz-core = { version = "0.3", features = [
 
 [target.'cfg(target_os = "windows")'.dependencies]
 raw-window-handle = "0.6"
+
+[profile.dev.package]
+sha2.opt-level = 2
+aes.opt-level = 2
+aes-gcm.opt-level = 2
+ctr.opt-level = 2
+ghash.opt-level = 2

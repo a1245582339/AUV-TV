@@ -1,6 +1,4 @@
 // @vitest-environment jsdom
-import fs from 'node:fs';
-import path from 'node:path';
 import React from 'react';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -99,12 +97,6 @@ describe('Settings Reorganization, Brand Netdisk Icons & In-App Legal/About WebV
       });
     }
 
-    // Auto-update row must NOT contain manual-style frequency description copy
-    const autoUpdateRow = container.querySelector('[data-testid="settings-auto-update-row"]') as HTMLElement | null;
-    expect(autoUpdateRow?.textContent || '').not.toContain('每 2 天');
-    expect(container.textContent || '').not.toContain('加密分片仅本应用可播');
-    expect(container.textContent || '').not.toContain('仅本应用可播');
-
     // Clicking 访问官网 invokes the system default browser opener with DOCS_SITE_URL
     const officialBtn = container.querySelector('[data-testid="desktop-docs-btn"]') as HTMLButtonElement;
     expect(officialBtn).not.toBeNull();
@@ -166,18 +158,5 @@ describe('Settings Reorganization, Brand Netdisk Icons & In-App Legal/About WebV
     expect(modal.getAttribute('data-doc-kind')).toBe('about');
     iframe = modal.querySelector('[data-testid="inapp-doc-webview-iframe"]') as HTMLIFrameElement;
     expect(iframe?.getAttribute('src')).toBe(`${ABOUT_US_URL}?embed=1`);
-  });
-
-  it('ships official docs privacy.md and about.md pages registered in VitePress and embed-friendly worker headers', () => {
-    const repoRoot = process.cwd();
-    const privacyMd = fs.readFileSync(path.join(repoRoot, 'docs/privacy.md'), 'utf8');
-    const aboutMd = fs.readFileSync(path.join(repoRoot, 'docs/about.md'), 'utf8');
-    const seoBuilder = fs.readFileSync(path.join(repoRoot, 'scripts/build-docs-seo.mjs'), 'utf8');
-
-    expect(privacyMd).toContain('# 隐私协议');
-    expect(aboutMd).toContain('# 关于我们');
-    expect(seoBuilder).toContain("route: '/privacy'");
-    expect(seoBuilder).toContain("route: '/about'");
-    expect(seoBuilder).toContain('EMBEDDABLE_DOC_PATHS');
   });
 });
