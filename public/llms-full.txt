@@ -19,7 +19,7 @@ updated: 2026-12-29
 - **原生 Android 电视/盒子客户端**（64 位新款电视 APK + 32 位老电视盒子通用 APK）
 - **原生电脑桌面客户端**（Windows 10/11、macOS Apple Silicon M1–M4 / Intel、Linux）
 
-各端按独立版本号发布，提供 **[官网平台选择下载中心](https://docs.auvtv.ccwu.cc/download)**、**[夸克网盘国内高速下载（免提取码）](https://pan.quark.cn/s/bb4fcb8535cc)** 与 **[GitHub Releases](https://github.com/a1245582339/AUV-TV/releases)** 渠道。
+各端按独立版本号发布，提供 **[官网平台选择下载中心（各安装包独立夸克网盘单文件直达・免提取码）](https://docs.auvtv.ccwu.cc/download)** 与 **[GitHub Releases](https://github.com/a1245582339/AUV-TV/releases)** 渠道。
 
 定位边界声明：
 - **地道影视 · AUV 是什么**：跨平台纯空壳影视与电视直播播放器，支持用户自备 TVBox 点播源（单仓 / 多仓 / T4 / Java 爬虫）与 M3U/TXT 电视直播源，支持全端加密离线缓存、精准集数原生弹幕、多音轨与外挂字幕、基于个人网盘 `/地道影视同步/` 的 6 位匹配码多端同步、追更提醒及客户端五大网盘 4K 满速播放。

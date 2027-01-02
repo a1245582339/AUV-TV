@@ -23,9 +23,14 @@ on:
         type: boolean
         required: false
         default: false
+      shares_only:
+        description: 'Skip binary re-upload and only generate/reconcile per-file Quark share links'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: sync-quark-release
@@ -85,7 +90,7 @@ jobs:
           echo "Resolved release tag: ${TAG}"
 
       - name: Download user-facing installers from GitHub Release
-        if: steps.check_secret.outputs.enabled == 'true'
+        if: steps.check_secret.outputs.enabled == 'true' && inputs.shares_only != true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.resolve.outputs.tag }}
@@ -109,23 +114,59 @@ jobs:
           ls -lh "$OUT_DIR"
           echo "ASSETS_DIR=${OUT_DIR}" >> "$GITHUB_ENV"
 
-      - name: Upload installers to Quark Netdisk
+      - name: Upload installers & generate per-file Quark share links
         if: steps.check_secret.outputs.enabled == 'true'
         env:
           NODE_OPTIONS: --no-network-family-autoselection --dns-result-order=ipv4first
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           QUARK_COOKIE: ${{ secrets.QUARK_COOKIE }}
           QUARK_RELEASE_DIR: ${{ secrets.QUARK_RELEASE_DIR }}
           QUARK_RELEASE_FOLDER_FID: ${{ secrets.QUARK_RELEASE_FOLDER_FID }}
           TAG: ${{ steps.resolve.outputs.tag }}
           FORCE_REUPLOAD: ${{ inputs.force_reupload }}
+          SHARES_ONLY: ${{ inputs.shares_only }}
         shell: bash
         run: |
           set -euo pipefail
-          EXTRA_ARGS=()
+          SHARES_JSON="${RUNNER_TEMP}/quark-shares.json"
+          rm -f "$SHARES_JSON"
+
+          EXTRA_ARGS=("--out-shares" "$SHARES_JSON")
           if [[ "${FORCE_REUPLOAD:-false}" == "true" ]]; then
             EXTRA_ARGS+=("--force")
           fi
-          node scripts/upload-release-quark.mjs \
-            --tag "$TAG" \
-            --dir "$ASSETS_DIR" \
-            "${EXTRA_ARGS[@]}"
+
+          if [[ "${SHARES_ONLY:-false}" == "true" ]]; then
+            node scripts/upload-release-quark.mjs \
+              --shares-only \
+              --tag "$TAG" \
+              "${EXTRA_ARGS[@]}"
+          else
+            node scripts/upload-release-quark.mjs \
+              --tag "$TAG" \
+              --dir "$ASSETS_DIR" \
+              "${EXTRA_ARGS[@]}"
+          fi
+
+          if [[ -f "$SHARES_JSON" ]]; then
+            echo "Uploading per-file quark-shares.json manifest to active release tag(s)..."
+            TAGS_TO_UPDATE=("$TAG")
+            if [[ -f versions.json ]]; then
+              while IFS= read -r vtag; do
+                if [[ -n "$vtag" && "$vtag" != "$TAG" ]]; then
+                  TAGS_TO_UPDATE+=("$vtag")
+                fi
+              done < <(node -e '
+                const v = require("./versions.json");
+                const set = new Set([v.android?.tag, v.macos?.tag, v.windows?.tag, v.linux?.tag].filter(Boolean));
+                for (const t of set) console.log(t);
+              ')
+            fi
+
+            for rtag in "${TAGS_TO_UPDATE[@]}"; do
+              if gh release view "$rtag" >/dev/null 2>&1; then
+                gh release upload "$rtag" "$SHARES_JSON" --clobber && \
+                  echo "  -> Attached quark-shares.json to release ${rtag}" || true
+              fi
+            done
+          fi

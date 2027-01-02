@@ -188,7 +188,7 @@ jobs:
               cat <<'EOF' > "$TEMPLATE_FILE"
           ## 地道影视 macOS 客户端 __ASSET_TAG__（独立版本发布）
 
-          本版本仅更新 **macOS 客户端（Apple Silicon + Intel）**；其他平台保持各自最新稳定版，可前往 [官网下载页](https://docs.auvtv.ccwu.cc/download) 或 [夸克网盘永久链接](https://pan.quark.cn/s/bb4fcb8535cc) 下载。
+          本版本仅更新 **macOS 客户端（Apple Silicon + Intel）**；其他平台保持各自最新稳定版，可前往 [官网下载页（按包独立夸克单文件直达）](https://docs.auvtv.ccwu.cc/download) 下载。
 
           | 你的设备 | 请下载这个文件 | 安装后应用名 / 说明 |
           | :--- | :--- | :--- |
@@ -203,7 +203,7 @@ jobs:
               cat <<'EOF' > "$TEMPLATE_FILE"
           ## 地道影视 Windows 客户端 __ASSET_TAG__（独立版本发布）
 
-          本版本仅更新 **Windows 64 位客户端**；其他平台保持各自最新稳定版，可前往 [官网下载页](https://docs.auvtv.ccwu.cc/download) 或 [夸克网盘永久链接](https://pan.quark.cn/s/bb4fcb8535cc) 下载。
+          本版本仅更新 **Windows 64 位客户端**；其他平台保持各自最新稳定版，可前往 [官网下载页（按包独立夸克单文件直达）](https://docs.auvtv.ccwu.cc/download) 下载。
 
           | 你的设备 | 请下载这个文件 | 安装后应用名 / 说明 |
           | :--- | :--- | :--- |
@@ -218,7 +218,7 @@ jobs:
               cat <<'EOF' > "$TEMPLATE_FILE"
           ## 地道影视 Linux 客户端 __ASSET_TAG__（独立版本发布）
 
-          本版本仅更新 **Linux 64 位客户端**；其他平台保持各自最新稳定版，可前往 [官网下载页](https://docs.auvtv.ccwu.cc/download) 或 [夸克网盘永久链接](https://pan.quark.cn/s/bb4fcb8535cc) 下载。
+          本版本仅更新 **Linux 64 位客户端**；其他平台保持各自最新稳定版，可前往 [官网下载页（按包独立夸克单文件直达）](https://docs.auvtv.ccwu.cc/download) 下载。
 
           | 你的设备 | 请下载这个文件 | 说明 |
           | :--- | :--- | :--- |
@@ -231,7 +231,7 @@ jobs:
               cat <<'EOF' > "$TEMPLATE_FILE"
           ## 地道影视 桌面客户端 __ASSET_TAG__（macOS · Windows · Linux）
 
-          本版本包含全部电脑桌面客户端；安卓手机与电视端保持各自最新稳定版，详见 [官网下载页](https://docs.auvtv.ccwu.cc/download) 或 [夸克网盘永久链接](https://pan.quark.cn/s/bb4fcb8535cc)。
+          本版本包含全部电脑桌面客户端；安卓手机与电视端保持各自最新稳定版，详见 [官网下载页（按包独立夸克单文件直达）](https://docs.auvtv.ccwu.cc/download)。
 
           | 你的设备 | 请下载这个文件 | 安装后应用名 / 说明 |
           | :--- | :--- | :--- |

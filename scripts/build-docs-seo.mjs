@@ -250,7 +250,51 @@ function extractHomeHeaderFromFrontmatter(frontmatter) {
   return chunks.join('\n').trim();
 }
 
-function cleanDocMarkdown(raw, isHome) {
+function buildDownloadShadowMarkdown() {
+  const vers = readVersionsSnapshot() || {};
+  const androidVer = vers.android?.version || '1.5.45';
+  const androidTag = vers.android?.tag || `android-v${androidVer}`;
+  const macVer = vers.macos?.version || '1.5.45';
+  const macTag = vers.macos?.tag || `desktop-v${macVer}`;
+  const winVer = vers.windows?.version || macVer;
+  const winTag = vers.windows?.tag || macTag;
+  const linuxVer = vers.linux?.version || macVer;
+  const linuxTag = vers.linux?.tag || macTag;
+
+  return `# 全平台客户端下载 — 地道影视 · AUV
+
+选择对应设备即可直达该安装包独立的夸克网盘单文件分享页（免提取码）或备用高速直连下载：
+
+## 夸克网盘单文件独立分享（按包直达・免提取码）
+
+- **macOS Apple 芯片（M1–M4）**（\`AUV-v${macVer}-macOS-AppleSilicon-M1-M4.dmg\`）：${APP_ORIGIN}/api/release/quark/macos-applesilicon-m1-m4.dmg
+- **macOS Intel 芯片**（\`AUV-v${macVer}-macOS-Intel.dmg\`）：${APP_ORIGIN}/api/release/quark/macos-intel.dmg
+- **Windows 64 位安装版**（\`AUV-v${winVer}-Windows-64bit-Setup.exe\`）：${APP_ORIGIN}/api/release/quark/windows-64bit-setup.exe
+- **Windows 64 位 MSI**（\`AUV-v${winVer}-Windows-64bit-MSI.msi\`）：${APP_ORIGIN}/api/release/quark/windows-64bit-msi.msi
+- **Android 手机 / 平板 64 位**（\`AUV-v${androidVer}-Android-Phone-Tablet-arm64.apk\`）：${APP_ORIGIN}/api/release/quark/android-phone-tablet-arm64.apk
+- **Android 电视 / 盒子 64 位**（\`AUV-v${androidVer}-AndroidTV-64bit-arm64.apk\`）：${APP_ORIGIN}/api/release/quark/androidtv-64bit-arm64.apk
+- **Android 老电视 / 盒子 32 位**（\`AUV-v${androidVer}-AndroidTV-32bit-armv7.apk\`）：${APP_ORIGIN}/api/release/quark/androidtv-32bit-armv7.apk
+- **Linux 64 位 AppImage**（\`AUV-v${linuxVer}-Linux-64bit.AppImage\`）：${APP_ORIGIN}/api/release/quark/linux-64bit.appimage
+- **Linux Ubuntu / Debian (.deb)**（\`AUV-v${linuxVer}-Linux-64bit-Ubuntu-Debian.deb\`）：${APP_ORIGIN}/api/release/quark/linux-64bit-ubuntu-debian.deb
+
+## 备用高速直连与开源发布
+
+- Android 手机 64 位 APK：${APP_ORIGIN}/api/release/download/${androidTag}/AUV-v${androidVer}-Android-Phone-Tablet-arm64.apk
+- Android 电视 64 位 APK：${APP_ORIGIN}/api/release/download/${androidTag}/AUV-v${androidVer}-AndroidTV-64bit-arm64.apk
+- Android 老电视 32 位 APK：${APP_ORIGIN}/api/release/download/${androidTag}/AUV-v${androidVer}-AndroidTV-32bit-armv7.apk
+- macOS Apple Silicon (.dmg)：${APP_ORIGIN}/api/release/download/${macTag}/AUV-v${macVer}-macOS-AppleSilicon-M1-M4.dmg
+- macOS Intel (.dmg)：${APP_ORIGIN}/api/release/download/${macTag}/AUV-v${macVer}-macOS-Intel.dmg
+- Windows 64 位 (.exe)：${APP_ORIGIN}/api/release/download/${winTag}/AUV-v${winVer}-Windows-64bit-Setup.exe
+- Linux 64 位 AppImage：${APP_ORIGIN}/api/release/download/${linuxTag}/AUV-v${linuxVer}-Linux-64bit.AppImage
+- 在线网页版（免安装）：${APP_ORIGIN}
+`;
+}
+
+function cleanDocMarkdown(raw, route) {
+  if (route === '/download') {
+    return buildDownloadShadowMarkdown();
+  }
+  const isHome = route === '/';
   const { frontmatter, body } = splitFrontmatter(raw);
   let cleaned = body
     // Remove HTML comments
@@ -333,8 +377,7 @@ function buildLlmsTxt(version, latestDate) {
   - 备用网址 3：https://tvbox-web-87r.pages.dev
 - **官方文档与下载**：
   - 使用指南首页：${DOCS_ORIGIN}/
-  - 客户端下载指南：${DOCS_ORIGIN}/download
-  - 夸克网盘国内高速下载（永久链接・免提取码）：https://pan.quark.cn/s/bb4fcb8535cc
+  - 全平台客户端按设备下载（各安装包独立夸克单文件分享・免提取码）：${DOCS_ORIGIN}/download
   - GitHub 开源与全部发布页：https://github.com/a1245582339/AUV-TV/releases
 
 ## Documentation Pages (Markdown)
@@ -555,7 +598,7 @@ function main() {
     }
 
     const raw = fs.readFileSync(absSrc, 'utf8');
-    const markdown = cleanDocMarkdown(raw, item.route === '/');
+    const markdown = cleanDocMarkdown(raw, item.route);
     const lastmod = getGitLastMod(item.src);
 
     const outMdPath = path.join(DIST_DIR, item.distMd);

@@ -25,4 +25,4 @@
 - 安卓 Gradle（`android/app-mobile`、`android/app-tv`）自动读取 `versions.json` 的 `android.version`（CI 构建时同步传入 `-PversionName`）。
 - 桌面端 Tauri CI 在构建时按 Tag 语义版本号动态对齐 `tauri.conf.json`、`Cargo.toml`、`Cargo.lock` 与前端 `__APP_VERSION__`。
 - 服务端更新接口 `/api/desktop/latest.json` 按 `?target=android|darwin|windows|linux`（并兼容旧版安卓 `User-Agent: okhttp`）从 `versions.json` 解析各自最新的独立 Release Tag，各端互不干扰。
-- 夸克网盘同步脚本（`scripts/upload-release-quark.mjs`）将所有平台的最新安装包平铺在 `/地道影视下载` 根目录，单端发版只替换该端对应的文件槽位并清理旧版本，其他端最新版保持不动。
+- 夸克网盘同步脚本（`scripts/upload-release-quark.mjs`）将所有平台的最新安装包平铺在 `/地道影视下载` 根目录，单端发版只替换该端对应的文件槽位并清理旧版本，其他端最新版保持不动；同时为每个平台最新安装包单独生成免提取码单文件分享链接（产出 `quark-shares.json` 挂载到对应 GitHub Release，供官网下载页与 `/api/release/quark/:slot` 按包独立直达，严禁将整个文件夹对外分享）。

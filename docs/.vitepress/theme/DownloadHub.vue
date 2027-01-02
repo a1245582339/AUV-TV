@@ -1,14 +1,74 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue';
+import bundledQuarkShares from '../../../quark-shares.json';
 import versions from '../../../versions.json';
 
-const QUARK_SHARE_URL = 'https://pan.quark.cn/s/bb4fcb8535cc';
 const WEB_APP_URL = 'https://auvtv.bbroot.com';
+const QUARK_SHARES_API_URL = `${WEB_APP_URL}/api/release/quark-shares.json`;
 const GITHUB_RELEASES_URL = 'https://github.com/a1245582339/AUV-TV/releases';
 
 type DetectedPlatform = 'macos' | 'windows' | 'android' | 'linux' | 'ios' | null;
+type MacArch = 'arm64' | 'intel';
+
+interface QuarkSlotEntry {
+  slot: string;
+  fileName?: string;
+  version?: string;
+  shareUrl?: string;
+}
 
 const detectedPlatform = ref<DetectedPlatform>(null);
+const detectedMacArch = ref<MacArch>('arm64');
+const liveQuarkSlots = ref<Record<string, QuarkSlotEntry>>(
+  (bundledQuarkShares?.slots as Record<string, QuarkSlotEntry> | undefined) || {}
+);
+
+function detectMacArchitecture(): void {
+  if (typeof navigator === 'undefined') return;
+  const uaData = (
+    navigator as Navigator & {
+      userAgentData?: {
+        getHighEntropyValues?: (hints: string[]) => Promise<{ architecture?: string }>;
+      };
+    }
+  ).userAgentData;
+
+  if (typeof uaData?.getHighEntropyValues === 'function') {
+    void uaData
+      .getHighEntropyValues(['architecture'])
+      .then((vals) => {
+        const arch = (vals?.architecture || '').toLowerCase();
+        if (arch.includes('x86') || arch.includes('amd64')) {
+          detectedMacArch.value = 'intel';
+        } else if (arch.includes('arm')) {
+          detectedMacArch.value = 'arm64';
+        }
+      })
+      .catch(() => {});
+    return;
+  }
+
+  // Fallback for Safari on macOS via WebGL GPU renderer hint
+  try {
+    const canvas = document.createElement('canvas');
+    const gl =
+      canvas.getContext('webgl') ||
+      (canvas.getContext('experimental-webgl') as WebGLRenderingContext | null);
+    if (gl) {
+      const ext = gl.getExtension('WEBGL_debug_renderer_info');
+      const renderer = String(
+        ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER)
+      ).toLowerCase();
+      if (renderer.includes('intel') || renderer.includes('amd') || renderer.includes('radeon')) {
+        detectedMacArch.value = 'intel';
+      } else if (renderer.includes('apple m') || renderer.includes('apple gpu')) {
+        detectedMacArch.value = 'arm64';
+      }
+    }
+  } catch {
+    // Keep arm64 default
+  }
+}
 
 onMounted(() => {
   if (typeof navigator === 'undefined') return;
@@ -25,11 +85,27 @@ onMounted(() => {
     detectedPlatform.value = 'android';
   } else if (platform.includes('mac') || ua.includes('mac os')) {
     detectedPlatform.value = 'macos';
+    detectMacArchitecture();
   } else if (platform.includes('win') || ua.includes('windows')) {
     detectedPlatform.value = 'windows';
   } else if (platform.includes('linux') || ua.includes('linux')) {
     detectedPlatform.value = 'linux';
   }
+
+  void fetch(QUARK_SHARES_API_URL, {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+  })
+    .then((res) => (res.ok ? res.json() : null))
+    .then((data: { slots?: Record<string, QuarkSlotEntry> } | null) => {
+      if (data?.slots && typeof data.slots === 'object') {
+        liveQuarkSlots.value = {
+          ...liveQuarkSlots.value,
+          ...data.slots,
+        };
+      }
+    })
+    .catch(() => {});
 });
 
 interface DownloadButton {
@@ -56,7 +132,23 @@ const winVer = versions.windows.version;
 const linuxVer = versions.linux.version;
 const webVer = versions.web;
 
-const cards: PlatformCard[] = [
+function resolvePerFileQuarkHref(slot: string, expectedVersion?: string): string {
+  const hit = liveQuarkSlots.value[slot];
+  if (
+    hit?.shareUrl &&
+    /^https:\/\/pan\.quark\.cn\/s\/[A-Za-z0-9]+$/.test(hit.shareUrl) &&
+    (!expectedVersion || !hit.version || hit.version === expectedVersion)
+  ) {
+    return hit.shareUrl;
+  }
+  return `${WEB_APP_URL}/api/release/quark/${encodeURIComponent(slot)}`;
+}
+
+function resolveFileNameForSlot(slot: string, fallbackFileName: string): string {
+  return liveQuarkSlots.value[slot]?.fileName || fallbackFileName;
+}
+
+const cards = computed<PlatformCard[]>(() => [
   {
     id: 'macos',
     name: 'macOS',
@@ -67,15 +159,18 @@ const cards: PlatformCard[] = [
       {
         label: 'Apple 芯片（M1–M4）',
         sub: '夸克网盘下载',
-        fileName: `AUV-v${macVer}-macOS-AppleSilicon-M1-M4.dmg`,
-        href: QUARK_SHARE_URL,
+        fileName: resolveFileNameForSlot(
+          'macos-applesilicon-m1-m4.dmg',
+          `AUV-v${macVer}-macOS-AppleSilicon-M1-M4.dmg`
+        ),
+        href: resolvePerFileQuarkHref('macos-applesilicon-m1-m4.dmg', macVer),
         primary: true,
       },
       {
         label: 'Intel 芯片',
         sub: '夸克网盘下载',
-        fileName: `AUV-v${macVer}-macOS-Intel.dmg`,
-        href: QUARK_SHARE_URL,
+        fileName: resolveFileNameForSlot('macos-intel.dmg', `AUV-v${macVer}-macOS-Intel.dmg`),
+        href: resolvePerFileQuarkHref('macos-intel.dmg', macVer),
       },
     ],
     note: '支持 macOS 12 及以上版本，支持原生 HDR、加密离线缓存与网盘 4K 满速播放',
@@ -90,15 +185,21 @@ const cards: PlatformCard[] = [
       {
         label: 'Windows 64 位（推荐）',
         sub: '夸克网盘下载',
-        fileName: `AUV-v${winVer}-Windows-64bit-Setup.exe`,
-        href: QUARK_SHARE_URL,
+        fileName: resolveFileNameForSlot(
+          'windows-64bit-setup.exe',
+          `AUV-v${winVer}-Windows-64bit-Setup.exe`
+        ),
+        href: resolvePerFileQuarkHref('windows-64bit-setup.exe', winVer),
         primary: true,
       },
       {
         label: 'MSI 标准安装包',
         sub: '夸克网盘下载',
-        fileName: `AUV-v${winVer}-Windows-64bit-MSI.msi`,
-        href: QUARK_SHARE_URL,
+        fileName: resolveFileNameForSlot(
+          'windows-64bit-msi.msi',
+          `AUV-v${winVer}-Windows-64bit-MSI.msi`
+        ),
+        href: resolvePerFileQuarkHref('windows-64bit-msi.msi', winVer),
       },
     ],
     note: '内置 libmpv 播放核心，支持加密离线缓存、多端同步与自动更新',
@@ -113,8 +214,11 @@ const cards: PlatformCard[] = [
       {
         label: 'Android 64 位 APK',
         sub: '夸克网盘下载',
-        fileName: `AUV-v${androidVer}-Android-Phone-Tablet-arm64.apk`,
-        href: QUARK_SHARE_URL,
+        fileName: resolveFileNameForSlot(
+          'android-phone-tablet-arm64.apk',
+          `AUV-v${androidVer}-Android-Phone-Tablet-arm64.apk`
+        ),
+        href: resolvePerFileQuarkHref('android-phone-tablet-arm64.apk', androidVer),
         primary: true,
       },
     ],
@@ -129,15 +233,21 @@ const cards: PlatformCard[] = [
       {
         label: '64 位新款电视 / 投影',
         sub: '夸克网盘下载',
-        fileName: `AUV-v${androidVer}-AndroidTV-64bit-arm64.apk`,
-        href: QUARK_SHARE_URL,
+        fileName: resolveFileNameForSlot(
+          'androidtv-64bit-arm64.apk',
+          `AUV-v${androidVer}-AndroidTV-64bit-arm64.apk`
+        ),
+        href: resolvePerFileQuarkHref('androidtv-64bit-arm64.apk', androidVer),
         primary: true,
       },
       {
         label: '32 位老电视 / 盒子',
         sub: '夸克网盘下载',
-        fileName: `AUV-v${androidVer}-AndroidTV-32bit-armv7.apk`,
-        href: QUARK_SHARE_URL,
+        fileName: resolveFileNameForSlot(
+          'androidtv-32bit-armv7.apk',
+          `AUV-v${androidVer}-AndroidTV-32bit-armv7.apk`
+        ),
+        href: resolvePerFileQuarkHref('androidtv-32bit-armv7.apk', androidVer),
       },
     ],
     note: '支持 6 位匹配码免打字同步片源与历史，老款 1G/2G 盒子推荐 32 位版',
@@ -152,15 +262,21 @@ const cards: PlatformCard[] = [
       {
         label: 'AppImage 通用版',
         sub: '夸克网盘下载',
-        fileName: `AUV-v${linuxVer}-Linux-64bit.AppImage`,
-        href: QUARK_SHARE_URL,
+        fileName: resolveFileNameForSlot(
+          'linux-64bit.appimage',
+          `AUV-v${linuxVer}-Linux-64bit.AppImage`
+        ),
+        href: resolvePerFileQuarkHref('linux-64bit.appimage', linuxVer),
         primary: true,
       },
       {
         label: 'Ubuntu / Debian (.deb)',
         sub: '夸克网盘下载',
-        fileName: `AUV-v${linuxVer}-Linux-64bit-Ubuntu-Debian.deb`,
-        href: QUARK_SHARE_URL,
+        fileName: resolveFileNameForSlot(
+          'linux-64bit-ubuntu-debian.deb',
+          `AUV-v${linuxVer}-Linux-64bit-Ubuntu-Debian.deb`
+        ),
+        href: resolvePerFileQuarkHref('linux-64bit-ubuntu-debian.deb', linuxVer),
       },
     ],
     note: '64 位 x86_64 架构，支持免安装运行或系统包安装',
@@ -181,22 +297,44 @@ const cards: PlatformCard[] = [
     ],
     note: '免安装零门槛，支持添加至 iPhone / iPad 主屏幕像 App 一样使用',
   },
-];
+]);
 
 const recommendedAction = computed(() => {
   switch (detectedPlatform.value) {
     case 'macos':
-      return { label: '下载 macOS 客户端（夸克网盘）', href: QUARK_SHARE_URL };
+      return detectedMacArch.value === 'intel'
+        ? {
+            label: '下载 macOS Intel 版（夸克网盘）',
+            href: resolvePerFileQuarkHref('macos-intel.dmg', macVer),
+            external: true,
+          }
+        : {
+            label: '下载 macOS Apple 芯片版（夸克网盘）',
+            href: resolvePerFileQuarkHref('macos-applesilicon-m1-m4.dmg', macVer),
+            external: true,
+          };
     case 'windows':
-      return { label: '下载 Windows 客户端（夸克网盘）', href: QUARK_SHARE_URL };
+      return {
+        label: '下载 Windows 64 位版（夸克网盘）',
+        href: resolvePerFileQuarkHref('windows-64bit-setup.exe', winVer),
+        external: true,
+      };
     case 'android':
-      return { label: '下载 Android 客户端（夸克网盘）', href: QUARK_SHARE_URL };
+      return {
+        label: '下载 Android 手机版（夸克网盘）',
+        href: resolvePerFileQuarkHref('android-phone-tablet-arm64.apk', androidVer),
+        external: true,
+      };
     case 'linux':
-      return { label: '下载 Linux 客户端（夸克网盘）', href: QUARK_SHARE_URL };
+      return {
+        label: '下载 Linux AppImage 版（夸克网盘）',
+        href: resolvePerFileQuarkHref('linux-64bit.appimage', linuxVer),
+        external: true,
+      };
     case 'ios':
-      return { label: '打开在线网页版', href: WEB_APP_URL };
+      return { label: '打开在线网页版', href: WEB_APP_URL, external: true };
     default:
-      return { label: '前往夸克网盘下载（免提取码）', href: QUARK_SHARE_URL };
+      return { label: '选择对应设备下载安装包', href: '#platform-cards', external: false };
   }
 });
 
@@ -245,8 +383,8 @@ const directLinks = [
       <div class="auv-dl-hero-actions">
         <a
           :href="recommendedAction.href"
-          target="_blank"
-          rel="noopener noreferrer"
+          :target="recommendedAction.external ? '_blank' : undefined"
+          :rel="recommendedAction.external ? 'noopener noreferrer' : undefined"
           class="auv-dl-hero-primary"
         >
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -262,7 +400,7 @@ const directLinks = [
       </div>
     </section>
 
-    <section class="auv-dl-grid" aria-label="选择设备平台下载">
+    <section id="platform-cards" class="auv-dl-grid" aria-label="选择设备平台下载">
       <article
         v-for="card in cards"
         :key="card.id"

@@ -47,6 +47,20 @@ export const QUARK_PC_UA =
 export const OSS_SDK_UA = 'aliyun-sdk-js/6.6.1 Chrome 98.0.4758.80 on Windows 10 64-bit';
 
 export const DEFAULT_RELEASE_DIR = '/地道影视下载';
+export const LEGACY_FOLDER_SHARE_PWD_IDS = new Set(['bb4fcb8535cc']);
+
+export function extractQuarkPwdId(rawShareUrl, fallbackPwdId = '') {
+  const urlStr = String(rawShareUrl || '').trim();
+  const match = urlStr.match(/pan\.quark\.cn\/s\/([A-Za-z0-9]+)/i);
+  if (match?.[1]) return match[1];
+  const fb = String(fallbackPwdId || '').trim();
+  return /^[A-Za-z0-9]+$/.test(fb) ? fb : '';
+}
+
+export function buildQuarkShareUrl(pwdId) {
+  const clean = extractQuarkPwdId('', pwdId);
+  return clean ? `https://pan.quark.cn/s/${clean}` : '';
+}
 const DEFAULT_PART_SIZE = 4 * 1024 * 1024; // 4 MiB fallback if metadata.part_size is omitted
 const MIN_PART_SIZE = 1024 * 1024; // 1 MiB
 const MAX_PART_SIZE = 32 * 1024 * 1024; // 32 MiB
@@ -948,6 +962,276 @@ export function createQuarkClient(rawCookie, { fetchImpl = fetch } = {}) {
     };
   };
 
+  const listMyShares = async (maxPages = 6) => {
+    const items = [];
+    for (let page = 1; page <= maxPages; page += 1) {
+      const json = await apiJson('share/mypage/detail', {
+        method: 'GET',
+        query: {
+          _page: String(page),
+          _size: '50',
+          _order_field: 'created_at',
+          _order_type: 'desc',
+        },
+      });
+      const batch = json?.data?.list || [];
+      items.push(...batch);
+      if (batch.length < 50) break;
+    }
+    return items;
+  };
+
+  const deleteShares = async (shareIds) => {
+    const unique = [...new Set((shareIds || []).map((s) => String(s || '').trim()).filter(Boolean))];
+    if (unique.length === 0) return 0;
+    for (let i = 0; i < unique.length; i += 50) {
+      const chunk = unique.slice(i, i + 50);
+      await apiJson('share/delete', {
+        method: 'POST',
+        body: { share_ids: chunk },
+      });
+    }
+    return unique.length;
+  };
+
+  const createSingleFileShare = async (fid, fileName) => {
+    const cleanFid = String(fid || '').trim();
+    const cleanTitle = String(fileName || '').trim();
+    if (!cleanFid || !cleanTitle) {
+      throw new Error(`createSingleFileShare missing fid or fileName (${cleanFid}, ${cleanTitle})`);
+    }
+
+    const createJson = await apiJson('share', {
+      method: 'POST',
+      body: {
+        fid_list: [cleanFid],
+        title: cleanTitle,
+        url_type: 1,
+        expired_type: 1,
+      },
+    });
+
+    let shareId = String(
+      createJson?.data?.share_id ||
+        createJson?.data?.task_resp?.data?.share_id ||
+        ''
+    ).trim();
+    const taskId = String(createJson?.data?.task_id || '').trim();
+
+    if (!shareId && taskId) {
+      for (let retry = 0; retry < 25; retry += 1) {
+        if (retry > 0) {
+          await new Promise((r) => setTimeout(r, Math.min(1500, 300 + retry * 150)));
+        }
+        const taskJson = await apiJson('task', {
+          method: 'GET',
+          query: {
+            task_id: taskId,
+            retry_index: String(retry),
+          },
+        });
+        shareId = String(
+          taskJson?.data?.share_id ||
+            taskJson?.data?.task_resp?.data?.share_id ||
+            ''
+        ).trim();
+        if (shareId) break;
+        const st = Number(taskJson?.data?.status ?? 0);
+        if (st === 3) {
+          throw new Error(`Quark share task ${taskId} failed for ${cleanTitle}`);
+        }
+      }
+    }
+
+    if (!shareId) {
+      throw new Error(`Quark share creation did not yield share_id for ${cleanTitle}`);
+    }
+
+    let pwdId = '';
+    try {
+      const pwdJson = await apiJson('share/password', {
+        method: 'POST',
+        body: { share_id: shareId },
+      });
+      pwdId = extractQuarkPwdId(pwdJson?.data?.share_url, pwdJson?.data?.pwd_id);
+    } catch {
+      // Fall back to mypage listing lookup below
+    }
+
+    if (!pwdId) {
+      const recent = await listMyShares(2).catch(() => []);
+      const hit = recent.find(
+        (item) =>
+          String(item?.share_id || '').trim() === shareId ||
+          String(item?.first_fid || '').trim() === cleanFid
+      );
+      if (hit) {
+        pwdId = extractQuarkPwdId(hit?.share_url, hit?.pwd_id);
+      }
+    }
+
+    const shareUrl = buildQuarkShareUrl(pwdId);
+    if (!pwdId || !shareUrl) {
+      throw new Error(`Failed to resolve Quark single-file share URL for ${cleanTitle}`);
+    }
+    return { shareId, pwdId, shareUrl };
+  };
+
+  /**
+   * Ensures every latest installer slot in `parentFid` has its OWN individual, password-free,
+   * permanent single-file Quark share link, while revoking any legacy whole-folder share on
+   * `parentFid` (`地道影视下载` / `bb4fcb8535cc`) and any superseded old-version AUV installer shares.
+   * Unrelated personal shares in the user's Quark account are never touched.
+   */
+  const reconcilePerFileShares = async (
+    parentFid,
+    { folderNames = ['地道影视下载'], revokeFolderShare = true } = {}
+  ) => {
+    const entries = await listDir(parentFid);
+    const latestBySlot = new Map();
+
+    for (const item of entries) {
+      const isDir = item.dir === true || (item.file === false && item.dir !== false);
+      if (isDir || !item?.fid) continue;
+      const fileName = String(item.file_name || '').trim();
+      const parsed = parseInstallerSlot(fileName);
+      if (!parsed) continue;
+      const prev = latestBySlot.get(parsed.slotKey);
+      if (!prev || compareSemVerTags(parsed.versionTag, prev.versionTag) > 0) {
+        latestBySlot.set(parsed.slotKey, {
+          slotKey: parsed.slotKey,
+          versionTag: parsed.versionTag,
+          version: parsed.versionTag.replace(/^v/i, ''),
+          fid: String(item.fid).trim(),
+          fileName,
+          size: Number(item.size || 0),
+        });
+      }
+    }
+
+    const fidToLatest = new Map();
+    for (const rec of latestBySlot.values()) {
+      fidToLatest.set(rec.fid, rec);
+    }
+
+    const folderNameSet = new Set(
+      (folderNames || []).map((n) => String(n || '').trim()).filter(Boolean)
+    );
+    const existingShares = await listMyShares(6).catch((err) => {
+      console.warn('[quark-share] listMyShares failed, proceeding to create fresh shares:', err?.message || err);
+      return [];
+    });
+
+    const reusedBySlot = new Map();
+    const staleShareIds = [];
+
+    for (const s of existingShares) {
+      const shareId = String(s?.share_id || '').trim();
+      if (!shareId) continue;
+      const firstFid = String(s?.first_fid || '').trim();
+      const title = String(s?.title || '').trim();
+      const pwdId = extractQuarkPwdId(s?.share_url, s?.pwd_id);
+
+      const isWholeFolderShare =
+        (firstFid && firstFid === String(parentFid).trim()) ||
+        LEGACY_FOLDER_SHARE_PWD_IDS.has(pwdId) ||
+        folderNameSet.has(title);
+
+      if (isWholeFolderShare) {
+        if (revokeFolderShare) {
+          staleShareIds.push(shareId);
+        }
+        continue;
+      }
+
+      const parsedTitle = parseInstallerSlot(title);
+      const matchedByFid = firstFid ? fidToLatest.get(firstFid) : null;
+      const matchedByTitle =
+        !matchedByFid && parsedTitle && latestBySlot.get(parsedTitle.slotKey)?.fileName === title
+          ? latestBySlot.get(parsedTitle.slotKey)
+          : null;
+      const matchedLatest = matchedByFid || matchedByTitle;
+
+      // Never touch non-AUV personal shares!
+      if (!matchedLatest && !parsedTitle) {
+        continue;
+      }
+
+      if (matchedLatest) {
+        const isPublicNoPass = Number(s?.url_type ?? 1) === 1 && !String(s?.passcode || '').trim();
+        const isActive = Number(s?.status ?? 1) === 1;
+        const isPermanent = Number(s?.expired_type ?? 1) === 1;
+        const isSingleFile = Number(s?.file_num ?? s?.include_items ?? 1) <= 1;
+
+        if (
+          pwdId &&
+          isPublicNoPass &&
+          isActive &&
+          isPermanent &&
+          isSingleFile &&
+          !reusedBySlot.has(matchedLatest.slotKey)
+        ) {
+          reusedBySlot.set(matchedLatest.slotKey, {
+            shareId,
+            pwdId,
+            shareUrl: buildQuarkShareUrl(pwdId),
+          });
+        } else {
+          staleShareIds.push(shareId);
+        }
+      } else {
+        // Superseded older AUV installer share (e.g. AUV-v1.5.44-...)
+        staleShareIds.push(shareId);
+      }
+    }
+
+    const sortedSlots = [...latestBySlot.keys()].sort((a, b) => a.localeCompare(b));
+    const slots = {};
+    let createdCount = 0;
+    let reusedCount = 0;
+
+    for (const slotKey of sortedSlots) {
+      const item = latestBySlot.get(slotKey);
+      const reused = reusedBySlot.get(slotKey);
+      let pwdId;
+      let shareUrl;
+      if (reused) {
+        pwdId = reused.pwdId;
+        shareUrl = reused.shareUrl;
+        reusedCount += 1;
+      } else {
+        const created = await createSingleFileShare(item.fid, item.fileName);
+        pwdId = created.pwdId;
+        shareUrl = created.shareUrl;
+        createdCount += 1;
+      }
+      slots[slotKey] = {
+        slot: slotKey,
+        fileName: item.fileName,
+        version: item.version,
+        size: item.size,
+        pwdId,
+        shareUrl,
+      };
+    }
+
+    let revokedCount = 0;
+    if (staleShareIds.length > 0) {
+      revokedCount = await deleteShares(staleShareIds).catch((err) => {
+        console.warn('[quark-share] revoking stale/folder shares warning:', err?.message || err);
+        return 0;
+      });
+    }
+
+    return {
+      slots,
+      createdCount,
+      reusedCount,
+      revokedCount,
+      revokedShareIds: [...new Set(staleShareIds)],
+    };
+  };
+
   return {
     apiJson,
     listDir,
@@ -958,17 +1242,35 @@ export function createQuarkClient(rawCookie, { fetchImpl = fetch } = {}) {
     moveFids,
     pruneOldReleases,
     reconcileFlatLatestFolder,
+    listMyShares,
+    deleteShares,
+    createSingleFileShare,
+    reconcilePerFileShares,
   };
 }
 
 function parseArgs(argv) {
-  const out = { tag: '', dir: '', dryRun: false, force: false };
+  const out = {
+    tag: '',
+    dir: '',
+    outShares: '',
+    sharesOnly: false,
+    noShare: false,
+    dryRun: false,
+    force: false,
+  };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--tag' && argv[i + 1]) {
       out.tag = argv[++i];
     } else if (arg === '--dir' && argv[i + 1]) {
       out.dir = argv[++i];
+    } else if (arg === '--out-shares' && argv[i + 1]) {
+      out.outShares = argv[++i];
+    } else if (arg === '--shares-only') {
+      out.sharesOnly = true;
+    } else if (arg === '--no-share') {
+      out.noShare = true;
     } else if (arg === '--dry-run') {
       out.dryRun = true;
     } else if (arg === '--force') {
@@ -980,26 +1282,30 @@ function parseArgs(argv) {
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
-  if (!args.tag || !args.dir) {
+  if (!args.sharesOnly && (!args.tag || !args.dir)) {
     console.error(
-      'Usage: node scripts/upload-release-quark.mjs --tag <tag> --dir <assets_dir> [--dry-run] [--force]'
+      'Usage: node scripts/upload-release-quark.mjs (--tag <tag> --dir <assets_dir> | --shares-only) [--out-shares <json_path>] [--dry-run] [--force]'
     );
     process.exit(2);
   }
 
-  const absDir = path.resolve(args.dir);
-  const allEntries = await fsp.readdir(absDir);
-  const selected = selectUserFacingAssets(allEntries);
+  let absDir = '';
+  let selected = [];
+  if (!args.sharesOnly) {
+    absDir = path.resolve(args.dir);
+    const allEntries = await fsp.readdir(absDir);
+    selected = selectUserFacingAssets(allEntries);
 
-  if (selected.length === 0) {
-    console.log(`[quark-upload] No user-facing installers found in ${absDir}; nothing to upload.`);
-    return;
-  }
+    if (selected.length === 0) {
+      console.log(`[quark-upload] No user-facing installers found in ${absDir}; nothing to upload.`);
+      return;
+    }
 
-  console.log(`[quark-upload] Tag=${args.tag}, selected ${selected.length} installer(s):`);
-  for (const name of selected) {
-    const stat = await fsp.stat(path.join(absDir, name));
-    console.log(`  - ${name} (${(stat.size / (1024 * 1024)).toFixed(1)} MB)`);
+    console.log(`[quark-upload] Tag=${args.tag}, selected ${selected.length} installer(s):`);
+    for (const name of selected) {
+      const stat = await fsp.stat(path.join(absDir, name));
+      console.log(`  - ${name} (${(stat.size / (1024 * 1024)).toFixed(1)} MB)`);
+    }
   }
 
   if (args.dryRun) {
@@ -1026,30 +1332,31 @@ async function main() {
   );
 
   const uploadedRecords = new Array(selected.length);
-  let nextFileIndex = 0;
-  const fileWorkerCount = Math.min(MAX_CONCURRENT_FILES, selected.length);
-  await Promise.all(
-    Array.from({ length: fileWorkerCount }, async () => {
-      while (true) {
-        const idx = nextFileIndex;
-        if (idx >= selected.length) break;
-        nextFileIndex += 1;
-        const name = selected[idx];
-        const fullPath = path.join(absDir, name);
-        const t0 = Date.now();
-        const res = await client.uploadFile(parentFid, fullPath, {
-          skipIfSameSize: !args.force,
-        });
-        uploadedRecords[idx] = res;
-        const elapsedSec = ((Date.now() - t0) / 1000).toFixed(1);
-        console.log(
-          `[quark-upload] [${res.status}] ${res.fileName} (${(res.size / (1024 * 1024)).toFixed(1)} MB) in ${elapsedSec}s`
-        );
-      }
-    })
-  );
-
-  console.log(`[quark-upload] Completed syncing ${selected.length} file(s) for ${args.tag}.`);
+  if (!args.sharesOnly && selected.length > 0) {
+    let nextFileIndex = 0;
+    const fileWorkerCount = Math.min(MAX_CONCURRENT_FILES, selected.length);
+    await Promise.all(
+      Array.from({ length: fileWorkerCount }, async () => {
+        while (true) {
+          const idx = nextFileIndex;
+          if (idx >= selected.length) break;
+          nextFileIndex += 1;
+          const name = selected[idx];
+          const fullPath = path.join(absDir, name);
+          const t0 = Date.now();
+          const res = await client.uploadFile(parentFid, fullPath, {
+            skipIfSameSize: !args.force,
+          });
+          uploadedRecords[idx] = res;
+          const elapsedSec = ((Date.now() - t0) / 1000).toFixed(1);
+          console.log(
+            `[quark-upload] [${res.status}] ${res.fileName} (${(res.size / (1024 * 1024)).toFixed(1)} MB) in ${elapsedSec}s`
+          );
+        }
+      })
+    );
+    console.log(`[quark-upload] Completed syncing ${selected.length} file(s) for ${args.tag}.`);
+  }
 
   const summary = await client.reconcileFlatLatestFolder(parentFid, uploadedRecords);
   if (summary.migratedFiles.length > 0) {
@@ -1069,6 +1376,35 @@ async function main() {
   }
   if (summary.prunedDirs.length === 0 && summary.prunedFiles.length === 0) {
     console.log('[quark-upload] Only latest installers per platform remain; nothing to prune.');
+  }
+
+  if (!args.noShare) {
+    const folderSegments = normalizeDirSegments(releaseDir);
+    const leafFolderName = folderSegments[folderSegments.length - 1] || '地道影视下载';
+    const shareSummary = await client.reconcilePerFileShares(parentFid, {
+      folderNames: ['地道影视下载', leafFolderName],
+      revokeFolderShare: true,
+    });
+    const slotEntries = Object.values(shareSummary.slots);
+    console.log(
+      `[quark-share] Active per-file shares=${slotEntries.length} (created=${shareSummary.createdCount}, reused=${shareSummary.reusedCount}, revoked=${shareSummary.revokedCount}):`
+    );
+    for (const entry of slotEntries) {
+      console.log(`  - [${entry.slot}] ${entry.fileName} -> ${entry.shareUrl}`);
+    }
+
+    if (args.outShares) {
+      const outPath = path.resolve(args.outShares);
+      await fsp.mkdir(path.dirname(outPath), { recursive: true });
+      const manifest = {
+        schemaVersion: 1,
+        updatedAt: new Date().toISOString(),
+        ...(args.tag ? { tag: args.tag } : {}),
+        slots: shareSummary.slots,
+      };
+      await fsp.writeFile(outPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+      console.log(`[quark-share] Wrote per-file share manifest to ${outPath}`);
+    }
   }
 }
 

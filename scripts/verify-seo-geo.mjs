@@ -641,10 +641,11 @@ function isUrlAllowedForPrivacyGate(rawUrl, relPath) {
     return true;
   }
 
-  // Official Quark Netdisk client release download folder (permanent share)
+  // Official Quark Netdisk per-installer single-file shares (never the revoked whole-folder share)
   if (
     host === 'pan.quark.cn' &&
-    pathname === '/s/bb4fcb8535cc'
+    /^\/s\/[A-Za-z0-9]+$/.test(pathname) &&
+    pathname.toLowerCase() !== '/s/bb4fcb8535cc'
   ) {
     return true;
   }

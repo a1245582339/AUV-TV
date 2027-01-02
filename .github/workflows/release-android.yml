@@ -273,7 +273,7 @@ jobs:
               cat <<EOF
           ## 地道影视 安卓客户端 ${ASSET_TAG}（独立版本发布）
 
-          本版本仅更新 **安卓手机/平板** 与 **安卓电视/盒子** 客户端；桌面端（macOS / Windows / Linux）保持各自最新稳定版，可前往 [官网下载页](https://docs.auvtv.ccwu.cc/download) 或 [夸克网盘永久链接](https://pan.quark.cn/s/bb4fcb8535cc) 获取全平台最新版。
+          本版本仅更新 **安卓手机/平板** 与 **安卓电视/盒子** 客户端；桌面端（macOS / Windows / Linux）保持各自最新稳定版，可前往 [官网下载页（按包独立夸克单文件直达）](https://docs.auvtv.ccwu.cc/download) 获取各平台最新版。
 
           | 你的设备 | 请下载这个文件 | 说明 |
           | :--- | :--- | :--- |
