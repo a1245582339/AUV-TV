@@ -1,5 +1,79 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2027-01-02T00:00:00.000Z",
-  "slots": {}
+  "updatedAt": "2027-01-02T03:30:07.028Z",
+  "tag": "desktop-v1.5.45",
+  "slots": {
+    "android-phone-tablet-arm64.apk": {
+      "slot": "android-phone-tablet-arm64.apk",
+      "fileName": "AUV-v1.5.45-Android-Phone-Tablet-arm64.apk",
+      "version": "1.5.45",
+      "size": 24156781,
+      "pwdId": "04e650196aa5",
+      "shareUrl": "https://pan.quark.cn/s/04e650196aa5"
+    },
+    "androidtv-32bit-armv7.apk": {
+      "slot": "androidtv-32bit-armv7.apk",
+      "fileName": "AUV-v1.5.45-AndroidTV-32bit-armv7.apk",
+      "version": "1.5.45",
+      "size": 21224142,
+      "pwdId": "fd0b1e5252d1",
+      "shareUrl": "https://pan.quark.cn/s/fd0b1e5252d1"
+    },
+    "androidtv-64bit-arm64.apk": {
+      "slot": "androidtv-64bit-arm64.apk",
+      "fileName": "AUV-v1.5.45-AndroidTV-64bit-arm64.apk",
+      "version": "1.5.45",
+      "size": 23973404,
+      "pwdId": "fb9f7281cd83",
+      "shareUrl": "https://pan.quark.cn/s/fb9f7281cd83"
+    },
+    "linux-64bit-ubuntu-debian.deb": {
+      "slot": "linux-64bit-ubuntu-debian.deb",
+      "fileName": "AUV-v1.5.45-Linux-64bit-Ubuntu-Debian.deb",
+      "version": "1.5.45",
+      "size": 38778016,
+      "pwdId": "947ec078e5ff",
+      "shareUrl": "https://pan.quark.cn/s/947ec078e5ff"
+    },
+    "linux-64bit.appimage": {
+      "slot": "linux-64bit.appimage",
+      "fileName": "AUV-v1.5.45-Linux-64bit.AppImage",
+      "version": "1.5.45",
+      "size": 115304952,
+      "pwdId": "cf1b0e9413a5",
+      "shareUrl": "https://pan.quark.cn/s/cf1b0e9413a5"
+    },
+    "macos-applesilicon-m1-m4.dmg": {
+      "slot": "macos-applesilicon-m1-m4.dmg",
+      "fileName": "AUV-v1.5.45-macOS-AppleSilicon-M1-M4.dmg",
+      "version": "1.5.45",
+      "size": 63721062,
+      "pwdId": "a76be7356023",
+      "shareUrl": "https://pan.quark.cn/s/a76be7356023"
+    },
+    "macos-intel.dmg": {
+      "slot": "macos-intel.dmg",
+      "fileName": "AUV-v1.5.45-macOS-Intel.dmg",
+      "version": "1.5.45",
+      "size": 35736999,
+      "pwdId": "02ad90b78b83",
+      "shareUrl": "https://pan.quark.cn/s/02ad90b78b83"
+    },
+    "windows-64bit-msi.msi": {
+      "slot": "windows-64bit-msi.msi",
+      "fileName": "AUV-v1.5.45-Windows-64bit-MSI.msi",
+      "version": "1.5.45",
+      "size": 82454898,
+      "pwdId": "8a96f0566ca8",
+      "shareUrl": "https://pan.quark.cn/s/8a96f0566ca8"
+    },
+    "windows-64bit-setup.exe": {
+      "slot": "windows-64bit-setup.exe",
+      "fileName": "AUV-v1.5.45-Windows-64bit-Setup.exe",
+      "version": "1.5.45",
+      "size": 65505689,
+      "pwdId": "864eb5f125e5",
+      "shareUrl": "https://pan.quark.cn/s/864eb5f125e5"
+    }
+  }
 }
