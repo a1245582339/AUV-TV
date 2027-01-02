@@ -566,13 +566,6 @@ fun MobileOfflineCacheScreen(
                         fontSize = 16.sp,
                         fontWeight = FontWeight.SemiBold,
                     )
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        "在播放页点击「缓存」即可离线观看",
-                        color = CinemaTheme.TextMuted,
-                        fontSize = 12.5.sp,
-                        lineHeight = 19.sp,
-                    )
                 }
             }
         } else {

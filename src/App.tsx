@@ -2056,6 +2056,11 @@ export const App: React.FC = () => {
 
         {route.view === 'ai' && showDesktopAiTab && (
           <AiDiscoverView
+            activeQuery={route.searchQuery || ''}
+            onOpenResults={(q) =>
+              navigate({ view: 'ai', searchQuery: q }, { fromTab: 'ai' })
+            }
+            onBackToInput={() => goBack('ai')}
             onSelectCandidate={(cand) => {
               const kw = cleanTitleForAggregateSearch(cand.title) || cand.title.trim();
               if (!kw) return;

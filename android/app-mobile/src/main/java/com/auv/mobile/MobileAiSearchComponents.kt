@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -24,11 +25,15 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Refresh
@@ -79,158 +84,252 @@ internal fun aiCandidateToPosterVodItem(cand: AiSmartSearchCandidate, index: Int
         vodYear = cand.year.takeIf { it.isNotBlank() },
         vodScore = cand.score.takeIf { it.isNotBlank() },
         siteKey = "__ai_discover__",
-        siteName = cand.category.ifBlank { "AI 推荐" },
+        siteName = cand.category.ifBlank { "AI" },
         isMetaSearch = true,
     )
 }
 
 @Composable
 internal fun MobileAiDiscoverScreen(vm: MobileViewModel) {
+    val resultsPageOpen by vm.aiResultsPageOpen.collectAsState()
+    if (resultsPageOpen) {
+        MobileAiResultsSecondaryScreen(vm = vm)
+    } else {
+        MobileAiPrimaryInputScreen(vm = vm)
+    }
+}
+
+@Composable
+private fun MobileAiPrimaryInputScreen(vm: MobileViewModel) {
     val savedPrompt by vm.aiSearchPrompt.collectAsState()
+    var input by remember(savedPrompt) { mutableStateOf(savedPrompt) }
+    val focusManager = LocalFocusManager.current
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .statusBarsPadding()
+            .verticalScroll(rememberScrollState())
+            .padding(start = 18.dp, end = 18.dp, top = 18.dp, bottom = 108.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        Text(
+            text = "AI 找片",
+            color = CinemaTheme.TextPrimary,
+            fontWeight = FontWeight.Bold,
+            fontSize = 24.sp,
+        )
+
+        MobileAiPromptInputCard(
+            input = input,
+            onInputChange = { input = it },
+            onClear = {
+                input = ""
+                vm.clearAiSearch()
+            },
+            onSubmit = {
+                val clean = input.trim()
+                if (clean.isNotEmpty()) {
+                    focusManager.clearFocus()
+                    vm.runAiSmartSearch(clean)
+                }
+            },
+        )
+
+        MobileAiQuickPromptChips(
+            onPickExample = { sample ->
+                input = sample
+                focusManager.clearFocus()
+                vm.runAiSmartSearch(sample)
+            },
+        )
+    }
+}
+
+@Composable
+private fun MobileAiResultsSecondaryScreen(vm: MobileViewModel) {
+    val prompt by vm.aiSearchPrompt.collectAsState()
     val thinking by vm.aiSearchThinking.collectAsState()
     val nextBatchLoading by vm.aiNextBatchLoading.collectAsState()
     val noMoreNotice by vm.aiNoMoreNotice.collectAsState()
     val errorMsg by vm.aiSearchError.collectAsState()
     val summary by vm.aiSearchSummary.collectAsState()
-    val usedModel by vm.aiSearchModel.collectAsState()
     val candidates by vm.aiSearchCandidates.collectAsState()
 
-    var input by remember(savedPrompt) { mutableStateOf(savedPrompt) }
-    val focusManager = LocalFocusManager.current
-
-    BackHandler(
-        enabled = candidates.isNotEmpty() || savedPrompt.isNotBlank() || thinking,
-    ) {
-        input = ""
-        vm.clearAiSearch()
+    BackHandler {
+        vm.closeAiResultsPage()
     }
 
-    LazyVerticalGrid(
-        columns = GridCells.Fixed(3),
-        state = vm.aiWaterfallGridState,
+    Column(
         modifier = Modifier
             .fillMaxSize()
-            .statusBarsPadding(),
-        contentPadding = PaddingValues(
-            start = 16.dp,
-            end = 16.dp,
-            top = 14.dp,
-            bottom = 104.dp,
-        ),
-        horizontalArrangement = Arrangement.spacedBy(11.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+            .statusBarsPadding()
+            .navigationBarsPadding(),
     ) {
-        item(key = "ai_header", span = { GridItemSpan(maxLineSpan) }) {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = "AI 找片",
-                        color = CinemaTheme.TextPrimary,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 22.sp,
-                    )
-                    if (usedModel.isNotBlank()) {
-                        Box(
-                            modifier = Modifier
-                                .frostedGlass(RoundedCornerShape(999.dp))
-                                .padding(horizontal = 10.dp, vertical = 4.dp),
-                        ) {
-                            Text(
-                                text = usedModel,
-                                color = CinemaTheme.TextMuted,
-                                fontSize = 11.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .frostedGlass(CircleShape)
+                    .clickable { vm.closeAiResultsPage() },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                    contentDescription = "返回",
+                    tint = CinemaTheme.TextPrimary,
+                    modifier = Modifier.size(19.dp),
+                )
+            }
+
+            Spacer(Modifier.width(12.dp))
+
+            Text(
+                text = prompt,
+                color = CinemaTheme.TextPrimary,
+                fontWeight = FontWeight.Bold,
+                fontSize = 16.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+
+            if (candidates.isNotEmpty()) {
+                Spacer(Modifier.width(10.dp))
+                if (noMoreNotice) {
+                    Box(
+                        modifier = Modifier
+                            .frostedGlass(RoundedCornerShape(999.dp))
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                    ) {
+                        Text(
+                            text = "没有更多了",
+                            color = CinemaTheme.TextMuted,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
                     }
+                    Spacer(Modifier.width(6.dp))
                 }
-
-                MobileAiPromptInputCard(
-                    input = input,
-                    thinking = thinking || nextBatchLoading,
-                    onInputChange = { input = it },
-                    onClear = {
-                        input = ""
-                        vm.clearAiSearch()
-                    },
-                    onSubmit = {
-                        focusManager.clearFocus()
-                        vm.runAiSmartSearch(input)
-                    },
-                )
-
-                MobileAiQuickPromptChips(
-                    onPickExample = { sample ->
-                        input = sample
-                        focusManager.clearFocus()
-                        vm.runAiSmartSearch(sample)
-                    },
-                )
-            }
-        }
-
-        if (errorMsg != null) {
-            item(key = "ai_error", span = { GridItemSpan(maxLineSpan) }) {
-                MobileAiErrorCard(
-                    error = errorMsg!!,
-                    onRetry = { vm.runAiSmartSearch(input.ifBlank { savedPrompt }) },
-                )
-            }
-        }
-
-        if (candidates.isNotEmpty()) {
-            item(key = "ai_toolbar", span = { GridItemSpan(maxLineSpan) }) {
-                MobileAiWaterfallToolbar(
-                    summary = summary,
-                    nextBatchLoading = nextBatchLoading,
-                    noMoreNotice = noMoreNotice,
-                    onNextBatch = { vm.requestAiNextBatch() },
-                )
-            }
-
-            itemsIndexed(
-                items = candidates,
-                key = { idx, cand -> "ai_waterfall_${cand.title}_$idx" },
-            ) { idx, cand ->
-                val vodItem = remember(cand, idx) { aiCandidateToPosterVodItem(cand, idx) }
-                val posterUrl = remember(cand.poster) {
-                    if (cand.poster.isNotBlank()) vm.repo.buildPosterProxyUrl(cand.poster) else ""
-                }
-                val fallbackKind = remember(vodItem) { PosterFallbackResolver.resolveForVod(vodItem) }
-
-                CinemaPosterCard(
-                    item = vodItem,
-                    posterUrl = posterUrl,
-                    fallbackKind = fallbackKind,
-                    onClick = { vm.openAiCandidateInSearch(cand) },
-                    showSiteBadge = false,
-                )
-            }
-        } else if (thinking) {
-            item(key = "ai_thinking", span = { GridItemSpan(maxLineSpan) }) {
-                Box(
+                Row(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 64.dp),
-                    contentAlignment = Alignment.Center,
+                        .cyanSelectedGlass(RoundedCornerShape(999.dp))
+                        .clickable(
+                            enabled = !nextBatchLoading && !thinking,
+                            onClick = { vm.requestAiNextBatch() },
+                        )
+                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    if (nextBatchLoading) {
                         CircularProgressIndicator(
                             color = CinemaTheme.AccentCyan,
-                            strokeWidth = 2.5.dp,
+                            strokeWidth = 1.8.dp,
+                            modifier = Modifier.size(12.dp),
                         )
-                        Spacer(Modifier.height(12.dp))
-                        Text(
-                            text = "正在找片…",
-                            color = CinemaTheme.TextMuted,
-                            fontSize = 13.sp,
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = null,
+                            tint = CinemaTheme.AccentCyan,
+                            modifier = Modifier.size(13.dp),
                         )
                     }
+                    Text(
+                        text = if (nextBatchLoading) "换一批中…" else "换一批",
+                        color = CinemaTheme.AccentCyan,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+        }
+
+        if (thinking && candidates.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    CircularProgressIndicator(
+                        color = CinemaTheme.AccentCyan,
+                        strokeWidth = 2.5.dp,
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        text = "正在找片…",
+                        color = CinemaTheme.TextMuted,
+                        fontSize = 13.sp,
+                    )
+                }
+            }
+        } else if (errorMsg != null && candidates.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+            ) {
+                MobileAiErrorCard(
+                    error = errorMsg!!,
+                    onRetry = { vm.runAiSmartSearch(prompt) },
+                )
+            }
+        } else {
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(3),
+                state = vm.aiWaterfallGridState,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentPadding = PaddingValues(
+                    start = 16.dp,
+                    end = 16.dp,
+                    top = 6.dp,
+                    bottom = 28.dp,
+                ),
+                horizontalArrangement = Arrangement.spacedBy(11.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                if (summary.isNotBlank()) {
+                    item(key = "ai_reason_banner", span = { GridItemSpan(maxLineSpan) }) {
+                        MobileAiRecommendationReasonCard(reasonText = summary)
+                    }
+                }
+
+                if (errorMsg != null) {
+                    item(key = "ai_inline_error", span = { GridItemSpan(maxLineSpan) }) {
+                        MobileAiErrorCard(
+                            error = errorMsg!!,
+                            onRetry = { vm.runAiSmartSearch(prompt) },
+                        )
+                    }
+                }
+
+                itemsIndexed(
+                    items = candidates,
+                    key = { idx, cand -> "ai_waterfall_${cand.title}_$idx" },
+                ) { idx, cand ->
+                    val vodItem = remember(cand, idx) { aiCandidateToPosterVodItem(cand, idx) }
+                    val posterUrl = remember(cand.poster) {
+                        if (cand.poster.isNotBlank()) vm.repo.buildPosterProxyUrl(cand.poster) else ""
+                    }
+                    val fallbackKind = remember(vodItem) { PosterFallbackResolver.resolveForVod(vodItem) }
+
+                    CinemaPosterCard(
+                        item = vodItem,
+                        posterUrl = posterUrl,
+                        fallbackKind = fallbackKind,
+                        onClick = { vm.openAiCandidateInSearch(cand) },
+                        showSiteBadge = false,
+                    )
                 }
             }
         }
@@ -238,15 +337,45 @@ internal fun MobileAiDiscoverScreen(vm: MobileViewModel) {
 }
 
 @Composable
+private fun MobileAiRecommendationReasonCard(reasonText: String) {
+    val shape = RoundedCornerShape(16.dp)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(CinemaTheme.AccentCyanSoft.copy(alpha = 0.55f))
+            .border(0.85.dp, CinemaTheme.AccentCyanBorder, shape)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.Top,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.AutoAwesome,
+            contentDescription = null,
+            tint = CinemaTheme.AccentCyan,
+            modifier = Modifier
+                .padding(top = 2.dp)
+                .size(15.dp),
+        )
+        Text(
+            text = reasonText,
+            color = CinemaTheme.TextPrimary,
+            fontSize = 13.sp,
+            lineHeight = 19.5.sp,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+@Composable
 private fun MobileAiPromptInputCard(
     input: String,
-    thinking: Boolean,
     onInputChange: (String) -> Unit,
     onClear: () -> Unit,
     onSubmit: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
-    val cardShape = RoundedCornerShape(18.dp)
+    val cardShape = RoundedCornerShape(20.dp)
 
     Column(
         modifier = Modifier
@@ -261,19 +390,19 @@ private fun MobileAiPromptInputCard(
                     Modifier.frostedGlass(cardShape, elevated = true)
                 },
             )
-            .padding(horizontal = 14.dp, vertical = 12.dp),
+            .padding(horizontal = 16.dp, vertical = 14.dp),
     ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 44.dp, max = 98.dp),
+                .heightIn(min = 82.dp, max = 160.dp),
         ) {
             if (input.isEmpty()) {
                 Text(
                     text = "输入想看的题材、系列或剧情…",
                     color = CinemaTheme.TextMuted,
-                    fontSize = 13.5.sp,
-                    lineHeight = 19.sp,
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp,
                 )
             }
             BasicTextField(
@@ -283,24 +412,24 @@ private fun MobileAiPromptInputCard(
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 keyboardActions = KeyboardActions(
                     onSearch = {
-                        if (!thinking && input.isNotBlank()) onSubmit()
+                        if (input.isNotBlank()) onSubmit()
                     },
                 ),
                 textStyle = TextStyle(
                     color = CinemaTheme.TextPrimary,
-                    fontSize = 14.sp,
-                    lineHeight = 20.sp,
+                    fontSize = 14.5.sp,
+                    lineHeight = 21.sp,
                 ),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(end = if (input.isNotEmpty()) 26.dp else 0.dp)
+                    .padding(end = if (input.isNotEmpty()) 28.dp else 0.dp)
                     .onFocusChanged { focused = it.isFocused },
             )
             if (input.isNotEmpty()) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .size(22.dp)
+                        .size(24.dp)
                         .clip(RoundedCornerShape(999.dp))
                         .background(CinemaTheme.GlassElevated)
                         .clickable(onClick = onClear),
@@ -310,20 +439,20 @@ private fun MobileAiPromptInputCard(
                         imageVector = Icons.Rounded.Close,
                         contentDescription = "清空",
                         tint = CinemaTheme.TextSecondary,
-                        modifier = Modifier.size(13.dp),
+                        modifier = Modifier.size(14.dp),
                     )
                 }
             }
         }
 
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(10.dp))
 
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.End,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            val enabled = !thinking && input.trim().isNotEmpty()
+            val enabled = input.trim().isNotEmpty()
             Row(
                 modifier = Modifier
                     .clip(RoundedCornerShape(999.dp))
@@ -331,28 +460,20 @@ private fun MobileAiPromptInputCard(
                         if (enabled) CinemaTheme.PrimaryCtaBrush else CinemaTheme.GlassElevatedBrush,
                     )
                     .clickable(enabled = enabled, onClick = onSubmit)
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                    .padding(horizontal = 18.dp, vertical = 9.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                if (thinking) {
-                    CircularProgressIndicator(
-                        color = CinemaTheme.AccentCyan,
-                        strokeWidth = 2.dp,
-                        modifier = Modifier.size(13.dp),
-                    )
-                } else {
-                    Icon(
-                        imageVector = Icons.Rounded.AutoAwesome,
-                        contentDescription = null,
-                        tint = if (enabled) CinemaTheme.PureWhite else CinemaTheme.TextSubtle,
-                        modifier = Modifier.size(14.dp),
-                    )
-                }
+                Icon(
+                    imageVector = Icons.Rounded.AutoAwesome,
+                    contentDescription = null,
+                    tint = if (enabled) CinemaTheme.PureWhite else CinemaTheme.TextSubtle,
+                    modifier = Modifier.size(14.dp),
+                )
                 Text(
-                    text = if (thinking) "分析中…" else "AI 找片",
+                    text = "AI 找片",
                     color = if (enabled) CinemaTheme.PureWhite else CinemaTheme.TextSubtle,
-                    fontSize = 12.5.sp,
+                    fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
             }
@@ -365,94 +486,24 @@ private fun MobileAiPromptInputCard(
 private fun MobileAiQuickPromptChips(onPickExample: (String) -> Unit) {
     FlowRow(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(7.dp),
-        verticalArrangement = Arrangement.spacedBy(7.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         MOBILE_AI_DISCOVER_EXAMPLES.forEach { sample ->
             Box(
                 modifier = Modifier
                     .frostedGlass(RoundedCornerShape(999.dp))
                     .clickable { onPickExample(sample) }
-                    .padding(horizontal = 11.dp, vertical = 6.dp),
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
             ) {
                 Text(
                     text = sample,
                     color = CinemaTheme.TextSecondary,
-                    fontSize = 11.5.sp,
+                    fontSize = 12.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-        }
-    }
-}
-
-@Composable
-private fun MobileAiWaterfallToolbar(
-    summary: String,
-    nextBatchLoading: Boolean,
-    noMoreNotice: Boolean,
-    onNextBatch: () -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .frostedGlass(RoundedCornerShape(14.dp))
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
-        Row(
-            modifier = Modifier.weight(1f),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.AutoAwesome,
-                contentDescription = null,
-                tint = CinemaTheme.AccentCyan,
-                modifier = Modifier.size(15.dp),
-            )
-            Text(
-                text = if (noMoreNotice) "$summary · 没有更多了" else summary,
-                color = CinemaTheme.TextPrimary,
-                fontSize = 12.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-
-        Spacer(Modifier.width(10.dp))
-
-        Row(
-            modifier = Modifier
-                .cyanSelectedGlass(RoundedCornerShape(999.dp))
-                .clickable(enabled = !nextBatchLoading, onClick = onNextBatch)
-                .padding(horizontal = 12.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            if (nextBatchLoading) {
-                CircularProgressIndicator(
-                    color = CinemaTheme.AccentCyan,
-                    strokeWidth = 1.8.dp,
-                    modifier = Modifier.size(12.dp),
-                )
-            } else {
-                Icon(
-                    imageVector = Icons.Rounded.Refresh,
-                    contentDescription = null,
-                    tint = CinemaTheme.AccentCyan,
-                    modifier = Modifier.size(13.dp),
-                )
-            }
-            Text(
-                text = if (nextBatchLoading) "换一批中…" else "换一批",
-                color = CinemaTheme.AccentCyan,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
         }
     }
 }

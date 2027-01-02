@@ -566,6 +566,7 @@ private fun TvRootMainTabsScaffold(
         return
     }
     val aiStatus by vm.aiVaultStatus.collectAsState()
+    val aiResultsOpen by vm.aiResultsPageOpen.collectAsState()
     Box(modifier = Modifier.fillMaxSize()) {
         TvCinemaAmbientBackdrop(modifier = Modifier.fillMaxSize())
         if (heroCandidate != null && heroCandidate.vodPic.isNotBlank()) {
@@ -605,11 +606,13 @@ private fun TvRootMainTabsScaffold(
         )
 
         Column(modifier = Modifier.fillMaxSize()) {
-            TvFloatingTopNavBar(
-                activeTab = activeTab,
-                showAiTab = aiStatus.configured,
-                onSelectTab = { vm.selectTab(it) },
-            )
+            if (!(activeTab == TvTab.AI && aiResultsOpen)) {
+                TvFloatingTopNavBar(
+                    activeTab = activeTab,
+                    showAiTab = aiStatus.configured,
+                    onSelectTab = { vm.selectTab(it) },
+                )
+            }
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 when (activeTab) {
                     TvTab.HOME -> TvHomeStage(
@@ -2382,7 +2385,6 @@ private fun TvHomeStage(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text("继续观看", color = TvCinema.TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                        Text("点击即可无缝续播", color = TvCinema.TextMuted, fontSize = 12.5.sp)
                     }
                     Spacer(Modifier.height(4.dp))
                     LazyRow(
@@ -4690,7 +4692,7 @@ private fun TvSettingsStage(
                         icon = Icons.Rounded.RssFeed,
                         label = "点播订阅源",
                         value = sub?.let { "可用活源 ${healthySites.size}/${it.sites.size} · ${it.sourceUrl}" }
-                            ?: vm.repo.store.vodSubUrl.ifBlank { "未配置（可在上方同步或扫码推送）" },
+                            ?: vm.repo.store.vodSubUrl.ifBlank { "未配置" },
                     )
                     TvCompactSourceInfoRow(
                         icon = Icons.Rounded.LiveTv,
@@ -4698,7 +4700,7 @@ private fun TvSettingsStage(
                         value = if (liveSources.isNotEmpty()) {
                             "已就绪 ${liveSources.size} 条路线 · ${vm.repo.store.liveSubUrl.ifBlank { "跟随点播源" }}"
                         } else {
-                            vm.repo.store.liveSubUrl.ifBlank { "跟随点播源或通过多端同步" }
+                            vm.repo.store.liveSubUrl.ifBlank { "跟随点播源" }
                         },
                     )
 

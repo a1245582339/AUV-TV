@@ -513,6 +513,9 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
     private val _aiTestResult = MutableStateFlow<AiConnectionTestResult?>(null)
     val aiTestResult: StateFlow<AiConnectionTestResult?> = _aiTestResult.asStateFlow()
 
+    private val _aiResultsPageOpen = MutableStateFlow(false)
+    val aiResultsPageOpen: StateFlow<Boolean> = _aiResultsPageOpen.asStateFlow()
+
     private val _aiSearchPrompt = MutableStateFlow("")
     val aiSearchPrompt: StateFlow<String> = _aiSearchPrompt.asStateFlow()
 
@@ -2809,6 +2812,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 val next = repo.clearAiProviderConfig()
                 _aiVaultStatus.value = next
+                _aiResultsPageOpen.value = false
                 if (_activeTab.value == MobileTab.AI) {
                     _activeTab.value = MobileTab.HOME
                 }
@@ -2876,11 +2880,20 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
             raw.trim().lowercase().replace(Regex("\\s+"), "")
         }
 
+    fun closeAiResultsPage() {
+        aiSearchJob?.cancel()
+        aiSearchJob = null
+        _aiSearchThinking.value = false
+        _aiNextBatchLoading.value = false
+        _aiResultsPageOpen.value = false
+    }
+
     fun clearAiSearch() {
         aiSearchJob?.cancel()
         aiSearchJob = null
         aiSeenTitles.clear()
         aiWaterfallGridState.requestScrollToItem(0)
+        _aiResultsPageOpen.value = false
         _aiSearchPrompt.value = ""
         _aiSearchThinking.value = false
         _aiNextBatchLoading.value = false
@@ -2899,6 +2912,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         aiSearchJob?.cancel()
         aiSeenTitles.clear()
         aiWaterfallGridState.requestScrollToItem(0)
+        _aiResultsPageOpen.value = true
         _aiSearchPrompt.value = clean
         _aiSearchThinking.value = true
         _aiNextBatchLoading.value = false
@@ -2967,7 +2981,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                     showToast("没有更多了")
                 } else {
                     aiSeenTitles.addAll(fresh.map { it.title })
-                    if (aiRes.summary.isNotBlank()) {
+                    if (_aiSearchSummary.value.isBlank() && aiRes.summary.isNotBlank()) {
                         _aiSearchSummary.value = aiRes.summary
                     }
                     if (aiRes.model.isNotBlank()) {

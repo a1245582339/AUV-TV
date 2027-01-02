@@ -48,18 +48,17 @@ pub struct AiSmartSearchResult {
     pub latency_ms: u64,
 }
 
-const AI_SMART_SEARCH_SYSTEM_PROMPT: &str = r#"你是影视片单推荐与检索助手，负责根据用户的剧情记忆、场景描述、角色特征、系列名称或观影偏好，返回真实存在的电影、剧集、动漫、综艺或纪录片作品卡片。
+const AI_SMART_SEARCH_SYSTEM_PROMPT: &str = r#"你是影视片单推荐与检索助手，负责根据用户的剧情记忆、场景描述、角色特征、系列名称或观影偏好，返回真实存在的电影、剧集、动漫、综艺或纪录片。
 
 请严格只输出一个合法的 JSON 对象（不要输出 Markdown 代码块，不要输出额外解释文字），格式如下：
 {
-  "summary": "简短总结本次匹配或推荐结果（12~36字）",
+  "summary": "推荐原因：直接点明这批作品与用户需求契合的共同看点、时代背景、叙事风格或核心设定（一两句自然完整的话，严禁出现“排除已展示”“换一批”“根据您的描述”“为您推荐”“匹配到”“以下是”等流程说明或客套话）",
   "hasMore": true,
   "candidates": [
     {
       "title": "标准中文影视片名",
       "year": "四位年份如2012，不确定填空字符串",
-      "category": "电影/剧集/动漫/综艺/纪录片",
-      "reason": "一句话说明推荐理由或与描述的契合点（15~42字）"
+      "category": "电影/剧集/动漫/综艺/纪录片"
     }
   ]
 }
@@ -67,9 +66,10 @@ const AI_SMART_SEARCH_SYSTEM_PROMPT: &str = r#"你是影视片单推荐与检索
 核心规则（必须严格遵守）：
 1. 每次最多返回 9 部真实影视作品（0 <= candidates.length <= 9），按契合度从高到低排列，严禁虚构不存在的作品。
 2. 明确数量或特定作品查询（严禁凑数）：若用户明确指定了某一部具体作品或固定数量的系列（例如"复仇者联盟前四部"、"指环王三部曲"、或指向唯一一部剧的剧情），只返回真正符合要求的那几部（例如"复仇者联盟前四部"只返回前 4 部），严禁塞入其他续作或无关作品凑满 9 部，且必须将 "hasMore" 设为 false。
-3. 开放式题材或类型推荐：若用户搜索的是开放式题材（例如"超级英雄电影"、"高分悬疑反转电影"、"跨越年代的家庭伦理剧"），当符合条件的作品充足时优先返回满 9 部代表作；若除本次返回的 9 部外仍有其他符合条件的作品，将 "hasMore" 设为 true，否则设为 false。
-4. 换一批排重：若用户消息中附带了「已展示过的片名列表」，本次返回的 candidates 必须严格排除其中所有作品（含同名及同部作品的不同译名）。若排除后已没有其他真正符合要求的作品，请直接返回 "candidates": [] 且 "hasMore": false，严禁强行凑数。
-5. title 必须是国内主流影视库收录的纯净标准中文片名（如"复仇者联盟"、"开端"、"火星救援"），严禁带书名号《》、引号、年份后缀或多余标点。"#;
+3. 开放式题材或类型推荐：若用户搜索的是开放式题材，当符合条件的作品充足时优先返回满 9 部代表作；若除本次返回的 9 部外仍有其他符合条件的作品，将 "hasMore" 设为 true，否则设为 false。
+4. 去重过滤：若用户消息中提供了「不可重复片名」，本次 candidates 必须严格避开其中所有作品（含同名及同部作品的不同译名）。若过滤后已无其他真正符合要求的作品，请直接返回 "candidates": [] 且 "hasMore": false，严禁强行凑数。
+5. summary 仅写作品本身的看点与推荐原因，严禁提及“排除”“已展示”“换一批”“补充”“为您推荐”“根据描述”等过程字眼。
+6. title 必须是国内主流影视库收录的纯净标准中文片名（如"复仇者联盟"、"开端"、"火星救援"），严禁带书名号《》、引号、年份后缀或多余标点。"#;
 
 pub fn has_local_ai_provider_config(
     store: &dyn SecretStore,
@@ -338,6 +338,109 @@ fn normalize_candidate_value(val: &Value) -> Option<AiSmartSearchCandidate> {
     })
 }
 
+fn strip_leading_meta_clause(s: &str) -> &str {
+    let trimmed = s.trim_start();
+    let clause_prefixes = [
+        "在排除",
+        "已排除",
+        "排除",
+        "在剔除",
+        "已剔除",
+        "剔除",
+        "在过滤",
+        "已过滤",
+        "过滤",
+        "跳过",
+        "避开",
+        "本次换一批",
+        "换一批",
+        "根据您",
+        "根据你",
+        "根据用户",
+        "按照您",
+        "按照你",
+        "结合您",
+        "结合你",
+    ];
+    if clause_prefixes.iter().any(|p| trimmed.starts_with(p)) {
+        for (byte_idx, ch) in trimmed.char_indices() {
+            let char_pos = trimmed[..byte_idx].chars().count();
+            if char_pos > 40 {
+                break;
+            }
+            if matches!(ch, '，' | ',' | '；' | ';' | '：' | ':') {
+                return trimmed[byte_idx + ch.len_utf8()..].trim_start();
+            }
+        }
+    }
+
+    let direct_boilerplate = [
+        "继续为您推荐以下",
+        "继续为你推荐以下",
+        "继续为您精选以下",
+        "继续为你精选以下",
+        "继续为您推荐",
+        "继续为你推荐",
+        "为您推荐以下",
+        "为你推荐以下",
+        "为您精选以下",
+        "为你精选以下",
+        "为您挑选了以下",
+        "为你挑选了以下",
+        "为您推荐",
+        "为你推荐",
+        "为您精选",
+        "为你精选",
+        "以下是为您推荐的",
+        "以下是为你推荐的",
+        "以下是推荐的",
+        "以下是",
+    ];
+    for bp in direct_boilerplate {
+        if let Some(rest) = trimmed.strip_prefix(bp) {
+            let mut r = rest.trim_start();
+            // Strip optional leading "<digits>部(其他/更多/新的)?"
+            let digits_bytes = r.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits_bytes > 0 {
+                let after_num = r[digits_bytes..].trim_start();
+                if let Some(after_bu) = after_num.strip_prefix('部') {
+                    r = after_bu.trim_start();
+                }
+            }
+            for adj in ["其他", "更多", "新的"] {
+                if let Some(after_adj) = r.strip_prefix(adj) {
+                    r = after_adj.trim_start();
+                }
+            }
+            return r;
+        }
+    }
+
+    trimmed
+}
+
+pub fn sanitize_ai_summary(raw: &str) -> String {
+    let collapsed = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut cur = collapsed.as_str().trim();
+    for _ in 0..4 {
+        let next = strip_leading_meta_clause(cur);
+        if next.len() == cur.len() {
+            break;
+        }
+        cur = next;
+    }
+    let cleaned = cur
+        .trim_end_matches(|c: char| matches!(c, '：' | ':' | '；' | ';' | '，' | ',') || c.is_whitespace())
+        .trim();
+    if cleaned.is_empty() || cleaned == "没有更多了" {
+        return String::new();
+    }
+    cleaned.chars().take(300).collect()
+}
+
 pub fn parse_ai_smart_search_output(
     raw_text: &str,
 ) -> AuvResult<(String, Vec<AiSmartSearchCandidate>)> {
@@ -386,7 +489,7 @@ pub fn parse_ai_smart_search_output_with_exclusions(
                 }
             } else if let Some(obj) = parsed.as_object() {
                 if let Some(s) = obj.get("summary").and_then(Value::as_str) {
-                    summary = s.trim().chars().take(120).collect();
+                    summary = sanitize_ai_summary(s);
                 }
                 explicit_has_more = obj
                     .get("hasMore")
@@ -408,23 +511,13 @@ pub fn parse_ai_smart_search_output_with_exclusions(
             }
 
             if !out.is_empty() {
-                let final_summary = if summary.is_empty() {
-                    format!("匹配到 {} 部相关作品", out.len())
-                } else {
-                    summary
-                };
                 let has_more = explicit_has_more.unwrap_or(true)
                     && out.len() >= MAX_AI_DISCOVER_BATCH_SIZE;
-                return Ok((final_summary, out, has_more));
+                return Ok((summary, out, has_more));
             }
 
             if allow_empty && had_structured_array {
-                let final_summary = if summary.is_empty() {
-                    "没有更多了".to_string()
-                } else {
-                    summary
-                };
-                return Ok((final_summary, Vec::new(), false));
+                return Ok((String::new(), Vec::new(), false));
             }
         }
     }
@@ -484,13 +577,12 @@ pub fn parse_ai_smart_search_output_with_exclusions(
     }
 
     if !fallback.is_empty() {
-        let summary = format!("匹配到 {} 部相关作品", fallback.len());
         let has_more = fallback.len() >= MAX_AI_DISCOVER_BATCH_SIZE;
-        return Ok((summary, fallback, has_more));
+        return Ok((String::new(), fallback, has_more));
     }
 
     if allow_empty {
-        return Ok(("没有更多了".to_string(), Vec::new(), false));
+        return Ok((String::new(), Vec::new(), false));
     }
 
     Err(AuvError::Parse(
@@ -821,7 +913,7 @@ pub fn build_ai_discover_user_message(prompt: &str, exclude_titles: &[String]) -
         .collect::<Vec<_>>()
         .join("\n");
     format!(
-        "用户搜片需求：{}\n\n已展示过的片名列表（本次换一批严禁重复返回以下任何一部，也不要返回同部作品的其他译名）：\n{}\n\n若排除上述已展示作品后，已经没有其他真正符合用户需求的真实作品，请直接返回 \"candidates\": [] 且 \"hasMore\": false，严禁强行凑数。",
+        "搜片需求：{}\n\n不可重复片名：\n{}\n\n要求：candidates 严禁包含上述不可重复片名（含同部作品的其他译名）；若不可重复名单之外已无其他真正符合需求的作品，直接返回 \"candidates\": [] 且 \"hasMore\": false，严禁凑数；summary 仅写作品本身的看点与契合原因，严禁出现“排除”“已展示”“换一批”“补充”等字眼。",
         truncated_prompt, numbered
     )
 }
@@ -995,6 +1087,19 @@ mod tests {
             parse_ai_smart_search_output_with_exclusions(raw_with_think, &excluded, true).unwrap();
         assert!(next_cands.is_empty());
         assert!(!next_more);
+
+        assert_eq!(
+            sanitize_ai_summary("排除已展示片单后，跨越解放前后至当代的家庭伦理年代剧"),
+            "跨越解放前后至当代的家庭伦理年代剧"
+        );
+        assert_eq!(
+            sanitize_ai_summary("在排除了前面已展示的9部作品之后，继续为您推荐更多漫威与DC高分超级英雄电影："),
+            "漫威与DC高分超级英雄电影"
+        );
+        assert_eq!(
+            sanitize_ai_summary("根据您的描述，为您推荐以下诺兰执导的硬核太空科幻电影"),
+            "诺兰执导的硬核太空科幻电影"
+        );
     }
 
     #[test]

@@ -508,6 +508,9 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     private val _lanAiSearchStatusText = MutableStateFlow("")
     val lanAiSearchStatusText: StateFlow<String> = _lanAiSearchStatusText.asStateFlow()
 
+    private val _aiResultsPageOpen = MutableStateFlow(false)
+    val aiResultsPageOpen: StateFlow<Boolean> = _aiResultsPageOpen.asStateFlow()
+
     private val _aiSearchPrompt = MutableStateFlow("")
     val aiSearchPrompt: StateFlow<String> = _aiSearchPrompt.asStateFlow()
 
@@ -2815,6 +2818,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 val next = repo.clearAiProviderConfig()
                 _aiVaultStatus.value = next
+                _aiResultsPageOpen.value = false
                 if (_activeTab.value == TvTab.AI) {
                     _activeTab.value = TvTab.HOME
                 }
@@ -2946,11 +2950,24 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
+    fun closeTvAiResultsPage() {
+        aiSearchJob?.cancel()
+        aiSearchJob = null
+        _aiSearchThinking.value = false
+        _aiNextBatchLoading.value = false
+        _aiResultsPageOpen.value = false
+        activeAiLanSeq += 1L
+        repo.updateLanAiSearchStatus(
+            com.auv.core.LanAiSearchStatus(seq = activeAiLanSeq, phase = "idle"),
+        )
+    }
+
     fun clearAiSearch() {
         aiSearchJob?.cancel()
         aiSearchJob = null
         aiSeenTitles.clear()
         aiWaterfallGridState.requestScrollToItem(0)
+        _aiResultsPageOpen.value = false
         _aiSearchPrompt.value = ""
         _aiSearchThinking.value = false
         _aiNextBatchLoading.value = false
@@ -2976,6 +2993,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
         aiSearchJob?.cancel()
         aiSeenTitles.clear()
         aiWaterfallGridState.requestScrollToItem(0)
+        _aiResultsPageOpen.value = true
         _aiSearchPrompt.value = clean
         _aiSearchThinking.value = true
         _aiNextBatchLoading.value = false
@@ -3070,7 +3088,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
                     showBanner("没有更多了")
                 } else {
                     aiSeenTitles.addAll(fresh.map { it.title })
-                    if (aiRes.summary.isNotBlank()) {
+                    if (_aiSearchSummary.value.isBlank() && aiRes.summary.isNotBlank()) {
                         _aiSearchSummary.value = aiRes.summary
                     }
                     if (aiRes.model.isNotBlank()) {

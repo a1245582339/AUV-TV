@@ -681,78 +681,116 @@ const LAN_AI_SEARCH_HTML_TEMPLATE: &str = r#"<!doctype html>
   }
   .status-box.ok { color: #6ee7b7; }
   .status-box.err { color: #fda4af; }
-  .result-card { display: none; }
-  .result-card.visible { display: block; }
-  .result-top {
+  .view-hidden { display: none !important; }
+  .sec-topbar {
     display: flex; align-items: center; justify-content: space-between;
-    gap: 10px; margin-bottom: 10px;
+    gap: 10px; margin-bottom: 12px;
   }
-  .result-head { font-size: 13.5px; color: #bae6fd; font-weight: 600; }
+  .back-btn {
+    background: rgba(30, 41, 59, 0.78); color: #e2e8f0;
+    border: 1px solid rgba(148, 163, 184, 0.25); border-radius: 999px;
+    padding: 6px 13px; font-size: 13px; font-weight: 600; cursor: pointer;
+    white-space: nowrap;
+  }
+  .query-title {
+    flex: 1; min-width: 0; font-size: 14.5px; font-weight: 700; color: #f8fbff;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .reason-box {
+    background: rgba(14, 165, 233, 0.09);
+    border: 1px solid rgba(56, 189, 248, 0.24);
+    border-radius: 14px; padding: 12px 14px; margin-bottom: 12px;
+    font-size: 13.5px; line-height: 1.6; color: #e0f2fe;
+    white-space: normal; word-break: break-word;
+  }
   .next-btn {
     background: rgba(56, 189, 248, 0.16); color: #7dd3fc;
     border: 1px solid rgba(56, 189, 248, 0.35); border-radius: 999px;
-    padding: 5px 12px; font-size: 12px; font-weight: 600; cursor: pointer;
+    padding: 6px 13px; font-size: 12.5px; font-weight: 600; cursor: pointer;
     white-space: nowrap;
   }
   .cand-list { display: flex; flex-direction: column; gap: 8px; }
   .cand-item {
     background: rgba(15, 23, 36, 0.9);
     border: 1px solid rgba(148, 163, 184, 0.2);
-    border-radius: 12px; padding: 10px 12px; cursor: pointer;
+    border-radius: 12px; padding: 11px 13px; cursor: pointer;
     text-align: left; width: 100%; color: #eef4fb;
   }
   .cand-item.active {
     border-color: #38bdf8;
     background: rgba(14, 165, 233, 0.16);
   }
-  .cand-top { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 14px; }
+  .cand-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-weight: 600; font-size: 14px; }
   .cand-tag {
     font-size: 11px; color: #7dd3fc; background: rgba(56,189,248,0.14);
-    padding: 2px 7px; border-radius: 999px; font-weight: 500;
+    padding: 2px 7px; border-radius: 999px; font-weight: 500; flex-shrink: 0;
   }
-  .cand-reason { font-size: 12px; color: #94a7bd; margin-top: 4px; line-height: 1.4; }
 </style>
 </head>
 <body>
 <div class="wrap">
-  <div class="brand">
-    <div class="badge">AI</div>
-    <div>
-      <h1>地道影视 · AI 搜片</h1>
-      <div class="sub">{{DEVICE_NAME}}</div>
+  <div id="inputView">
+    <div class="brand">
+      <div class="badge">AI</div>
+      <div>
+        <h1>地道影视 · AI 搜片</h1>
+        <div class="sub">{{DEVICE_NAME}}</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="prompt-wrap">
+        <textarea id="promptInput" placeholder="输入想看的题材、系列或剧情…"></textarea>
+      </div>
+      <div class="chips">
+        <button type="button" class="chip" onclick="fillExample('超级英雄电影')">超级英雄电影</button>
+        <button type="button" class="chip" onclick="fillExample('时间循环悬疑剧')">时间循环悬疑剧</button>
+        <button type="button" class="chip" onclick="fillExample('高分反转悬疑电影')">高分反转悬疑电影</button>
+        <button type="button" class="chip" onclick="fillExample('治愈系日本动画电影')">治愈系日本动画电影</button>
+      </div>
+      <button id="sendBtn" type="button" class="submit-btn" onclick="submitPrompt()">AI 找片</button>
+      <div id="inputErrBox" class="status-box err"></div>
     </div>
   </div>
 
-  <div class="card">
-    <div class="prompt-wrap">
-      <textarea id="promptInput" placeholder="输入想看的题材、系列或剧情…"></textarea>
-    </div>
-    <div class="chips">
-      <button type="button" class="chip" onclick="fillExample('超级英雄电影')">超级英雄电影</button>
-      <button type="button" class="chip" onclick="fillExample('时间循环悬疑剧')">时间循环悬疑剧</button>
-      <button type="button" class="chip" onclick="fillExample('高分烧脑反转悬疑电影')">高分反转悬疑电影</button>
-      <button type="button" class="chip" onclick="fillExample('治愈系高分日本动画电影')">治愈系日本动画电影</button>
-    </div>
-    <button id="sendBtn" type="button" class="submit-btn" onclick="submitPrompt()">发送到电视</button>
-    <div id="statusBox" class="status-box"></div>
-  </div>
-
-  <div id="resultCard" class="card result-card">
-    <div class="result-top">
-      <div id="resultSummary" class="result-head"></div>
+  <div id="resultView" class="view-hidden">
+    <div class="sec-topbar">
+      <button type="button" class="back-btn" onclick="backToInput()">← 返回</button>
+      <div id="queryTitle" class="query-title"></div>
       <button id="nextBatchBtn" type="button" class="next-btn" onclick="requestNextBatch()">换一批</button>
     </div>
-    <div id="candList" class="cand-list"></div>
+    <div id="reasonBox" class="reason-box view-hidden"></div>
+    <div id="statusBox" class="status-box"></div>
+    <div id="resultCard" class="card view-hidden">
+      <div id="candList" class="cand-list"></div>
+    </div>
   </div>
 </div>
 
 <script>
 let pollTimer = null;
+let forceInputMode = false;
 
 function fillExample(text) {
   const el = document.getElementById('promptInput');
   el.value = text;
   el.focus();
+}
+
+function backToInput() {
+  forceInputMode = true;
+  stopPolling();
+  document.getElementById('resultView').className = 'view-hidden';
+  document.getElementById('inputView').className = '';
+}
+
+function showResultView(promptText) {
+  forceInputMode = false;
+  document.getElementById('inputView').className = 'view-hidden';
+  document.getElementById('resultView').className = '';
+  if (promptText) {
+    document.getElementById('queryTitle').textContent = promptText;
+  }
 }
 
 function escapeHtml(s) {
@@ -808,14 +846,22 @@ async function requestNextBatch() {
 }
 
 function renderStatus(data) {
-  const st = document.getElementById('statusBox');
-  const card = document.getElementById('resultCard');
-  const sum = document.getElementById('resultSummary');
-  const list = document.getElementById('candList');
-  if (!data || data.phase === 'idle') {
-    card.className = 'card result-card';
+  if (!data || data.phase === 'idle' || forceInputMode) {
     return;
   }
+  showResultView(data.prompt || '');
+  const st = document.getElementById('statusBox');
+  const card = document.getElementById('resultCard');
+  const reasonBox = document.getElementById('reasonBox');
+  const list = document.getElementById('candList');
+
+  if (data.summary) {
+    reasonBox.textContent = data.summary;
+    reasonBox.className = 'reason-box';
+  } else {
+    reasonBox.className = 'reason-box view-hidden';
+  }
+
   if (data.phase === 'thinking') {
     st.className = 'status-box';
     st.textContent = '正在找片…';
@@ -832,12 +878,11 @@ function renderStatus(data) {
     st.textContent = data.noMoreNotice ? '没有更多了' : '';
     const cands = Array.isArray(data.candidates) ? data.candidates : [];
     if (cands.length === 0) {
-      card.className = 'card result-card';
+      card.className = 'card view-hidden';
       stopPolling();
       return;
     }
-    card.className = 'card result-card visible';
-    sum.textContent = data.summary || ('共 ' + cands.length + ' 部');
+    card.className = 'card';
     const selected = data.selectedTitle || '';
     let html = '';
     for (const c of cands) {
@@ -881,16 +926,15 @@ function stopPolling() {
 async function submitPrompt() {
   const input = document.getElementById('promptInput');
   const btn = document.getElementById('sendBtn');
+  const inputErr = document.getElementById('inputErrBox');
   const st = document.getElementById('statusBox');
   const prompt = input.value.trim();
   if (!prompt) {
-    st.className = 'status-box err';
-    st.textContent = '请先输入剧情描述或想看的影片特征';
+    inputErr.textContent = '请输入搜片描述';
     return;
   }
+  inputErr.textContent = '';
   btn.disabled = true;
-  st.className = 'status-box';
-  st.textContent = '正在同步到电视…';
   try {
     const res = await fetch('/api/ai-search', {
       method: 'POST',
@@ -899,17 +943,18 @@ async function submitPrompt() {
     });
     const data = await res.json();
     if (!res.ok || !data.ok) {
-      st.className = 'status-box err';
-      st.textContent = data.message || '发送失败，请重试';
+      inputErr.textContent = data.message || '发送失败，请重试';
       return;
     }
+    document.getElementById('reasonBox').className = 'reason-box view-hidden';
+    document.getElementById('resultCard').className = 'card view-hidden';
+    showResultView(prompt);
     st.className = 'status-box';
-    st.textContent = '已同步到电视，AI 正在分析片单…';
+    st.textContent = '正在找片…';
     startPolling();
     await refreshStatus();
   } catch (e) {
-    st.className = 'status-box err';
-    st.textContent = '连接电视失败，请确认手机与电视处于同一 Wi-Fi';
+    inputErr.textContent = '连接电视失败，请确认手机与电视处于同一 Wi-Fi';
   } finally {
     btn.disabled = false;
   }

@@ -419,12 +419,6 @@ fun TvOfflineCacheStage(
                     Icon(Icons.Rounded.FolderOff, null, tint = TvCinema.TextMuted, modifier = Modifier.size(56.dp))
                     Spacer(Modifier.height(14.dp))
                     Text("暂无离线缓存", color = TvCinema.TextPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        "播放时按遥控器上键选择「缓存剧集」即可离线观看",
-                        color = TvCinema.TextMuted,
-                        fontSize = 14.sp,
-                    )
                 }
             }
         } else {

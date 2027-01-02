@@ -422,7 +422,6 @@ export const OfflineCacheManagerSection: React.FC<OfflineCacheManagerSectionProp
         <div className="tv-offline-cache-empty" data-testid="offline-cache-empty">
           <FolderOpen size={28} aria-hidden="true" />
           <strong>暂无离线缓存</strong>
-          <span>在播放页点击「缓存」即可离线观看</span>
         </div>
       ) : (
         <div className="tv-offline-cache-body">

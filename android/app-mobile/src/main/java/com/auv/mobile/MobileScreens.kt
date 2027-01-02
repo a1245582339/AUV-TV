@@ -281,6 +281,7 @@ fun MobileRootScreen(vm: MobileViewModel) {
     val pan123Error by vm.pan123LoginError.collectAsState()
     val relayTitle by vm.relayResolvingTitle.collectAsState()
     val aiVaultStatus by vm.aiVaultStatus.collectAsState()
+    val aiResultsOpen by vm.aiResultsPageOpen.collectAsState()
     val dockTabs = remember(aiVaultStatus.configured) {
         resolveMobileDockTabs(aiVaultStatus.configured)
     }
@@ -462,13 +463,17 @@ fun MobileRootScreen(vm: MobileViewModel) {
                     }
                 }
 
+                val hidePrimaryDock =
+                    activeTab == MobileTab.HISTORY || (activeTab == MobileTab.AI && aiResultsOpen)
                 if (isTablet) {
                     Row(modifier = Modifier.fillMaxSize()) {
-                        TabletSideDock(
-                            tabs = dockTabs,
-                            activeTab = activeTab,
-                            onSelect = { vm.selectTab(it) },
-                        )
+                        if (!hidePrimaryDock) {
+                            TabletSideDock(
+                                tabs = dockTabs,
+                                activeTab = activeTab,
+                                onSelect = { vm.selectTab(it) },
+                            )
+                        }
                         contentBody(Modifier.weight(1f).fillMaxHeight())
                     }
                 } else {
@@ -479,7 +484,7 @@ fun MobileRootScreen(vm: MobileViewModel) {
                                 .fillMaxSize()
                                 .haze(state = dockHazeState),
                         )
-                        if (activeTab != MobileTab.HISTORY) {
+                        if (!hidePrimaryDock) {
                             PhoneBottomDock(
                                 tabs = dockTabs,
                                 activeTab = activeTab,

@@ -708,7 +708,6 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
               </span>
               <div className="tv-setting-info">
                 <strong>自定义代理节点</strong>
-                <span>留空使用默认线路</span>
               </div>
             </div>
             <input
@@ -1136,11 +1135,11 @@ export const CloudSettingsView: React.FC<CloudSettingsViewProps> = ({
               </span>
               <div className="tv-setting-info">
                 <strong>页面缓存与记录清理</strong>
-                <span>
-                  {cacheStats.entries > 0
-                    ? `已缓存 ${cacheStats.entries} 项页面数据（约 ${Math.max(1, Math.round(cacheStats.bytes / 1024))} KB），不影响离线缓存视频`
-                    : '清空页面缓存、搜索与观看记录（不影响离线缓存视频）'}
-                </span>
+                {cacheStats.entries > 0 && (
+                  <span>
+                    已缓存 {cacheStats.entries} 项（约 {Math.max(1, Math.round(cacheStats.bytes / 1024))} KB）
+                  </span>
+                )}
               </div>
             </div>
             <div className="tv-row-btns">

@@ -165,6 +165,13 @@ export function buildUrlForRoute(route: Partial<AppRoute> & { view: AppRouteView
     return `/search${suffix}`;
   }
 
+  if (route.view === 'ai') {
+    const qs = new URLSearchParams();
+    if (route.searchQuery) qs.set('q', route.searchQuery);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return `/ai${suffix}`;
+  }
+
   if (route.view === 'admin') {
     return '/admin';
   }

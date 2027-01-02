@@ -34,18 +34,17 @@ export const AI_SEARCH_EXAMPLE_PROMPTS: string[] = [
   '治愈系日本动画电影',
 ];
 
-const AI_SMART_SEARCH_SYSTEM_PROMPT = `你是影视片单推荐与检索助手，负责根据用户的剧情记忆、场景描述、角色特征、系列名称或观影偏好，返回真实存在的电影、剧集、动漫、综艺或纪录片作品卡片。
+const AI_SMART_SEARCH_SYSTEM_PROMPT = `你是影视片单推荐与检索助手，负责根据用户的剧情记忆、场景描述、角色特征、系列名称或观影偏好，返回真实存在的电影、剧集、动漫、综艺或纪录片。
 
 请严格只输出一个合法的 JSON 对象（不要输出 Markdown 代码块，不要输出额外解释文字），格式如下：
 {
-  "summary": "简短总结本次匹配或推荐结果（12~36字）",
+  "summary": "推荐原因：直接点明这批作品与用户需求契合的共同看点、时代背景、叙事风格或核心设定（一两句自然完整的话，严禁出现“排除已展示”“换一批”“根据您的描述”“为您推荐”“匹配到”“以下是”等流程说明或客套话）",
   "hasMore": true,
   "candidates": [
     {
       "title": "标准中文影视片名",
       "year": "四位年份如2012，不确定填空字符串",
-      "category": "电影/剧集/动漫/综艺/纪录片",
-      "reason": "一句话说明推荐理由或与描述的契合点（15~42字）"
+      "category": "电影/剧集/动漫/综艺/纪录片"
     }
   ]
 }
@@ -53,9 +52,10 @@ const AI_SMART_SEARCH_SYSTEM_PROMPT = `你是影视片单推荐与检索助手�
 核心规则（必须严格遵守）：
 1. 每次最多返回 9 部真实影视作品（0 <= candidates.length <= 9），按契合度从高到低排列，严禁虚构不存在的作品。
 2. 明确数量或特定作品查询（严禁凑数）：若用户明确指定了某一部具体作品或固定数量的系列（例如"复仇者联盟前四部"、"指环王三部曲"、或指向唯一一部剧的剧情），只返回真正符合要求的那几部（例如"复仇者联盟前四部"只返回前 4 部），严禁塞入其他续作或无关作品凑满 9 部，且必须将 "hasMore" 设为 false。
-3. 开放式题材或类型推荐：若用户搜索的是开放式题材（例如"超级英雄电影"、"高分悬疑反转电影"、"跨越年代的家庭伦理剧"），当符合条件的作品充足时优先返回满 9 部代表作；若除本次返回的 9 部外仍有其他符合条件的作品，将 "hasMore" 设为 true，否则设为 false。
-4. 换一批排重：若用户消息中附带了「已展示过的片名列表」，本次返回的 candidates 必须严格排除其中所有作品（含同名及同部作品的不同译名）。若排除后已没有其他真正符合要求的作品，请直接返回 "candidates": [] 且 "hasMore": false，严禁强行凑数。
-5. title 必须是国内主流影视库收录的纯净标准中文片名（如"复仇者联盟"、"开端"、"火星救援"），严禁带书名号《》、引号、年份后缀或多余标点。`;
+3. 开放式题材或类型推荐：若用户搜索的是开放式题材，当符合条件的作品充足时优先返回满 9 部代表作；若除本次返回的 9 部外仍有其他符合条件的作品，将 "hasMore" 设为 true，否则设为 false。
+4. 去重过滤：若用户消息中提供了「不可重复片名」，本次 candidates 必须严格避开其中所有作品（含同名及同部作品的不同译名）。若过滤后已无其他真正符合要求的作品，请直接返回 "candidates": [] 且 "hasMore": false，严禁强行凑数。
+5. summary 仅写作品本身的看点与推荐原因，严禁提及“排除”“已展示”“换一批”“补充”“为您推荐”“根据描述”等过程字眼。
+6. title 必须是国内主流影视库收录的纯净标准中文片名（如"复仇者联盟"、"开端"、"火星救援"），严禁带书名号《》、引号、年份后缀或多余标点。`;
 
 const MOBILE_DOUBAN_UA =
   'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1';
@@ -225,6 +225,36 @@ function normalizeCandidateRecord(raw: unknown): AiSmartSearchCandidate | null {
   };
 }
 
+export function sanitizeAiSummary(raw: string): string {
+  let s = (raw || '').trim().replace(/\s+/g, ' ');
+  if (!s) return '';
+
+  for (let i = 0; i < 4; i += 1) {
+    const next = s
+      .replace(
+        /^(?:在|已)?(?:排除|剔除|过滤|跳过|避开)[^，,。；;：:]{0,36}[，,；;：:\s]*/u,
+        ''
+      )
+      .replace(/^(?:本次)?换一批(?:之?后)?[，,；;：:\s]*/u, '')
+      .replace(
+        /^(?:根据|按照|结合)(?:您|你|用户)(?:输入|提供|给出)?的?(?:描述|需求|要求|提示|条件|偏好)[^，,。；;：:]{0,20}[，,；;：:\s]*/u,
+        ''
+      )
+      .replace(
+        /^(?:继续|再次|补充|另外|新)?(?:为您|为你|给您|给你)(?:精选|推荐|挑选|整理|带来|送上|提供|筛选)(?:了|出)?(?:以下)?(?:\s*\d+\s*部)?(?:\s*(?:其他|更多|新的|同类型))?\s*/u,
+        ''
+      )
+      .replace(/^以下是(?:为您|为你)?(?:推荐|精选|筛选)?的?\s*/u, '')
+      .trim();
+    if (next === s) break;
+    s = next;
+  }
+
+  s = s.replace(/[：:;；,，]+$/u, '').trim();
+  if (!s || s === '没有更多了') return '';
+  return s.slice(0, 300);
+}
+
 export function parseAiSmartSearchOutput(
   rawText: string,
   options: { excludeTitles?: string[]; allowEmpty?: boolean } = {}
@@ -269,7 +299,7 @@ export function parseAiSmartSearchOutput(
       } else if (parsed && typeof parsed === 'object') {
         const obj = parsed as Record<string, unknown>;
         if (typeof obj.summary === 'string') {
-          summary = obj.summary.trim().slice(0, 120);
+          summary = sanitizeAiSummary(obj.summary);
         }
         if (typeof obj.hasMore === 'boolean') {
           explicitHasMore = obj.hasMore;
@@ -293,7 +323,7 @@ export function parseAiSmartSearchOutput(
       if (out.length > 0) {
         const hasMore = (explicitHasMore ?? true) && out.length >= MAX_AI_DISCOVER_BATCH_SIZE;
         return {
-          summary: summary || `匹配到 ${out.length} 部相关作品`,
+          summary,
           candidates: out,
           hasMore,
         };
@@ -301,7 +331,7 @@ export function parseAiSmartSearchOutput(
 
       if (allowEmpty && hadStructuredArray) {
         return {
-          summary: summary || '没有更多了',
+          summary: '',
           candidates: [],
           hasMore: false,
         };
@@ -336,7 +366,7 @@ export function parseAiSmartSearchOutput(
 
   if (fallbackList.length > 0) {
     return {
-      summary: `匹配到 ${fallbackList.length} 部相关作品`,
+      summary: '',
       candidates: fallbackList,
       hasMore: fallbackList.length >= MAX_AI_DISCOVER_BATCH_SIZE,
     };
@@ -344,7 +374,7 @@ export function parseAiSmartSearchOutput(
 
   if (allowEmpty) {
     return {
-      summary: '没有更多了',
+      summary: '',
       candidates: [],
       hasMore: false,
     };
@@ -567,7 +597,7 @@ export function buildAiDiscoverUserMessage(prompt: string, excludeTitles: string
     return truncatedPrompt;
   }
   const numbered = cleanExcludes.map((t, idx) => `${idx + 1}. ${t}`).join('\n');
-  return `用户搜片需求：${truncatedPrompt}\n\n已展示过的片名列表（本次换一批严禁重复返回以下任何一部，也不要返回同部作品的其他译名）：\n${numbered}\n\n若排除上述已展示作品后，已经没有其他真正符合用户需求的真实作品，请直接返回 "candidates": [] 且 "hasMore": false，严禁强行凑数。`;
+  return `搜片需求：${truncatedPrompt}\n\n不可重复片名：\n${numbered}\n\n要求：candidates 严禁包含上述不可重复片名（含同部作品的其他译名）；若不可重复名单之外已无其他真正符合需求的作品，直接返回 "candidates": [] 且 "hasMore": false，严禁凑数；summary 仅写作品本身的看点与契合原因，严禁出现“排除”“已展示”“换一批”“补充”等字眼。`;
 }
 
 function extractChatCompletionContent(parsed: Record<string, unknown> | null): string {

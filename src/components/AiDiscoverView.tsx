@@ -1,5 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { Loader2, RefreshCw, Sparkles } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { ChevronLeft, Loader2, RefreshCw, Sparkles } from 'lucide-react';
 import { trackEvent } from '../analytics/posthog';
 import {
   AI_SEARCH_EXAMPLE_PROMPTS,
@@ -7,11 +7,15 @@ import {
   MAX_AI_DISCOVER_BATCH_SIZE,
   normalizeTitleForAiDedup,
   runAiSmartSearch,
+  sanitizeAiSummary,
 } from '../engine/aiSmartSearch';
 import type { VodItem } from '../types/tvbox';
 import { PosterCard } from './PosterCard';
 
 export interface AiDiscoverViewProps {
+  activeQuery?: string;
+  onOpenResults?: (query: string) => void;
+  onBackToInput?: () => void;
   onSelectCandidate: (candidate: AiSmartSearchCandidate) => void;
   onToast?: (msg: string) => void;
 }
@@ -24,6 +28,7 @@ interface AiDiscoverSnapshot {
   seenTitles: string[];
   exhausted: boolean;
   noMoreNotice: boolean;
+  errorMsg: string;
 }
 
 let lastAiDiscoverSnapshot: AiDiscoverSnapshot = {
@@ -34,6 +39,7 @@ let lastAiDiscoverSnapshot: AiDiscoverSnapshot = {
   seenTitles: [],
   exhausted: false,
   noMoreNotice: false,
+  errorMsg: '',
 };
 
 export function resetAiDiscoverMemorySnapshot(): void {
@@ -45,6 +51,7 @@ export function resetAiDiscoverMemorySnapshot(): void {
     seenTitles: [],
     exhausted: false,
     noMoreNotice: false,
+    errorMsg: '',
   };
 }
 
@@ -58,35 +65,72 @@ function candidateToPosterVodItem(cand: AiSmartSearchCandidate, idx: number): Vo
     vod_year: cand.year || undefined,
     vod_score: cand.score || undefined,
     siteKey: '__ai_discover__',
-    siteName: cand.category || 'AI 推荐',
+    siteName: cand.category || 'AI',
     isMetaSearch: true,
   };
 }
 
 export const AiDiscoverView: React.FC<AiDiscoverViewProps> = ({
+  activeQuery,
+  onOpenResults,
+  onBackToInput,
   onSelectCandidate,
   onToast,
 }) => {
-  const [prompt, setPrompt] = useState<string>(() => lastAiDiscoverSnapshot.prompt);
+  const isRouterControlled = activeQuery !== undefined && Boolean(onOpenResults);
+  const [internalResultsQuery, setInternalResultsQuery] = useState<string>(() =>
+    !isRouterControlled && lastAiDiscoverSnapshot.candidates.length > 0
+      ? lastAiDiscoverSnapshot.prompt
+      : ''
+  );
+
+  const effectiveResultsQuery = (
+    isRouterControlled ? activeQuery || '' : internalResultsQuery
+  ).trim();
+
+  const [inputDraft, setInputDraft] = useState<string>(
+    () => effectiveResultsQuery || lastAiDiscoverSnapshot.prompt
+  );
   const [thinking, setThinking] = useState<boolean>(false);
   const [loadingNextBatch, setLoadingNextBatch] = useState<boolean>(false);
-  const [errorMsg, setErrorMsg] = useState<string>('');
-  const [summary, setSummary] = useState<string>(() => lastAiDiscoverSnapshot.summary);
-  const [usedModel, setUsedModel] = useState<string>(() => lastAiDiscoverSnapshot.model);
-  const [candidates, setCandidates] = useState<AiSmartSearchCandidate[]>(
-    () => lastAiDiscoverSnapshot.candidates
+  const [errorMsg, setErrorMsg] = useState<string>(() =>
+    effectiveResultsQuery && lastAiDiscoverSnapshot.prompt === effectiveResultsQuery
+      ? lastAiDiscoverSnapshot.errorMsg
+      : ''
   );
-  const [seenTitles, setSeenTitles] = useState<string[]>(
-    () => lastAiDiscoverSnapshot.seenTitles
+  const [summary, setSummary] = useState<string>(() =>
+    effectiveResultsQuery && lastAiDiscoverSnapshot.prompt === effectiveResultsQuery
+      ? lastAiDiscoverSnapshot.summary
+      : ''
   );
-  const [exhausted, setExhausted] = useState<boolean>(
-    () => lastAiDiscoverSnapshot.exhausted
+  const [usedModel, setUsedModel] = useState<string>(() =>
+    effectiveResultsQuery && lastAiDiscoverSnapshot.prompt === effectiveResultsQuery
+      ? lastAiDiscoverSnapshot.model
+      : ''
   );
-  const [noMoreNotice, setNoMoreNotice] = useState<boolean>(
-    () => lastAiDiscoverSnapshot.noMoreNotice
+  const [candidates, setCandidates] = useState<AiSmartSearchCandidate[]>(() =>
+    effectiveResultsQuery && lastAiDiscoverSnapshot.prompt === effectiveResultsQuery
+      ? lastAiDiscoverSnapshot.candidates
+      : []
+  );
+  const [seenTitles, setSeenTitles] = useState<string[]>(() =>
+    effectiveResultsQuery && lastAiDiscoverSnapshot.prompt === effectiveResultsQuery
+      ? lastAiDiscoverSnapshot.seenTitles
+      : []
+  );
+  const [exhausted, setExhausted] = useState<boolean>(() =>
+    effectiveResultsQuery && lastAiDiscoverSnapshot.prompt === effectiveResultsQuery
+      ? lastAiDiscoverSnapshot.exhausted
+      : false
+  );
+  const [noMoreNotice, setNoMoreNotice] = useState<boolean>(() =>
+    effectiveResultsQuery && lastAiDiscoverSnapshot.prompt === effectiveResultsQuery
+      ? lastAiDiscoverSnapshot.noMoreNotice
+      : false
   );
 
   const abortRef = useRef<AbortController | null>(null);
+  const executingQueryRef = useRef<string>('');
 
   useEffect(() => {
     return () => {
@@ -94,15 +138,16 @@ export const AiDiscoverView: React.FC<AiDiscoverViewProps> = ({
     };
   }, []);
 
-  const executePrompt = async (rawText: string) => {
+  const executePrompt = useCallback(async (rawText: string) => {
     const clean = rawText.trim();
     if (!clean) return;
 
     abortRef.current?.abort();
     const ac = new AbortController();
     abortRef.current = ac;
+    executingQueryRef.current = clean;
 
-    setPrompt(clean);
+    setInputDraft(clean);
     setErrorMsg('');
     setThinking(true);
     setLoadingNextBatch(false);
@@ -127,8 +172,9 @@ export const AiDiscoverView: React.FC<AiDiscoverViewProps> = ({
       const batch = aiRes.candidates.slice(0, MAX_AI_DISCOVER_BATCH_SIZE);
       const nextSeen = batch.map((c) => c.title);
       const isExhausted = !aiRes.hasMore || batch.length < MAX_AI_DISCOVER_BATCH_SIZE;
+      const cleanReason = sanitizeAiSummary(aiRes.summary);
 
-      setSummary(aiRes.summary);
+      setSummary(cleanReason);
       setUsedModel(aiRes.model);
       setCandidates(batch);
       setSeenTitles(nextSeen);
@@ -137,28 +183,105 @@ export const AiDiscoverView: React.FC<AiDiscoverViewProps> = ({
 
       lastAiDiscoverSnapshot = {
         prompt: clean,
-        summary: aiRes.summary,
+        summary: cleanReason,
         model: aiRes.model,
         candidates: batch,
         seenTitles: nextSeen,
         exhausted: isExhausted,
         noMoreNotice: false,
+        errorMsg: '',
       };
     } catch (err) {
       if (ac.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
         return;
       }
-      setErrorMsg(err instanceof Error ? err.message : 'AI 搜片请求失败，请稍后重试');
+      const msg = err instanceof Error ? err.message : '请求失败，请稍后重试';
+      setErrorMsg(msg);
+      lastAiDiscoverSnapshot = {
+        prompt: clean,
+        summary: '',
+        model: '',
+        candidates: [],
+        seenTitles: [],
+        exhausted: false,
+        noMoreNotice: false,
+        errorMsg: msg,
+      };
     } finally {
       if (!ac.signal.aborted) {
         setThinking(false);
+        executingQueryRef.current = '';
       }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!effectiveResultsQuery) {
+      abortRef.current?.abort();
+      executingQueryRef.current = '';
+      setThinking(false);
+      setLoadingNextBatch(false);
+      return;
+    }
+
+    if (
+      lastAiDiscoverSnapshot.prompt === effectiveResultsQuery &&
+      (lastAiDiscoverSnapshot.candidates.length > 0 || Boolean(lastAiDiscoverSnapshot.errorMsg))
+    ) {
+      setInputDraft(effectiveResultsQuery);
+      setSummary(lastAiDiscoverSnapshot.summary);
+      setUsedModel(lastAiDiscoverSnapshot.model);
+      setCandidates(lastAiDiscoverSnapshot.candidates);
+      setSeenTitles(lastAiDiscoverSnapshot.seenTitles);
+      setExhausted(lastAiDiscoverSnapshot.exhausted);
+      setNoMoreNotice(lastAiDiscoverSnapshot.noMoreNotice);
+      setErrorMsg(lastAiDiscoverSnapshot.errorMsg);
+      setThinking(false);
+      return;
+    }
+
+    if (executingQueryRef.current === effectiveResultsQuery) {
+      return;
+    }
+
+    void executePrompt(effectiveResultsQuery);
+  }, [effectiveResultsQuery, executePrompt]);
+
+  const handleOpenSecondaryResults = (rawText: string) => {
+    const clean = rawText.trim();
+    if (!clean) return;
+    setInputDraft(clean);
+    resetAiDiscoverMemorySnapshot();
+    lastAiDiscoverSnapshot.prompt = clean;
+
+    if (isRouterControlled && onOpenResults) {
+      if (effectiveResultsQuery === clean) {
+        void executePrompt(clean);
+      } else {
+        onOpenResults(clean);
+      }
+    } else if (internalResultsQuery === clean) {
+      void executePrompt(clean);
+    } else {
+      setInternalResultsQuery(clean);
+    }
+  };
+
+  const handleBackToPrimary = () => {
+    abortRef.current?.abort();
+    executingQueryRef.current = '';
+    setThinking(false);
+    setLoadingNextBatch(false);
+    if (isRouterControlled && onBackToInput) {
+      onBackToInput();
+    } else {
+      setInternalResultsQuery('');
     }
   };
 
   const handleNextBatch = async () => {
     if (thinking || loadingNextBatch) return;
-    const activePrompt = prompt.trim();
+    const activePrompt = effectiveResultsQuery;
     if (!activePrompt || candidates.length === 0) return;
 
     if (exhausted) {
@@ -211,8 +334,10 @@ export const AiDiscoverView: React.FC<AiDiscoverViewProps> = ({
 
       const nextSeen = [...seenTitles, ...freshBatch.map((c) => c.title)];
       const isExhausted = !aiRes.hasMore || freshBatch.length < MAX_AI_DISCOVER_BATCH_SIZE;
+      // Preserve Batch 1's recommendation reason across "换一批" — never overwrite it!
+      const lockedSummary = summary || sanitizeAiSummary(aiRes.summary);
 
-      setSummary(aiRes.summary || summary);
+      setSummary(lockedSummary);
       setUsedModel(aiRes.model || usedModel);
       setCandidates(freshBatch);
       setSeenTitles(nextSeen);
@@ -221,12 +346,13 @@ export const AiDiscoverView: React.FC<AiDiscoverViewProps> = ({
 
       lastAiDiscoverSnapshot = {
         prompt: activePrompt,
-        summary: aiRes.summary || summary,
+        summary: lockedSummary,
         model: aiRes.model || usedModel,
         candidates: freshBatch,
         seenTitles: nextSeen,
         exhausted: isExhausted,
         noMoreNotice: false,
+        errorMsg: '',
       };
     } catch (err) {
       if (ac.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
@@ -240,161 +366,172 @@ export const AiDiscoverView: React.FC<AiDiscoverViewProps> = ({
     }
   };
 
-  const handleClear = () => {
-    abortRef.current?.abort();
-    setThinking(false);
-    setLoadingNextBatch(false);
-    setPrompt('');
-    setErrorMsg('');
-    setSummary('');
-    setUsedModel('');
-    setCandidates([]);
-    setSeenTitles([]);
-    setExhausted(false);
-    setNoMoreNotice(false);
+  const handleClearDraft = () => {
+    setInputDraft('');
     resetAiDiscoverMemorySnapshot();
   };
 
-  return (
-    <section className="tv-search-page tv-ai-discover-page" data-testid="ai-discover-view">
-      <div className="tv-search-header-card">
-        <form
-          className="tv-ai-search-form"
-          onSubmit={(e) => {
-            e.preventDefault();
-            void executePrompt(prompt);
-          }}
-        >
-          <div className="tv-ai-textarea-wrap">
-            <textarea
-              className="tv-text-input tv-ai-search-textarea"
-              data-testid="ai-search-input"
-              rows={2}
-              placeholder="输入想看的题材、系列或剧情…"
-              value={prompt}
-              onChange={(e) => setPrompt(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey) {
-                  e.preventDefault();
-                  void executePrompt(prompt);
-                }
-              }}
-            />
-            {prompt && (
-              <button
-                type="button"
-                className="tv-ai-clear-btn"
-                data-testid="ai-search-clear-btn"
-                onClick={handleClear}
-                aria-label="清空"
-              >
-                ✕
-              </button>
-            )}
+  // Level 1: Primary Input Page
+  if (!effectiveResultsQuery) {
+    return (
+      <section className="tv-ai-entry-stage" data-testid="ai-discover-view">
+        <div className="tv-ai-entry-card">
+          <div className="tv-ai-entry-head">
+            <h1 className="tv-ai-entry-title">AI 找片</h1>
           </div>
 
-          <button
-            type="submit"
-            className="tv-pill-btn is-primary tv-ai-submit-btn"
-            data-testid="ai-search-submit-btn"
-            disabled={thinking || loadingNextBatch || !prompt.trim()}
+          <form
+            className="tv-ai-entry-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              handleOpenSecondaryResults(inputDraft);
+            }}
           >
-            {thinking ? (
-              <>
-                <Loader2 size={15} className="tv-spin-icon" />
-                <span>分析中…</span>
-              </>
-            ) : (
-              <>
+            <div className="tv-ai-textarea-wrap">
+              <textarea
+                className="tv-text-input tv-ai-entry-textarea"
+                data-testid="ai-search-input"
+                rows={3}
+                placeholder="输入想看的题材、系列或剧情…"
+                value={inputDraft}
+                onChange={(e) => setInputDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    handleOpenSecondaryResults(inputDraft);
+                  }
+                }}
+              />
+              {inputDraft && (
+                <button
+                  type="button"
+                  className="tv-ai-clear-btn"
+                  data-testid="ai-search-clear-btn"
+                  onClick={handleClearDraft}
+                  aria-label="清空"
+                >
+                  ✕
+                </button>
+              )}
+            </div>
+
+            <div className="tv-ai-entry-actions">
+              <button
+                type="submit"
+                className="tv-pill-btn is-primary tv-ai-submit-btn"
+                data-testid="ai-search-submit-btn"
+                disabled={!inputDraft.trim()}
+              >
                 <Sparkles size={15} />
                 <span>AI 找片</span>
-              </>
-            )}
-          </button>
-        </form>
+              </button>
+            </div>
+          </form>
 
-        <div className="tv-search-meta-bar">
-          <div className="tv-search-suggestions-inline">
+          <div className="tv-ai-entry-chips">
             {AI_SEARCH_EXAMPLE_PROMPTS.map((sample, idx) => (
               <button
                 key={idx}
                 type="button"
                 className="tv-mini-chip"
                 data-testid={`ai-example-chip-${idx}`}
-                onClick={() => void executePrompt(sample)}
+                onClick={() => handleOpenSecondaryResults(sample)}
               >
                 {sample}
               </button>
             ))}
           </div>
         </div>
+      </section>
+    );
+  }
+
+  // Level 2: Secondary Results Page
+  return (
+    <section
+      className="tv-search-page tv-ai-results-page"
+      data-testid="ai-discover-view"
+    >
+      <div className="tv-ai-results-topbar" data-testid="ai-discover-results-view">
+        <div className="tv-ai-results-head-left">
+          <button
+            type="button"
+            className="tv-pill-btn is-ghost tv-icon-label-btn"
+            data-testid="ai-results-back-btn"
+            onClick={handleBackToPrimary}
+          >
+            <ChevronLeft size={16} />
+            <span>返回</span>
+          </button>
+          <h1 className="tv-ai-results-title" title={effectiveResultsQuery}>
+            {effectiveResultsQuery}
+          </h1>
+          {usedModel && <span className="tv-ai-model-tag">{usedModel}</span>}
+        </div>
+
+        <div className="tv-ai-waterfall-actions">
+          {noMoreNotice && (
+            <span className="tv-ai-no-more-pill" data-testid="ai-no-more-badge">
+              没有更多了
+            </span>
+          )}
+          {candidates.length > 0 && (
+            <button
+              type="button"
+              className="tv-pill-btn is-subtle tv-icon-label-btn"
+              data-testid="ai-next-batch-btn"
+              disabled={loadingNextBatch || thinking}
+              onClick={() => void handleNextBatch()}
+            >
+              <RefreshCw
+                size={14}
+                className={loadingNextBatch ? 'tv-spin-icon' : ''}
+                aria-hidden="true"
+              />
+              <span>{loadingNextBatch ? '换一批中…' : '换一批'}</span>
+            </button>
+          )}
+        </div>
       </div>
+
+      {summary && (
+        <div className="tv-ai-reason-card" data-testid="ai-reason-banner">
+          <Sparkles size={16} className="tv-ai-sparkle-accent" aria-hidden="true" />
+          <p className="tv-ai-reason-text">{summary}</p>
+        </div>
+      )}
 
       {errorMsg && (
         <div className="tv-ai-error-banner" data-testid="ai-search-error" role="alert">
           <span>{errorMsg}</span>
-          {prompt.trim() && (
-            <button
-              type="button"
-              className="tv-pill-btn is-subtle"
-              onClick={() => void executePrompt(prompt)}
-            >
-              重试
-            </button>
-          )}
+          <button
+            type="button"
+            className="tv-pill-btn is-subtle"
+            onClick={() => void executePrompt(effectiveResultsQuery)}
+          >
+            重试
+          </button>
         </div>
       )}
 
       {candidates.length > 0 && (
-        <>
-          <div className="tv-ai-waterfall-toolbar" data-testid="ai-waterfall-toolbar">
-            <div className="tv-ai-summary-line">
-              <Sparkles size={15} className="tv-ai-sparkle-accent" />
-              <span>{summary}</span>
-              {usedModel && <span className="tv-ai-model-tag">{usedModel}</span>}
+        <div
+          className="tv-poster-grid tv-ai-waterfall-grid"
+          data-testid="ai-waterfall-grid"
+        >
+          {candidates.map((cand, idx) => (
+            <div
+              key={`${cand.title}-${idx}`}
+              className="tv-ai-waterfall-item"
+              data-testid={`ai-waterfall-card-${cand.title}`}
+            >
+              <PosterCard
+                item={candidateToPosterVodItem(cand, idx)}
+                onSelect={() => onSelectCandidate(cand)}
+              />
             </div>
-
-            <div className="tv-ai-waterfall-actions">
-              {noMoreNotice && (
-                <span className="tv-ai-no-more-pill" data-testid="ai-no-more-badge">
-                  没有更多了
-                </span>
-              )}
-              <button
-                type="button"
-                className="tv-pill-btn is-subtle tv-icon-label-btn"
-                data-testid="ai-next-batch-btn"
-                disabled={loadingNextBatch || thinking}
-                onClick={() => void handleNextBatch()}
-              >
-                <RefreshCw
-                  size={14}
-                  className={loadingNextBatch ? 'tv-spin-icon' : ''}
-                  aria-hidden="true"
-                />
-                <span>{loadingNextBatch ? '换一批中…' : '换一批'}</span>
-              </button>
-            </div>
-          </div>
-
-          <div
-            className="tv-poster-grid tv-ai-waterfall-grid"
-            data-testid="ai-waterfall-grid"
-          >
-            {candidates.map((cand, idx) => (
-              <div
-                key={`${cand.title}-${idx}`}
-                className="tv-ai-waterfall-item"
-                data-testid={`ai-waterfall-card-${cand.title}`}
-              >
-                <PosterCard
-                  item={candidateToPosterVodItem(cand, idx)}
-                  onSelect={() => onSelectCandidate(cand)}
-                />
-              </div>
-            ))}
-          </div>
-        </>
+          ))}
+        </div>
       )}
 
       {thinking && candidates.length === 0 && (

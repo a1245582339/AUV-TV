@@ -17,10 +17,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Refresh
@@ -69,7 +71,7 @@ private fun tvAiCandidateToVodItem(cand: AiSmartSearchCandidate, index: Int): Vo
         vodYear = cand.year.takeIf { it.isNotBlank() },
         vodScore = cand.score.takeIf { it.isNotBlank() },
         siteKey = "__ai_discover__",
-        siteName = cand.category.ifBlank { "AI 推荐" },
+        siteName = cand.category.ifBlank { "AI" },
         isMetaSearch = true,
     )
 }
@@ -78,6 +80,7 @@ private fun tvAiCandidateToVodItem(cand: AiSmartSearchCandidate, index: Int): Vo
 internal fun TvAiDiscoverStage(vm: TvViewModel) {
     val lanInfo by vm.lanAiSearchInfo.collectAsState()
     val lanStatusText by vm.lanAiSearchStatusText.collectAsState()
+    val resultsPageOpen by vm.aiResultsPageOpen.collectAsState()
     val prompt by vm.aiSearchPrompt.collectAsState()
     val thinking by vm.aiSearchThinking.collectAsState()
     val nextBatchLoading by vm.aiNextBatchLoading.collectAsState()
@@ -94,15 +97,8 @@ internal fun TvAiDiscoverStage(vm: TvViewModel) {
         }
     }
 
-    BackHandler(
-        enabled = candidates.isNotEmpty() || prompt.isNotBlank() || thinking,
-    ) {
-        vm.clearAiSearch()
-    }
-
-    Column(modifier = Modifier.fillMaxSize()) {
-        val hasActiveQuery = prompt.isNotBlank() || thinking || candidates.isNotEmpty() || errorMsg != null
-        if (!hasActiveQuery) {
+    if (!resultsPageOpen) {
+        Column(modifier = Modifier.fillMaxSize()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -127,19 +123,28 @@ internal fun TvAiDiscoverStage(vm: TvViewModel) {
                     .fillMaxWidth()
                     .padding(horizontal = 44.dp),
             )
-        } else {
-            TvAiWaterfallHeaderBar(
+        }
+    } else {
+        BackHandler {
+            vm.closeTvAiResultsPage()
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(top = 24.dp),
+        ) {
+            TvAiResultsSecondaryTopBar(
                 lanInfo = lanInfo,
                 prompt = prompt,
-                summary = summary,
                 usedModel = usedModel,
                 thinking = thinking,
                 nextBatchLoading = nextBatchLoading,
                 noMoreNotice = noMoreNotice,
                 errorMsg = errorMsg,
                 hasCandidates = candidates.isNotEmpty(),
+                onBack = { vm.closeTvAiResultsPage() },
                 onNextBatch = { vm.requestTvAiNextBatch() },
-                onResetToQr = { vm.clearAiSearch() },
                 onRetry = { vm.runTvAiSmartSearch(prompt) },
             )
 
@@ -155,12 +160,18 @@ internal fun TvAiDiscoverStage(vm: TvViewModel) {
                     contentPadding = PaddingValues(
                         start = 44.dp,
                         end = 44.dp,
-                        top = 6.dp,
+                        top = 4.dp,
                         bottom = 36.dp,
                     ),
                     horizontalArrangement = Arrangement.spacedBy(18.dp),
                     verticalArrangement = Arrangement.spacedBy(20.dp),
                 ) {
+                    if (summary.isNotBlank()) {
+                        item(key = "tv_ai_reason_banner", span = { GridItemSpan(maxLineSpan) }) {
+                            TvAiRecommendationReasonCard(reasonText = summary)
+                        }
+                    }
+
                     itemsIndexed(
                         items = candidates,
                         key = { idx, cand -> "tv_ai_card_${cand.title}_$idx" },
@@ -206,13 +217,44 @@ internal fun TvAiDiscoverStage(vm: TvViewModel) {
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = errorMsg ?: "暂未匹配到相关作品，请换一种描述重试",
-                        color = TvCinema.TextMuted,
+                        text = errorMsg ?: "暂未找到相关作品",
+                        color = if (errorMsg != null) TvCinema.Danger else TvCinema.TextMuted,
                         fontSize = 15.sp,
                     )
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun TvAiRecommendationReasonCard(reasonText: String) {
+    val shape = RoundedCornerShape(16.dp)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(TvCinema.AccentCyan.copy(alpha = 0.11f))
+            .border(0.85.dp, TvCinema.AccentCyanBorder, shape)
+            .padding(horizontal = 18.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.Top,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.AutoAwesome,
+            contentDescription = null,
+            tint = TvCinema.AccentCyan,
+            modifier = Modifier
+                .padding(top = 2.dp)
+                .size(17.dp),
+        )
+        Text(
+            text = reasonText,
+            color = TvCinema.TextPrimary,
+            fontSize = 13.5.sp,
+            lineHeight = 20.5.sp,
+            modifier = Modifier.weight(1f),
+        )
     }
 }
 
@@ -365,18 +407,17 @@ private fun TvAiQrLandingHero(
 }
 
 @Composable
-private fun TvAiWaterfallHeaderBar(
+private fun TvAiResultsSecondaryTopBar(
     lanInfo: NativeLanPushInfo?,
     prompt: String,
-    summary: String,
     usedModel: String,
     thinking: Boolean,
     nextBatchLoading: Boolean,
     noMoreNotice: Boolean,
     errorMsg: String?,
     hasCandidates: Boolean,
+    onBack: () -> Unit,
     onNextBatch: () -> Unit,
-    onResetToQr: () -> Unit,
     onRetry: () -> Unit,
 ) {
     Row(
@@ -384,10 +425,82 @@ private fun TvAiWaterfallHeaderBar(
             .fillMaxWidth()
             .padding(horizontal = 44.dp)
             .tvFrostedGlass(RoundedCornerShape(18.dp))
-            .padding(horizontal = 18.dp, vertical = 12.dp),
+            .padding(horizontal = 16.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(16.dp),
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
     ) {
+        TvFocusCard(
+            onClick = onBack,
+            cornerRadius = 999.dp,
+            scaleOnFocus = 1.05f,
+            idleBg = TvCinema.GlassSubtle,
+        ) { focused ->
+            Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                    contentDescription = "返回",
+                    tint = if (focused) TvCinema.AccentCyan else TvCinema.TextPrimary,
+                    modifier = Modifier.size(16.dp),
+                )
+                Text(
+                    text = "返回",
+                    color = if (focused) TvCinema.AccentCyan else TvCinema.TextPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = prompt,
+                color = TvCinema.TextPrimary,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            if (usedModel.isNotBlank()) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(TvCinema.GlassSubtle)
+                        .border(0.7.dp, TvCinema.GlassBorder, RoundedCornerShape(999.dp))
+                        .padding(horizontal = 9.dp, vertical = 3.dp),
+                ) {
+                    Text(
+                        text = usedModel,
+                        color = TvCinema.TextMuted,
+                        fontSize = 11.sp,
+                    )
+                }
+            }
+            if (noMoreNotice) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(TvCinema.GlassSubtle)
+                        .border(0.7.dp, TvCinema.GlassBorder, RoundedCornerShape(999.dp))
+                        .padding(horizontal = 10.dp, vertical = 3.dp),
+                ) {
+                    Text(
+                        text = "没有更多了",
+                        color = TvCinema.TextSecondary,
+                        fontSize = 11.5.sp,
+                    )
+                }
+            }
+        }
+
         val url = lanInfo?.url.orEmpty()
         val miniQr = remember(url) {
             if (url.isNotBlank()) QrCodeBitmap.generate(url, 160) else null
@@ -395,69 +508,17 @@ private fun TvAiWaterfallHeaderBar(
         if (miniQr != null) {
             Box(
                 modifier = Modifier
-                    .size(54.dp)
-                    .clip(RoundedCornerShape(10.dp))
+                    .size(44.dp)
+                    .clip(RoundedCornerShape(8.dp))
                     .background(Color.White)
-                    .padding(4.dp),
+                    .padding(3.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Image(
                     bitmap = miniQr.asImageBitmap(),
-                    contentDescription = "继续扫码换词",
+                    contentDescription = "扫码换词",
                     modifier = Modifier.fillMaxSize(),
                 )
-            }
-        }
-
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(3.dp),
-        ) {
-            Text(
-                text = "“$prompt”",
-                color = TvCinema.TextPrimary,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            val statusLine = when {
-                thinking -> "正在找片…"
-                nextBatchLoading -> "换一批中…"
-                errorMsg != null -> errorMsg
-                noMoreNotice -> listOf(summary, "没有更多了").filter { it.isNotBlank() }.joinToString(" · ")
-                else -> summary
-            }
-            if (statusLine.isNotBlank() || usedModel.isNotBlank()) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    if (statusLine.isNotBlank()) {
-                        Text(
-                            text = statusLine,
-                            color = if (errorMsg != null) TvCinema.Danger else TvCinema.AccentCyan,
-                            fontSize = 12.5.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    if (usedModel.isNotBlank()) {
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(TvCinema.GlassSubtle)
-                                .border(0.7.dp, TvCinema.GlassBorder, RoundedCornerShape(999.dp))
-                                .padding(horizontal = 8.dp, vertical = 2.dp),
-                        ) {
-                            Text(
-                                text = usedModel,
-                                color = TvCinema.TextMuted,
-                                fontSize = 11.sp,
-                            )
-                        }
-                    }
-                }
             }
         }
 
@@ -513,32 +574,6 @@ private fun TvAiWaterfallHeaderBar(
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                    )
-                }
-            }
-
-            TvFocusCard(
-                onClick = onResetToQr,
-                cornerRadius = 999.dp,
-                scaleOnFocus = 1.05f,
-                idleBg = TvCinema.GlassSubtle,
-            ) { focused ->
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.QrCode2,
-                        contentDescription = null,
-                        tint = if (focused) TvCinema.AccentCyan else TvCinema.TextSecondary,
-                        modifier = Modifier.size(15.dp),
-                    )
-                    Text(
-                        text = "扫码换词",
-                        color = if (focused) TvCinema.AccentCyan else TvCinema.TextSecondary,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
                     )
                 }
             }
