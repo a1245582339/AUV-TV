@@ -581,6 +581,8 @@ data class NetdiskRemoveDeviceResult(
 // Multi-Device E2EE AI Provider Configuration & Trust-Chain Status
 // =========================================================================
 
+const val MAX_AI_DISCOVER_BATCH_SIZE: Int = 9
+
 enum class AiProviderPresetOption(
     val id: String,
     val label: String,
@@ -703,7 +705,7 @@ enum class AiProviderPresetOption(
     ),
     OLLAMA(
         id = "ollama",
-        label = "Ollama（本地局域网）",
+        label = "Ollama",
         shortLabel = "Ollama",
         defaultBaseUrl = "http://127.0.0.1:11434/v1",
         defaultModel = "qwen3:32b",
@@ -711,7 +713,7 @@ enum class AiProviderPresetOption(
     ),
     CUSTOM(
         id = "custom",
-        label = "自定义（OpenAI 兼容接口）",
+        label = "自定义",
         shortLabel = "自定义",
         defaultBaseUrl = "",
         defaultModel = "",

@@ -23,7 +23,6 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
@@ -41,7 +40,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
@@ -105,17 +103,17 @@ internal fun TvAiSettingsSection(vm: TvViewModel) {
             }
         }
 
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
-                .background(TvCinema.GlassSubtle)
-                .border(0.7.dp, TvCinema.GlassBorder, RoundedCornerShape(14.dp))
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            if (status.configured && status.config != null) {
-                val cfg = status.config!!
+        if (status.configured && status.config != null) {
+            val cfg = status.config!!
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(TvCinema.GlassSubtle)
+                    .border(0.7.dp, TvCinema.GlassBorder, RoundedCornerShape(14.dp))
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
                 Text(
                     text = "${cfg.model} · ${status.maskedApiKey}",
                     color = TvCinema.TextPrimary,
@@ -125,47 +123,12 @@ internal fun TvAiSettingsSection(vm: TvViewModel) {
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = buildString {
-                        append(cfg.baseUrl)
-                        if (syncStatus.isLinked) {
-                            append(" · 已信任 ${status.trustedDeviceCount} 台设备")
-                        }
-                    },
+                    text = cfg.baseUrl,
                     color = TvCinema.TextMuted,
                     fontSize = 11.5.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-            } else {
-                Text(
-                    text = if (syncStatus.isLinked) {
-                        "在手机或电脑保存配置后将自动同步至本机，也可直接手动填写"
-                    } else {
-                        "在「我的设备」关联手机后自动同步密钥，或手动配置"
-                    },
-                    color = TvCinema.TextSecondary,
-                    fontSize = 12.5.sp,
-                )
-            }
-
-            if (status.publicKeyShortId.isNotBlank()) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Key,
-                        contentDescription = null,
-                        tint = TvCinema.AccentCyan,
-                        modifier = Modifier.size(12.dp),
-                    )
-                    Text(
-                        text = "本机指纹 ${status.publicKeyShortId}",
-                        color = TvCinema.TextMuted,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                    )
-                }
             }
         }
 
@@ -417,7 +380,7 @@ private fun TvAiConfigEditDialog(
                     placeholder = {
                         Text(
                             if (initialConfig != null && maskedApiKey.isNotBlank()) {
-                                "已加密保存 ($maskedApiKey)，留空保持不变"
+                                maskedApiKey
                             } else {
                                 preset.placeholderKey
                             },
@@ -527,17 +490,15 @@ private fun TvAiConfigEditDialog(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
-                                    Text(
-                                        text = if (opt.defaultModel.isNotBlank()) {
-                                            "默认旗舰模型 · ${opt.defaultModel}"
-                                        } else {
-                                            "手动填写任意 OpenAI 兼容接口"
-                                        },
-                                        color = TvCinema.TextMuted,
-                                        fontSize = 11.5.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
+                                    if (opt.defaultModel.isNotBlank()) {
+                                        Text(
+                                            text = opt.defaultModel,
+                                            color = TvCinema.TextMuted,
+                                            fontSize = 11.5.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
                                 }
                                 if (active) {
                                     Icon(

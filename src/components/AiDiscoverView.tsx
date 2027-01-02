@@ -270,7 +270,7 @@ export const AiDiscoverView: React.FC<AiDiscoverViewProps> = ({
               className="tv-text-input tv-ai-search-textarea"
               data-testid="ai-search-input"
               rows={2}
-              placeholder="输入想看的题材、系列、剧情片段或心情，例如：超级英雄电影 / 复仇者联盟前四部…"
+              placeholder="输入想看的题材、系列或剧情…"
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
               onKeyDown={(e) => {
@@ -315,7 +315,6 @@ export const AiDiscoverView: React.FC<AiDiscoverViewProps> = ({
 
         <div className="tv-search-meta-bar">
           <div className="tv-search-suggestions-inline">
-            <span className="tv-suggest-label">提示词</span>
             {AI_SEARCH_EXAMPLE_PROMPTS.map((sample, idx) => (
               <button
                 key={idx}
@@ -392,11 +391,6 @@ export const AiDiscoverView: React.FC<AiDiscoverViewProps> = ({
                   item={candidateToPosterVodItem(cand, idx)}
                   onSelect={() => onSelectCandidate(cand)}
                 />
-                {cand.reason && (
-                  <p className="tv-ai-card-reason" title={cand.reason}>
-                    {cand.reason}
-                  </p>
-                )}
               </div>
             ))}
           </div>
@@ -406,14 +400,7 @@ export const AiDiscoverView: React.FC<AiDiscoverViewProps> = ({
       {thinking && candidates.length === 0 && (
         <div className="tv-empty-state" data-testid="ai-thinking-state">
           <div className="tv-spinner" />
-          <p>AI 正在为你生成推荐卡片瀑布流…</p>
-        </div>
-      )}
-
-      {!thinking && candidates.length === 0 && !errorMsg && (
-        <div className="tv-empty-state" data-testid="ai-idle-state">
-          <p className="tv-empty-title">输入提示词或点击上方示例，生成影视卡片瀑布流</p>
-          <p className="tv-empty-sub">点击任意作品卡片即可自动跳转搜索可播片源</p>
+          <p>正在找片…</p>
         </div>
       )}
     </section>

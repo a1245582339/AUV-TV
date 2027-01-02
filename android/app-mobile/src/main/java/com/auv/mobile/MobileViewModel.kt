@@ -2917,13 +2917,13 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
         aiSearchJob = viewModelScope.launch {
             try {
                 val aiRes = repo.aiSmartSearch(clean)
-                val batch = aiRes.candidates.take(10)
+                val batch = aiRes.candidates.take(com.auv.core.MAX_AI_DISCOVER_BATCH_SIZE)
                 aiSeenTitles.clear()
                 aiSeenTitles.addAll(batch.map { it.title })
                 _aiSearchSummary.value = aiRes.summary
                 _aiSearchModel.value = aiRes.model
                 _aiSearchCandidates.value = batch
-                _aiSearchExhausted.value = !aiRes.hasMore || batch.size < 10
+                _aiSearchExhausted.value = !aiRes.hasMore || batch.size < com.auv.core.MAX_AI_DISCOVER_BATCH_SIZE
                 _aiNoMoreNotice.value = false
             } catch (ce: CancellationException) {
                 throw ce
@@ -2959,7 +2959,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                 val fresh = aiRes.candidates.filter { cand ->
                     val norm = normalizeAiTitleKey(cand.title)
                     norm.isNotEmpty() && seenNorms.add(norm)
-                }.take(10)
+                }.take(com.auv.core.MAX_AI_DISCOVER_BATCH_SIZE)
 
                 if (fresh.isEmpty()) {
                     _aiSearchExhausted.value = true
@@ -2974,7 +2974,7 @@ class MobileViewModel(app: Application) : AndroidViewModel(app) {
                         _aiSearchModel.value = aiRes.model
                     }
                     _aiSearchCandidates.value = fresh
-                    _aiSearchExhausted.value = !aiRes.hasMore || fresh.size < 10
+                    _aiSearchExhausted.value = !aiRes.hasMore || fresh.size < com.auv.core.MAX_AI_DISCOVER_BATCH_SIZE
                     _aiNoMoreNotice.value = false
                     aiWaterfallGridState.requestScrollToItem(0)
                 }

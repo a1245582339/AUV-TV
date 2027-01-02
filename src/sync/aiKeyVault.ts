@@ -150,14 +150,14 @@ export const AI_PROVIDER_PRESETS: readonly AiProviderPreset[] = [
   },
   {
     id: 'ollama',
-    label: 'Ollama（本地局域网）',
+    label: 'Ollama',
     baseUrl: 'http://127.0.0.1:11434/v1',
     defaultModel: 'qwen3:32b',
     placeholderKey: 'ollama',
   },
   {
     id: 'custom',
-    label: '自定义（OpenAI 兼容接口）',
+    label: '自定义',
     baseUrl: '',
     defaultModel: '',
     placeholderKey: 'sk-...',

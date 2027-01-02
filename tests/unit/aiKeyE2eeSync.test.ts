@@ -483,7 +483,7 @@ describe('Multi-Device P-256 E2EE AI Key Vault, Zero-Plaintext Pairing & Mutual 
     expect(toasts.some((t) => t.includes('已保存'))).toBe(true);
     // Saved API Key must NEVER be echoed back into the DOM input value
     expect(keyInput.value).toBe('');
-    expect(keyInput.placeholder).toContain('已加密保存');
+    expect(keyInput.placeholder).toBe('sk-ui••••••9999');
 
     act(() => root.unmount());
     container.remove();

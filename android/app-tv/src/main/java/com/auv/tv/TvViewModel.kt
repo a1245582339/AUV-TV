@@ -2898,7 +2898,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
                 )
             }.onSuccess { info ->
                 _lanAiSearchInfo.value = info
-                _lanAiSearchStatusText.value = "手机扫码打开网页，输入剧情描述或题材即可生成推荐瀑布流"
+                _lanAiSearchStatusText.value = ""
                 syncCurrentStateToLanAiPage()
             }.onFailure {
                 _lanAiSearchStatusText.value = friendlyError(it, "启动扫码服务失败")
@@ -3005,13 +3005,13 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
         aiSearchJob = viewModelScope.launch {
             try {
                 val aiRes = repo.aiSmartSearch(clean)
-                val batch = aiRes.candidates.take(10)
+                val batch = aiRes.candidates.take(com.auv.core.MAX_AI_DISCOVER_BATCH_SIZE)
                 aiSeenTitles.clear()
                 aiSeenTitles.addAll(batch.map { it.title })
                 _aiSearchSummary.value = aiRes.summary
                 _aiSearchModel.value = aiRes.model
                 _aiSearchCandidates.value = batch
-                _aiSearchExhausted.value = !aiRes.hasMore || batch.size < 10
+                _aiSearchExhausted.value = !aiRes.hasMore || batch.size < com.auv.core.MAX_AI_DISCOVER_BATCH_SIZE
                 _aiNoMoreNotice.value = false
                 _aiSearchThinking.value = false
                 syncCurrentStateToLanAiPage()
@@ -3062,7 +3062,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
                 val fresh = aiRes.candidates.filter { cand ->
                     val norm = normalizeTvAiTitleKey(cand.title)
                     norm.isNotEmpty() && seenNorms.add(norm)
-                }.take(10)
+                }.take(com.auv.core.MAX_AI_DISCOVER_BATCH_SIZE)
 
                 if (fresh.isEmpty()) {
                     _aiSearchExhausted.value = true
@@ -3077,7 +3077,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
                         _aiSearchModel.value = aiRes.model
                     }
                     _aiSearchCandidates.value = fresh
-                    _aiSearchExhausted.value = !aiRes.hasMore || fresh.size < 10
+                    _aiSearchExhausted.value = !aiRes.hasMore || fresh.size < com.auv.core.MAX_AI_DISCOVER_BATCH_SIZE
                     _aiNoMoreNotice.value = false
                     aiWaterfallGridState.requestScrollToItem(0)
                     if (fromPhone) {

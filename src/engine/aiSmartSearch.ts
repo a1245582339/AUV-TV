@@ -6,7 +6,7 @@ import {
 import { type AiProviderConfig, sanitizeAiProviderConfig } from '../sync/aiKeyVault';
 import { isTauriRuntime, proxyFetch } from '../transport/proxyClient';
 
-export const MAX_AI_DISCOVER_BATCH_SIZE = 10;
+export const MAX_AI_DISCOVER_BATCH_SIZE = 9;
 
 export interface AiSmartSearchCandidate {
   title: string;
@@ -27,11 +27,11 @@ export interface AiSmartSearchResult {
 
 export const AI_SEARCH_EXAMPLE_PROMPTS: string[] = [
   '超级英雄电影',
-  '复仇者联盟前四部',
-  '主角在公交车上反复经历爆炸时间循环的国产剧',
-  '适合周末夜晚看的高分悬疑反转电影',
-  '跨越几十年变迁的国产年代家庭剧',
-  '画面治愈、节奏温柔的高分日本动画电影',
+  '硬核太空科幻片',
+  '时间循环悬疑剧',
+  '高分反转悬疑电影',
+  '国产年代家庭剧',
+  '治愈系日本动画电影',
 ];
 
 const AI_SMART_SEARCH_SYSTEM_PROMPT = `你是影视片单推荐与检索助手，负责根据用户的剧情记忆、场景描述、角色特征、系列名称或观影偏好，返回真实存在的电影、剧集、动漫、综艺或纪录片作品卡片。
@@ -51,9 +51,9 @@ const AI_SMART_SEARCH_SYSTEM_PROMPT = `你是影视片单推荐与检索助手�
 }
 
 核心规则（必须严格遵守）：
-1. 每次最多返回 10 部真实影视作品（0 <= candidates.length <= 10），按契合度从高到低排列，严禁虚构不存在的作品。
-2. 明确数量或特定作品查询（严禁凑数）：若用户明确指定了某一部具体作品或固定数量的系列（例如"复仇者联盟前四部"、"指环王三部曲"、或指向唯一一部剧的剧情），只返回真正符合要求的那几部（例如"复仇者联盟前四部"只返回前 4 部），严禁塞入其他续作或无关作品凑满 10 部，且必须将 "hasMore" 设为 false。
-3. 开放式题材或类型推荐：若用户搜索的是开放式题材（例如"超级英雄电影"、"高分悬疑反转电影"、"跨越年代的家庭伦理剧"），当符合条件的作品充足时优先返回满 10 部代表作；若除本次返回的 10 部外仍有其他符合条件的作品，将 "hasMore" 设为 true，否则设为 false。
+1. 每次最多返回 9 部真实影视作品（0 <= candidates.length <= 9），按契合度从高到低排列，严禁虚构不存在的作品。
+2. 明确数量或特定作品查询（严禁凑数）：若用户明确指定了某一部具体作品或固定数量的系列（例如"复仇者联盟前四部"、"指环王三部曲"、或指向唯一一部剧的剧情），只返回真正符合要求的那几部（例如"复仇者联盟前四部"只返回前 4 部），严禁塞入其他续作或无关作品凑满 9 部，且必须将 "hasMore" 设为 false。
+3. 开放式题材或类型推荐：若用户搜索的是开放式题材（例如"超级英雄电影"、"高分悬疑反转电影"、"跨越年代的家庭伦理剧"），当符合条件的作品充足时优先返回满 9 部代表作；若除本次返回的 9 部外仍有其他符合条件的作品，将 "hasMore" 设为 true，否则设为 false。
 4. 换一批排重：若用户消息中附带了「已展示过的片名列表」，本次返回的 candidates 必须严格排除其中所有作品（含同名及同部作品的不同译名）。若排除后已没有其他真正符合要求的作品，请直接返回 "candidates": [] 且 "hasMore": false，严禁强行凑数。
 5. title 必须是国内主流影视库收录的纯净标准中文片名（如"复仇者联盟"、"开端"、"火星救援"），严禁带书名号《》、引号、年份后缀或多余标点。`;
 
@@ -598,7 +598,7 @@ function extractChatCompletionContent(parsed: Record<string, unknown> | null): s
 }
 
 /**
- * Resolves a natural-language film/series description into up to 10 structured work cards.
+ * Resolves a natural-language film/series description into up to 9 structured work cards.
  * Security guarantee:
  * - Disabled on pure Web browsers (zero WebView/browser `fetch`, zero `/api/proxy` for API key).
  * - On Tauri Desktop, LLM call executes exclusively through native Rust IPC (`desktop_ai_chat_completions`)

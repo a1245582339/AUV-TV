@@ -19,11 +19,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Visibility
@@ -86,12 +84,45 @@ internal fun MobileAiSettingsSection(vm: MobileViewModel) {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Text(
-                text = "AI 模型服务",
-                color = CinemaTheme.TextSecondary,
-                fontSize = 12.5.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "AI 模型服务",
+                    color = CinemaTheme.TextSecondary,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(
+                            if (status.configured) CinemaTheme.Success.copy(alpha = 0.14f)
+                            else CinemaTheme.GlassElevated,
+                        )
+                        .border(
+                            0.7.dp,
+                            if (status.configured) CinemaTheme.Success.copy(alpha = 0.36f)
+                            else CinemaTheme.GlassBorder,
+                            RoundedCornerShape(999.dp),
+                        )
+                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        text = if (status.configured) {
+                            "已配置 · ${savedCfg?.providerLabel?.ifBlank { selectedPreset.shortLabel } ?: selectedPreset.shortLabel}"
+                        } else {
+                            "未配置"
+                        },
+                        color = if (status.configured) CinemaTheme.Success else CinemaTheme.TextMuted,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
             if (syncStatus.isLinked) {
                 Row(
                     modifier = Modifier
@@ -124,63 +155,6 @@ internal fun MobileAiSettingsSection(vm: MobileViewModel) {
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(if (status.configured) CinemaTheme.AccentCyanSoft else CinemaTheme.GlassElevated)
-                            .border(
-                                0.8.dp,
-                                if (status.configured) CinemaTheme.AccentCyanBorder else CinemaTheme.GlassBorder,
-                                RoundedCornerShape(10.dp),
-                            ),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.AutoAwesome,
-                            contentDescription = null,
-                            tint = if (status.configured) CinemaTheme.AccentCyan else CinemaTheme.TextMuted,
-                            modifier = Modifier.size(17.dp),
-                        )
-                    }
-                    Spacer(Modifier.width(10.dp))
-                    Column {
-                        Text(
-                            text = if (status.configured) {
-                                savedCfg?.providerLabel?.ifBlank { selectedPreset.shortLabel } ?: selectedPreset.shortLabel
-                            } else {
-                                "模型供应商与密钥"
-                            },
-                            color = CinemaTheme.TextPrimary,
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 14.5.sp,
-                        )
-                        Text(
-                            text = if (status.configured) {
-                                buildString {
-                                    append(status.maskedApiKey)
-                                    if (syncStatus.isLinked) {
-                                        append(" · 已信任 ${status.trustedDeviceCount} 台设备")
-                                    }
-                                }
-                            } else {
-                                "未配置"
-                            },
-                            color = if (status.configured) CinemaTheme.Success else CinemaTheme.TextMuted,
-                            fontSize = 11.5.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-            }
-
             Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 Text("模型供应商", color = CinemaTheme.TextMuted, fontSize = 11.5.sp)
                 Row(
@@ -194,26 +168,15 @@ internal fun MobileAiSettingsSection(vm: MobileViewModel) {
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = selectedPreset.label,
-                            color = CinemaTheme.TextPrimary,
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        if (selectedPreset.defaultModel.isNotBlank()) {
-                            Text(
-                                text = "默认旗舰模型 · ${selectedPreset.defaultModel}",
-                                color = CinemaTheme.TextMuted,
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
+                    Text(
+                        text = selectedPreset.label,
+                        color = CinemaTheme.TextPrimary,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
                     Spacer(Modifier.width(8.dp))
                     Icon(
                         imageVector = Icons.Rounded.KeyboardArrowDown,
@@ -261,7 +224,7 @@ internal fun MobileAiSettingsSection(vm: MobileViewModel) {
                         if (apiKey.isEmpty()) {
                             Text(
                                 text = if (status.configured && status.maskedApiKey.isNotBlank()) {
-                                    "已加密保存 (${status.maskedApiKey})，留空保持不变"
+                                    status.maskedApiKey
                                 } else {
                                     selectedPreset.placeholderKey
                                 },
@@ -336,32 +299,8 @@ internal fun MobileAiSettingsSection(vm: MobileViewModel) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.End,
             ) {
-                if (status.publicKeyShortId.isNotBlank()) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier.weight(1f, fill = false),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Key,
-                            contentDescription = null,
-                            tint = CinemaTheme.TextMuted,
-                            modifier = Modifier.size(12.dp),
-                        )
-                        Text(
-                            text = status.publicKeyShortId,
-                            color = CinemaTheme.TextMuted,
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                            maxLines = 1,
-                        )
-                    }
-                } else {
-                    Spacer(Modifier.width(1.dp))
-                }
-
                 val canSubmit = apiKey.isNotBlank() || status.configured
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Box(
@@ -533,18 +472,16 @@ private fun MobileAiProviderActionPopup(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
-                                Text(
-                                    text = if (preset.defaultModel.isNotBlank()) {
-                                        "默认旗舰模型 · ${preset.defaultModel}"
-                                    } else {
-                                        "手动输入任意 OpenAI 兼容接口与模型"
-                                    },
-                                    color = CinemaTheme.TextMuted,
-                                    fontSize = 11.sp,
-                                    fontFamily = if (preset.defaultModel.isNotBlank()) FontFamily.Monospace else FontFamily.Default,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                if (preset.defaultModel.isNotBlank()) {
+                                    Text(
+                                        text = preset.defaultModel,
+                                        color = CinemaTheme.TextMuted,
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
                             if (active) {
                                 Spacer(Modifier.width(8.dp))

@@ -50,7 +50,6 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -60,11 +59,11 @@ import com.auv.core.VodItem
 
 internal val MOBILE_AI_DISCOVER_EXAMPLES = listOf(
     "超级英雄电影",
-    "复仇者联盟前四部",
-    "主角在公交车上反复经历爆炸时间循环的国产剧",
-    "适合周末夜晚看的高分悬疑反转电影",
-    "跨越几十年变迁的国产年代家庭剧",
-    "画面治愈、节奏温柔的高分日本动画电影",
+    "硬核太空科幻片",
+    "时间循环悬疑剧",
+    "高分反转悬疑电影",
+    "国产年代家庭剧",
+    "治愈系日本动画电影",
 )
 
 internal fun aiCandidateToPosterVodItem(cand: AiSmartSearchCandidate, index: Int): VodItem {
@@ -204,26 +203,13 @@ internal fun MobileAiDiscoverScreen(vm: MobileViewModel) {
                 }
                 val fallbackKind = remember(vodItem) { PosterFallbackResolver.resolveForVod(vodItem) }
 
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    CinemaPosterCard(
-                        item = vodItem,
-                        posterUrl = posterUrl,
-                        fallbackKind = fallbackKind,
-                        onClick = { vm.openAiCandidateInSearch(cand) },
-                        showSiteBadge = false,
-                    )
-                    if (cand.reason.isNotBlank()) {
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            text = cand.reason,
-                            color = CinemaTheme.TextMuted,
-                            fontSize = 11.sp,
-                            lineHeight = 14.5.sp,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
+                CinemaPosterCard(
+                    item = vodItem,
+                    posterUrl = posterUrl,
+                    fallbackKind = fallbackKind,
+                    onClick = { vm.openAiCandidateInSearch(cand) },
+                    showSiteBadge = false,
+                )
             }
         } else if (thinking) {
             item(key = "ai_thinking", span = { GridItemSpan(maxLineSpan) }) {
@@ -240,48 +226,11 @@ internal fun MobileAiDiscoverScreen(vm: MobileViewModel) {
                         )
                         Spacer(Modifier.height(12.dp))
                         Text(
-                            text = "AI 正在为你生成推荐卡片瀑布流…",
+                            text = "正在找片…",
                             color = CinemaTheme.TextMuted,
                             fontSize = 13.sp,
                         )
                     }
-                }
-            }
-        } else if (errorMsg == null) {
-            item(key = "ai_idle", span = { GridItemSpan(maxLineSpan) }) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 44.dp, horizontal = 12.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(52.dp)
-                            .cyanSelectedGlass(RoundedCornerShape(16.dp)),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.AutoAwesome,
-                            contentDescription = null,
-                            tint = CinemaTheme.AccentCyan,
-                            modifier = Modifier.size(24.dp),
-                        )
-                    }
-                    Spacer(Modifier.height(12.dp))
-                    Text(
-                        text = "输入题材、系列或剧情记忆找片",
-                        color = CinemaTheme.TextPrimary,
-                        fontSize = 15.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Spacer(Modifier.height(5.dp))
-                    Text(
-                        text = "点击任意作品海报即可跳转聚合搜索可播片源",
-                        color = CinemaTheme.TextMuted,
-                        fontSize = 12.5.sp,
-                        textAlign = TextAlign.Center,
-                    )
                 }
             }
         }
@@ -321,7 +270,7 @@ private fun MobileAiPromptInputCard(
         ) {
             if (input.isEmpty()) {
                 Text(
-                    text = "描述想看的题材、系列、剧情片段或心情，如：超级英雄电影…",
+                    text = "输入想看的题材、系列或剧情…",
                     color = CinemaTheme.TextMuted,
                     fontSize = 13.5.sp,
                     lineHeight = 19.sp,

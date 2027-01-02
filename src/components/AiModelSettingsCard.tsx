@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, ChevronDown, Eye, EyeOff, KeyRound, RefreshCw, Sparkles, Trash2, X, Zap } from 'lucide-react';
+import { Check, ChevronDown, Eye, EyeOff, RefreshCw, Trash2, X, Zap } from 'lucide-react';
 import {
   AI_CONFIG_CHANGED_EVENT,
   AI_PROVIDER_PRESETS,
@@ -240,9 +240,6 @@ export const AiModelSettingsCard: React.FC<AiModelSettingsCardProps> = ({ onToas
           >
             <span className="tv-ai-provider-select-main">
               <span className="tv-ai-provider-select-label">{activePreset.label}</span>
-              {activePreset.defaultModel && (
-                <span className="tv-ai-provider-select-tag">{activePreset.defaultModel}</span>
-              )}
             </span>
             <ChevronDown size={16} className="tv-ai-provider-select-chevron" aria-hidden="true" />
           </button>
@@ -291,7 +288,7 @@ export const AiModelSettingsCard: React.FC<AiModelSettingsCardProps> = ({ onToas
               spellCheck={false}
               placeholder={
                 status?.configured && status.maskedApiKey
-                  ? `已加密保存 (${status.maskedApiKey})，留空保持不变`
+                  ? status.maskedApiKey
                   : activePreset.placeholderKey
               }
               value={apiKey}
@@ -329,20 +326,7 @@ export const AiModelSettingsCard: React.FC<AiModelSettingsCardProps> = ({ onToas
         )}
 
         <div className="tv-ai-footer-bar tv-ai-full-span">
-          <div className="tv-ai-meta-tags">
-            {status?.publicKeyShortId && (
-              <span className="tv-ai-meta-chip" data-testid="ai-device-pubkey-id">
-                <KeyRound size={12} aria-hidden="true" />
-                <span>本机指纹 {status.publicKeyShortId}</span>
-              </span>
-            )}
-            {status?.syncLinked && (
-              <span className="tv-ai-meta-chip is-cyan" data-testid="ai-trusted-device-count">
-                <Sparkles size={12} aria-hidden="true" />
-                <span>已信任 {status.trustedDeviceCount} 台设备</span>
-              </span>
-            )}
-          </div>
+          <div />
 
           <div className="tv-row-btns">
             <button
@@ -421,11 +405,9 @@ export const AiModelSettingsCard: React.FC<AiModelSettingsCardProps> = ({ onToas
                   >
                     <div className="tv-ai-provider-option-body">
                       <span className="tv-ai-provider-option-name">{preset.label}</span>
-                      <span className="tv-ai-provider-option-meta">
-                        {preset.defaultModel
-                          ? `默认旗舰模型 · ${preset.defaultModel}`
-                          : '手动填写任意 OpenAI 兼容接口地址与模型名称'}
-                      </span>
+                      {preset.defaultModel && (
+                        <span className="tv-ai-provider-option-meta">{preset.defaultModel}</span>
+                      )}
                     </div>
                     {isSelected && (
                       <Check size={16} className="tv-ai-provider-option-check" aria-hidden="true" />

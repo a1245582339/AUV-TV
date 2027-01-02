@@ -50,10 +50,10 @@ import uniffi.auv_core_ffi.NativeLanPushInfo
 
 internal val TV_AI_DISCOVER_EXAMPLES = listOf(
     "超级英雄电影",
-    "复仇者联盟前四部",
-    "主角在公交车上反复经历爆炸时间循环的国产剧",
-    "适合周末夜晚看的高分烧脑反转悬疑电影",
-    "画面治愈、节奏温柔的高分日本动画电影",
+    "硬核太空科幻片",
+    "时间循环悬疑剧",
+    "高分反转悬疑电影",
+    "治愈系日本动画电影",
 )
 
 private fun tvAiCandidateToVodItem(cand: AiSmartSearchCandidate, index: Int): VodItem {
@@ -171,27 +171,14 @@ internal fun TvAiDiscoverStage(vm: TvViewModel) {
                         }
                         val fallbackKind = remember(vodItem) { PosterFallbackResolver.resolveForVod(vodItem) }
 
-                        Column(modifier = Modifier.fillMaxWidth()) {
-                            TvPosterTile(
-                                item = vodItem,
-                                posterUrl = posterUrl,
-                                fallbackKind = fallbackKind,
-                                onFocus = {},
-                                onClick = { vm.openTvAiCandidateInSearch(cand.title) },
-                                showSiteBadge = false,
-                            )
-                            if (cand.reason.isNotBlank()) {
-                                Spacer(Modifier.height(4.dp))
-                                Text(
-                                    text = cand.reason,
-                                    color = TvCinema.TextMuted,
-                                    fontSize = 11.5.sp,
-                                    lineHeight = 15.sp,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
+                        TvPosterTile(
+                            item = vodItem,
+                            posterUrl = posterUrl,
+                            fallbackKind = fallbackKind,
+                            onFocus = {},
+                            onClick = { vm.openTvAiCandidateInSearch(cand.title) },
+                            showSiteBadge = false,
+                        )
                     }
                 }
             } else if (thinking) {
@@ -205,7 +192,7 @@ internal fun TvAiDiscoverStage(vm: TvViewModel) {
                         CircularProgressIndicator(color = TvCinema.AccentCyan)
                         Spacer(Modifier.height(12.dp))
                         Text(
-                            text = "AI 正在为你生成推荐卡片瀑布流…",
+                            text = "正在找片…",
                             color = TvCinema.TextMuted,
                             fontSize = 15.sp,
                         )
@@ -325,26 +312,20 @@ private fun TvAiQrLandingHero(
                         modifier = Modifier.size(22.dp),
                     )
                     Text(
-                        text = "手机扫码输入提示词，生成影视卡片瀑布流",
+                        text = "手机扫码输入",
                         color = TvCinema.TextPrimary,
                         fontSize = 20.sp,
                         fontWeight = FontWeight.Bold,
                     )
                 }
-                Text(
-                    text = lanStatusText.ifBlank {
-                        "手机与电视处于同一局域网 Wi-Fi，用微信或系统相机扫码即可输入题材、系列或剧情描述"
-                    },
-                    color = TvCinema.TextSecondary,
-                    fontSize = 13.5.sp,
-                )
+                if (lanStatusText.isNotBlank()) {
+                    Text(
+                        text = lanStatusText,
+                        color = TvCinema.TextSecondary,
+                        fontSize = 13.5.sp,
+                    )
+                }
 
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    text = "或用遥控器直接试一试：",
-                    color = TvCinema.TextMuted,
-                    fontSize = 12.5.sp,
-                )
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     TV_AI_DISCOVER_EXAMPLES.forEach { sample ->
                         TvFocusCard(
@@ -440,37 +421,41 @@ private fun TvAiWaterfallHeaderBar(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    text = when {
-                        thinking -> "正在调用 AI 生成推荐片单…"
-                        nextBatchLoading -> "正在换一批推荐作品…"
-                        errorMsg != null -> errorMsg
-                        noMoreNotice -> "${summary.ifBlank { "推荐片单" }} · 没有更多了"
-                        summary.isNotBlank() -> "$summary · 点击海报跳转搜索片源"
-                        else -> "手机扫码可随时更换提示词"
-                    },
-                    color = if (errorMsg != null) TvCinema.Danger else TvCinema.AccentCyan,
-                    fontSize = 12.5.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (usedModel.isNotBlank()) {
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(TvCinema.GlassSubtle)
-                            .border(0.7.dp, TvCinema.GlassBorder, RoundedCornerShape(999.dp))
-                            .padding(horizontal = 8.dp, vertical = 2.dp),
-                    ) {
+            val statusLine = when {
+                thinking -> "正在找片…"
+                nextBatchLoading -> "换一批中…"
+                errorMsg != null -> errorMsg
+                noMoreNotice -> listOf(summary, "没有更多了").filter { it.isNotBlank() }.joinToString(" · ")
+                else -> summary
+            }
+            if (statusLine.isNotBlank() || usedModel.isNotBlank()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (statusLine.isNotBlank()) {
                         Text(
-                            text = usedModel,
-                            color = TvCinema.TextMuted,
-                            fontSize = 11.sp,
+                            text = statusLine,
+                            color = if (errorMsg != null) TvCinema.Danger else TvCinema.AccentCyan,
+                            fontSize = 12.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
+                    }
+                    if (usedModel.isNotBlank()) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(TvCinema.GlassSubtle)
+                                .border(0.7.dp, TvCinema.GlassBorder, RoundedCornerShape(999.dp))
+                                .padding(horizontal = 8.dp, vertical = 2.dp),
+                        ) {
+                            Text(
+                                text = usedModel,
+                                color = TvCinema.TextMuted,
+                                fontSize = 11.sp,
+                            )
+                        }
                     }
                 }
             }

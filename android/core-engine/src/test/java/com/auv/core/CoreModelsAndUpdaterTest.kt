@@ -1359,6 +1359,7 @@ class CoreModelsAndUpdaterTest {
         assertEquals("grok-4.7", AiProviderPresetOption.XAI.defaultModel)
         assertEquals("kimi-k3.1-pro", AiProviderPresetOption.KIMI.defaultModel)
         assertEquals("glm-5.3", AiProviderPresetOption.ZHIPU.defaultModel)
+        assertEquals(9, MAX_AI_DISCOVER_BATCH_SIZE)
         assertTrue(AiProviderPresetOption.entries.size >= 15)
 
         val lanStatus = LanAiSearchStatus(

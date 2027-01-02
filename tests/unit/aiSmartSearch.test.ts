@@ -87,7 +87,7 @@ describe('AI Discover Waterfall Tab, Smart Batching ("换一批"), and Search-Ba
     vi.unstubAllGlobals();
   });
 
-  it('parses up-to-10 JSON batches, <think> blocks, exclusion lists, and Douban poster/rating metadata', () => {
+  it('parses up-to-9 JSON batches, <think> blocks, exclusion lists, and Douban poster/rating metadata', () => {
     const avengersRaw = `<think>
 用户明确要复仇者联盟前四部，只有4部，不能凑数。
 </think>
@@ -220,7 +220,7 @@ describe('AI Discover Waterfall Tab, Smart Batching ("换一批"), and Search-Ba
     expect(body.max_tokens).toBe(3200);
   });
 
-  it('supports bounded (<10) immediate exhaustion, open-ended 10-card "换一批" exclusion, and card click -> Search -> Back to AI tab', async () => {
+  it('supports bounded (<9) immediate exhaustion, open-ended 9-card "换一批" exclusion, and card click -> Search -> Back to AI tab', async () => {
     (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')));
 
@@ -271,7 +271,7 @@ describe('AI Discover Waterfall Tab, Smart Batching ("换一批"), and Search-Ba
 
       // Open-ended query: "超级英雄电影"
       if (!userMsg.includes('已展示过的片名列表')) {
-        // Batch 1: 10 superhero films (Marvel + DC + X-Men)
+        // Batch 1: 9 superhero films (Marvel + DC + X-Men)
         return {
           status: 200,
           body: JSON.stringify({
@@ -282,7 +282,7 @@ describe('AI Discover Waterfall Tab, Smart Batching ("换一批"), and Search-Ba
                   content: JSON.stringify({
                     summary: '经典超级英雄代表作',
                     hasMore: true,
-                    candidates: Array.from({ length: 10 }, (_, idx) => ({
+                    candidates: Array.from({ length: 9 }, (_, idx) => ({
                       title: `超级英雄作品第${idx + 1}部`,
                       year: String(2012 + idx),
                       category: '电影',
@@ -296,7 +296,7 @@ describe('AI Discover Waterfall Tab, Smart Batching ("换一批"), and Search-Ba
         };
       }
 
-      // Batch 2 (after excluding first 10): returns remaining 3 films (< 10)
+      // Batch 2 (after excluding first 9): returns remaining 3 films (< 9)
       return {
         status: 200,
         body: JSON.stringify({
@@ -418,7 +418,7 @@ describe('AI Discover Waterfall Tab, Smart Batching ("换一批"), and Search-Ba
       expect(toasts).toContain('没有更多了');
       expect(container.querySelector('[data-testid="ai-no-more-badge"]')?.textContent).toBe('没有更多了');
 
-      // 3. Test open-ended query ("超级英雄电影") -> 10 cards -> "换一批" excludes first 10 and loads next 3 -> second "换一批" shows "没有更多了"
+      // 3. Test open-ended query ("超级英雄电影") -> 9 cards -> "换一批" excludes first 9 and loads next 3 -> second "换一批" shows "没有更多了"
       toasts.length = 0;
       await act(async () => {
         setNativeValue(input, '超级英雄电影');
@@ -428,7 +428,7 @@ describe('AI Discover Waterfall Tab, Smart Batching ("换一批"), and Search-Ba
       });
       await flushAsync(8);
 
-      expect(container.querySelectorAll('[data-testid^="ai-waterfall-card-"]')).toHaveLength(10);
+      expect(container.querySelectorAll('[data-testid^="ai-waterfall-card-"]')).toHaveLength(9);
       expect(container.querySelector('[data-testid="ai-waterfall-card-超级英雄作品第1部"]')).not.toBeNull();
 
       await act(async () => {
@@ -439,7 +439,7 @@ describe('AI Discover Waterfall Tab, Smart Batching ("换一批"), and Search-Ba
       expect(seenUserMessages).toHaveLength(3);
       expect(seenUserMessages[2]).toContain('已展示过的片名列表');
       expect(seenUserMessages[2]).toContain('超级英雄作品第1部');
-      expect(seenUserMessages[2]).toContain('超级英雄作品第10部');
+      expect(seenUserMessages[2]).toContain('超级英雄作品第9部');
       expect(container.querySelectorAll('[data-testid^="ai-waterfall-card-"]')).toHaveLength(3);
       expect(container.querySelector('[data-testid="ai-waterfall-card-金刚狼3：殊死一战"]')).not.toBeNull();
 

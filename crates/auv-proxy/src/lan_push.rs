@@ -659,8 +659,7 @@ const LAN_AI_SEARCH_HTML_TEMPLATE: &str = r#"<!doctype html>
     font-family: inherit;
   }
   textarea:focus { border-color: #38bdf8; box-shadow: 0 0 0 3px rgba(56,189,248,0.14); }
-  .chips-title { font-size: 12px; color: #869ab1; margin: 12px 0 8px; }
-  .chips { display: flex; flex-wrap: wrap; gap: 8px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
   .chip {
     background: rgba(30, 41, 59, 0.72); color: #cbd9e8;
     border: 1px solid rgba(148, 163, 184, 0.2); border-radius: 999px;
@@ -720,22 +719,21 @@ const LAN_AI_SEARCH_HTML_TEMPLATE: &str = r#"<!doctype html>
     <div class="badge">AI</div>
     <div>
       <h1>地道影视 · AI 搜片</h1>
-      <div class="sub">已连接 {{DEVICE_NAME}} · 输入剧情或特征同步到电视</div>
+      <div class="sub">{{DEVICE_NAME}}</div>
     </div>
   </div>
 
   <div class="card">
     <div class="prompt-wrap">
-      <textarea id="promptInput" placeholder="描述你想找的影片剧情、名场面、角色特征或想看的类型…"></textarea>
+      <textarea id="promptInput" placeholder="输入想看的题材、系列或剧情…"></textarea>
     </div>
-    <div class="chips-title">试试这样描述</div>
     <div class="chips">
-      <button type="button" class="chip" onclick="fillExample('主角在公交车上反复经历爆炸时间循环的国产剧')">公交车时间循环的国产剧</button>
-      <button type="button" class="chip" onclick="fillExample('男主独自被困火星靠种土豆求生的硬核科幻片')">被困火星种土豆求生的科幻片</button>
-      <button type="button" class="chip" onclick="fillExample('适合周末深夜看的高分烧脑反转悬疑电影')">高分烧脑反转悬疑电影</button>
-      <button type="button" class="chip" onclick="fillExample('画面治愈、节奏温柔的高分日本动画电影')">治愈系高分日本动画电影</button>
+      <button type="button" class="chip" onclick="fillExample('超级英雄电影')">超级英雄电影</button>
+      <button type="button" class="chip" onclick="fillExample('时间循环悬疑剧')">时间循环悬疑剧</button>
+      <button type="button" class="chip" onclick="fillExample('高分烧脑反转悬疑电影')">高分反转悬疑电影</button>
+      <button type="button" class="chip" onclick="fillExample('治愈系高分日本动画电影')">治愈系日本动画电影</button>
     </div>
-    <button id="sendBtn" type="button" class="submit-btn" onclick="submitPrompt()">发送到电视 AI 搜片</button>
+    <button id="sendBtn" type="button" class="submit-btn" onclick="submitPrompt()">发送到电视</button>
     <div id="statusBox" class="status-box"></div>
   </div>
 
@@ -820,20 +818,18 @@ function renderStatus(data) {
   }
   if (data.phase === 'thinking') {
     st.className = 'status-box';
-    st.textContent = '电视正在用 AI 生成推荐片单…';
+    st.textContent = '正在找片…';
     return;
   }
   if (data.phase === 'error') {
     st.className = 'status-box err';
-    st.textContent = data.error || '电视 AI 搜片失败，请重试';
+    st.textContent = data.error || '请求失败，请重试';
     stopPolling();
     return;
   }
   if (data.phase === 'ready') {
-    st.className = data.noMoreNotice ? 'status-box' : 'status-box ok';
-    st.textContent = data.noMoreNotice
-      ? '没有更多了'
-      : '已在电视展示卡片瀑布流，点击下方片名可在电视跳转搜索片源';
+    st.className = 'status-box';
+    st.textContent = data.noMoreNotice ? '没有更多了' : '';
     const cands = Array.isArray(data.candidates) ? data.candidates : [];
     if (cands.length === 0) {
       card.className = 'card result-card';
@@ -841,7 +837,7 @@ function renderStatus(data) {
       return;
     }
     card.className = 'card result-card visible';
-    sum.textContent = data.summary || ('为你推荐 ' + cands.length + ' 部作品');
+    sum.textContent = data.summary || ('共 ' + cands.length + ' 部');
     const selected = data.selectedTitle || '';
     let html = '';
     for (const c of cands) {
@@ -851,7 +847,6 @@ function renderStatus(data) {
         '<div class="cand-top"><span>' + escapeHtml(c.title) + '</span>' +
         (meta ? '<span class="cand-tag">' + escapeHtml(meta) + '</span>' : '') +
         '</div>' +
-        (c.reason ? '<div class="cand-reason">' + escapeHtml(c.reason) + '</div>' : '') +
         '</button>';
     }
     list.innerHTML = html;
