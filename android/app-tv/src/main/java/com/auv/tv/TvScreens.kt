@@ -168,6 +168,7 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.auv.core.AmbientPalette
 import com.auv.core.ApkDownloadProgress
+import com.auv.core.ApkInstallLaunchResult
 import com.auv.core.ApkUpdateDownloadController
 import com.auv.core.ApkUpdateDownloadState
 import com.auv.core.ApkUpdater
@@ -250,28 +251,56 @@ fun TvRootScreen(vm: TvViewModel) {
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
+    var autoInstallAttemptKey by remember { mutableStateOf("") }
+    var updateInstallHint by remember { mutableStateOf<String?>(null) }
+    var updateNeedsUnknownSourcesPermission by remember { mutableStateOf(false) }
+
     LaunchedEffect(updateDownloadUi, lifecycleResumeTick) {
         when (val st = updateDownloadUi) {
+            is ApkUpdateDownloadState.Downloading -> {
+                updateInstallHint = null
+                updateNeedsUnknownSourcesPermission = false
+            }
             is ApkUpdateDownloadState.ReadyToInstall -> {
                 val isForeground = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
-                if (isForeground) {
-                    val launched = ApkUpdater.launchApkInstaller(
-                        context = context,
-                        apkFile = java.io.File(st.apkPath),
-                        fileProviderAuthority = st.fileProviderAuthority,
-                    )
-                    if (launched) {
-                        ApkUpdateDownloadController.clearReadyNotification(context)
-                        ApkUpdateDownloadController.consumeTerminalEvent(st.sessionId)
-                        vm.dismissUpdate()
+                val canInstall = ApkUpdater.canRequestPackageInstalls(context)
+                updateNeedsUnknownSourcesPermission = !canInstall
+                if (!canInstall) {
+                    updateInstallHint = "安装包已下载完成，请先开启「允许安装未知应用」权限，返回后将自动继续安装"
+                } else if (isForeground) {
+                    val attemptKey = "${st.sessionId}:$lifecycleResumeTick"
+                    if (autoInstallAttemptKey != attemptKey) {
+                        autoInstallAttemptKey = attemptKey
+                        when (
+                            ApkUpdater.launchApkInstallerDetailed(
+                                context = context,
+                                apkFile = java.io.File(st.apkPath),
+                                fileProviderAuthority = st.fileProviderAuthority,
+                            )
+                        ) {
+                            ApkInstallLaunchResult.LAUNCHED -> {
+                                ApkUpdateDownloadController.clearReadyNotification(context)
+                                updateInstallHint = "安装包已下载完成，已拉起系统安装界面；如未弹出可再次点击「立即安装」"
+                            }
+                            ApkInstallLaunchResult.NEEDS_UNKNOWN_SOURCES_PERMISSION -> {
+                                updateNeedsUnknownSourcesPermission = true
+                                updateInstallHint = "安装包已下载完成，请先开启「允许安装未知应用」权限，返回后将自动继续安装"
+                            }
+                            ApkInstallLaunchResult.FAILED -> {
+                                updateInstallHint = "安装包已下载完成，当前电视系统未响应安装请求，请重试或检查系统安全设置"
+                            }
+                        }
                     }
                 }
             }
             is ApkUpdateDownloadState.Failed -> {
-                vm.showBanner(st.message)
-                ApkUpdateDownloadController.consumeTerminalEvent(st.sessionId)
+                updateInstallHint = null
+                updateNeedsUnknownSourcesPermission = false
             }
-            else -> {}
+            ApkUpdateDownloadState.Idle -> {
+                updateInstallHint = null
+                updateNeedsUnknownSourcesPermission = false
+            }
         }
     }
     var tvClaimErrorEpoch by remember { mutableIntStateOf(0) }
@@ -532,13 +561,26 @@ fun TvRootScreen(vm: TvViewModel) {
             )
         }
 
-        // In-app APK update modal
-        availableUpdate?.let { upd ->
+        // In-app APK update modal (stays anchored throughout Downloading / ReadyToInstall / Failed)
+        val activeModalUpdate: AvailableApkUpdate? = when (val st = updateDownloadUi) {
+            is ApkUpdateDownloadState.Downloading -> st.update
+            is ApkUpdateDownloadState.ReadyToInstall -> st.update
+            is ApkUpdateDownloadState.Failed -> st.update
+            ApkUpdateDownloadState.Idle -> null
+        } ?: availableUpdate
+
+        activeModalUpdate?.let { upd ->
             TvRootUpdateDialog(
                 vm = vm,
                 upd = upd,
                 updateDownloadUi = updateDownloadUi,
                 downloadState = downloadState,
+                installHint = updateInstallHint,
+                needsUnknownSourcesPermission = updateNeedsUnknownSourcesPermission,
+                onUpdateInstallHint = { hint, needsPerm ->
+                    updateInstallHint = hint
+                    updateNeedsUnknownSourcesPermission = needsPerm
+                },
             )
         }
     }
@@ -996,127 +1038,275 @@ private fun TvRootUpdateDialog(
     upd: AvailableApkUpdate,
     updateDownloadUi: ApkUpdateDownloadState,
     downloadState: ApkDownloadProgress?,
+    installHint: String?,
+    needsUnknownSourcesPermission: Boolean,
+    onUpdateInstallHint: (String?, Boolean) -> Unit,
 ) {
     val context = LocalContext.current
     val versionTag = "v${upd.version.trimStart('v', 'V')}"
-    AlertDialog(
-        onDismissRequest = {
-            if (downloadState == null) vm.dismissUpdate()
-        },
-        containerColor = TvCinema.SurfaceCard,
-        shape = RoundedCornerShape(20.dp),
-        title = {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+    val readyUpdate = updateDownloadUi as? ApkUpdateDownloadState.ReadyToInstall
+    val failedUpdate = updateDownloadUi as? ApkUpdateDownloadState.Failed
+    val isDownloading = downloadState != null
+
+    val primaryFocus = remember { FocusRequester() }
+    val cancelFocus = remember { FocusRequester() }
+
+    LaunchedEffect(isDownloading, readyUpdate?.sessionId, failedUpdate?.sessionId, needsUnknownSourcesPermission) {
+        delay(60)
+        runCatching {
+            if (isDownloading) {
+                cancelFocus.requestFocus()
+            } else {
+                primaryFocus.requestFocus()
+            }
+        }
+    }
+
+    val closeNonDownloadingModal: () -> Unit = {
+        if (!isDownloading) {
+            if (readyUpdate != null) {
+                ApkUpdateDownloadController.consumeTerminalEvent(readyUpdate.sessionId)
+            } else if (failedUpdate != null) {
+                ApkUpdateDownloadController.consumeTerminalEvent(failedUpdate.sessionId)
+            }
+            vm.dismissUpdate()
+        }
+    }
+
+    Dialog(
+        onDismissRequest = closeNonDownloadingModal,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            dismissOnBackPress = !isDownloading,
+            dismissOnClickOutside = false,
+        ),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(TvCinema.ModalScrim),
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(
+                modifier = Modifier
+                    .width(580.dp)
+                    .tvFrostedModal(RoundedCornerShape(24.dp))
+                    .padding(horizontal = 32.dp, vertical = 28.dp),
             ) {
-                Text(
-                    text = "发现新版地道影视 TV",
-                    color = TvCinema.TextPrimary,
-                    fontSize = 19.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                Spacer(Modifier.width(12.dp))
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(TvCinema.AccentCyanSoft)
-                        .border(1.dp, TvCinema.AccentCyanBorder, RoundedCornerShape(999.dp))
-                        .padding(horizontal = 10.dp, vertical = 3.dp),
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = versionTag,
-                        color = TvCinema.AccentCyan,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        style = TextStyle(fontFeatureSettings = "tnum"),
+                        text = when {
+                            readyUpdate != null -> "新版本已下载完成"
+                            isDownloading -> "正在下载应用更新"
+                            failedUpdate != null -> "更新包下载未完成"
+                            else -> "发现新版地道影视 TV"
+                        },
+                        color = TvCinema.TextPrimary,
+                        fontSize = 21.sp,
+                        fontWeight = FontWeight.ExtraBold,
                         maxLines = 1,
                         softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
                     )
+                    Spacer(Modifier.width(12.dp))
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(TvCinema.AccentCyanSoft)
+                            .border(1.dp, TvCinema.AccentCyanBorder, RoundedCornerShape(999.dp))
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                    ) {
+                        Text(
+                            text = versionTag,
+                            color = TvCinema.AccentCyan,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            style = TextStyle(fontFeatureSettings = "tnum"),
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
                 }
-            }
-        },
-        text = {
-            Column(modifier = Modifier.fillMaxWidth()) {
+
+                Spacer(Modifier.height(12.dp))
                 Text(
                     text = upd.notes.ifBlank { "包含最新播放与界面优化，建议更新。" },
                     color = TvCinema.TextSecondary,
-                    fontSize = 14.sp,
-                    lineHeight = 20.sp,
+                    fontSize = 14.5.sp,
+                    lineHeight = 21.sp,
                     maxLines = 5,
                     overflow = TextOverflow.Ellipsis,
                 )
-                downloadState?.let { ds ->
-                    Spacer(Modifier.height(14.dp))
-                    TvUpdateDownloadProgressCard(ds = ds)
+
+                if (downloadState != null) {
+                    Spacer(Modifier.height(16.dp))
+                    TvUpdateDownloadProgressCard(ds = downloadState)
+                } else if (readyUpdate != null) {
+                    Spacer(Modifier.height(16.dp))
+                    val sizeBadge = if (readyUpdate.apkSizeBytes > 0L) {
+                        " · ${ApkUpdater.formatByteSize(readyUpdate.apkSizeBytes)}"
+                    } else {
+                        ""
+                    }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color(0x2410B981))
+                            .border(1.dp, Color(0x6634D399), RoundedCornerShape(14.dp))
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Rounded.Check,
+                                contentDescription = null,
+                                tint = Color(0xFF4ADE80),
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "下载完成 100%$sizeBadge",
+                                color = Color(0xFF4ADE80),
+                                fontSize = 14.5.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = installHint ?: "安装包校验通过，点击「立即安装」完成升级。",
+                            color = TvCinema.TextPrimary,
+                            fontSize = 13.5.sp,
+                            lineHeight = 19.sp,
+                        )
+                    }
+                } else if (failedUpdate != null) {
+                    Spacer(Modifier.height(16.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color(0x26EF4444))
+                            .border(1.dp, Color(0x66F87171), RoundedCornerShape(14.dp))
+                            .padding(horizontal = 16.dp, vertical = 13.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ErrorOutline,
+                            contentDescription = null,
+                            tint = TvCinema.Danger,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            text = failedUpdate.message,
+                            color = Color(0xFFFCA5A5),
+                            fontSize = 13.5.sp,
+                            lineHeight = 19.sp,
+                        )
+                    }
                 }
-            }
-        },
-        confirmButton = {
-            val readyUpdate = updateDownloadUi as? ApkUpdateDownloadState.ReadyToInstall
-            TvFocusCard(
-                onClick = {
-                    if (downloadState == null) {
-                        if (readyUpdate != null) {
-                            val launched = ApkUpdater.launchApkInstaller(
-                                context = context,
-                                apkFile = java.io.File(readyUpdate.apkPath),
-                                fileProviderAuthority = readyUpdate.fileProviderAuthority,
-                            )
-                            if (launched) {
-                                ApkUpdateDownloadController.clearReadyNotification(context)
-                                ApkUpdateDownloadController.consumeTerminalEvent(readyUpdate.sessionId)
-                                vm.dismissUpdate()
+
+                Spacer(Modifier.height(22.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TvFocusCard(
+                        onClick = {
+                            if (isDownloading) {
+                                ApkUpdateDownloadController.cancelDownload(context)
                             } else {
-                                vm.showBanner("无法拉起安装器，请检查系统安装权限")
+                                closeNonDownloadingModal()
                             }
-                        } else {
-                            AuvAnalytics.track(
-                                "app_update_install_started",
-                                mapOf("target_version" to upd.version),
-                            )
-                            ApkUpdateDownloadController.startDownload(
-                                context = context,
-                                update = upd,
-                                fileProviderAuthority = "${BuildConfig.APPLICATION_ID}.fileprovider",
+                        },
+                        cornerRadius = 999.dp,
+                        modifier = Modifier.focusRequester(cancelFocus),
+                    ) { focused ->
+                        Text(
+                            text = when {
+                                isDownloading -> "取消下载"
+                                readyUpdate != null || failedUpdate != null -> "关闭"
+                                else -> "稍后再说"
+                            },
+                            color = if (focused) TvCinema.AccentCyan else TvCinema.TextSecondary,
+                            fontSize = 14.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 22.dp, vertical = 10.dp),
+                        )
+                    }
+
+                    if (!isDownloading) {
+                        TvFocusCard(
+                            onClick = {
+                                if (readyUpdate != null) {
+                                    if (needsUnknownSourcesPermission || !ApkUpdater.canRequestPackageInstalls(context)) {
+                                        val opened = ApkUpdater.openManageUnknownAppSourcesSettings(context)
+                                        if (opened) {
+                                            onUpdateInstallHint("请在系统设置中允许「地道影视 TV」安装未知应用，按返回键即可自动安装", true)
+                                        } else {
+                                            onUpdateInstallHint("请在电视系统「设置 → 安全与隐私」中允许安装未知来源应用后再点立即安装", true)
+                                        }
+                                    } else {
+                                        when (
+                                            ApkUpdater.launchApkInstallerDetailed(
+                                                context = context,
+                                                apkFile = java.io.File(readyUpdate.apkPath),
+                                                fileProviderAuthority = readyUpdate.fileProviderAuthority,
+                                            )
+                                        ) {
+                                            ApkInstallLaunchResult.LAUNCHED -> {
+                                                ApkUpdateDownloadController.clearReadyNotification(context)
+                                                onUpdateInstallHint("已拉起系统安装界面，请按提示确认安装", false)
+                                            }
+                                            ApkInstallLaunchResult.NEEDS_UNKNOWN_SOURCES_PERMISSION -> {
+                                                ApkUpdater.openManageUnknownAppSourcesSettings(context)
+                                                onUpdateInstallHint("请在系统设置中允许安装未知应用，返回后将自动继续安装", true)
+                                            }
+                                            ApkInstallLaunchResult.FAILED -> {
+                                                onUpdateInstallHint("当前电视系统未响应安装请求，请检查系统未知来源安装权限", false)
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    AuvAnalytics.track(
+                                        "app_update_install_started",
+                                        mapOf("target_version" to upd.version),
+                                    )
+                                    ApkUpdateDownloadController.startDownload(
+                                        context = context,
+                                        update = upd,
+                                        fileProviderAuthority = "${BuildConfig.APPLICATION_ID}.fileprovider",
+                                    )
+                                }
+                            },
+                            style = TvFocusStyle.PrimaryCta,
+                            cornerRadius = 999.dp,
+                            modifier = Modifier.focusRequester(primaryFocus),
+                        ) {
+                            Text(
+                                text = when {
+                                    readyUpdate != null && needsUnknownSourcesPermission -> "去开启安装权限"
+                                    readyUpdate != null -> "立即安装"
+                                    failedUpdate != null -> "重新下载"
+                                    else -> "立即更新"
+                                },
+                                color = TvCinema.OnPrimaryCta,
+                                fontSize = 14.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 24.dp, vertical = 10.dp),
                             )
                         }
                     }
-                },
-                style = TvFocusStyle.PrimaryCta,
-                cornerRadius = 999.dp,
-            ) {
-                Text(
-                    when {
-                        downloadState != null -> "下载中"
-                        readyUpdate != null -> "立即安装"
-                        else -> "立即安装更新"
-                    },
-                    color = TvCinema.OnPrimaryCta,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
-                )
+                }
             }
-        },
-        dismissButton = {
-            TextButton(
-                onClick = {
-                    if (downloadState != null) {
-                        ApkUpdateDownloadController.cancelDownload(context)
-                    } else {
-                        vm.dismissUpdate()
-                    }
-                },
-            ) {
-                Text(if (downloadState != null) "取消下载" else "稍后再说", color = TvCinema.TextMuted)
-            }
-        },
-    )
+        }
+    }
 }
 
 @Composable

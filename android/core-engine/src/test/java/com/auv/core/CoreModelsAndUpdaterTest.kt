@@ -1416,4 +1416,96 @@ class CoreModelsAndUpdaterTest {
         assertEquals(-7f, midRight.rotationYDeg, 0.001f)
         assertTrue(midRight.captionAlpha in 0.01f..0.15f)
     }
+
+    @Test
+    fun apkUpdateDownloadController_launchesInProcessWithoutServiceAndPreservesModalUpdateAcrossStates() = kotlinx.coroutines.runBlocking {
+        val fakeCtx = java.lang.reflect.Proxy.newProxyInstance(
+            android.content.Context::class.java.classLoader,
+            arrayOf<Class<*>>()
+        ) { _, _, _ -> null }
+        // Use a minimal Context subclass so startDownload runs cleanly on JVM without Robolectric
+        val stubContext = object : android.content.ContextWrapper(null) {
+            override fun getApplicationContext(): android.content.Context = this
+            override fun getSystemService(name: String): Any? = null
+        }
+        assertNotNull(fakeCtx)
+
+        val tempApk = java.io.File.createTempFile("auv_tv_upd_test_", ".apk")
+        tempApk.writeBytes(ByteArray(4096) { 0x50 })
+
+        ApkUpdateDownloadController.skipForegroundServiceForTest = true
+        try {
+            val upd = AvailableApkUpdate(
+                version = "1.5.47",
+                notes = "修复电视端应用内更新弹窗进度与安装引导",
+                downloadUrl = "https://github.com/a1245582339/AUV-TV/releases/download/android-v1.5.47/AUV-v1.5.47-AndroidTV-64bit-arm64.apk",
+            )
+
+            // 1) In-process download starts immediately and transitions Downloading -> ReadyToInstall without Service.onStartCommand
+            val progressGate = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val finishGate = kotlinx.coroutines.CompletableDeferred<Unit>()
+            ApkUpdateDownloadController.downloadExecutorOverrideForTest = { _, onProgress ->
+                onProgress(
+                    ApkDownloadProgress(
+                        fraction = 0.45f,
+                        downloadedBytes = 14_000_000L,
+                        totalBytes = 31_000_000L,
+                        speedBytesPerSec = 5_200_000L,
+                        stageLabel = "正在下载安装包",
+                    ),
+                )
+                progressGate.complete(Unit)
+                finishGate.await()
+                tempApk
+            }
+
+            val sid1 = ApkUpdateDownloadController.startDownload(
+                context = stubContext,
+                update = upd,
+                fileProviderAuthority = "com.auv.tv.fileprovider",
+            )
+            progressGate.await()
+
+            val midState = ApkUpdateDownloadController.state.value
+            assertTrue("Expected Downloading state, got $midState", midState is ApkUpdateDownloadState.Downloading)
+            val downloading = midState as ApkUpdateDownloadState.Downloading
+            assertEquals(sid1, downloading.sessionId)
+            assertEquals("1.5.47", downloading.update?.version)
+            assertEquals(0.45f, downloading.progress.fraction, 0.001f)
+
+            finishGate.complete(Unit)
+            val deadline1 = System.currentTimeMillis() + 2_000L
+            while (ApkUpdateDownloadController.state.value !is ApkUpdateDownloadState.ReadyToInstall && System.currentTimeMillis() < deadline1) {
+                kotlinx.coroutines.delay(15)
+            }
+            val ready = ApkUpdateDownloadController.state.value as ApkUpdateDownloadState.ReadyToInstall
+            assertEquals(sid1, ready.sessionId)
+            assertEquals(4096L, ready.apkSizeBytes)
+            assertEquals("1.5.47", ready.update?.version)
+            ApkUpdateDownloadController.consumeTerminalEvent(sid1)
+            assertEquals(ApkUpdateDownloadState.Idle, ApkUpdateDownloadController.state.value)
+
+            // 2) Failed download retains update reference and friendly error message until user explicitly closes or retries
+            ApkUpdateDownloadController.downloadExecutorOverrideForTest = { _, _ -> null }
+            val sid2 = ApkUpdateDownloadController.startDownload(
+                context = stubContext,
+                update = upd,
+                fileProviderAuthority = "com.auv.tv.fileprovider",
+            )
+            val deadline2 = System.currentTimeMillis() + 2_000L
+            while (ApkUpdateDownloadController.state.value !is ApkUpdateDownloadState.Failed && System.currentTimeMillis() < deadline2) {
+                kotlinx.coroutines.delay(15)
+            }
+            val failed = ApkUpdateDownloadController.state.value as ApkUpdateDownloadState.Failed
+            assertEquals(sid2, failed.sessionId)
+            assertEquals("1.5.47", failed.update?.version)
+            assertTrue(failed.message.contains("失败"))
+            ApkUpdateDownloadController.cancelDownload(stubContext)
+            assertEquals(ApkUpdateDownloadState.Idle, ApkUpdateDownloadController.state.value)
+        } finally {
+            ApkUpdateDownloadController.downloadExecutorOverrideForTest = null
+            ApkUpdateDownloadController.skipForegroundServiceForTest = false
+            tempApk.delete()
+        }
+    }
 }

@@ -7,7 +7,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.fillMaxSize
@@ -303,6 +303,8 @@ fun TvFocusCard(
     content: @Composable BoxScope.(focused: Boolean) -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
+    var centerKeyDownOnSelf by remember { mutableStateOf(false) }
+    val interactionSource = remember { MutableInteractionSource() }
     val scale by animateFloatAsState(
         targetValue = if (focused) scaleOnFocus else 1f,
         animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
@@ -418,21 +420,39 @@ fun TvFocusCard(
             .clip(shape)
             .background(fillBrush)
             .onFocusChanged {
-                focused = it.isFocused
-                if (it.isFocused) onFocused?.invoke()
+                val nowFocused = it.isFocused || it.hasFocus
+                if (!nowFocused) {
+                    centerKeyDownOnSelf = false
+                }
+                if (focused != nowFocused) {
+                    focused = nowFocused
+                    if (nowFocused) onFocused?.invoke()
+                }
             }
             .onPreviewKeyEvent { evt ->
-                if (evt.type == KeyEventType.KeyUp &&
-                    (evt.key == Key.DirectionCenter || evt.key == Key.Enter || evt.key == Key.NumPadEnter)
-                ) {
-                    onClick()
+                val isConfirmKey =
+                    evt.key == Key.DirectionCenter || evt.key == Key.Enter || evt.key == Key.NumPadEnter
+                if (!isConfirmKey) {
+                    false
+                } else if (evt.type == KeyEventType.KeyDown) {
+                    centerKeyDownOnSelf = true
+                    true
+                } else if (evt.type == KeyEventType.KeyUp) {
+                    if (centerKeyDownOnSelf) {
+                        centerKeyDownOnSelf = false
+                        onClick()
+                    }
+                    // Always swallow orphan KeyUp (e.g. from opening a dialog) so it never mis-clicks
                     true
                 } else {
                     false
                 }
             }
-            .focusable()
-            .clickable(onClick = onClick),
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick,
+            ),
     ) {
         content(focused)
 

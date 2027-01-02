@@ -203,9 +203,11 @@ import dev.chrisbanes.haze.haze
 import dev.chrisbanes.haze.hazeChild
 import com.auv.core.AmbientPalette
 import com.auv.core.ApkDownloadProgress
+import com.auv.core.ApkInstallLaunchResult
 import com.auv.core.ApkUpdateDownloadController
 import com.auv.core.ApkUpdateDownloadState
 import com.auv.core.ApkUpdater
+import com.auv.core.AvailableApkUpdate
 import com.auv.core.AuvAnalytics
 import com.auv.core.AuvMediaPlayer
 import com.auv.core.CoverflowMath
@@ -306,28 +308,56 @@ fun MobileRootScreen(vm: MobileViewModel) {
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
+    var autoInstallAttemptKey by remember { mutableStateOf("") }
+    var updateInstallHint by remember { mutableStateOf<String?>(null) }
+    var updateNeedsUnknownSourcesPermission by remember { mutableStateOf(false) }
+
     LaunchedEffect(updateDownloadUi, lifecycleResumeTick) {
         when (val st = updateDownloadUi) {
+            is ApkUpdateDownloadState.Downloading -> {
+                updateInstallHint = null
+                updateNeedsUnknownSourcesPermission = false
+            }
             is ApkUpdateDownloadState.ReadyToInstall -> {
                 val isForeground = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
-                if (isForeground) {
-                    val launched = ApkUpdater.launchApkInstaller(
-                        context = context,
-                        apkFile = java.io.File(st.apkPath),
-                        fileProviderAuthority = st.fileProviderAuthority,
-                    )
-                    if (launched) {
-                        ApkUpdateDownloadController.clearReadyNotification(context)
-                        ApkUpdateDownloadController.consumeTerminalEvent(st.sessionId)
-                        vm.dismissUpdate()
+                val canInstall = ApkUpdater.canRequestPackageInstalls(context)
+                updateNeedsUnknownSourcesPermission = !canInstall
+                if (!canInstall) {
+                    updateInstallHint = "安装包已下载完成，请先允许「安装未知应用」权限，返回后将自动继续安装"
+                } else if (isForeground) {
+                    val attemptKey = "${st.sessionId}:$lifecycleResumeTick"
+                    if (autoInstallAttemptKey != attemptKey) {
+                        autoInstallAttemptKey = attemptKey
+                        when (
+                            ApkUpdater.launchApkInstallerDetailed(
+                                context = context,
+                                apkFile = java.io.File(st.apkPath),
+                                fileProviderAuthority = st.fileProviderAuthority,
+                            )
+                        ) {
+                            ApkInstallLaunchResult.LAUNCHED -> {
+                                ApkUpdateDownloadController.clearReadyNotification(context)
+                                updateInstallHint = "安装包已下载完成，已拉起系统安装器"
+                            }
+                            ApkInstallLaunchResult.NEEDS_UNKNOWN_SOURCES_PERMISSION -> {
+                                updateNeedsUnknownSourcesPermission = true
+                                updateInstallHint = "安装包已下载完成，请先允许「安装未知应用」权限，返回后将自动继续安装"
+                            }
+                            ApkInstallLaunchResult.FAILED -> {
+                                updateInstallHint = "安装包已下载完成，系统安装器未响应，请点击「立即安装」重试"
+                            }
+                        }
                     }
                 }
             }
             is ApkUpdateDownloadState.Failed -> {
-                vm.showToast(st.message)
-                ApkUpdateDownloadController.consumeTerminalEvent(st.sessionId)
+                updateInstallHint = null
+                updateNeedsUnknownSourcesPermission = false
             }
-            else -> {}
+            ApkUpdateDownloadState.Idle -> {
+                updateInstallHint = null
+                updateNeedsUnknownSourcesPermission = false
+            }
         }
     }
     var showInputCodeModal by remember { mutableStateOf(false) }
@@ -880,12 +910,29 @@ fun MobileRootScreen(vm: MobileViewModel) {
             )
         }
 
-        availableUpdate?.let { upd ->
+        val activeModalUpdate: AvailableApkUpdate? = when (val st = updateDownloadUi) {
+            is ApkUpdateDownloadState.Downloading -> st.update
+            is ApkUpdateDownloadState.ReadyToInstall -> st.update
+            is ApkUpdateDownloadState.Failed -> st.update
+            ApkUpdateDownloadState.Idle -> null
+        } ?: availableUpdate
+
+        activeModalUpdate?.let { upd ->
             val versionTag = "v${upd.version.trimStart('v', 'V')}"
+            val readyUpdate = updateDownloadUi as? ApkUpdateDownloadState.ReadyToInstall
+            val failedUpdate = updateDownloadUi as? ApkUpdateDownloadState.Failed
+            val closeModal = {
+                if (downloadState == null) {
+                    if (readyUpdate != null) {
+                        ApkUpdateDownloadController.consumeTerminalEvent(readyUpdate.sessionId)
+                    } else if (failedUpdate != null) {
+                        ApkUpdateDownloadController.consumeTerminalEvent(failedUpdate.sessionId)
+                    }
+                    vm.dismissUpdate()
+                }
+            }
             AlertDialog(
-                onDismissRequest = {
-                    if (downloadState == null) vm.dismissUpdate()
-                },
+                onDismissRequest = closeModal,
                 containerColor = CinemaTheme.SurfacePanel,
                 shape = RoundedCornerShape(22.dp),
                 title = {
@@ -895,7 +942,12 @@ fun MobileRootScreen(vm: MobileViewModel) {
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = "发现新版本",
+                            text = when {
+                                readyUpdate != null -> "新版本已下载完成"
+                                downloadState != null -> "正在下载更新"
+                                failedUpdate != null -> "更新包下载未完成"
+                                else -> "发现新版本"
+                            },
                             color = CinemaTheme.TextPrimary,
                             fontSize = 18.sp,
                             fontWeight = FontWeight.Bold,
@@ -934,34 +986,65 @@ fun MobileRootScreen(vm: MobileViewModel) {
                             maxLines = 5,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        downloadState?.let { ds ->
+                        if (downloadState != null) {
                             Spacer(Modifier.height(14.dp))
-                            MobileUpdateDownloadProgressCard(ds = ds)
+                            MobileUpdateDownloadProgressCard(ds = downloadState)
+                        } else if (readyUpdate != null) {
+                            Spacer(Modifier.height(14.dp))
+                            Text(
+                                text = updateInstallHint ?: "安装包已校验完成，点击「立即安装」完成升级。",
+                                color = Color(0xFF4ADE80),
+                                fontSize = 13.sp,
+                                lineHeight = 18.sp,
+                            )
+                        } else if (failedUpdate != null) {
+                            Spacer(Modifier.height(14.dp))
+                            Text(
+                                text = failedUpdate.message,
+                                color = Color(0xFFFCA5A5),
+                                fontSize = 13.sp,
+                                lineHeight = 18.sp,
+                            )
                         }
                     }
                 },
                 confirmButton = {
-                    val readyUpdate = updateDownloadUi as? ApkUpdateDownloadState.ReadyToInstall
                     WhitePrimaryPill(
                         label = when {
                             downloadState != null -> "下载中"
+                            readyUpdate != null && updateNeedsUnknownSourcesPermission -> "去开启权限"
                             readyUpdate != null -> "立即安装"
+                            failedUpdate != null -> "重新下载"
                             else -> "立即更新"
                         },
                         enabled = downloadState == null,
                         onClick = {
                             if (readyUpdate != null) {
-                                val launched = ApkUpdater.launchApkInstaller(
-                                    context = context,
-                                    apkFile = java.io.File(readyUpdate.apkPath),
-                                    fileProviderAuthority = readyUpdate.fileProviderAuthority,
-                                )
-                                if (launched) {
-                                    ApkUpdateDownloadController.clearReadyNotification(context)
-                                    ApkUpdateDownloadController.consumeTerminalEvent(readyUpdate.sessionId)
-                                    vm.dismissUpdate()
+                                if (updateNeedsUnknownSourcesPermission || !ApkUpdater.canRequestPackageInstalls(context)) {
+                                    ApkUpdater.openManageUnknownAppSourcesSettings(context)
+                                    updateNeedsUnknownSourcesPermission = true
+                                    updateInstallHint = "请在系统设置中允许安装未知应用，返回后将自动继续安装"
                                 } else {
-                                    vm.showToast("无法拉起安装器，请检查安装未知应用权限")
+                                    when (
+                                        ApkUpdater.launchApkInstallerDetailed(
+                                            context = context,
+                                            apkFile = java.io.File(readyUpdate.apkPath),
+                                            fileProviderAuthority = readyUpdate.fileProviderAuthority,
+                                        )
+                                    ) {
+                                        ApkInstallLaunchResult.LAUNCHED -> {
+                                            ApkUpdateDownloadController.clearReadyNotification(context)
+                                            updateInstallHint = "已拉起系统安装器，请确认安装"
+                                        }
+                                        ApkInstallLaunchResult.NEEDS_UNKNOWN_SOURCES_PERMISSION -> {
+                                            ApkUpdater.openManageUnknownAppSourcesSettings(context)
+                                            updateNeedsUnknownSourcesPermission = true
+                                            updateInstallHint = "请在系统设置中允许安装未知应用，返回后将自动继续安装"
+                                        }
+                                        ApkInstallLaunchResult.FAILED -> {
+                                            vm.showToast("无法拉起安装器，请检查安装未知应用权限")
+                                        }
+                                    }
                                 }
                             } else {
                                 AuvAnalytics.track(
@@ -983,11 +1066,18 @@ fun MobileRootScreen(vm: MobileViewModel) {
                             if (downloadState != null) {
                                 ApkUpdateDownloadController.cancelDownload(context)
                             } else {
-                                vm.dismissUpdate()
+                                closeModal()
                             }
                         },
                     ) {
-                        Text(if (downloadState != null) "取消下载" else "稍后再说", color = CinemaTheme.TextMuted)
+                        Text(
+                            when {
+                                downloadState != null -> "取消下载"
+                                readyUpdate != null || failedUpdate != null -> "关闭"
+                                else -> "稍后再说"
+                            },
+                            color = CinemaTheme.TextMuted,
+                        )
                     }
                 },
             )

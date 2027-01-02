@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.io.File
+import java.io.IOException
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
@@ -35,6 +36,7 @@ sealed interface ApkUpdateDownloadState {
         val sessionId: Long,
         val version: String,
         val progress: ApkDownloadProgress,
+        val update: AvailableApkUpdate? = null,
     ) : ApkUpdateDownloadState
 
     data class ReadyToInstall(
@@ -42,12 +44,15 @@ sealed interface ApkUpdateDownloadState {
         val version: String,
         val apkPath: String,
         val fileProviderAuthority: String,
+        val apkSizeBytes: Long = 0L,
+        val update: AvailableApkUpdate? = null,
     ) : ApkUpdateDownloadState
 
     data class Failed(
         val sessionId: Long,
         val version: String,
         val message: String,
+        val update: AvailableApkUpdate? = null,
     ) : ApkUpdateDownloadState
 }
 
@@ -58,21 +63,28 @@ internal data class PendingApkDownloadRequest(
 )
 
 /**
- * Process-wide APK update download coordinator backed by [ApkUpdateDownloadService].
+ * Process-wide APK update download coordinator with optional [ApkUpdateDownloadService] FGS keep-alive.
  *
  * Guarantees:
+ * - Immediate in-process launch: [startDownload] ALWAYS starts the download coroutine immediately in
+ *   [scope] without waiting for [ApkUpdateDownloadService.onStartCommand], so Android TV / OEM ROMs
+ *   that silently intercept or delay `startForegroundService` still download at full speed with live UI progress.
  * - Instant, crash-free cancellation: bumping [activeSession] immediately invalidates all
- *   in-flight callbacks and updates UI state via thread-safe [StateFlow], while canceling [activeJob]
- *   aborts all active OkHttp sockets within milliseconds.
- * - Full-speed background downloads: runs inside a `dataSync` foreground service with a bounded
- *   partial wake lock so Android / OEM background network restrictions never throttle downloads to 0 KB/s.
+ *   in-flight callbacks and aborts all active OkHttp sockets within milliseconds.
  */
 object ApkUpdateDownloadController {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeSession = AtomicLong(0L)
+    private val launchedSession = AtomicLong(0L)
     private val activeJobRef = AtomicReference<Job?>(null)
     private val pendingRequestRef = AtomicReference<PendingApkDownloadRequest?>(null)
     private val runningServiceRef = AtomicReference<ApkUpdateDownloadService?>(null)
+
+    @Volatile
+    internal var downloadExecutorOverrideForTest: (suspend (PendingApkDownloadRequest, (ApkDownloadProgress) -> Unit) -> File?)? = null
+
+    @Volatile
+    internal var skipForegroundServiceForTest: Boolean = false
 
     private val _state = MutableStateFlow<ApkUpdateDownloadState>(ApkUpdateDownloadState.Idle)
     val state: StateFlow<ApkUpdateDownloadState> = _state.asStateFlow()
@@ -97,7 +109,7 @@ object ApkUpdateDownloadController {
         update: AvailableApkUpdate,
         fileProviderAuthority: String,
     ): Long {
-        val appCtx = context.applicationContext
+        val appCtx = context.applicationContext ?: context
         val sid = activeSession.incrementAndGet()
         activeJobRef.getAndSet(null)?.cancel()
 
@@ -112,35 +124,38 @@ object ApkUpdateDownloadController {
             sessionId = sid,
             version = update.version,
             progress = initialProgress,
+            update = update,
         )
         clearReadyNotification(appCtx)
 
-        val startedService = runCatching {
-            val intent = Intent(appCtx, ApkUpdateDownloadService::class.java).apply {
-                action = ApkUpdateDownloadService.ACTION_START
-                putExtra(ApkUpdateDownloadService.EXTRA_SESSION_ID, sid)
-                putExtra(ApkUpdateDownloadService.EXTRA_VERSION, update.version)
-            }
-            ContextCompat.startForegroundService(appCtx, intent)
-            true
-        }.getOrDefault(false)
+        // Start download immediately in-process so TV ROMs that block/delay ForegroundService
+        // never stall or drop the download.
+        launchDownloadJobOnce(appCtx, request)
 
-        if (!startedService) {
-            // Fallback on restricted OEM ROMs where foreground service start is blocked.
-            launchDownloadJob(appCtx, request, service = null)
+        if (!skipForegroundServiceForTest) {
+            runCatching {
+                val intent = Intent(appCtx, ApkUpdateDownloadService::class.java).apply {
+                    action = ApkUpdateDownloadService.ACTION_START
+                    putExtra(ApkUpdateDownloadService.EXTRA_SESSION_ID, sid)
+                    putExtra(ApkUpdateDownloadService.EXTRA_VERSION, update.version)
+                }
+                ContextCompat.startForegroundService(appCtx, intent)
+            }
         }
         return sid
     }
 
-    fun cancelDownload(context: Context) {
-        val appCtx = context.applicationContext
+    fun cancelDownload(context: Context?) {
+        val appCtx = context?.applicationContext ?: context
         activeSession.incrementAndGet()
         pendingRequestRef.set(null)
         activeJobRef.getAndSet(null)?.cancel()
         _state.value = ApkUpdateDownloadState.Idle
 
         runningServiceRef.get()?.stopFromController()
-        clearProgressNotification(appCtx)
+        if (appCtx != null) {
+            clearProgressNotification(appCtx)
+        }
     }
 
     fun consumeTerminalEvent(sessionId: Long) {
@@ -155,29 +170,43 @@ object ApkUpdateDownloadController {
         }
     }
 
-    fun clearReadyNotification(context: Context) {
+    fun resetToIdle() {
+        val cur = _state.value
+        if (cur is ApkUpdateDownloadState.ReadyToInstall || cur is ApkUpdateDownloadState.Failed) {
+            _state.value = ApkUpdateDownloadState.Idle
+        }
+    }
+
+    fun clearReadyNotification(context: Context?) {
+        if (context == null) return
         runCatching {
-            val nm = context.applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            val appCtx = context.applicationContext ?: context
+            val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
             nm?.cancel(ApkUpdateDownloadService.READY_NOTIF_ID)
         }
     }
 
     internal fun clearProgressNotification(context: Context) {
         runCatching {
-            val nm = context.applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            val appCtx = context.applicationContext ?: context
+            val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
             nm?.cancel(ApkUpdateDownloadService.PROGRESS_NOTIF_ID)
         }
     }
 
-    internal fun launchDownloadJob(
+    internal fun launchDownloadJobOnce(
         appContext: Context,
         request: PendingApkDownloadRequest,
-        service: ApkUpdateDownloadService?,
     ) {
         val sid = request.sessionId
         if (activeSession.get() != sid) {
-            service?.stopIfSessionMatches(sid)
+            runningServiceRef.get()?.stopIfSessionMatches(sid)
             return
+        }
+        while (true) {
+            val already = launchedSession.get()
+            if (already >= sid) return
+            if (launchedSession.compareAndSet(already, sid)) break
         }
 
         var lastNotifMs = 0L
@@ -186,29 +215,46 @@ object ApkUpdateDownloadController {
         val job = scope.launch {
             var downloadedFile: File? = null
             var cancelled = false
+            var failureReason: String? = null
             try {
-                downloadedFile = ApkUpdater.downloadApkFile(
-                    context = appContext,
-                    downloadUrl = request.update.downloadUrl,
-                    mirrors = request.update.mirrors,
-                    onProgressUpdate = { progress ->
-                        if (activeSession.get() != sid) return@downloadApkFile
-                        _state.value = ApkUpdateDownloadState.Downloading(
-                            sessionId = sid,
-                            version = request.update.version,
-                            progress = progress,
-                        )
-                        val now = System.currentTimeMillis()
-                        val pct = (progress.fraction.coerceIn(0f, 1f) * 100f).toInt()
-                        if (service != null && (now - lastNotifMs >= 450L || pct != lastNotifPct && pct % 5 == 0)) {
-                            lastNotifMs = now
-                            lastNotifPct = pct
-                            service.updateProgressNotification(sid, request.update.version, progress)
-                        }
-                    },
-                )
+                val overrideExec = downloadExecutorOverrideForTest
+                val progressReporter: (ApkDownloadProgress) -> Unit = reporter@{ progress ->
+                    if (activeSession.get() != sid) return@reporter
+                    _state.value = ApkUpdateDownloadState.Downloading(
+                        sessionId = sid,
+                        version = request.update.version,
+                        progress = progress,
+                        update = request.update,
+                    )
+                    val now = System.currentTimeMillis()
+                    val pct = (progress.fraction.coerceIn(0f, 1f) * 100f).toInt()
+                    val svc = runningServiceRef.get()
+                    if (svc != null && (now - lastNotifMs >= 450L || (pct != lastNotifPct && pct % 5 == 0))) {
+                        lastNotifMs = now
+                        lastNotifPct = pct
+                        svc.updateProgressNotification(sid, request.update.version, progress)
+                    }
+                }
+                downloadedFile = if (overrideExec != null) {
+                    overrideExec(request, progressReporter)
+                } else {
+                    ApkUpdater.downloadApkFile(
+                        context = appContext,
+                        downloadUrl = request.update.downloadUrl,
+                        mirrors = request.update.mirrors,
+                        onProgressUpdate = progressReporter,
+                    )
+                }
             } catch (_: CancellationException) {
                 cancelled = true
+            } catch (ioe: IOException) {
+                downloadedFile = null
+                val msg = ioe.message.orEmpty()
+                failureReason = if (msg.contains("ENOSPC", ignoreCase = true) || msg.contains("No space", ignoreCase = true)) {
+                    "设备剩余存储空间不足，清理后请重试"
+                } else {
+                    "网络连接中断，更新包下载未完成，请重试"
+                }
             } catch (_: Throwable) {
                 downloadedFile = null
             } finally {
@@ -218,19 +264,22 @@ object ApkUpdateDownloadController {
             }
 
             if (cancelled || activeSession.get() != sid) {
-                service?.stopIfSessionMatches(sid)
+                runningServiceRef.get()?.stopIfSessionMatches(sid)
                 return@launch
             }
 
             val apkFile = downloadedFile
-            if (apkFile != null && apkFile.exists()) {
+            val svc = runningServiceRef.get()
+            if (apkFile != null && apkFile.exists() && apkFile.length() > 1024L) {
                 _state.value = ApkUpdateDownloadState.ReadyToInstall(
                     sessionId = sid,
                     version = request.update.version,
                     apkPath = apkFile.absolutePath,
                     fileProviderAuthority = request.fileProviderAuthority,
+                    apkSizeBytes = apkFile.length(),
+                    update = request.update,
                 )
-                service?.postReadyNotification(
+                svc?.postReadyNotification(
                     version = request.update.version,
                     apkFile = apkFile,
                     fileProviderAuthority = request.fileProviderAuthority,
@@ -239,21 +288,21 @@ object ApkUpdateDownloadController {
                 _state.value = ApkUpdateDownloadState.Failed(
                     sessionId = sid,
                     version = request.update.version,
-                    message = "更新包下载失败，请稍后重试",
+                    message = failureReason ?: "更新包下载失败，请检查网络后点击重新下载",
+                    update = request.update,
                 )
             }
-            service?.stopIfSessionMatches(sid)
+            svc?.stopIfSessionMatches(sid)
         }
 
         val prev = activeJobRef.getAndSet(job)
         if (prev != null && prev !== job) {
             prev.cancel()
         }
-        // Guard against cancel arriving right before activeJobRef was set.
         if (activeSession.get() != sid) {
             job.cancel()
             activeJobRef.compareAndSet(job, null)
-            service?.stopIfSessionMatches(sid)
+            runningServiceRef.get()?.stopIfSessionMatches(sid)
         }
     }
 }
@@ -286,11 +335,14 @@ class ApkUpdateDownloadService : Service() {
         val sid = intent?.getLongExtra(EXTRA_SESSION_ID, -1L) ?: -1L
         val version = intent?.getStringExtra(EXTRA_VERSION).orEmpty()
         currentSessionId = sid
+        ApkUpdateDownloadController.attachService(this)
 
         // Always enter foreground immediately to honor Android 8-15 startForegroundService contract.
+        val currentProgress = (ApkUpdateDownloadController.state.value as? ApkUpdateDownloadState.Downloading)?.progress
+            ?: ApkDownloadProgress(fraction = 0f, stageLabel = "正在优选最快通道…")
         enterForeground(
             version = version,
-            progress = ApkDownloadProgress(fraction = 0f, stageLabel = "正在优选最快通道…"),
+            progress = currentProgress,
         )
 
         val request = ApkUpdateDownloadController.peekPendingRequest(sid)
@@ -300,16 +352,14 @@ class ApkUpdateDownloadService : Service() {
         }
 
         acquireWakeLock()
-        ApkUpdateDownloadController.launchDownloadJob(
+        ApkUpdateDownloadController.launchDownloadJobOnce(
             appContext = applicationContext,
             request = request,
-            service = this,
         )
         return START_NOT_STICKY
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
-        ApkUpdateDownloadController.cancelDownload(applicationContext)
         exitForegroundAndStop()
     }
 
@@ -487,13 +537,13 @@ class ApkUpdateDownloadService : Service() {
     }
 
     companion object {
-        const val CHANNEL_ID = "auv_app_update_download_v1"
-        const val ACTION_START = "com.auv.core.action.START_APK_DOWNLOAD"
-        const val ACTION_CANCEL = "com.auv.core.action.CANCEL_APK_DOWNLOAD"
+        const val ACTION_START = "com.auv.core.action.START_APK_UPDATE"
+        const val ACTION_CANCEL = "com.auv.core.action.CANCEL_APK_UPDATE"
         const val EXTRA_SESSION_ID = "extra_session_id"
         const val EXTRA_VERSION = "extra_version"
-        const val PROGRESS_NOTIF_ID = 2001
-        const val READY_NOTIF_ID = 2002
-        private const val CANCEL_ACTION_REQ_CODE = 2003
+        const val CHANNEL_ID = "auv_apk_update_download"
+        const val PROGRESS_NOTIF_ID = 41021
+        const val READY_NOTIF_ID = 41022
+        private const val CANCEL_ACTION_REQ_CODE = 41023
     }
 }

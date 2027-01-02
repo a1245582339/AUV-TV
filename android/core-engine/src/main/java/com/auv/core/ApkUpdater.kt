@@ -1,9 +1,12 @@
 package com.auv.core
 
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -96,6 +99,12 @@ sealed interface UpdateCheckResult {
     data object Failed : UpdateCheckResult
 }
 
+enum class ApkInstallLaunchResult {
+    LAUNCHED,
+    NEEDS_UNKNOWN_SOURCES_PERMISSION,
+    FAILED,
+}
+
 internal object Ipv4FirstDns : Dns {
     fun prioritize(addresses: List<InetAddress>): List<InetAddress> {
         val v4 = addresses.filterIsInstance<Inet4Address>()
@@ -161,7 +170,7 @@ internal class TransferSpeedMeter(
 object ApkUpdater {
     const val AUTO_UPDATE_CHECK_INTERVAL_MS: Long = 2L * 24 * 60 * 60 * 1000L // 48 hours (2 days)
     private const val DEFAULT_GITHUB_REPO = "a1245582339/AUV-TV"
-    private const val PROBE_SAMPLE_BYTES = 256 * 1024L // 256 KB body sample (reused as initial APK bytes)
+    private const val PROBE_SAMPLE_BYTES = 128 * 1024L // 128 KB body sample (reused as initial APK bytes; fast on TV Wi-Fi)
     private const val RANGE_CHUNK_BYTES = 2_048 * 1024L // 2 MB chunks minimize per-request GitHub redirect TTFB while enabling 2.5s slow-chunk failover
     private const val MAX_PARALLEL_WORKERS = 8
     private const val MAX_CONNS_PER_MIRROR = 4
@@ -194,9 +203,9 @@ object ApkUpdater {
     private val probeHttp = OkHttpClient.Builder()
         .dns(Ipv4FirstDns)
         .connectionPool(sharedPool)
-        .connectTimeout(3, TimeUnit.SECONDS)
-        .readTimeout(5, TimeUnit.SECONDS)
-        .callTimeout(6, TimeUnit.SECONDS)
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(6, TimeUnit.SECONDS)
+        .callTimeout(8, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
 
@@ -1052,9 +1061,15 @@ object ApkUpdater {
         }
 
         try {
-            for (candidateUrl in candidates) {
+            for ((index, candidateUrl) in candidates.withIndex()) {
                 currentCoroutineContext().ensureActive()
                 if (aborted.get()) throw CancellationException("Download cancelled")
+                onProgress(
+                    ApkDownloadProgress(
+                        fraction = 0f,
+                        stageLabel = if (index == 0) "正在连接下载通道…" else "正在切换备用加速通道…",
+                    ),
+                )
                 val speedMeter = TransferSpeedMeter()
                 val ok = try {
                     val req = Request.Builder()
@@ -1096,7 +1111,7 @@ object ApkUpdater {
                                     written += n.toLong()
                                     speedMeter.record(n.toLong())
                                     val now = System.currentTimeMillis()
-                                    if (now - lastEmitMs >= 150L && !aborted.get() && currentCoroutineContext().isActive) {
+                                    if ((lastEmitMs == 0L || now - lastEmitMs >= 150L) && !aborted.get() && currentCoroutineContext().isActive) {
                                         lastEmitMs = now
                                         val frac = if (total > 0L) (written.toFloat() / total.toFloat()).coerceIn(0f, 0.999f) else 0f
                                         onProgress(
@@ -1238,26 +1253,104 @@ object ApkUpdater {
         }
     }
 
-    fun launchApkInstaller(
+    fun canRequestPackageInstalls(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return true
+        return runCatching {
+            context.packageManager.canRequestPackageInstalls()
+        }.getOrDefault(true)
+    }
+
+    fun openManageUnknownAppSourcesSettings(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
+        val pkgUri = Uri.parse("package:${context.packageName}")
+        val candidates = listOf(
+            Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, pkgUri),
+            Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES),
+            Intent(Settings.ACTION_SECURITY_SETTINGS),
+            Intent(Settings.ACTION_MANAGE_APPLICATIONS_SETTINGS),
+            Intent(Settings.ACTION_SETTINGS),
+        )
+        for (intent in candidates) {
+            if (context !is Activity) {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val started = runCatching {
+                context.startActivity(intent)
+                true
+            }.getOrDefault(false)
+            if (started) return true
+        }
+        return false
+    }
+
+    @Suppress("DEPRECATION")
+    fun launchApkInstallerDetailed(
         context: Context,
         apkFile: File,
         fileProviderAuthority: String,
-    ): Boolean {
-        if (!apkFile.exists()) return false
-        return runCatching {
-            val uri: Uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+    ): ApkInstallLaunchResult {
+        if (!apkFile.exists() || apkFile.length() <= 1024L) {
+            return ApkInstallLaunchResult.FAILED
+        }
+        if (!canRequestPackageInstalls(context)) {
+            return ApkInstallLaunchResult.NEEDS_UNKNOWN_SOURCES_PERMISSION
+        }
+        val uri: Uri = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 FileProvider.getUriForFile(context, fileProviderAuthority, apkFile)
             } else {
                 Uri.fromFile(apkFile)
             }
-            val intent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, "application/vnd.android.package-archive")
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }.getOrNull() ?: return ApkInstallLaunchResult.FAILED
+
+        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "application/vnd.android.package-archive")
+            putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            if (context !is Activity) {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            context.startActivity(intent)
-            true
-        }.getOrDefault(false)
+        }
+        val installIntent = Intent(Intent.ACTION_INSTALL_PACKAGE).apply {
+            data = uri
+            putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            if (context !is Activity) {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
+
+        for (candidate in listOf(viewIntent, installIntent)) {
+            runCatching {
+                val resolved = context.packageManager.queryIntentActivities(
+                    candidate,
+                    PackageManager.MATCH_DEFAULT_ONLY,
+                )
+                for (info in resolved) {
+                    val pkg = info.activityInfo?.packageName
+                    if (!pkg.isNullOrBlank()) {
+                        context.grantUriPermission(pkg, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                }
+            }
+            val ok = runCatching {
+                context.startActivity(candidate)
+                true
+            }.getOrDefault(false)
+            if (ok) return ApkInstallLaunchResult.LAUNCHED
+        }
+        return ApkInstallLaunchResult.FAILED
     }
+
+    fun launchApkInstaller(
+        context: Context,
+        apkFile: File,
+        fileProviderAuthority: String,
+    ): Boolean = launchApkInstallerDetailed(
+        context = context,
+        apkFile = apkFile,
+        fileProviderAuthority = fileProviderAuthority,
+    ) == ApkInstallLaunchResult.LAUNCHED
 
     suspend fun downloadAndInstallApk(
         context: Context,
