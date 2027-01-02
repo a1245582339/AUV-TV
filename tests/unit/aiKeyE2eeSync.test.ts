@@ -49,6 +49,16 @@ function createInMemoryNetdisk(): NetdiskSyncFileAdapter & { files: Map<string, 
     async writeJsonFile(provider, fileName, content) {
       files.set(`${provider}:${fileName}`, content);
     },
+    async deleteJsonFile(provider, fileName) {
+      files.delete(`${provider}:${fileName}`);
+    },
+    async deleteAllSyncFiles(provider) {
+      for (const k of Array.from(files.keys())) {
+        if (k.startsWith(`${provider}:`)) {
+          files.delete(k);
+        }
+      }
+    },
   };
 }
 
@@ -337,7 +347,30 @@ describe('Multi-Device P-256 E2EE AI Key Vault, Zero-Plaintext Pairing & Mutual 
     ) as AiKeyVaultV1;
     expect(vaultAfterRevoke.envelopes[tvId]).toBeUndefined();
     expect(vaultAfterRevoke.envelopes[tabletId]).toBeDefined();
-    void tvSnap4;
+
+    // -------------------------------------------------------------------------
+    // 5b. Re-pairing previously revoked TV back into the SAME groupId restores trust (`issuedAt > revokedAt`)
+    // -------------------------------------------------------------------------
+    await new Promise((r) => setTimeout(r, 5));
+    restoreLocalStorage(phoneSnap4);
+    const repairOffer = await createPairingCode({ provider: 'quark' });
+    const phoneSnapRepairHost = snapshotLocalStorage();
+
+    restoreLocalStorage(tvSnap4);
+    const repairClaim = await claimPairingCode(repairOffer.code, { provider: 'quark' });
+    expect(repairClaim.status).toBe('paired');
+    const tvSnapRepaired = snapshotLocalStorage();
+
+    restoreLocalStorage(phoneSnapRepairHost);
+    const repairPoll = await pollPairingStatus(repairOffer, { provider: 'quark' });
+    expect(repairPoll.paired).toBe(true);
+    const phoneSnapAfterRepair = snapshotLocalStorage();
+
+    restoreLocalStorage(tvSnapRepaired);
+    const tvStatusAfterRepair = await getAiKeyVaultStatus({ provider: 'quark' });
+    expect(tvStatusAfterRepair.configured).toBe(true);
+    expect(tvStatusAfterRepair.config?.apiKey).toBe('sk-or-post-revocation-v3');
+    expect(tvStatusAfterRepair.trustedDeviceCount).toBe(3);
 
     // -------------------------------------------------------------------------
     // 6. Signed Clear Notice from Tablet clears Phone on sync
@@ -346,7 +379,7 @@ describe('Multi-Device P-256 E2EE AI Key Vault, Zero-Plaintext Pairing & Mutual 
     await clearAndSyncAiProviderConfig();
     expect((await getAiKeyVaultStatus()).configured).toBe(false);
 
-    restoreLocalStorage(phoneSnap4);
+    restoreLocalStorage(phoneSnapAfterRepair);
     const phoneAfterClear = await syncAiKeyVaultNow();
     expect(phoneAfterClear.configured).toBe(false);
     expect(phoneAfterClear.config).toBeNull();
@@ -534,5 +567,67 @@ describe('Multi-Device P-256 E2EE AI Key Vault, Zero-Plaintext Pairing & Mutual 
         'oxQJcA4CVvt7aoDeh9+lEY1OJfHA/C3aJmPD9dM0BNrsgY83TkBW2LOLTuDhMArtuOGflrfdO0Zw6c3OTGLRgw==',
     });
     expect(validDel).toBe(true);
+  });
+
+  it('supports pairing first before configuring AI key, auto-decrypts on getAiKeyVaultStatus, and wipes Netdisk sync files on 2-device unlink', async () => {
+    const netdisk = createInMemoryNetdisk();
+    setNetdiskSyncStorageAdapterForTest(netdisk);
+
+    // 1. Pair Phone and PC BEFORE either device has configured an AI key
+    saveCloudCredentials({ quarkCookie: '__pus=phone; __puus=phone' });
+    selectSyncDrive('quark');
+    const offer = await createPairingCode({ provider: 'quark' });
+    const phoneSnap1 = snapshotLocalStorage();
+
+    localStorage.clear();
+    resetLocalAiCryptoStorageForTests();
+    saveCloudCredentials({ quarkCookie: '__pus=pc; __puus=pc' });
+    selectSyncDrive('quark');
+    const claim = await claimPairingCode(offer.code, { provider: 'quark' });
+    expect(claim.status).toBe('paired');
+    const pcId = getLocalDeviceInfo().deviceId;
+    const pcSnap1 = snapshotLocalStorage();
+
+    restoreLocalStorage(phoneSnap1);
+    const poll = await pollPairingStatus(offer, { provider: 'quark' });
+    expect(poll.paired).toBe(true);
+
+    // 2. Later, user saves an AI API Key on Phone -> automatically seals for PC too!
+    const saved = await saveAndSyncAiProviderConfig({
+      providerId: 'deepseek',
+      providerLabel: 'DeepSeek',
+      baseUrl: 'https://api.deepseek.com/v1',
+      model: 'deepseek-v4-pro',
+      apiKey: 'sk-added-after-pair-7766',
+    });
+    expect(saved.trustedDeviceCount).toBe(2);
+    const phoneSnap2 = snapshotLocalStorage();
+
+    // 3. PC calls `getAiKeyVaultStatus` -> auto-decrypts and emits `tvbox-ai-config-changed`!
+    restoreLocalStorage(pcSnap1);
+    let aiChangedCount = 0;
+    const onAiChanged = () => {
+      aiChangedCount += 1;
+    };
+    window.addEventListener('tvbox-ai-config-changed', onAiChanged);
+    const pcVault = await getAiKeyVaultStatus({ provider: 'quark' });
+    window.removeEventListener('tvbox-ai-config-changed', onAiChanged);
+    expect(pcVault.configured).toBe(true);
+    expect(pcVault.config?.apiKey).toBe('sk-added-after-pair-7766');
+    expect(aiChangedCount).toBe(1);
+    const pcSnap2 = snapshotLocalStorage();
+
+    // 4. Phone clicks `取消关联` on PC (2-device group) -> wipes all Netdisk sync files!
+    restoreLocalStorage(phoneSnap2);
+    expect(netdisk.files.size).toBeGreaterThan(0);
+    await removeLinkedDevice(pcId, { provider: 'quark' });
+    expect(netdisk.files.size).toBe(0);
+
+    // 5. PC wakes up and calls `syncNow` -> detects `removed: true` and does NOT re-upload files!
+    restoreLocalStorage(pcSnap2);
+    const pcSync = await syncNow({ provider: 'quark', forceFullPull: true });
+    expect(pcSync.ok).toBe(true);
+    expect(pcSync.removed).toBe(true);
+    expect(netdisk.files.size).toBe(0);
   });
 });

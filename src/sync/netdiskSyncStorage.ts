@@ -186,6 +186,15 @@ export interface NetdiskSyncFileAdapter {
     content: string,
     options?: NetdiskSyncIoOptions
   ): Promise<void>;
+  deleteJsonFile?(
+    provider: SyncDriveProvider,
+    fileName: string,
+    options?: NetdiskSyncIoOptions
+  ): Promise<void>;
+  deleteAllSyncFiles?(
+    provider: SyncDriveProvider,
+    options?: NetdiskSyncIoOptions
+  ): Promise<void>;
 }
 
 export interface NetdiskSyncStorageDeps {
@@ -2379,6 +2388,293 @@ export function createDefaultNetdiskSyncStorageAdapter(
     }
   };
 
+  const evictProviderSyncCaches = (provider: SyncDriveProvider): void => {
+    for (const key of Array.from(sharedFolderCache.keys())) {
+      if (key === `${provider}::folder` || key.startsWith(`${provider}:`)) {
+        sharedFolderCache.delete(key);
+      }
+    }
+    sharedReadmeEnsuredCache.delete(`${provider}::readme`);
+  };
+
+  const deleteQuarkLikeJsonFile = async (
+    provider: 'quark' | 'uc',
+    fileName: string,
+    ioOptions?: NetdiskSyncIoOptions
+  ): Promise<void> => {
+    const profile = QUARK_LIKE_PROFILES[provider];
+    const cookieRef = { value: await resolveQuarkLikeCookie(provider) };
+    const folderFid = await ensureQuarkLikeSyncFolder(profile, cookieRef, false, ioOptions);
+    if (!folderFid) return;
+    const files = await listQuarkLikeDir(profile, cookieRef, folderFid, ioOptions);
+    const fids = files
+      .filter((item) => item.file_name === fileName && item.dir !== true && Boolean(item.fid))
+      .map((item) => item.fid);
+    if (fids.length > 0) {
+      await quarkApiJson(
+        profile,
+        cookieRef,
+        'file/delete',
+        {
+          method: 'POST',
+          body: {
+            action_type: 2,
+            filelist: fids,
+            exclude_fids: [],
+          },
+        },
+        ioOptions
+      ).catch(() => {});
+    }
+  };
+
+  const deleteQuarkLikeSyncFolder = async (
+    provider: 'quark' | 'uc',
+    ioOptions?: NetdiskSyncIoOptions
+  ): Promise<void> => {
+    const profile = QUARK_LIKE_PROFILES[provider];
+    const cookieRef = { value: await resolveQuarkLikeCookie(provider) };
+    const rootItems = await listQuarkLikeDir(profile, cookieRef, '0', ioOptions);
+    const dirFids = rootItems
+      .filter(
+        (item) =>
+          (item.dir === true || (item.file === false && item.dir !== false)) &&
+          item.file_name === SYNC_FOLDER_NAME &&
+          Boolean(item.fid)
+      )
+      .map((item) => item.fid);
+    if (dirFids.length > 0) {
+      await quarkApiJson(
+        profile,
+        cookieRef,
+        'file/delete',
+        {
+          method: 'POST',
+          body: {
+            action_type: 2,
+            filelist: dirFids,
+            exclude_fids: [],
+          },
+        },
+        ioOptions
+      ).catch(() => {});
+    }
+  };
+
+  const deleteAliFidBestEffort = async (
+    fileId: string,
+    ioOptions?: NetdiskSyncIoOptions
+  ): Promise<void> => {
+    try {
+      await aliApiJson(
+        'https://api.alipan.com/adrive/v3/file/delete',
+        (driveId) => ({ drive_id: driveId, file_id: fileId }),
+        ioOptions
+      );
+      return;
+    } catch {
+      // Fall back to recyclebin trash + v2 delete
+    }
+    await aliApiJson(
+      'https://api.alipan.com/adrive/v2/recyclebin/trash',
+      (driveId) => ({ drive_id: driveId, file_id: fileId }),
+      ioOptions
+    ).catch(() => {});
+    await aliApiJson(
+      'https://api.alipan.com/adrive/v2/file/delete',
+      (driveId) => ({ drive_id: driveId, file_id: fileId }),
+      ioOptions
+    ).catch(() => {});
+  };
+
+  const deleteAliJsonFile = async (
+    fileName: string,
+    ioOptions?: NetdiskSyncIoOptions
+  ): Promise<void> => {
+    const folderId = await ensureAliSyncFolder(false, ioOptions);
+    if (!folderId) return;
+    const { json: listJson } = await aliApiJson<{
+      items?: AliFileEntry[];
+      code?: string;
+      message?: string;
+    }>(
+      'https://api.alipan.com/adrive/v2/file/list',
+      (driveId) => ({
+        drive_id: driveId,
+        parent_file_id: folderId,
+        limit: 100,
+        order_by: 'updated_at',
+        order_direction: 'DESC',
+      }),
+      ioOptions
+    );
+    for (const item of listJson.items || []) {
+      if (item.type === 'file' && item.name === fileName && item.file_id) {
+        await deleteAliFidBestEffort(item.file_id, ioOptions);
+      }
+    }
+  };
+
+  const deleteAliSyncFolder = async (ioOptions?: NetdiskSyncIoOptions): Promise<void> => {
+    const { json: rootJson } = await aliApiJson<{
+      items?: AliFileEntry[];
+      code?: string;
+      message?: string;
+    }>(
+      'https://api.alipan.com/adrive/v2/file/list',
+      (driveId) => ({
+        drive_id: driveId,
+        parent_file_id: 'root',
+        limit: 100,
+        order_by: 'updated_at',
+        order_direction: 'DESC',
+      }),
+      ioOptions
+    );
+    for (const dirItem of rootJson.items || []) {
+      if (dirItem.type === 'folder' && dirItem.name === SYNC_FOLDER_NAME && dirItem.file_id) {
+        const { json: childJson } = await aliApiJson<{
+          items?: AliFileEntry[];
+          code?: string;
+          message?: string;
+        }>(
+          'https://api.alipan.com/adrive/v2/file/list',
+          (driveId) => ({
+            drive_id: driveId,
+            parent_file_id: dirItem.file_id,
+            limit: 100,
+          }),
+          ioOptions
+        ).catch(() => ({ json: { items: [] as AliFileEntry[] } }));
+        for (const child of childJson.items || []) {
+          if (child.file_id) {
+            await deleteAliFidBestEffort(child.file_id, ioOptions);
+          }
+        }
+        await deleteAliFidBestEffort(dirItem.file_id, ioOptions);
+      }
+    }
+  };
+
+  const deleteBaiduPaths = async (
+    paths: string[],
+    ioOptions?: NetdiskSyncIoOptions
+  ): Promise<void> => {
+    if (!paths.length) return;
+    const cookie = resolveBaiduCookie();
+    const proxyFetchFn = getProxyFetch(ioOptions);
+    const form = new URLSearchParams();
+    form.set('filelist', JSON.stringify(paths));
+    await timedProxyFetch(
+      proxyFetchFn,
+      'https://pan.baidu.com/api/filemanager?opera=delete&async=2&onnest=fail&channel=chunlei&web=1&app_id=250528&clienttype=0',
+      {
+        method: 'POST',
+        ua: BROWSER_UA,
+        origin: 'https://pan.baidu.com',
+        referer: 'https://pan.baidu.com/disk/main',
+        cookie,
+        contentType: 'application/x-www-form-urlencoded',
+        body: form.toString(),
+      },
+      ioOptions
+    ).catch(() => {});
+
+    // Best-effort purge of `/地道影视同步` entries from Baidu recycle bin
+    const listRes = await timedProxyFetch(
+      proxyFetchFn,
+      'https://pan.baidu.com/api/recycle/list?num=100&page=1&channel=chunlei&web=1&app_id=250528&clienttype=0',
+      {
+        method: 'GET',
+        ua: BROWSER_UA,
+        origin: 'https://pan.baidu.com',
+        referer: 'https://pan.baidu.com/disk/main',
+        cookie,
+      },
+      ioOptions
+    ).catch(() => null);
+    if (!listRes || !listRes.ok) return;
+    const listJson = (await listRes.json().catch(() => ({}))) as {
+      list?: Array<{ fs_id?: number | string; path?: string }>;
+    };
+    const fids: number[] = [];
+    for (const entry of listJson.list || []) {
+      const p = String(entry.path || '');
+      if (p !== SYNC_FOLDER_PATH && !p.startsWith(`${SYNC_FOLDER_PATH}/`)) continue;
+      const num = Number(entry.fs_id);
+      if (Number.isFinite(num) && num > 0) {
+        fids.push(num);
+      }
+    }
+    if (fids.length > 0) {
+      const purgeForm = new URLSearchParams();
+      purgeForm.set('fidlist', JSON.stringify(fids));
+      await timedProxyFetch(
+        proxyFetchFn,
+        'https://pan.baidu.com/api/recycle/delete?async=2&channel=chunlei&web=1&app_id=250528&clienttype=0',
+        {
+          method: 'POST',
+          ua: BROWSER_UA,
+          origin: 'https://pan.baidu.com',
+          referer: 'https://pan.baidu.com/disk/main',
+          cookie,
+          contentType: 'application/x-www-form-urlencoded',
+          body: purgeForm.toString(),
+        },
+        ioOptions
+      ).catch(() => {});
+    }
+  };
+
+  const trashAndPurgePan123Items = async (
+    items: Pan123FileItem[],
+    ioOptions?: NetdiskSyncIoOptions
+  ): Promise<void> => {
+    if (!items.length) return;
+    await pan123ApiJson(
+      'https://www.123pan.com/b/api/file/trash',
+      {
+        method: 'POST',
+        body: {
+          driveId: 0,
+          fileTrashInfoList: items,
+          operation: true,
+        },
+      },
+      ioOptions
+    ).catch(() => {});
+    await pan123ApiJson(
+      'https://www.123pan.com/b/api/file/delete',
+      {
+        method: 'POST',
+        body: {
+          driveId: 0,
+          fileTrashInfoList: items,
+        },
+      },
+      ioOptions
+    ).catch(() => {});
+  };
+
+  const deletePan123JsonFile = async (
+    fileName: string,
+    ioOptions?: NetdiskSyncIoOptions
+  ): Promise<void> => {
+    const folderId = await ensurePan123SyncFolder(false, ioOptions);
+    if (!folderId) return;
+    const files = await listPan123Dir(folderId, ioOptions);
+    const targets = files.filter((item) => item.Type === 0 && item.FileName === fileName);
+    await trashAndPurgePan123Items(targets, ioOptions);
+  };
+
+  const deletePan123SyncFolder = async (ioOptions?: NetdiskSyncIoOptions): Promise<void> => {
+    const rootItems = await listPan123Dir(0, ioOptions);
+    const dirs = rootItems.filter(
+      (item) => item.Type === 1 && item.FileName === SYNC_FOLDER_NAME
+    );
+    await trashAndPurgePan123Items(dirs, ioOptions);
+  };
+
   return {
     async readJsonFile(provider, fileName, ioOptions) {
       switch (provider) {
@@ -2420,6 +2716,42 @@ export function createDefaultNetdiskSyncStorageAdapter(
       if (fileName !== SYNC_README_FILE_NAME) {
         await ensureSyncReadmeIfMissing(provider, ioOptions, quarkPreListed);
       }
+    },
+    async deleteJsonFile(provider, fileName, ioOptions) {
+      switch (provider) {
+        case 'quark':
+        case 'uc':
+          await deleteQuarkLikeJsonFile(provider, fileName, ioOptions);
+          break;
+        case 'ali':
+          await deleteAliJsonFile(fileName, ioOptions);
+          break;
+        case 'baidu':
+          await deleteBaiduPaths([`${SYNC_FOLDER_PATH}/${fileName}`], ioOptions);
+          break;
+        case 'pan123':
+          await deletePan123JsonFile(fileName, ioOptions);
+          break;
+      }
+    },
+    async deleteAllSyncFiles(provider, ioOptions) {
+      evictProviderSyncCaches(provider);
+      switch (provider) {
+        case 'quark':
+        case 'uc':
+          await deleteQuarkLikeSyncFolder(provider, ioOptions);
+          break;
+        case 'ali':
+          await deleteAliSyncFolder(ioOptions);
+          break;
+        case 'baidu':
+          await deleteBaiduPaths([SYNC_FOLDER_PATH], ioOptions);
+          break;
+        case 'pan123':
+          await deletePan123SyncFolder(ioOptions);
+          break;
+      }
+      evictProviderSyncCaches(provider);
     },
   };
 }

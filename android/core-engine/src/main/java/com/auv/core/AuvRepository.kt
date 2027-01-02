@@ -1405,7 +1405,7 @@ class AuvRepository(
             removeDeferred.awaitCancellable()
         }
         val res = json.decodeFromString<NetdiskRemoveDeviceResult>(raw)
-        if (cleanTarget == status.deviceId) {
+        if (cleanTarget == status.deviceId || res.groupId.isBlank() || res.devices.size <= 1) {
             store.clearSyncGroupMetadata(clearDriveSelection = false)
         } else {
             store.saveLinkedDevices(res.devices)

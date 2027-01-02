@@ -45,8 +45,9 @@ pub use health::{
 pub use host::{MemorySecretStore, NoopSpiderHost, SecretStore, SpiderHost};
 pub use model::*;
 pub use netdisk::sync_storage::{
-    is_supported_sync_provider, read_sync_file, write_sync_file, SYNC_DIR_NAME,
-    SYNC_NETDISK_TIMEOUT_MS, SYNC_PAIR_FILE_NAME, SYNC_STATE_FILE_NAME,
+    delete_all_sync_data, delete_sync_file, is_supported_sync_provider, read_sync_file,
+    write_sync_file, SYNC_DIR_NAME, SYNC_NETDISK_TIMEOUT_MS, SYNC_PAIR_FILE_NAME,
+    SYNC_STATE_FILE_NAME,
 };
 pub use probe::{format_speed_label, PlayCandidateInput, StreamProbeResult};
 pub use sync::{

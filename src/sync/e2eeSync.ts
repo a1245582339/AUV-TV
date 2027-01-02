@@ -56,6 +56,7 @@ import {
   mergeVaultRevocations,
   normalizeAiKeyVault,
   openAiConfigEnvelope,
+  pruneSupersededRevocations,
   readExistingLocalDeviceCryptoIdentity,
   resolveTrustedPeersFromSelf,
   sanitizeAiProviderConfig,
@@ -1253,6 +1254,35 @@ async function writeRemoteStateJson(
   await adapter.writeJsonFile(provider, SYNC_STATE_FILE_NAME, JSON.stringify(state), options);
 }
 
+async function deleteRemoteSyncFile(
+  provider: SyncDriveProvider,
+  fileName: string,
+  options?: NetdiskSyncCallOptions
+): Promise<void> {
+  const adapter = getStorageAdapter(options);
+  if (adapter.deleteJsonFile) {
+    await adapter.deleteJsonFile(provider, fileName, options);
+  } else {
+    await adapter.writeJsonFile(provider, fileName, '', options);
+  }
+}
+
+async function wipeRemoteSyncData(
+  provider: SyncDriveProvider,
+  options?: NetdiskSyncCallOptions
+): Promise<void> {
+  const adapter = getStorageAdapter(options);
+  if (adapter.deleteAllSyncFiles) {
+    await adapter.deleteAllSyncFiles(provider, options);
+  } else {
+    await Promise.all([
+      adapter.writeJsonFile(provider, SYNC_STATE_FILE_NAME, '', options).catch(() => {}),
+      adapter.writeJsonFile(provider, SYNC_PAIR_FILE_NAME, '', options).catch(() => {}),
+      adapter.writeJsonFile(provider, SYNC_AI_VAULT_FILE_NAME, '', options).catch(() => {}),
+    ]);
+  }
+}
+
 async function readRemotePairJson(
   provider: SyncDriveProvider,
   options?: NetdiskSyncCallOptions
@@ -1636,7 +1666,10 @@ async function syncAiKeyVaultInternal(
     baseVault.delegations,
     options.extraDelegations ?? []
   );
-  const mergedRevocations = baseVault.revocations;
+  const mergedRevocations = await pruneSupersededRevocations(
+    baseVault.revocations,
+    options.extraDelegations ?? []
+  );
 
   const trustedPeers = await resolveTrustedPeersFromSelf({
     groupId,
@@ -2306,6 +2339,9 @@ export async function claimPairingCode(
   });
 
   const diff = applyMergedSyncStateToLocal(finalState, true);
+  if (!options.adapter) {
+    schedulePostClaimAiVaultCatchup(provider, pairRecord.groupId);
+  }
 
   return {
     status: 'paired',
@@ -2415,6 +2451,9 @@ export async function confirmOverwriteWithRemoteSync(
   const diff = applyMergedSyncStateToLocal(authoritative, true, {
     forceBroadcastVodAndLive: true,
   });
+  if (!options.adapter) {
+    schedulePostClaimAiVaultCatchup(provider, conflict.pairRecord.groupId);
+  }
 
   return {
     groupId: conflict.pairRecord.groupId,
@@ -2465,24 +2504,12 @@ export async function syncNow(
     if (options.signal?.aborted) return { ok: false };
 
     if (!remoteState) {
-      const localState = buildLocalSyncState(meta.syncSourcesEnabled, now, {
-        groupId,
-        version: meta.lastVersion + 1,
-        devices: mergeDeviceLists([cfg.devices, [selfDevice]], now),
-      });
-      await writeRemoteStateJson(provider, localState, options);
-      saveNetdiskSyncConfig({
-        ...getNetdiskSyncConfig(),
-        devices: localState.devices,
-      });
-      updateSyncRuntimeMeta({
-        lastVersion: localState.version,
-        lastPulledAt: now,
-        lastSyncedAt: now,
-        dirty: false,
-      });
+      // Remote `auv_sync_state.json` was deleted on Netdisk (either another device unlinked and
+      // cleaned up `/地道影视同步`, or the user deleted the folder). Disconnect locally instead
+      // of resurrecting deleted Netdisk files!
+      disconnectLocalSync();
       resetSyncErrorToastThrottle();
-      return { ok: true, devices: localState.devices };
+      return { ok: true, removed: true, devices: [] };
     }
 
     // Check if another group replaced the file or another device removed this device
@@ -2618,7 +2645,17 @@ export async function removeLinkedDevice(
   const baseDevices = remoteState?.groupId === groupId ? remoteState.devices : cfg.devices;
   const remainingDevices = baseDevices.filter((d) => d.deviceId !== targetDeviceId);
 
-  if (remoteState && (!remoteState.groupId || remoteState.groupId === groupId)) {
+  // If <= 1 device remains in the group, no multi-device pairing exists anymore:
+  // completely clean up `/地道影视同步` on Netdisk and clear local sync linkage!
+  if (!remoteState || remainingDevices.length <= 1) {
+    clearActiveHostPairSecret(cfg.deviceId);
+    clearActiveHostPairSecret();
+    disconnectLocalSync();
+    await wipeRemoteSyncData(provider, options);
+    return { ok: true, devices: [] };
+  }
+
+  if (!remoteState.groupId || remoteState.groupId === groupId) {
     const nextVersion = Math.max(remoteState.version, getSyncRuntimeMeta().lastVersion) + 1;
     const updatedState: SyncStateV2 = {
       ...remoteState,
@@ -2637,7 +2674,35 @@ export async function removeLinkedDevice(
     }
   }
 
+  const pairRec = await readRemotePairJson(provider, options).catch(() => null);
+  if (
+    pairRec &&
+    (pairRec.hostDeviceId === targetDeviceId || pairRec.claimedByDeviceId === targetDeviceId)
+  ) {
+    await deleteRemoteSyncFile(provider, SYNC_PAIR_FILE_NAME, options).catch(() => {});
+  }
+
   if (isSelf) {
+    try {
+      const remoteVault = await readRemoteAiVaultJson(provider, options);
+      if (remoteVault && remoteVault.groupId === groupId) {
+        const nextEnvelopes = { ...remoteVault.envelopes };
+        delete nextEnvelopes[selfDeviceIdOrCfg(cfg)];
+        await writeRemoteAiVaultJson(
+          provider,
+          {
+            ...remoteVault,
+            version: remoteVault.version + 1,
+            updatedAt: now,
+            devices: remoteVault.devices.filter((d) => d.deviceId !== cfg.deviceId),
+            envelopes: nextEnvelopes,
+          },
+          options
+        );
+      }
+    } catch {
+      // Best-effort vault cleanup
+    }
     disconnectLocalSync();
     return { ok: true, devices: [] };
   }
@@ -2807,24 +2872,95 @@ export async function disconnectSync(
 
   try {
     const remoteState = await readRemoteStateJson(prevProvider, options);
-    if (!remoteState || (remoteState.groupId && remoteState.groupId !== prevGroupId)) {
+    if (!remoteState) {
+      await wipeRemoteSyncData(prevProvider, options);
+      return;
+    }
+    if (remoteState.groupId && remoteState.groupId !== prevGroupId) {
       return;
     }
     const remaining = remoteState.devices.filter((d) => d.deviceId !== selfDeviceId);
+    if (remaining.length === 0) {
+      clearActiveHostPairSecret(selfDeviceId);
+      clearActiveHostPairSecret();
+      await wipeRemoteSyncData(prevProvider, options);
+      return;
+    }
     if (remaining.length === remoteState.devices.length) {
       return;
     }
+    const now = Date.now();
     const updatedState: SyncStateV2 = {
       ...remoteState,
       schemaVersion: 2,
       groupId: prevGroupId,
       version: remoteState.version + 1,
-      updatedAt: Date.now(),
+      updatedAt: now,
       devices: remaining,
     };
     await writeRemoteStateJson(prevProvider, updatedState, options);
+
+    const remoteVault = await readRemoteAiVaultJson(prevProvider, options).catch(() => null);
+    if (remoteVault && remoteVault.groupId === prevGroupId) {
+      const nextEnvelopes = { ...remoteVault.envelopes };
+      delete nextEnvelopes[selfDeviceId];
+      await writeRemoteAiVaultJson(
+        prevProvider,
+        {
+          ...remoteVault,
+          version: remoteVault.version + 1,
+          updatedAt: now,
+          devices: remoteVault.devices.filter((d) => d.deviceId !== selfDeviceId),
+          envelopes: nextEnvelopes,
+        },
+        options
+      ).catch(() => {});
+    }
   } catch {
     // Best-effort remote cleanup when offline
+  }
+}
+
+function selfDeviceIdOrCfg(cfg: NetdiskSyncConfig): string {
+  return cfg.deviceId;
+}
+
+const FOREGROUND_AI_VAULT_PULL_MIN_INTERVAL_MS = 15_000;
+let lastAiVaultCheckAt = 0;
+let postClaimVaultCatchupTimers: Array<ReturnType<typeof setTimeout>> = [];
+
+function clearPostClaimAiVaultCatchup(): void {
+  for (const t of postClaimVaultCatchupTimers) {
+    clearTimeout(t);
+  }
+  postClaimVaultCatchupTimers = [];
+}
+
+/**
+ * When Claimer enters the 6-digit pairing code, Host polls ~1–2s later to finalize `hostDelegation`
+ * and seal the AI API Key envelope for Claimer's public key. These lightweight follow-up pulls ensure
+ * Claimer automatically decrypts and displays the `AI` tab within seconds without manual refresh.
+ */
+function schedulePostClaimAiVaultCatchup(
+  expectedProvider: SyncDriveProvider,
+  expectedGroupId: string
+): void {
+  if (typeof window === 'undefined') return;
+  clearPostClaimAiVaultCatchup();
+  for (const delayMs of [2_600, 6_200]) {
+    const timer = setTimeout(() => {
+      const cfg = getNetdiskSyncConfig();
+      if (cfg.syncDriveProvider !== expectedProvider || cfg.groupId !== expectedGroupId) {
+        return;
+      }
+      if (!isSyncDriveLoggedIn(expectedProvider)) return;
+      void getLocalAiProviderConfig().then((existing) => {
+        if (existing?.apiKey) return;
+        lastAiVaultCheckAt = Date.now();
+        void syncAiKeyVaultNow();
+      });
+    }, delayMs);
+    postClaimVaultCatchupTimers.push(timer);
   }
 }
 
@@ -2886,11 +3022,28 @@ export function installE2eeSyncLifecycle(): () => void {
       }
     } else if (document.visibilityState === 'visible') {
       const meta = getSyncRuntimeMeta();
-      if (Date.now() - meta.lastPulledAt > FOREGROUND_PULL_MIN_INTERVAL_MS) {
+      const now = Date.now();
+      if (now - meta.lastPulledAt > FOREGROUND_PULL_MIN_INTERVAL_MS) {
+        lastAiVaultCheckAt = now;
         void syncNow({ forceFullPull: false });
-      } else if (meta.dirty) {
-        flushSyncPushNow();
+      } else {
+        if (meta.dirty) {
+          flushSyncPushNow();
+        }
+        if (now - lastAiVaultCheckAt > FOREGROUND_AI_VAULT_PULL_MIN_INTERVAL_MS) {
+          lastAiVaultCheckAt = now;
+          void syncAiKeyVaultNow().catch(() => null);
+        }
       }
+    }
+  };
+
+  const onWindowFocus = () => {
+    if (!isNetdiskSyncActive()) return;
+    const now = Date.now();
+    if (now - lastAiVaultCheckAt > FOREGROUND_AI_VAULT_PULL_MIN_INTERVAL_MS) {
+      lastAiVaultCheckAt = now;
+      void syncAiKeyVaultNow().catch(() => null);
     }
   };
 
@@ -2907,12 +3060,15 @@ export function installE2eeSyncLifecycle(): () => void {
   };
 
   document.addEventListener('visibilitychange', onVisibilityChange);
+  window.addEventListener('focus', onWindowFocus);
   window.addEventListener('tvbox-local-sync-mutation', onLocalMutation);
   window.addEventListener('online', onOnline);
 
   return () => {
     lifecycleInstalled = false;
+    clearPostClaimAiVaultCatchup();
     document.removeEventListener('visibilitychange', onVisibilityChange);
+    window.removeEventListener('focus', onWindowFocus);
     window.removeEventListener('tvbox-local-sync-mutation', onLocalMutation);
     window.removeEventListener('online', onOnline);
   };
@@ -2951,28 +3107,46 @@ export async function getAiKeyVaultStatus(
   options: NetdiskSyncCallOptions = {}
 ): Promise<AiKeyVaultStatus> {
   const cfg = getNetdiskSyncConfig();
-  const selfIdentity = await getOrCreateLocalDeviceCryptoIdentity(cfg.deviceId);
-  const [config, publicKeyShortId] = await Promise.all([
-    loadLocalEncryptedAiConfig(selfIdentity),
-    formatPublicKeyShortId(selfIdentity.signPublicKey),
-  ]);
+  const now = Date.now();
+  const selfDevice = getLocalDeviceInfo(now);
+  const selfIdentity = await getOrCreateLocalDeviceCryptoIdentity(cfg.deviceId, now);
 
   let trustedDeviceIds = [selfIdentity.deviceId];
   const provider = options.provider ?? cfg.syncDriveProvider;
   const syncLinked = Boolean(provider && cfg.groupId && (options.adapter || isSyncDriveLoggedIn(provider)));
 
   if (syncLinked && provider && cfg.groupId) {
-    const remoteVault = await readRemoteAiVaultJson(provider, options).catch(() => null);
-    if (remoteVault && remoteVault.groupId === cfg.groupId) {
+    const finalized = await tryFinalizePendingHostPairClaim(
+      provider,
+      cfg.groupId,
+      selfDevice,
+      null,
+      cfg.devices,
+      now,
+      options
+    ).catch(() => null);
+
+    const syncedVault = await syncAiKeyVaultInternal(provider, cfg.groupId, selfDevice, {
+      ...options,
+      extraDevices: finalized?.extraDevices,
+      extraDelegations: finalized?.extraDelegations,
+    }).catch(() => null);
+
+    if (syncedVault && syncedVault.groupId === cfg.groupId) {
       const peers = await resolveTrustedPeersFromSelf({
         groupId: cfg.groupId,
         selfIdentity,
-        delegations: remoteVault.delegations,
-        revocations: remoteVault.revocations,
+        delegations: syncedVault.delegations,
+        revocations: syncedVault.revocations,
       });
       trustedDeviceIds = Array.from(peers.keys());
     }
   }
+
+  const [config, publicKeyShortId] = await Promise.all([
+    loadLocalEncryptedAiConfig(selfIdentity),
+    formatPublicKeyShortId(selfIdentity.signPublicKey),
+  ]);
 
   return {
     configured: Boolean(config?.apiKey),

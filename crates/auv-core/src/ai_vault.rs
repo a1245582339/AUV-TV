@@ -954,6 +954,11 @@ pub fn verify_signed_ai_clear_notice(
 
 /// Traverses the delegation graph strictly rooted at `self_identity.sign_public_key`
 /// (loaded from THIS device's local private store, NEVER from Netdisk).
+///
+/// Revocations are timestamp-aware: a revocation at `revoked_at` invalidates delegations to (or
+/// pre-revocation delegations from) `revoked_sign_public_key` where `issued_at <= revoked_at`,
+/// while a newer signed pairing delegation (`issued_at > revoked_at`) from a reachable trusted peer
+/// cleanly restores trust after re-pairing.
 pub fn resolve_trusted_peers_from_self(
     group_id: &str,
     self_identity: &LocalDeviceCryptoIdentity,
@@ -971,27 +976,41 @@ pub fn resolve_trusted_peers_from_self(
         .collect();
     valid_revocations.sort_by_key(|r| r.revoked_at);
 
-    let mut revoked_sign_keys = HashSet::<String>::new();
-    let mut revoker_anchors = HashMap::<String, TrustedPeerNode>::new();
+    let mut revoked_at_by_sign_key = HashMap::<String, i64>::new();
+    let mut revoker_anchors = HashMap::<String, (TrustedPeerNode, i64)>::new();
     let mut changed = true;
     while changed {
         changed = false;
         let reachable = compute_reachable_by_sign_key(
             self_identity,
             &valid_delegations,
-            &revoked_sign_keys,
+            &revoked_at_by_sign_key,
             &revoker_anchors,
         );
         for r in &valid_revocations {
-            if let Some(issuer_node) = reachable.get(&r.issuer_sign_public_key) {
-                if r.revoked_sign_public_key != self_identity.sign_public_key
-                    && !revoked_sign_keys.contains(&r.revoked_sign_public_key)
-                {
-                    revoker_anchors.insert(r.issuer_sign_public_key.clone(), issuer_node.clone());
-                    revoked_sign_keys.insert(r.revoked_sign_public_key.clone());
-                    changed = true;
-                    break;
+            let Some((issuer_node, issuer_admitted_at)) = reachable.get(&r.issuer_sign_public_key)
+            else {
+                continue;
+            };
+            if let Some(&issuer_rev_ts) = revoked_at_by_sign_key.get(&r.issuer_sign_public_key) {
+                if *issuer_admitted_at <= issuer_rev_ts || r.revoked_at <= issuer_rev_ts {
+                    continue;
                 }
+            }
+            if r.revoked_sign_public_key == self_identity.sign_public_key {
+                continue;
+            }
+            let prev_rev_ts = revoked_at_by_sign_key
+                .get(&r.revoked_sign_public_key)
+                .copied();
+            if prev_rev_ts.map(|ts| r.revoked_at > ts).unwrap_or(true) {
+                revoker_anchors.insert(
+                    r.issuer_sign_public_key.clone(),
+                    (issuer_node.clone(), r.revoked_at),
+                );
+                revoked_at_by_sign_key.insert(r.revoked_sign_public_key.clone(), r.revoked_at);
+                changed = true;
+                break;
             }
         }
     }
@@ -999,7 +1018,7 @@ pub fn resolve_trusted_peers_from_self(
     let reachable_by_sign = compute_reachable_by_sign_key(
         self_identity,
         &valid_delegations,
-        &revoked_sign_keys,
+        &revoked_at_by_sign_key,
         &revoker_anchors,
     );
     let mut by_device_id = HashMap::<String, TrustedPeerNode>::new();
@@ -1011,7 +1030,7 @@ pub fn resolve_trusted_peers_from_self(
             enc_public_key: self_identity.enc_public_key.clone(),
         },
     );
-    for peer in reachable_by_sign.into_values() {
+    for (peer, _) in reachable_by_sign.into_values() {
         if peer.device_id == self_identity.device_id {
             continue;
         }
@@ -1023,21 +1042,28 @@ pub fn resolve_trusted_peers_from_self(
 fn compute_reachable_by_sign_key(
     self_identity: &LocalDeviceCryptoIdentity,
     valid_delegations: &[&DeviceTrustDelegation],
-    revoked_sign_keys: &HashSet<String>,
-    revoker_anchors: &HashMap<String, TrustedPeerNode>,
-) -> HashMap<String, TrustedPeerNode> {
-    let mut trusted = HashMap::<String, TrustedPeerNode>::new();
+    revoked_at_by_sign_key: &HashMap<String, i64>,
+    revoker_anchors: &HashMap<String, (TrustedPeerNode, i64)>,
+) -> HashMap<String, (TrustedPeerNode, i64)> {
+    let mut trusted = HashMap::<String, (TrustedPeerNode, i64)>::new();
     trusted.insert(
         self_identity.sign_public_key.clone(),
-        TrustedPeerNode {
-            device_id: self_identity.device_id.clone(),
-            sign_public_key: self_identity.sign_public_key.clone(),
-            enc_public_key: self_identity.enc_public_key.clone(),
-        },
+        (
+            TrustedPeerNode {
+                device_id: self_identity.device_id.clone(),
+                sign_public_key: self_identity.sign_public_key.clone(),
+                enc_public_key: self_identity.enc_public_key.clone(),
+            },
+            i64::MAX,
+        ),
     );
-    for (sign_key, node) in revoker_anchors {
-        if !revoked_sign_keys.contains(sign_key) && !trusted.contains_key(sign_key) {
-            trusted.insert(sign_key.clone(), node.clone());
+    for (sign_key, (node, anchor_ts)) in revoker_anchors {
+        let anchor_revoked = revoked_at_by_sign_key
+            .get(sign_key)
+            .map(|&rev_ts| rev_ts >= *anchor_ts)
+            .unwrap_or(false);
+        if !anchor_revoked && !trusted.contains_key(sign_key) {
+            trusted.insert(sign_key.clone(), (node.clone(), *anchor_ts));
         }
     }
 
@@ -1045,27 +1071,61 @@ fn compute_reachable_by_sign_key(
     while added {
         added = false;
         for d in valid_delegations {
-            if !trusted.contains_key(&d.issuer_sign_public_key) {
+            let Some((_, issuer_admitted_at)) = trusted.get(&d.issuer_sign_public_key) else {
                 continue;
+            };
+            if let Some(&issuer_rev_ts) = revoked_at_by_sign_key.get(&d.issuer_sign_public_key) {
+                if *issuer_admitted_at <= issuer_rev_ts || d.issued_at <= issuer_rev_ts {
+                    continue;
+                }
             }
-            if revoked_sign_keys.contains(&d.subject_sign_public_key) {
-                continue;
+            if let Some(&subject_rev_ts) = revoked_at_by_sign_key.get(&d.subject_sign_public_key) {
+                if d.issued_at <= subject_rev_ts {
+                    continue;
+                }
             }
-            if trusted.contains_key(&d.subject_sign_public_key) {
-                continue;
+            let should_upsert = match trusted.get(&d.subject_sign_public_key) {
+                Some((_, prev_admitted_at)) => d.issued_at > *prev_admitted_at,
+                None => true,
+            };
+            if should_upsert {
+                trusted.insert(
+                    d.subject_sign_public_key.clone(),
+                    (
+                        TrustedPeerNode {
+                            device_id: d.subject_device_id.clone(),
+                            sign_public_key: d.subject_sign_public_key.clone(),
+                            enc_public_key: d.subject_enc_public_key.clone(),
+                        },
+                        d.issued_at,
+                    ),
+                );
+                added = true;
             }
-            trusted.insert(
-                d.subject_sign_public_key.clone(),
-                TrustedPeerNode {
-                    device_id: d.subject_device_id.clone(),
-                    sign_public_key: d.subject_sign_public_key.clone(),
-                    enc_public_key: d.subject_enc_public_key.clone(),
-                },
-            );
-            added = true;
         }
     }
     trusted
+}
+
+pub fn prune_superseded_revocations(
+    revocations: &[DeviceTrustRevocation],
+    fresh_delegations: &[DeviceTrustDelegation],
+) -> Vec<DeviceTrustRevocation> {
+    if fresh_delegations.is_empty() {
+        return revocations.to_vec();
+    }
+    revocations
+        .iter()
+        .filter(|r| {
+            !fresh_delegations.iter().any(|d| {
+                d.group_id == r.group_id
+                    && d.subject_sign_public_key == r.revoked_sign_public_key
+                    && d.issued_at > r.revoked_at
+                    && verify_trust_delegation(d)
+            })
+        })
+        .cloned()
+        .collect()
 }
 
 pub fn merge_vault_delegations(

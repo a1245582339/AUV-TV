@@ -98,6 +98,16 @@ function createInMemorySyncNetdisk(files = new Map<string, string>()): NetdiskSy
       adapter.writeCount += 1;
       files.set(`${provider}:${fileName}`, content);
     },
+    async deleteJsonFile(provider: string, fileName: string) {
+      files.delete(`${provider}:${fileName}`);
+    },
+    async deleteAllSyncFiles(provider: string) {
+      for (const k of Array.from(files.keys())) {
+        if (k.startsWith(`${provider}:`)) {
+          files.delete(k);
+        }
+      }
+    },
   };
   return adapter;
 }
@@ -242,14 +252,17 @@ describe('1. Netdisk Sync v2 Protocol, 6-Digit Pairing & Backdrop Drag Protectio
 
     await removeLinkedDevice(deviceBId);
     expect(getOtherLinkedDevices()).toHaveLength(0);
+    expect(getNetdiskSyncConfig().groupId).toBeNull();
+    expect(netdisk.files.size).toBe(0);
 
-    // Switch back to Device B -> syncNow detects removal from group and disconnects locally!
+    // Switch back to Device B -> syncNow detects removal from group and disconnects locally without re-uploading!
     localStorage.clear();
     for (const [k, v] of deviceBStorage.entries()) localStorage.setItem(k, v);
     const syncB = await syncNow({ forceFullPull: true });
     expect(syncB.ok).toBe(true);
     expect(syncB.removed).toBe(true);
     expect(getNetdiskSyncConfig().groupId).toBeNull();
+    expect(netdisk.files.size).toBe(0);
   });
 
   it('EnterPairingCodeModal & ShowPairingCodeModal protect against drag-out backdrop accidental closes', () => {

@@ -2255,6 +2255,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
                                 mapOf("provider" to (repo.store.syncDriveProvider ?: "unknown"), "mode" to "claim"),
                             )
                             refreshSyncFlows()
+                            schedulePostClaimAiVaultCatchup()
                             _inputCodeModalOpen.value = false
                             onCompleted?.invoke()
                             applySyncSummaryToUi(
@@ -2311,6 +2312,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
                         _liveGroups.value = emptyList()
                         _activeSiteKey.value = "__douban__"
                         refreshSyncFlows()
+                        schedulePostClaimAiVaultCatchup()
                         if (summary.vodUrlToReload == null) {
                             refreshHealthySiteFlows()
                             loadHome("__douban__", forceRefresh = true)
@@ -2392,6 +2394,7 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         refreshHistoryAndFollowFlows()
+        refreshAiVaultStatus()
         summary.vodUrlToReload?.let { applyVodSubscription(it, fromSync = true) }
         summary.liveUrlToReload?.let { applyLiveSubscription(it, fromSync = true) }
         if (_follows.value.isNotEmpty()) {
@@ -2757,6 +2760,25 @@ class TvViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     // --- AI Provider Configuration & E2EE Sync ---
+
+    private var postClaimVaultCatchupJob: Job? = null
+
+    private fun schedulePostClaimAiVaultCatchup() {
+        postClaimVaultCatchupJob?.cancel()
+        postClaimVaultCatchupJob = viewModelScope.launch {
+            for (delayMs in listOf(2_600L, 6_200L)) {
+                delay(delayMs)
+                if (!_syncStatus.value.isLinked || _aiVaultStatus.value.configured) {
+                    break
+                }
+                runCatching { repo.getAiVaultStatus() }
+                    .onSuccess {
+                        _aiVaultStatus.value = it
+                        if (it.configured) return@launch
+                    }
+            }
+        }
+    }
 
     fun refreshAiVaultStatus() {
         viewModelScope.launch {

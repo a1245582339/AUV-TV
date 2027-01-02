@@ -5,12 +5,13 @@ use crate::ai_vault::{
     derive_pair_proof_key_hex, format_pubkey_short_id, get_or_create_local_identity,
     is_valid_p256_uncompressed_pubkey, load_active_host_pair_secret, load_existing_local_identity,
     load_local_encrypted_ai_config, mask_api_key, merge_vault_delegations, merge_vault_devices,
-    merge_vault_revocations, open_ai_config_envelope, resolve_trusted_peers_from_self,
-    sanitize_ai_provider_config, save_active_host_pair_secret, save_local_encrypted_ai_config,
-    seal_ai_config_envelope, sign_message_p256, verify_signature_p256,
-    verify_signed_ai_clear_notice, verify_trust_delegation, ActiveHostPairSecret, AiKeyVaultV1,
-    AiProviderConfig, AiVaultStatusSummary, DeviceTrustDelegation, EncryptedAiKeyEnvelope,
-    VaultDevicePublicEntry, SYNC_AI_VAULT_FILE_NAME,
+    merge_vault_revocations, open_ai_config_envelope, prune_superseded_revocations,
+    resolve_trusted_peers_from_self, sanitize_ai_provider_config, save_active_host_pair_secret,
+    save_local_encrypted_ai_config, seal_ai_config_envelope, sign_message_p256,
+    verify_signature_p256, verify_signed_ai_clear_notice, verify_trust_delegation,
+    ActiveHostPairSecret, AiKeyVaultV1, AiProviderConfig, AiVaultStatusSummary,
+    DeviceTrustDelegation, EncryptedAiKeyEnvelope, VaultDevicePublicEntry,
+    SYNC_AI_VAULT_FILE_NAME,
 };
 use crate::error::{AuvError, AuvResult};
 use crate::follow::normalize_media_title;
@@ -18,8 +19,8 @@ use crate::health::now_unix_ms;
 use crate::http::{HttpRequest, HttpTransport};
 use crate::model::CloudProvider;
 use crate::netdisk::sync_storage::{
-    is_supported_sync_provider, read_sync_file, write_sync_file, SYNC_PAIR_FILE_NAME,
-    SYNC_STATE_FILE_NAME,
+    delete_all_sync_data, delete_sync_file, is_supported_sync_provider, read_sync_file,
+    write_sync_file, SYNC_PAIR_FILE_NAME, SYNC_STATE_FILE_NAME,
 };
 use crate::netdisk::NetdiskRuntime;
 use rand::RngCore;
@@ -1203,7 +1204,8 @@ pub async fn sync_ai_key_vault_internal(
 
     let merged_devices = merge_vault_devices(&base_vault.devices, &incoming_devices);
     let merged_delegations = merge_vault_delegations(&base_vault.delegations, extra_delegations);
-    let merged_revocations = base_vault.revocations.clone();
+    let merged_revocations =
+        prune_superseded_revocations(&base_vault.revocations, extra_delegations);
 
     let trusted_peers = resolve_trusted_peers_from_self(
         clean_gid,
@@ -1931,7 +1933,24 @@ pub async fn sync_netdisk_now(
 
     let Some(remote_state) = remote_opt else {
         let local_gid = local_state.group_id.trim();
-        if !force_push && local_gid.is_empty() {
+        // If this device was previously linked to a group (`!local_gid.is_empty()`), a missing
+        // `auv_sync_state.json` on Netdisk means the paired peer unlinked and cleaned up Netdisk
+        // (or the user deleted `/地道影视同步`). Never resurrect deleted Netdisk sync data!
+        if !local_gid.is_empty() {
+            let mut unchanged = local_state.clone();
+            unchanged.schema_version = 2;
+            return Ok(NetdiskSyncResult {
+                removed: true,
+                pushed: false,
+                remote_found: false,
+                group_id: String::new(),
+                version: 0,
+                updated_at: now,
+                devices: Vec::new(),
+                merged_state: unchanged,
+            });
+        }
+        if !force_push {
             let mut unchanged = local_state.clone();
             unchanged.schema_version = 2;
             return Ok(NetdiskSyncResult {
@@ -1946,11 +1965,7 @@ pub async fn sync_netdisk_now(
             });
         }
 
-        let group_id = if local_gid.is_empty() {
-            generate_group_id()
-        } else {
-            local_gid.to_string()
-        };
+        let group_id = generate_group_id();
         let mut pushed_state = local_state.clone();
         pushed_state.schema_version = 2;
         pushed_state.group_id = group_id.clone();
@@ -2087,9 +2102,12 @@ pub async fn remove_netdisk_device(
     let expected_gid = group_id.trim();
 
     let Some(mut remote_state) = read_remote_state(rt, provider).await? else {
+        let _ = delete_all_sync_data(rt, provider).await;
+        clear_active_host_pair_secret(rt.store.as_ref(), Some(target_id));
+        clear_active_host_pair_secret(rt.store.as_ref(), None);
         return Ok(NetdiskRemoveDeviceResult {
             removed: false,
-            group_id: expected_gid.to_string(),
+            group_id: String::new(),
             version: 0,
             devices: Vec::new(),
         });
@@ -2113,12 +2131,37 @@ pub async fn remove_netdisk_device(
         .retain(|d| d.device_id.trim() != target_id);
     let removed = remote_state.devices.len() < before_len;
 
+    // If <= 1 device remains in the group, no multi-device pairing exists anymore:
+    // completely wipe `/地道影视同步` (state, pair, AI vault, README, folder) from Netdisk!
+    if remote_state.devices.len() <= 1 {
+        for dev in &remote_state.devices {
+            clear_active_host_pair_secret(rt.store.as_ref(), Some(&dev.device_id));
+        }
+        clear_active_host_pair_secret(rt.store.as_ref(), Some(target_id));
+        clear_active_host_pair_secret(rt.store.as_ref(), None);
+        delete_all_sync_data(rt, provider).await?;
+        return Ok(NetdiskRemoveDeviceResult {
+            removed: true,
+            group_id: String::new(),
+            version: 0,
+            devices: Vec::new(),
+        });
+    }
+
     if removed {
         let now = now_unix_ms();
         remote_state.schema_version = 2;
         remote_state.version = remote_state.version.saturating_add(1);
         remote_state.updated_at = now.max(remote_state.updated_at);
         write_remote_state(rt, provider, &remote_state).await?;
+
+        if let Ok(Some(pair_rec)) = read_remote_pair_record(rt, provider).await {
+            if pair_rec.host_device_id.trim() == target_id
+                || pair_rec.claimed_by_device_id.as_deref().map(str::trim) == Some(target_id)
+            {
+                let _ = delete_sync_file(rt, provider, SYNC_PAIR_FILE_NAME).await;
+            }
+        }
 
         // If a remaining local device on this host kicked `target_id`, revoke `target_id` in `auv_ai_vault.json`
         let local_owner_identity = remote_state
@@ -2242,6 +2285,15 @@ pub async fn remove_netdisk_device(
                     }
                 }
             }
+        } else if let Ok(Some(mut remote_vault)) = read_remote_ai_vault(rt, provider).await {
+            // Self-disconnect from a 3+ device group: clean self's device entry & envelope
+            if remote_vault.group_id.trim() == remote_state.group_id.trim() {
+                remote_vault.devices.retain(|d| d.device_id != target_id);
+                remote_vault.envelopes.remove(target_id);
+                remote_vault.version = remote_vault.version.saturating_add(1);
+                remote_vault.updated_at = now;
+                let _ = write_remote_ai_vault(rt, provider, &remote_vault).await;
+            }
         }
     }
 
@@ -2276,6 +2328,30 @@ pub async fn get_ai_vault_status(
 ) -> AuvResult<AiVaultStatusSummary> {
     let now = now_unix_ms();
     let self_dev = ensure_valid_self_device(self_device, now)?;
+    let clean_gid = group_id.trim();
+
+    let mut synced_vault: Option<AiKeyVaultV1> = None;
+    if let Some(prov) = sync_provider {
+        if is_supported_sync_provider(prov) && !clean_gid.is_empty() {
+            let finalized =
+                try_finalize_pending_host_pair_claim(rt, prov, clean_gid, &self_dev, None, &[], now)
+                    .await;
+            let (extra_devs, extra_dels) = finalized.unwrap_or_default();
+            synced_vault = sync_ai_key_vault_internal(
+                rt,
+                prov,
+                clean_gid,
+                &self_dev,
+                &extra_devs,
+                &extra_dels,
+                false,
+            )
+            .await
+            .ok()
+            .flatten();
+        }
+    }
+
     let self_identity = get_or_create_local_identity(rt.store.as_ref(), &self_dev.device_id, now);
     let config = load_local_encrypted_ai_config(rt.store.as_ref(), &self_identity);
     let masked = config
@@ -2286,23 +2362,18 @@ pub async fn get_ai_vault_status(
 
     let mut trusted_ids = vec![self_identity.device_id.clone()];
     let mut synced_with_netdisk = false;
-    let clean_gid = group_id.trim();
 
-    if let Some(prov) = sync_provider {
-        if is_supported_sync_provider(prov) && !clean_gid.is_empty() {
-            if let Ok(Some(vault)) = read_remote_ai_vault(rt, prov).await {
-                if vault.group_id.trim() == clean_gid {
-                    let peers = resolve_trusted_peers_from_self(
-                        clean_gid,
-                        &self_identity,
-                        &vault.delegations,
-                        &vault.revocations,
-                    );
-                    trusted_ids = peers.into_keys().collect();
-                    trusted_ids.sort();
-                    synced_with_netdisk = vault.envelopes.contains_key(&self_dev.device_id);
-                }
-            }
+    if let Some(vault) = synced_vault {
+        if vault.group_id.trim() == clean_gid {
+            let peers = resolve_trusted_peers_from_self(
+                clean_gid,
+                &self_identity,
+                &vault.delegations,
+                &vault.revocations,
+            );
+            trusted_ids = peers.into_keys().collect();
+            trusted_ids.sort();
+            synced_with_netdisk = vault.envelopes.contains_key(&self_dev.device_id);
         }
     }
 
@@ -2630,13 +2701,15 @@ mod tests {
             }
             if req.url.contains("/adrive/v2/file/list") {
                 if body_val["parent_file_id"] == "root" {
+                    let has_any = !self.0.files.lock().unwrap().is_empty();
+                    let items = if has_any {
+                        json!([{ "file_id": "dir_sync", "name": "地道影视同步", "type": "folder" }])
+                    } else {
+                        json!([])
+                    };
                     return Ok(HttpResponse {
                         status: 200,
-                        body: json!({
-                            "items": [{ "file_id": "dir_sync", "name": "地道影视同步", "type": "folder" }]
-                        })
-                        .to_string()
-                        .into_bytes(),
+                        body: json!({ "items": items }).to_string().into_bytes(),
                         ..Default::default()
                     });
                 }
@@ -2654,7 +2727,30 @@ mod tests {
                     ..Default::default()
                 });
             }
+            if req.url.contains("/adrive/v3/file/delete")
+                || req.url.contains("/adrive/v2/recyclebin/trash")
+                || req.url.contains("/adrive/v2/file/delete")
+            {
+                if let Some(fid) = body_val["file_id"].as_str() {
+                    if fid == "dir_sync" {
+                        self.0.files.lock().unwrap().clear();
+                    } else if let Some(name) = fid.strip_prefix("f_") {
+                        self.0.files.lock().unwrap().remove(name);
+                    }
+                }
+                return Ok(HttpResponse {
+                    status: 204,
+                    ..Default::default()
+                });
+            }
             if req.url.contains("/adrive/v2/file/createWithFolders") {
+                if body_val["type"] == "folder" {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: json!({ "file_id": "dir_sync" }).to_string().into_bytes(),
+                        ..Default::default()
+                    });
+                }
                 let name = body_val["name"].as_str().unwrap();
                 return Ok(HttpResponse {
                     status: 200,
@@ -3004,13 +3100,18 @@ mod tests {
         assert!(!sync_a.pushed); // already identical to remote after pulling
         assert_eq!(sync_a.merged_state.history[0].position_sec, 999);
 
-        // 7) Device A removes Device B -> Device B detects `removed: true` on next sync!
+        // 7) Device A removes Device B (leaving <= 1 device) -> wipes all Netdisk sync files,
+        //    and Device B detects `removed: true` on next sync without resurrecting deleted files!
         let rem = remove_netdisk_device(&rt, CloudProvider::Ali, &created.group_id, "dev_tv")
             .await
             .unwrap();
         assert!(rem.removed);
-        assert_eq!(rem.devices.len(), 1);
-        assert_eq!(rem.devices[0].device_id, "dev_mac");
+        assert!(rem.group_id.is_empty());
+        assert!(rem.devices.is_empty());
+        assert!(
+            drive.files.lock().unwrap().is_empty(),
+            "All sync files on Netdisk must be wiped when the last paired peer is unlinked"
+        );
 
         let sync_b_after_kick =
             sync_netdisk_now(&rt, CloudProvider::Ali, &dev_b, &sync_b.merged_state, false)
@@ -3018,6 +3119,10 @@ mod tests {
                 .unwrap();
         assert!(sync_b_after_kick.removed);
         assert!(!sync_b_after_kick.pushed);
+        assert!(
+            drive.files.lock().unwrap().is_empty(),
+            "Removed peer must NEVER re-upload deleted sync state to Netdisk"
+        );
     }
 
     #[tokio::test]
@@ -3738,5 +3843,142 @@ mod tests {
         let final_vault: AiKeyVaultV1 = serde_json::from_str(&raw_vault_final).unwrap();
         assert!(!final_vault.envelopes.contains_key("dev_tv"));
         assert!(final_vault.envelopes.contains_key("dev_tablet"));
+
+        // 6) Re-pairing `dev_tv` back into the SAME `groupId` (`issued_at > revoked_at`) restores
+        //    trust cleanly and delivers `v3`!
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let mut phone_state_for_repair = SyncStateV2::default();
+        phone_state_for_repair.group_id = group_id.clone();
+        phone_state_for_repair.devices = vec![dev_phone.clone(), dev_tablet.clone()];
+        let repair_offer = create_netdisk_pairing_code(
+            &rt_phone,
+            CloudProvider::Ali,
+            &dev_phone,
+            &phone_state_for_repair,
+        )
+        .await
+        .unwrap();
+        assert_eq!(repair_offer.group_id, group_id);
+
+        let repair_claim = claim_netdisk_pairing_code(
+            &rt_tv,
+            CloudProvider::Ali,
+            &repair_offer.code,
+            &dev_tv,
+            &SyncStateV2::default(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(repair_claim.status, "paired");
+
+        let repair_poll = poll_netdisk_pairing_status(
+            &rt_phone,
+            CloudProvider::Ali,
+            &repair_offer.code,
+            &group_id,
+        )
+        .await
+        .unwrap();
+        assert!(repair_poll.claimed);
+
+        // `get_ai_vault_status` on re-paired TV automatically decrypts and returns `v3`!
+        let status_tv_repaired =
+            get_ai_vault_status(&rt_tv, &dev_tv, Some(CloudProvider::Ali), &group_id)
+                .await
+                .unwrap();
+        assert!(status_tv_repaired.configured);
+        assert_eq!(
+            status_tv_repaired.config.as_ref().unwrap().api_key,
+            "sk-or-after-tv-revoked-v3"
+        );
+        assert_eq!(status_tv_repaired.trusted_device_count, 3);
+    }
+
+    #[tokio::test]
+    async fn test_pair_first_configure_ai_key_later_and_2dev_unlink_wipes_netdisk() {
+        let drive = Arc::new(InMemoryAliDrive::new());
+        let rt_phone = make_rt(drive.clone());
+        let rt_tv = make_rt(drive.clone());
+
+        let dev_phone = SyncedDeviceInfo {
+            device_id: "dev_phone_p1".into(),
+            name: "手机".into(),
+            platform: "mobile".into(),
+            ..Default::default()
+        };
+        let dev_tv = SyncedDeviceInfo {
+            device_id: "dev_tv_p1".into(),
+            name: "客厅电视".into(),
+            platform: "tv".into(),
+            ..Default::default()
+        };
+
+        // 1) Pair Phone & TV BEFORE either device has configured an AI API Key!
+        let created = create_netdisk_pairing_code(
+            &rt_phone,
+            CloudProvider::Ali,
+            &dev_phone,
+            &SyncStateV2::default(),
+        )
+        .await
+        .unwrap();
+        let gid = created.group_id.clone();
+
+        let claimed = claim_netdisk_pairing_code(
+            &rt_tv,
+            CloudProvider::Ali,
+            &created.code,
+            &dev_tv,
+            &SyncStateV2::default(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(claimed.status, "paired");
+
+        let poll = poll_netdisk_pairing_status(&rt_phone, CloudProvider::Ali, &created.code, &gid)
+            .await
+            .unwrap();
+        assert!(poll.claimed);
+
+        // 2) Later, user configures DeepSeek API Key on Phone -> automatically seals for TV too!
+        let cfg = AiProviderConfig {
+            provider_id: "deepseek".into(),
+            provider_label: "DeepSeek".into(),
+            base_url: "https://api.deepseek.com/v1".into(),
+            model: "deepseek-v4-pro".into(),
+            api_key: "sk-added-after-pairing-9988".into(),
+            updated_at: 1_770_005_000_000,
+        };
+        let phone_saved = save_and_sync_ai_provider_config(
+            &rt_phone,
+            &cfg,
+            &dev_phone,
+            Some(CloudProvider::Ali),
+            &gid,
+        )
+        .await
+        .unwrap();
+        assert_eq!(phone_saved.trusted_device_count, 2);
+
+        // 3) TV calls `get_ai_vault_status` (as Android `refreshAiVaultStatus` does on foreground)
+        //    and immediately gets `configured: true` + decrypted key!
+        let tv_status = get_ai_vault_status(&rt_tv, &dev_tv, Some(CloudProvider::Ali), &gid)
+            .await
+            .unwrap();
+        assert!(tv_status.configured);
+        assert_eq!(
+            tv_status.config.as_ref().unwrap().api_key,
+            "sk-added-after-pairing-9988"
+        );
+
+        // 4) Unlinking the 2-device group completely wipes all Netdisk sync files!
+        let rem = remove_netdisk_device(&rt_phone, CloudProvider::Ali, &gid, "dev_tv_p1")
+            .await
+            .unwrap();
+        assert!(rem.removed);
+        assert!(rem.group_id.is_empty());
+        assert!(drive.files.lock().unwrap().is_empty());
     }
 }

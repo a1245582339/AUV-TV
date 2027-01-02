@@ -1,5 +1,5 @@
 use super::{
-    compact_cookie_for_url, is_upstream_auth_failure, quark, uc, url_enc, AliSession,
+    baidu, compact_cookie_for_url, is_upstream_auth_failure, quark, uc, url_enc, AliSession,
     NetdiskRuntime, ALI_API_HOSTS, ALI_ORIGIN, BROWSER_HTML_UA, PAN123_API_HOSTS, PAN123_ORIGIN,
     QUARK_CLIENT_UA, QUARK_DRIVE_BASE, QUARK_ORIGIN, QUARK_REFERER, UC_DRIVE_ORIGIN,
     UC_DRIVE_REFERER, UC_PC_UA,
@@ -191,6 +191,403 @@ pub async fn write_sync_file(
     if clean_name != SYNC_README_FILE_NAME {
         ensure_sync_readme_if_missing(rt, provider, quark_had_readme).await?;
     }
+    Ok(())
+}
+
+fn evict_provider_sync_caches(rt: &NetdiskRuntime, provider: CloudProvider) {
+    let dir_prefix = format!("sync_dir:{}:", provider.as_str());
+    let readme_prefix = format!("sync_readme:{}:", provider.as_str());
+    if let Ok(mut g) = rt.temp_dir_cache.lock() {
+        g.retain(|k, _| !k.starts_with(&dir_prefix) && !k.starts_with(&readme_prefix));
+    }
+}
+
+/// Deletes a single file inside `/地道影视同步/<file_name>` on the selected personal cloud drive.
+pub async fn delete_sync_file(
+    rt: &NetdiskRuntime,
+    provider: CloudProvider,
+    file_name: &str,
+) -> AuvResult<()> {
+    let clean_name = validate_sync_file_name(file_name)?;
+    match provider {
+        CloudProvider::Quark => delete_quark_like_file(rt, QUARK_CFG, clean_name).await,
+        CloudProvider::Uc => delete_quark_like_file(rt, UC_CFG, clean_name).await,
+        CloudProvider::Ali => delete_ali_file(rt, clean_name).await,
+        CloudProvider::Baidu => delete_baidu_file(rt, clean_name).await,
+        CloudProvider::Pan123 => delete_pan123_file(rt, clean_name).await,
+        CloudProvider::Bili => Ok(()),
+    }
+}
+
+/// Completely removes `/地道影视同步` (including `auv_sync_state.json`, `auv_sync_pair.json`,
+/// `auv_ai_vault.json`, and `请勿删除-地道影视同步说明.txt`) from the selected personal cloud drive
+/// when multi-device pairing is unlinked, and invalidates cached sync folder IDs.
+pub async fn delete_all_sync_data(rt: &NetdiskRuntime, provider: CloudProvider) -> AuvResult<()> {
+    evict_provider_sync_caches(rt, provider);
+    match provider {
+        CloudProvider::Quark => delete_quark_like_sync_dir(rt, QUARK_CFG).await?,
+        CloudProvider::Uc => delete_quark_like_sync_dir(rt, UC_CFG).await?,
+        CloudProvider::Ali => delete_ali_sync_dir(rt).await?,
+        CloudProvider::Baidu => delete_baidu_sync_dir(rt).await?,
+        CloudProvider::Pan123 => delete_pan123_sync_dir(rt).await?,
+        CloudProvider::Bili => {}
+    }
+    evict_provider_sync_caches(rt, provider);
+    Ok(())
+}
+
+async fn delete_quark_like_file(
+    rt: &NetdiskRuntime,
+    cfg: QuarkLikeConfig,
+    file_name: &str,
+) -> AuvResult<()> {
+    let mut cookie = ensure_quark_like_cookie(rt, cfg).await?;
+    let Some(dir_fid) = quark_like_find_or_create_sync_dir(rt, cfg, &mut cookie, false).await?
+    else {
+        return Ok(());
+    };
+    let entries = quark_like_list_dir(rt, cfg, &dir_fid, &mut cookie)
+        .await
+        .unwrap_or_default();
+    let fids: Vec<String> = entries
+        .into_iter()
+        .filter(|e| !e.is_dir() && e.file_name == file_name)
+        .map(|e| e.fid)
+        .collect();
+    if !fids.is_empty() {
+        quark_like_delete_fids(rt, cfg, &cookie, &fids).await;
+    }
+    Ok(())
+}
+
+async fn delete_quark_like_sync_dir(rt: &NetdiskRuntime, cfg: QuarkLikeConfig) -> AuvResult<()> {
+    let mut cookie = ensure_quark_like_cookie(rt, cfg).await?;
+    let root = quark_like_list_dir(rt, cfg, "0", &mut cookie).await?;
+    let dir_fids: Vec<String> = root
+        .into_iter()
+        .filter(|e| e.is_dir() && e.file_name == SYNC_DIR_NAME)
+        .map(|e| e.fid)
+        .collect();
+    if !dir_fids.is_empty() {
+        quark_like_delete_fids(rt, cfg, &cookie, &dir_fids).await;
+    }
+    Ok(())
+}
+
+async fn ali_delete_fid_best_effort(
+    rt: &NetdiskRuntime,
+    access_token: &str,
+    drive_id: &str,
+    file_id: &str,
+) {
+    let mut perm_req = HttpRequest::post_json(
+        format!("{}/adrive/v3/file/delete", ALI_API_HOSTS[1]),
+        json!({ "drive_id": drive_id, "file_id": file_id }).to_string(),
+    );
+    perm_req.ua = Some(BROWSER_HTML_UA.to_string());
+    perm_req.origin = Some(ALI_ORIGIN.to_string());
+    perm_req.referer = Some(format!("{}/", ALI_ORIGIN));
+    perm_req.timeout_ms = Some(SYNC_NETDISK_TIMEOUT_MS);
+    perm_req
+        .extra_headers
+        .insert("Authorization".into(), format!("Bearer {}", access_token));
+    if let Ok(res) = rt.transport.send(perm_req).await {
+        if res.is_ok() {
+            return;
+        }
+    }
+
+    let mut trash_req = HttpRequest::post_json(
+        format!("{}/adrive/v2/recyclebin/trash", ALI_API_HOSTS[1]),
+        json!({ "drive_id": drive_id, "file_id": file_id }).to_string(),
+    );
+    trash_req.ua = Some(BROWSER_HTML_UA.to_string());
+    trash_req.origin = Some(ALI_ORIGIN.to_string());
+    trash_req.referer = Some(format!("{}/", ALI_ORIGIN));
+    trash_req.timeout_ms = Some(SYNC_NETDISK_TIMEOUT_MS);
+    trash_req
+        .extra_headers
+        .insert("Authorization".into(), format!("Bearer {}", access_token));
+    let _ = rt.transport.send(trash_req).await;
+
+    let mut del2_req = HttpRequest::post_json(
+        format!("{}/adrive/v2/file/delete", ALI_API_HOSTS[1]),
+        json!({ "drive_id": drive_id, "file_id": file_id }).to_string(),
+    );
+    del2_req.ua = Some(BROWSER_HTML_UA.to_string());
+    del2_req.origin = Some(ALI_ORIGIN.to_string());
+    del2_req.referer = Some(format!("{}/", ALI_ORIGIN));
+    del2_req.timeout_ms = Some(SYNC_NETDISK_TIMEOUT_MS);
+    del2_req
+        .extra_headers
+        .insert("Authorization".into(), format!("Bearer {}", access_token));
+    let _ = rt.transport.send(del2_req).await;
+}
+
+async fn delete_ali_file(rt: &NetdiskRuntime, file_name: &str) -> AuvResult<()> {
+    let session = get_ali_session(rt).await?;
+    let drive_id = ali_sync_drive_id(&session);
+    let Some(dir_id) = ali_find_or_create_sync_dir(rt, &session, false).await? else {
+        return Ok(());
+    };
+    let list_val = ali_post_json(
+        rt,
+        &session.access_token,
+        "/adrive/v2/file/list",
+        json!({
+            "drive_id": drive_id,
+            "parent_file_id": dir_id,
+            "limit": 100,
+            "order_by": "updated_at",
+            "order_direction": "DESC",
+        }),
+    )
+    .await?;
+    if let Some(items) = list_val.get("items").and_then(|v| v.as_array()) {
+        for item in items {
+            if item.get("type").and_then(|v| v.as_str()) == Some("file")
+                && item.get("name").and_then(|v| v.as_str()) == Some(file_name)
+            {
+                if let Some(fid) = item.get("file_id").and_then(|v| v.as_str()) {
+                    ali_delete_fid_best_effort(rt, &session.access_token, drive_id, fid).await;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn delete_ali_sync_dir(rt: &NetdiskRuntime) -> AuvResult<()> {
+    let session = get_ali_session(rt).await?;
+    let drive_id = ali_sync_drive_id(&session);
+    if drive_id.is_empty() {
+        return Ok(());
+    }
+    let root_val = ali_post_json(
+        rt,
+        &session.access_token,
+        "/adrive/v2/file/list",
+        json!({
+            "drive_id": drive_id,
+            "parent_file_id": "root",
+            "limit": 100,
+            "order_by": "updated_at",
+            "order_direction": "DESC",
+        }),
+    )
+    .await?;
+    if let Some(items) = root_val.get("items").and_then(|v| v.as_array()) {
+        for item in items {
+            if item.get("type").and_then(|v| v.as_str()) == Some("folder")
+                && item.get("name").and_then(|v| v.as_str()) == Some(SYNC_DIR_NAME)
+            {
+                if let Some(dir_fid) = item.get("file_id").and_then(|v| v.as_str()) {
+                    // Delete child files first, then delete the sync directory itself
+                    if let Ok(children_val) = ali_post_json(
+                        rt,
+                        &session.access_token,
+                        "/adrive/v2/file/list",
+                        json!({
+                            "drive_id": drive_id,
+                            "parent_file_id": dir_fid,
+                            "limit": 100,
+                        }),
+                    )
+                    .await
+                    {
+                        if let Some(children) = children_val.get("items").and_then(|v| v.as_array())
+                        {
+                            for child in children {
+                                if let Some(cfid) = child.get("file_id").and_then(|v| v.as_str()) {
+                                    ali_delete_fid_best_effort(
+                                        rt,
+                                        &session.access_token,
+                                        drive_id,
+                                        cfid,
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                    }
+                    ali_delete_fid_best_effort(rt, &session.access_token, drive_id, dir_fid).await;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn purge_baidu_sync_recycle(rt: &NetdiskRuntime, cookie: &str, bdstoken: &str) {
+    let mut list_u = Url::parse("https://pan.baidu.com/api/recycle/list").unwrap();
+    list_u
+        .query_pairs_mut()
+        .append_pair("num", "100")
+        .append_pair("page", "1")
+        .append_pair("channel", "chunlei")
+        .append_pair("web", "1")
+        .append_pair("app_id", "250528")
+        .append_pair("clienttype", "0");
+    if !bdstoken.is_empty() {
+        list_u.query_pairs_mut().append_pair("bdstoken", bdstoken);
+    }
+    let mut req = HttpRequest::get(list_u.to_string());
+    req.ua = Some(BROWSER_HTML_UA.to_string());
+    req.referer = Some("https://pan.baidu.com/disk/main".to_string());
+    req.cookie = Some(cookie.to_string());
+    req.timeout_ms = Some(SYNC_NETDISK_TIMEOUT_MS);
+    let Ok(res) = rt.transport.send(req).await else {
+        return;
+    };
+    let val: Value = res.json().unwrap_or(Value::Null);
+    let Some(arr) = val.get("list").and_then(|v| v.as_array()) else {
+        return;
+    };
+    let sync_root = format!("/{}", SYNC_DIR_NAME);
+    let sync_prefix = format!("/{}/", SYNC_DIR_NAME);
+    let mut fids = Vec::<i64>::new();
+    for it in arr {
+        let path = it.get("path").and_then(|v| v.as_str()).unwrap_or("");
+        if path != sync_root && !path.starts_with(&sync_prefix) {
+            continue;
+        }
+        if let Some(fid) = value_as_i64(it.get("fs_id")) {
+            fids.push(fid);
+        }
+    }
+    if fids.is_empty() {
+        return;
+    }
+    let mut del_u = Url::parse("https://pan.baidu.com/api/recycle/delete").unwrap();
+    del_u
+        .query_pairs_mut()
+        .append_pair("async", "2")
+        .append_pair("channel", "chunlei")
+        .append_pair("web", "1")
+        .append_pair("app_id", "250528")
+        .append_pair("clienttype", "0");
+    if !bdstoken.is_empty() {
+        del_u.query_pairs_mut().append_pair("bdstoken", bdstoken);
+    }
+    let fid_json = serde_json::to_string(&fids).unwrap_or_else(|_| "[]".to_string());
+    let mut del_req = HttpRequest::post_form(
+        del_u.to_string(),
+        format!("fidlist={}", url_enc(&fid_json)),
+    );
+    del_req.ua = Some(BROWSER_HTML_UA.to_string());
+    del_req.referer = Some("https://pan.baidu.com/disk/main".to_string());
+    del_req.cookie = Some(cookie.to_string());
+    del_req.timeout_ms = Some(SYNC_NETDISK_TIMEOUT_MS);
+    let _ = rt.transport.send(del_req).await;
+}
+
+async fn delete_baidu_file(rt: &NetdiskRuntime, file_name: &str) -> AuvResult<()> {
+    let cookie = rt.credentials().baidu_cookie;
+    if cookie.trim().is_empty() {
+        return Ok(());
+    }
+    let bdstoken =
+        baidu::fetch_bdstoken_public(rt, &cookie, "https://pan.baidu.com/disk/main").await;
+    let target = vec![format!("/{}/{}", SYNC_DIR_NAME, file_name)];
+    baidu::delete_paths(
+        rt,
+        &target,
+        &cookie,
+        "https://pan.baidu.com/disk/main",
+        &bdstoken,
+    )
+    .await;
+    purge_baidu_sync_recycle(rt, &cookie, &bdstoken).await;
+    Ok(())
+}
+
+async fn delete_baidu_sync_dir(rt: &NetdiskRuntime) -> AuvResult<()> {
+    let cookie = rt.credentials().baidu_cookie;
+    if cookie.trim().is_empty() {
+        return Ok(());
+    }
+    let bdstoken =
+        baidu::fetch_bdstoken_public(rt, &cookie, "https://pan.baidu.com/disk/main").await;
+    let target = vec![format!("/{}", SYNC_DIR_NAME)];
+    baidu::delete_paths(
+        rt,
+        &target,
+        &cookie,
+        "https://pan.baidu.com/disk/main",
+        &bdstoken,
+    )
+    .await;
+    purge_baidu_sync_recycle(rt, &cookie, &bdstoken).await;
+    Ok(())
+}
+
+async fn pan123_trash_and_purge_entries(
+    rt: &NetdiskRuntime,
+    auth_header: &str,
+    entries: &[Value],
+) {
+    if entries.is_empty() {
+        return;
+    }
+    let host = PAN123_API_HOSTS[0];
+    let mut trash_req = HttpRequest::post_json(
+        format!("{}/b/api/file/trash", host),
+        json!({
+            "driveId": 0,
+            "fileTrashInfoList": entries,
+            "operation": true,
+        })
+        .to_string(),
+    );
+    attach_pan123_headers(&mut trash_req, auth_header);
+    let _ = rt.transport.send(trash_req).await;
+
+    let mut del_req = HttpRequest::post_json(
+        format!("{}/b/api/file/delete", host),
+        json!({
+            "driveId": 0,
+            "fileTrashInfoList": entries,
+        })
+        .to_string(),
+    );
+    attach_pan123_headers(&mut del_req, auth_header);
+    let _ = rt.transport.send(del_req).await;
+}
+
+async fn delete_pan123_file(rt: &NetdiskRuntime, file_name: &str) -> AuvResult<()> {
+    let Ok(auth_header) = pan123_auth_header(&rt.credentials().pan123_token) else {
+        return Ok(());
+    };
+    let Some(dir_id) = pan123_find_or_create_sync_dir(rt, &auth_header, false).await? else {
+        return Ok(());
+    };
+    let items = pan123_list_dir(rt, &auth_header, dir_id).await?;
+    let targets: Vec<Value> = items
+        .into_iter()
+        .filter(|it| {
+            it.get("Type").and_then(|v| v.as_i64()) == Some(0)
+                && it.get("Trashed").and_then(|v| v.as_i64()).unwrap_or(0) == 0
+                && it.get("FileName").and_then(|v| v.as_str()) == Some(file_name)
+        })
+        .collect();
+    pan123_trash_and_purge_entries(rt, &auth_header, &targets).await;
+    Ok(())
+}
+
+async fn delete_pan123_sync_dir(rt: &NetdiskRuntime) -> AuvResult<()> {
+    let Ok(auth_header) = pan123_auth_header(&rt.credentials().pan123_token) else {
+        return Ok(());
+    };
+    let root = pan123_list_dir(rt, &auth_header, 0).await?;
+    let dirs: Vec<Value> = root
+        .into_iter()
+        .filter(|it| {
+            it.get("Type").and_then(|v| v.as_i64()) == Some(1)
+                && it.get("Trashed").and_then(|v| v.as_i64()).unwrap_or(0) == 0
+                && it.get("FileName").and_then(|v| v.as_str()) == Some(SYNC_DIR_NAME)
+        })
+        .collect();
+    pan123_trash_and_purge_entries(rt, &auth_header, &dirs).await;
     Ok(())
 }
 

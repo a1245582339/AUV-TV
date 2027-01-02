@@ -1016,6 +1016,11 @@ export async function verifySignedAiClearNotice(
  * Traverses the delegation graph strictly rooted at `selfIdentity.signPublicKey` (stored locally on
  * THIS device, NEVER loaded from Netdisk). Disconnected attacker-signed islands and revoked keys
  * are unreachable and excluded.
+ *
+ * Revocations are timestamp-aware: a revocation at `revokedAt` invalidates delegations to (or
+ * pre-revocation delegations from) `revokedSignPublicKey` where `issuedAt <= revokedAt`, while a
+ * newer signed pairing delegation (`issuedAt > revokedAt`) from a reachable trusted peer cleanly
+ * restores trust when re-pairing into the same group.
  */
 export async function resolveTrustedPeersFromSelf(params: {
   groupId: string;
@@ -1042,26 +1047,35 @@ export async function resolveTrustedPeersFromSelf(params: {
   // Iteratively process revocations in chronological order from reachable non-revoked peers.
   // Anchoring the verified revoker preserves connectivity across surviving peers even when an
   // intermediate bridge device (e.g. `TV` in `Phone ⇄ TV ⇄ Tablet`) is revoked while `Tablet` is offline.
-  const revokedSignKeys = new Set<string>();
-  const revokerAnchors = new Map<string, TrustedPeerNode>();
+  const revokedAtBySignKey = new Map<string, number>();
+  const revokerAnchors = new Map<string, { node: TrustedPeerNode; anchoredAt: number }>();
   let changed = true;
   while (changed) {
     changed = false;
     const reachableBySign = computeReachableBySignKey(
       selfIdentity,
       validDelegations,
-      revokedSignKeys,
+      revokedAtBySignKey,
       revokerAnchors
     );
     for (const r of validRevocations) {
-      const issuerNode = reachableBySign.get(r.issuerSignPublicKey);
+      const issuerEntry = reachableBySign.get(r.issuerSignPublicKey);
+      if (!issuerEntry) continue;
+      const issuerRevTs = revokedAtBySignKey.get(r.issuerSignPublicKey);
       if (
-        issuerNode &&
-        r.revokedSignPublicKey !== selfIdentity.signPublicKey &&
-        !revokedSignKeys.has(r.revokedSignPublicKey)
+        issuerRevTs !== undefined &&
+        (issuerEntry.admittedAt <= issuerRevTs || r.revokedAt <= issuerRevTs)
       ) {
-        revokerAnchors.set(r.issuerSignPublicKey, issuerNode);
-        revokedSignKeys.add(r.revokedSignPublicKey);
+        continue;
+      }
+      if (r.revokedSignPublicKey === selfIdentity.signPublicKey) continue;
+      const prevRevTs = revokedAtBySignKey.get(r.revokedSignPublicKey);
+      if (prevRevTs === undefined || r.revokedAt > prevRevTs) {
+        revokerAnchors.set(r.issuerSignPublicKey, {
+          node: issuerEntry.node,
+          anchoredAt: r.revokedAt,
+        });
+        revokedAtBySignKey.set(r.revokedSignPublicKey, r.revokedAt);
         changed = true;
         break;
       }
@@ -1071,7 +1085,7 @@ export async function resolveTrustedPeersFromSelf(params: {
   const finalBySign = computeReachableBySignKey(
     selfIdentity,
     validDelegations,
-    revokedSignKeys,
+    revokedAtBySignKey,
     revokerAnchors
   );
   const byDeviceId = new Map<string, TrustedPeerNode>();
@@ -1080,7 +1094,7 @@ export async function resolveTrustedPeersFromSelf(params: {
     signPublicKey: selfIdentity.signPublicKey,
     encPublicKey: selfIdentity.encPublicKey,
   });
-  for (const peer of finalBySign.values()) {
+  for (const { node: peer } of finalBySign.values()) {
     if (peer.deviceId === selfIdentity.deviceId) {
       continue;
     }
@@ -1094,18 +1108,26 @@ export async function resolveTrustedPeersFromSelf(params: {
 function computeReachableBySignKey(
   selfIdentity: Pick<LocalDeviceCryptoIdentity, 'deviceId' | 'signPublicKey' | 'encPublicKey'>,
   validDelegations: readonly DeviceTrustDelegation[],
-  revokedSignKeys: ReadonlySet<string>,
-  revokerAnchors: ReadonlyMap<string, TrustedPeerNode>
-): Map<string, TrustedPeerNode> {
-  const trustedBySignKey = new Map<string, TrustedPeerNode>();
+  revokedAtBySignKey: ReadonlyMap<string, number>,
+  revokerAnchors: ReadonlyMap<string, { node: TrustedPeerNode; anchoredAt: number }>
+): Map<string, { node: TrustedPeerNode; admittedAt: number }> {
+  const trustedBySignKey = new Map<string, { node: TrustedPeerNode; admittedAt: number }>();
   trustedBySignKey.set(selfIdentity.signPublicKey, {
-    deviceId: selfIdentity.deviceId,
-    signPublicKey: selfIdentity.signPublicKey,
-    encPublicKey: selfIdentity.encPublicKey,
+    node: {
+      deviceId: selfIdentity.deviceId,
+      signPublicKey: selfIdentity.signPublicKey,
+      encPublicKey: selfIdentity.encPublicKey,
+    },
+    admittedAt: Number.MAX_SAFE_INTEGER,
   });
-  for (const [signKey, anchorNode] of revokerAnchors.entries()) {
-    if (!revokedSignKeys.has(signKey) && !trustedBySignKey.has(signKey)) {
-      trustedBySignKey.set(signKey, anchorNode);
+  for (const [signKey, anchorEntry] of revokerAnchors.entries()) {
+    const revTs = revokedAtBySignKey.get(signKey);
+    const anchorRevoked = revTs !== undefined && revTs >= anchorEntry.anchoredAt;
+    if (!anchorRevoked && !trustedBySignKey.has(signKey)) {
+      trustedBySignKey.set(signKey, {
+        node: anchorEntry.node,
+        admittedAt: anchorEntry.anchoredAt,
+      });
     }
   }
 
@@ -1113,18 +1135,57 @@ function computeReachableBySignKey(
   while (added) {
     added = false;
     for (const d of validDelegations) {
-      if (!trustedBySignKey.has(d.issuerSignPublicKey)) continue;
-      if (revokedSignKeys.has(d.subjectSignPublicKey)) continue;
-      if (trustedBySignKey.has(d.subjectSignPublicKey)) continue;
-      trustedBySignKey.set(d.subjectSignPublicKey, {
-        deviceId: d.subjectDeviceId,
-        signPublicKey: d.subjectSignPublicKey,
-        encPublicKey: d.subjectEncPublicKey,
-      });
-      added = true;
+      const issuerEntry = trustedBySignKey.get(d.issuerSignPublicKey);
+      if (!issuerEntry) continue;
+      const issuerRevTs = revokedAtBySignKey.get(d.issuerSignPublicKey);
+      if (
+        issuerRevTs !== undefined &&
+        (issuerEntry.admittedAt <= issuerRevTs || d.issuedAt <= issuerRevTs)
+      ) {
+        continue;
+      }
+      const subjectRevTs = revokedAtBySignKey.get(d.subjectSignPublicKey);
+      if (subjectRevTs !== undefined && d.issuedAt <= subjectRevTs) {
+        continue;
+      }
+      const existing = trustedBySignKey.get(d.subjectSignPublicKey);
+      if (!existing || d.issuedAt > existing.admittedAt) {
+        trustedBySignKey.set(d.subjectSignPublicKey, {
+          node: {
+            deviceId: d.subjectDeviceId,
+            signPublicKey: d.subjectSignPublicKey,
+            encPublicKey: d.subjectEncPublicKey,
+          },
+          admittedAt: d.issuedAt,
+        });
+        added = true;
+      }
     }
   }
   return trustedBySignKey;
+}
+
+export async function pruneSupersededRevocations(
+  revocations: readonly DeviceTrustRevocation[],
+  freshDelegations: readonly DeviceTrustDelegation[]
+): Promise<DeviceTrustRevocation[]> {
+  if (!freshDelegations.length) return [...revocations];
+  const verifiedFresh: DeviceTrustDelegation[] = [];
+  for (const d of freshDelegations) {
+    if (d && (await verifyTrustDelegation(d))) {
+      verifiedFresh.push(d);
+    }
+  }
+  if (!verifiedFresh.length) return [...revocations];
+  return revocations.filter(
+    (r) =>
+      !verifiedFresh.some(
+        (d) =>
+          d.groupId === r.groupId &&
+          d.subjectSignPublicKey === r.revokedSignPublicKey &&
+          d.issuedAt > r.revokedAt
+      )
+  );
 }
 
 // ---------------------------------------------------------------------------
